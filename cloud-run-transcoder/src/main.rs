@@ -355,9 +355,9 @@ fn init_sentry(service_name: &str) -> sentry::ClientInitGuard {
 
 fn derivative_failure_sentry_level(error_code: &str) -> Option<sentry::Level> {
     match error_code {
-        // Expected terminal rejection under MediaPolicy::CopyOnly (stream-copy-only
-        // archive clips that cannot be remuxed without re-encoding). Tracked via
-        // logs, metrics, and the terminal status webhook — not a Sentry fault.
+        // Expected terminal rejection when a copy-only source cannot be
+        // packaged as HLS via stream copy. The terminal status webhook
+        // carries the rejection code.
         "archive_remux_incompatible" => None,
         // User-caused invalid media (corrupt uploads, missing moov atom, etc.) are warnings,
         // not errors — they don't indicate system failures.
