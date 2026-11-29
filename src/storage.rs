@@ -47,6 +47,8 @@ const FALLBACK_BACKENDS: &[(&str, &str, &str)] = &[];
 #[cfg(test)]
 std::thread_local! {
     static TEST_STORAGE_CACHE_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NEXT_UPLOAD_PROBE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Viceroy does not implement the HTTP cache host calls used for originals.
@@ -61,6 +63,14 @@ pub(crate) fn with_uncached_storage_for_test<T>(operation: impl FnOnce() -> T) -
     }
     let _reset = Reset(TEST_STORAGE_CACHE_BYPASS.with(|value| value.replace(true)));
     operation()
+}
+
+/// Simulate a policy or vanish state change while `blob_exists_for_upload` runs.
+#[cfg(test)]
+pub(crate) fn on_next_upload_probe_for_test(hook: impl FnOnce() + 'static) {
+    NEXT_UPLOAD_PROBE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
 }
 
 /// GCS region for signing (use "auto" for path-style)
@@ -269,6 +279,20 @@ impl MediaFetchError {
         match self {
             Self::Configuration(error) => error,
             Self::Transport => BlossomError::StorageError("media origin request failed".into()),
+        }
+    }
+
+    fn log_secondary(&self) {
+        match self {
+            Self::Configuration(error) => {
+                eprintln!(
+                    "[MEDIA_ORIGIN] op=head fallback=gcs secondary_error={}",
+                    error.message()
+                );
+            }
+            Self::Transport => {
+                eprintln!("[MEDIA_ORIGIN] op=head fallback=gcs secondary_error=transport");
+            }
         }
     }
 }
@@ -1554,7 +1578,10 @@ fn head_media_origin(
     sign_request(&mut req, &config, Some("UNSIGNED-PAYLOAD".into()))
         .map_err(MediaFetchError::Configuration)?;
     req.set_pass(true);
-    req.send(backend).map_err(|_| MediaFetchError::Transport)
+    req.send(backend).map_err(|error| {
+        eprintln!("[MEDIA_ORIGIN] op=head backend={backend} send_error={error}");
+        MediaFetchError::Transport
+    })
 }
 
 fn head_exists_status(status: StatusCode, require_confirmed_absence: bool) -> Result<bool> {
@@ -1572,7 +1599,7 @@ fn check_blob_exists(
     hash: &str,
     policy: MediaReadPolicy,
     require_confirmed_absence: bool,
-) -> Result<bool> {
+) -> Result<AudioBlobPresence> {
     let response = head_media_origin(policy.primary, hash);
     let should_fallback = match &response {
         Ok(resp) => policy.should_fallback(resp.get_status().as_u16()),
@@ -1580,23 +1607,61 @@ fn check_blob_exists(
         Err(MediaFetchError::Configuration(_)) => false,
     };
     if should_fallback {
+        if !crate::request_bindings::has_secret_budget(&["gcs_access_key", "gcs_secret_key"]) {
+            eprintln!(
+                "[MEDIA_ORIGIN] op=head primary=b2 fallback=gcs skipped=secret_budget_exhausted"
+            );
+            let b2_missing = response
+                .as_ref()
+                .is_ok_and(|resp| resp.get_status() == StatusCode::NOT_FOUND);
+            let resp = response.map_err(MediaFetchError::into_storage_error)?;
+            return if head_exists_status(resp.get_status(), require_confirmed_absence)? {
+                Ok(AudioBlobPresence::Present)
+            } else if b2_missing {
+                Ok(AudioBlobPresence::ServingOriginMiss)
+            } else {
+                Ok(AudioBlobPresence::Missing)
+            };
+        }
         let cause = match &response {
             Ok(resp) => format!("http_{}", resp.get_status().as_u16()),
             Err(_) => "transport".to_string(),
         };
         eprintln!("[MEDIA_ORIGIN] op=head primary=b2 fallback=gcs cause={cause}");
         return match (response, head_media_origin(StorageProvider::Gcs, hash)) {
-            (_, Ok(fallback)) if fallback.get_status() == StatusCode::OK => Ok(true),
-            // Only a confirmed hit can recover a primary transport failure.
+            (_, Ok(fallback)) if fallback.get_status() == StatusCode::OK => {
+                Ok(AudioBlobPresence::Present)
+            }
+            (Err(primary), Err(fallback)) => {
+                fallback.log_secondary();
+                Err(primary.into_storage_error())
+            }
             (Err(error), _) | (_, Err(error)) => Err(error.into_storage_error()),
             (Ok(primary), Ok(fallback)) if fallback.get_status() == StatusCode::NOT_FOUND => {
-                head_exists_status(primary.get_status(), require_confirmed_absence)
+                if head_exists_status(primary.get_status(), require_confirmed_absence)? {
+                    Ok(AudioBlobPresence::Present)
+                } else {
+                    Ok(AudioBlobPresence::Missing)
+                }
             }
-            (_, Ok(fallback)) => head_exists_status(fallback.get_status(), require_confirmed_absence),
+            (_, Ok(fallback)) => {
+                if head_exists_status(fallback.get_status(), require_confirmed_absence)? {
+                    Ok(AudioBlobPresence::Present)
+                } else {
+                    Ok(AudioBlobPresence::Missing)
+                }
+            }
         };
     }
     let resp = response.map_err(MediaFetchError::into_storage_error)?;
-    head_exists_status(resp.get_status(), require_confirmed_absence)
+    if head_exists_status(resp.get_status(), require_confirmed_absence)? {
+        Ok(AudioBlobPresence::Present)
+    } else if policy.primary == StorageProvider::B2 && !policy.gcs_fallback_enabled {
+        // TODO(#240): A GCS writer can still own the audio while only B2 serves reads.
+        Ok(AudioBlobPresence::ServingOriginMiss)
+    } else {
+        Ok(AudioBlobPresence::Missing)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1608,23 +1673,21 @@ pub(crate) enum AudioBlobPresence {
 
 pub(crate) fn audio_blob_presence(hash: &str) -> Result<AudioBlobPresence> {
     let policy = media_read_policy()?;
-    if check_blob_exists(hash, policy, true)? {
-        Ok(AudioBlobPresence::Present)
-    } else if policy.primary == StorageProvider::B2 && !policy.gcs_fallback_enabled {
-        // A GCS writer can still own the audio while only B2 serves reads.
-        Ok(AudioBlobPresence::ServingOriginMiss)
-    } else {
-        Ok(AudioBlobPresence::Missing)
-    }
+    check_blob_exists(hash, policy, true)
 }
 
 /// Check the configured media origins for upload deduplication. Unexpected HTTP
 /// statuses leave the upload eligible, while configuration and transport errors propagate.
 pub(crate) fn blob_exists_for_upload(hash: &str, policy: MediaReadPolicy) -> Result<bool> {
-    check_blob_exists(hash, policy, false)
+    let result = check_blob_exists(hash, policy, false);
+    #[cfg(test)]
+    if let Some(hook) = NEXT_UPLOAD_PROBE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    Ok(matches!(result?, AudioBlobPresence::Present))
 }
 
-/// Check if a blob exists directly in GCS (used by legacy GCS-writing paths).
+/// TODO(#240): Check if a blob exists directly in GCS (used by legacy GCS-writing paths).
 pub fn blob_exists_in_gcs(hash: &str) -> Result<bool> {
     let resp = head_media_origin(StorageProvider::Gcs, hash)
         .map_err(MediaFetchError::into_storage_error)?;
@@ -6123,6 +6186,17 @@ mod tests {
         );
         assert!(super::audio_blob_presence("transport_b2_only").is_err());
         assert!(super::audio_blob_presence("forbidden").is_err());
+
+        // Exhaust 3 secret slots first so the 2 B2 secrets leave 0 room for GCS fallback.
+        let _scope = crate::request_bindings::begin();
+        for key in ["fos_access_key", "fos_secret_key", "webhook_secret"] {
+            assert!(crate::request_bindings::secret(key).unwrap().is_some());
+        }
+        assert_eq!(
+            super::audio_blob_presence("missing").unwrap(),
+            super::AudioBlobPresence::ServingOriginMiss
+        );
+        assert!(super::audio_blob_presence("transient").is_err());
     }
 
     #[test]
@@ -6131,6 +6205,11 @@ mod tests {
         for hash in ["f".repeat(64), "5".repeat(64)] {
             assert_resumable_session(resumable_init(&hash).unwrap());
         }
+        seed_origin_metadata(&"a".repeat(64), &"b".repeat(64), "active");
+        assert_eq!(
+            resumable_init(&"A".repeat(64)).unwrap().get_status().as_u16(),
+            409
+        );
         for key in ["forbidden", "unavailable"] {
             assert!(!super::blob_exists_in_gcs(key).unwrap());
             assert!(super::audio_blob_presence(key).is_err());
@@ -6248,6 +6327,30 @@ mod tests {
         ] {
             assert_resumable_session(resumable_init(hash).unwrap());
         }
+
+        let mid_vanish = "ab".repeat(32);
+        let mid_hold = "ac".repeat(32);
+        let mid_hold_owner = "9".repeat(64);
+        seed_origin_metadata(&mid_vanish, &owner, "active");
+        seed_origin_metadata(&mid_hold, &mid_hold_owner, "active");
+
+        let vanish_key = format!("vanish_in_progress:v1:{owner}");
+        let vanish_store = crate::metadata::open_store().unwrap();
+        super::on_next_upload_probe_for_test(move || {
+            vanish_store.insert(&vanish_key, "{}").unwrap();
+        });
+        assert_resumable_session(resumable_init(&mid_vanish).unwrap());
+
+        let hold_key = format!("quarantine:v1:{mid_hold}");
+        super::on_next_upload_probe_for_test(move || {
+            store
+                .insert(
+                    &hold_key,
+                    r#"{"version":1,"holds":{"review:mid-probe":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        });
+        assert_upload_refused(resumable_init(&mid_hold), "This content can't be uploaded");
     }
 
     fn resumable_complete_with_body(
@@ -6453,7 +6556,10 @@ mod tests {
         use fastly::http::Method;
 
         let source = "6".repeat(64);
-        let audio = "7".repeat(64);
+        let audio = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(b"synthetic audio"))
+        };
         seed_audio_route(&source, &audio);
         for method in [Method::GET, Method::HEAD] {
             let response = request_audio(method, &source);
@@ -6504,6 +6610,17 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+
+        // An arbitrary Bearer header must not burn the 5-secret Compute budget before B2->GCS audio fallback.
+        let fallback_source = "d".repeat(64);
+        let fallback_audio = "3".repeat(64);
+        seed_audio_route(&fallback_source, &fallback_audio);
+        let mut req = Request::head(format!(
+            "https://media.example.com/{fallback_source}.audio.m4a"
+        ));
+        req.set_header("Authorization", "Bearer not-an-admin-token");
+        let resp = crate::handle_request(req).unwrap();
+        assert_eq!(resp.get_status().as_u16(), 200);
     }
 
     #[test]

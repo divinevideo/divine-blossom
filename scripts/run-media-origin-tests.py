@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Storage(BaseHTTPRequestHandler):
+    restored_audio_hash = "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+
     def log_message(self, *_):
         pass
 
@@ -36,7 +38,7 @@ class Storage(BaseHTTPRequestHandler):
                 "3" * 64: 404,
                 "8" * 64: 404,
             }.get(key, 200)
-            if key == "7" * 64:
+            if key == self.restored_audio_hash:
                 # Simulate Platform restoring the object after GET and HEAD miss.
                 before_restore = self.server.reads.count(("HEAD", "b2", key)) <= 2
                 status = 404 if before_restore else 200
@@ -112,7 +114,7 @@ class Storage(BaseHTTPRequestHandler):
         else:
             status = {"forbidden": 403, "unavailable": 503, "invalid-range": 416}.get(key, 200)
         body = f"{bucket} bytes".encode()
-        if bucket == "b2" and key == "7" * 64:
+        if bucket == "b2" and key == self.restored_audio_hash:
             body = b"synthetic audio"
         derived_range = bucket == "b2" and key == "fixture/hls/720p.mp4" and self.headers.get("Range") == "bytes=1-3"
         if derived_range:
@@ -212,8 +214,6 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             derived_media_gcs_fallback_enabled="false",
                             upload_service_all_uploads="true",
                             b2_replica_enabled="true",
-                            gcs_erasure_enabled="false",
-                            fos_erasure_enabled="false",
                             local_mode="true",
                             fos_bucket="fos",
                         )
@@ -286,6 +286,8 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "transport_b2_only"),
                             ("HEAD", "gcs", "transport_b2_only"),
                             ("HEAD", "b2", "forbidden"),
+                            ("HEAD", "b2", "missing"),
+                            ("HEAD", "b2", "transient"),
                         ], reads
                     elif test == "media_origin_gcs_errors_contract":
                         assert reads == [("gcs", key, None) for key in
@@ -294,6 +296,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                         assert reads == [
                             ("HEAD", "gcs", "f" * 64), ("POST", "upload", "f" * 64),
                             ("HEAD", "gcs", "5" * 64), ("POST", "upload", "5" * 64),
+                            ("HEAD", "gcs", "a" * 64),
                             *(("HEAD", "gcs", key) for key in
                               ("forbidden", "forbidden", "unavailable", "unavailable", "disconnect")),
                         ], reads
@@ -305,6 +308,8 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "a" * 64),
                             *(("POST", "upload", key * 64) for key in "de024"),
                             ("HEAD", "b2", "3" * 64), ("POST", "upload", "3" * 64),
+                            ("HEAD", "b2", "ab" * 32), ("POST", "upload", "ab" * 32),
+                            ("HEAD", "b2", "ac" * 32),
                         ], reads
                     elif test == "upload_hidden_media_refused_contract":
                         # Refused media never reaches the upload service, at init or
@@ -322,7 +327,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("POST", "migrate", key * 64) for key in "bcd9e84"
                         ], reads
                     elif test == "audio_route_single_origin_miss_contract":
-                        audio = "7" * 64
+                        audio = Storage.restored_audio_hash
                         probe = ("HEAD", "b2", audio)
                         assert reads == [
                             probe, probe, probe, ("b2", audio, None), probe,
@@ -332,6 +337,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "8" * 64), ("HEAD", "gcs", "8" * 64),
                             ("POST", "extract", "6" * 64),
                             ("HEAD", "b2", "8" * 64), ("HEAD", "gcs", "8" * 64),
+                            ("HEAD", "b2", "3" * 64), ("HEAD", "gcs", "3" * 64),
                         ], reads
                     elif test == "creator_storage_cleanup_remains_mandatory_contract":
                         hash_value = "a" * 64

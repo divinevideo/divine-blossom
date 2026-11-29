@@ -227,15 +227,28 @@ where
     } else {
         None
     };
-    let is_admin = hash.is_some() && admin::validate_bearer_token(&req).is_ok();
+    let bearer = if hash.is_some() {
+        admin::extract_bearer_token(&req)
+    } else {
+        None
+    };
     let response = handler(req)?;
     if let Some(hash) = hash {
         // Some public HEAD handlers do not consume auth and still produce public
         // cache headers. A token alone must not exempt such a response: only an
-        // actual private reviewer response may bypass the final policy read.
-        let private_review = is_admin
-            && response.get_header_str("Cache-Control") == Some("private, no-store")
+        // actual private reviewer response may bypass the final policy read, and
+        // deferring secret verification avoids burning Compute's 5-secret budget
+        // on public origin-fallback reads that carry a Bearer header.
+        let private_headers = response.get_header_str("Cache-Control") == Some("private, no-store")
             && response.get_header_str("Surrogate-Control") == Some("no-store");
+        let private_review = private_headers
+            && bearer.as_deref().is_some_and(|token| {
+                admin::validate_bearer_token_against_secret_keys(
+                    token,
+                    &["admin_token", "webhook_secret"],
+                )
+                .is_ok()
+            });
         if !private_review && !get_quarantine_holds(&hash)?.active_ids().is_empty() {
             return Err(BlossomError::NotFound("Content not found".into()));
         }
@@ -3941,7 +3954,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
 
     let _ = require_upload_eligible(&hash, &auth.pubkey)?;
 
-    // Check if blob already exists (first-uploader-wins) on this inline GCS path
+    // TODO(#240): Check if blob already exists (first-uploader-wins) on this inline GCS path
     if storage::blob_exists_in_gcs(&hash)? {
         // Return existing blob descriptor but track this re-uploader
         if let Some(mut metadata) = get_blob_metadata(&hash)? {
@@ -4578,15 +4591,16 @@ fn resumable_duplicate(
     base_url: &str,
     uploader: &str,
 ) -> Result<Option<serde_json::Value>> {
+    let hash = hash.to_ascii_lowercase();
     let policy = storage::media_read_policy()?;
     let metadata = if policy.primary == StorageProvider::B2 {
-        let hash = hash.to_ascii_lowercase();
-        if b2_resumable_duplicate_metadata(&hash)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            return Ok(None);
+        match b2_resumable_duplicate_metadata(&hash) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                eprintln!("[UPLOAD-INIT] b2 duplicate metadata check failed for {hash}: {error}");
+                return Ok(None);
+            }
         }
         let probe = storage::blob_exists_for_upload(&hash, policy);
         let _ = require_upload_eligible(&hash, uploader)?;
@@ -4595,17 +4609,25 @@ fn resumable_duplicate(
         }
         // The probe can outlive a hold or erasure mutation. Re-read policy
         // before returning its result.
-        let Some(metadata) = b2_resumable_duplicate_metadata(&hash).ok().flatten() else {
-            return Ok(None);
+        let metadata = match b2_resumable_duplicate_metadata(&hash) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                eprintln!(
+                    "[UPLOAD-INIT] b2 duplicate metadata re-read failed for {hash}: {error}"
+                );
+                probe?;
+                return Ok(None);
+            }
         };
         probe?;
         Some(metadata)
     } else {
-        if !storage::blob_exists_for_upload(hash, policy)? {
+        if !storage::blob_exists_for_upload(&hash, policy)? {
             return Ok(None);
         }
-        require_upload_eligible(hash, uploader)?;
-        get_blob_metadata(hash)?
+        require_upload_eligible(&hash, uploader)?;
+        get_blob_metadata(&hash)?
     };
     let payload = if let Some(metadata) = metadata {
         serde_json::json!({"error": "Blob already exists", "descriptor": metadata.to_descriptor(base_url)})

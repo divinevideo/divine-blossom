@@ -115,7 +115,7 @@ Configuration is split across the Fastly config store (non-secret) and secret st
 |-----|-------------|
 | `gcs_bucket` | GCS bucket name (`divine-blossom-media`) |
 | `gcs_project_id` | GCP project ID |
-| `media_read_primary` | `gcs` (default) or `b2`. Selects the origin for immutable original reads, cached audio existence checks, and resumable upload deduplication. Inline uploads check GCS. Writers and derivative routing use independent settings. |
+| `media_read_primary` | `gcs` (default) or `b2`. Selects the origin for immutable original reads, cached audio existence checks, and resumable upload deduplication. Audio existence checks preserve the mapping and return an error when the origin cannot confirm presence or absence. Inline uploads check GCS. Writers and derivative routing use independent settings. |
 | `b2_canary_host` | Exact direct-Compute host `media-b2.divine.video`; absent disables it. Requires separate playback/erasure acceptance before enabling devices. |
 | `b2_demand_mirror_enabled` | Exact `true` enables uncached GCS fallback and demand hints on the already-enabled canary host only. Absent/off preserves strict B2-only canary behavior. See the B2 playback runbook. |
 | `gcs_fallback_enabled` | `true` (default) or `false`. With B2 reads, permit GCS fallback on 404, 5xx, or transport failure. Authentication failures do not fall back. With fallback disabled, a cached-audio miss returns HTTP 503 and retains the source-to-audio mapping until the object is restored. Verify [mapped audio readiness](docs/runbooks/b2-derived-media.md#mapped-audio-cutover-and-recovery) before rolling out B2-only audio reads. |
