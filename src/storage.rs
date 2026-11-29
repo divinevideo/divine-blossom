@@ -6234,9 +6234,11 @@ mod tests {
             )
             .unwrap();
         crate::metadata::add_to_audio_source_refs(&alias_only, &owner).unwrap();
+        // Hidden media is refused before a session opens.
+        for hash in [&restricted, &held] {
+            assert_upload_refused(resumable_init(hash), "This content can't be uploaded");
+        }
         for hash in [
-            &restricted,
-            &held,
             &vanishing,
             &unknown,
             &alias_only,
@@ -6246,6 +6248,113 @@ mod tests {
         ] {
             assert_resumable_session(resumable_init(hash).unwrap());
         }
+    }
+
+    fn resumable_complete_with_body(
+        body: Option<&str>,
+    ) -> crate::error::Result<fastly::Response> {
+        let authenticated = crate::upload_routing_tests::upload_request(true);
+        let authorization = authenticated.get_header("Authorization").unwrap();
+        let mut req =
+            Request::post("https://media.example.com/upload/synthetic-session/complete");
+        req.set_header("Authorization", authorization);
+        if let Some(body) = body {
+            req.set_header("Content-Type", "application/json");
+            req.set_body(body);
+        }
+        crate::handle_request(req)
+    }
+
+    fn resumable_complete(hash: &str) -> crate::error::Result<fastly::Response> {
+        resumable_complete_with_body(Some(&serde_json::json!({"sha256": hash}).to_string()))
+    }
+
+    fn assert_upload_refused(result: crate::error::Result<fastly::Response>, message: &str) {
+        let response = result.unwrap_or_else(|error| crate::error_response(&error));
+        assert_eq!(response.get_status().as_u16(), 403);
+        let error = result_message(response);
+        assert_eq!(error, message);
+    }
+
+    fn result_message(mut response: fastly::Response) -> String {
+        let body: serde_json::Value =
+            serde_json::from_str(&response.take_body().into_string()).unwrap();
+        body["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn assert_no_association(hash: &str) {
+        assert!(crate::metadata::get_blob_refs(hash).unwrap().is_empty());
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        assert!(!crate::metadata::get_user_blobs(&uploader)
+            .unwrap()
+            .iter()
+            .any(|listed| listed == hash));
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_hidden_media_refused_contract() {
+        let store = crate::metadata::open_store().unwrap();
+        let owner = "a".repeat(64);
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let banned = "b".repeat(64);
+        let held = "c".repeat(64);
+        let restricted = "d".repeat(64);
+        let deleted = "e".repeat(64);
+        let tombstoned = "9".repeat(64);
+        seed_origin_metadata(&banned, &owner, "banned");
+        seed_origin_metadata(&held, &owner, "active");
+        seed_origin_metadata(&restricted, &owner, "restricted");
+        seed_origin_metadata(&deleted, &owner, "deleted");
+        store
+            .insert(
+                &format!("quarantine:v1:{held}"),
+                r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+            )
+            .unwrap();
+        crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
+
+        for (hash, message) in [
+            (&banned, "This content can't be uploaded"),
+            (&held, "This content can't be uploaded"),
+            (&restricted, "This content can't be uploaded"),
+            (&tombstoned, "This content can't be uploaded"),
+            (&deleted, "This was deleted and can't be re-uploaded"),
+        ] {
+            assert_upload_refused(resumable_init(hash), message);
+            // A session opened before the media was hidden must not finish into a ref.
+            assert_upload_refused(resumable_complete(hash), message);
+            assert_no_association(hash);
+        }
+
+        // A hashless completion still enforces a ban applied after init.
+        let mid_ban = "3".repeat(64);
+        seed_origin_metadata(&mid_ban, &owner, "active");
+        assert_resumable_session(resumable_init(&mid_ban).unwrap());
+        seed_origin_metadata(&mid_ban, &owner, "banned");
+        assert_upload_refused(
+            resumable_complete_with_body(None),
+            "This content can't be uploaded",
+        );
+        assert_no_association(&mid_ban);
+
+        // Media anyone signed in may see, plus owner-restricted media, attaches as before.
+        let age_restricted = "6".repeat(64);
+        let owner_restricted = "4".repeat(64);
+        seed_origin_metadata(&age_restricted, &owner, "age_restricted");
+        seed_origin_metadata(&owner_restricted, &uploader, "restricted");
+        for hash in [&age_restricted, &owner_restricted] {
+            assert_resumable_session(resumable_init(hash).unwrap());
+            let completed = resumable_complete(hash).unwrap();
+            assert_eq!(completed.get_status().as_u16(), 200);
+            assert_eq!(
+                crate::metadata::get_blob_refs(hash).unwrap(),
+                [uploader.clone()]
+            );
+        }
+        let active = "a".repeat(64);
+        seed_origin_metadata(&active, &owner, "active");
+        assert_eq!(resumable_init(&active).unwrap().get_status().as_u16(), 409);
     }
 
     fn seed_audio_route(source: &str, audio: &str) {

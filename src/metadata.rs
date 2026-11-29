@@ -1900,6 +1900,53 @@ pub fn get_tombstone(hash: &str) -> Result<Option<String>> {
     }
 }
 
+const RESUMABLE_SESSION_HASH_PREFIX: &str = "resumable_session:v1:";
+const RESUMABLE_SESSION_HASH_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn is_valid_resumable_session_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 128
+        && upload_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Record the declared sha256 for a newly opened resumable upload session so
+/// hashless completion requests can enforce upload eligibility before proxying.
+pub fn put_resumable_session_hash(upload_id: &str, sha256: &str) -> Result<()> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Err(BlossomError::Internal(
+            "Invalid upload_id returned by upload service".into(),
+        ));
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    store
+        .build_insert()
+        .mode(InsertMode::Overwrite)
+        .time_to_live(RESUMABLE_SESSION_HASH_TTL)
+        .execute(&key, sha256.to_ascii_lowercase())
+        .map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to store resumable session hash: {error}"))
+        })
+}
+
+/// Look up the declared sha256 recorded for a resumable upload session.
+pub fn get_resumable_session_hash(upload_id: &str) -> Result<Option<String>> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Ok(None);
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    match observe_kv(KvOperation::Lookup, store.lookup(&key)) {
+        Ok(mut lookup_result) => Ok(Some(lookup_result.take_body().into_string())),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to lookup resumable session hash: {error}"
+        ))),
+    }
+}
+
 // ============================================================================
 // Blob References: Track all uploaders of same content-addressed blob
 // ============================================================================

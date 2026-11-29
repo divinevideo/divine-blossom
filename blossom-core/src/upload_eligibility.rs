@@ -1,0 +1,164 @@
+//! Whether an upload of bytes Blossom already holds may attach to the existing
+//! record. Content addressing means a second uploader with the same bytes
+//! reaches the same hash, so this decides before any refs, user-list entries,
+//! or derivative work are created.
+use crate::types::{BlobMetadata, BlobStatus};
+
+/// Outcome for an upload whose hash may already have a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadEligibility {
+    /// No record, or a record any signed-in uploader may attach to.
+    Allowed,
+    /// Hidden for a safety reason. The refusal must not say which one.
+    Refused,
+    /// Soft-deleted. Restoring through re-upload needs the delete source and
+    /// the prior status recorded first, so every deleted re-upload is refused.
+    Deleted,
+}
+
+pub const REFUSED_MESSAGE: &str = "This content can't be uploaded";
+pub const DELETED_MESSAGE: &str = "This was deleted and can't be re-uploaded";
+
+/// Decide from the stored state alone. `tombstoned` covers legal-hold removals,
+/// which may outlive the metadata record.
+pub fn existing_blob_upload_eligibility(
+    metadata: Option<&BlobMetadata>,
+    tombstoned: bool,
+    uploader: &str,
+) -> UploadEligibility {
+    if tombstoned {
+        return UploadEligibility::Refused;
+    }
+    let Some(metadata) = metadata else {
+        return UploadEligibility::Allowed;
+    };
+    if !metadata.quarantine_hold_ids.is_empty() {
+        return UploadEligibility::Refused;
+    }
+    match metadata.status {
+        BlobStatus::Banned => UploadEligibility::Refused,
+        BlobStatus::Deleted => UploadEligibility::Deleted,
+        // The owner already sees their restricted media, so their re-upload
+        // changes nothing. Anyone else would gain a ref to hidden media.
+        BlobStatus::Restricted if !metadata.owner.eq_ignore_ascii_case(uploader) => {
+            UploadEligibility::Refused
+        }
+        BlobStatus::Restricted
+        | BlobStatus::Active
+        | BlobStatus::Pending
+        | BlobStatus::AgeRestricted => UploadEligibility::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(status: BlobStatus, holds: &[&str]) -> BlobMetadata {
+        let mut metadata: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": "a".repeat(64),
+            "size": 15,
+            "type": "video/mp4",
+            "owner": "b".repeat(64),
+            "uploaded": "2026-01-01T00:00:00Z",
+            "status": status,
+        }))
+        .unwrap();
+        // Holds are an overlay loaded outside ordinary metadata reads.
+        metadata.quarantine_hold_ids = holds.iter().map(|id| id.to_string()).collect();
+        metadata
+    }
+
+    const OWNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OTHER: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn new_hash_is_allowed() {
+        assert_eq!(
+            existing_blob_upload_eligibility(None, false, OTHER),
+            UploadEligibility::Allowed
+        );
+    }
+
+    #[test]
+    fn legal_hold_tombstone_is_refused_even_without_metadata() {
+        assert_eq!(
+            existing_blob_upload_eligibility(None, true, OWNER),
+            UploadEligibility::Refused
+        );
+        let active = metadata(BlobStatus::Active, &[]);
+        assert_eq!(
+            existing_blob_upload_eligibility(Some(&active), true, OWNER),
+            UploadEligibility::Refused
+        );
+    }
+
+    #[test]
+    fn banned_is_refused_for_everyone_including_owner() {
+        let banned = metadata(BlobStatus::Banned, &[]);
+        for uploader in [OWNER, OTHER] {
+            assert_eq!(
+                existing_blob_upload_eligibility(Some(&banned), false, uploader),
+                UploadEligibility::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_hold_is_refused_whatever_the_status() {
+        for status in [
+            BlobStatus::Active,
+            BlobStatus::AgeRestricted,
+            BlobStatus::Pending,
+        ] {
+            let held = metadata(status, &["review:synthetic"]);
+            for uploader in [OWNER, OTHER] {
+                assert_eq!(
+                    existing_blob_upload_eligibility(Some(&held), false, uploader),
+                    UploadEligibility::Refused
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restricted_is_refused_for_non_owners_only() {
+        let restricted = metadata(BlobStatus::Restricted, &[]);
+        assert_eq!(
+            existing_blob_upload_eligibility(Some(&restricted), false, OTHER),
+            UploadEligibility::Refused
+        );
+        assert_eq!(
+            existing_blob_upload_eligibility(Some(&restricted), false, &OWNER.to_uppercase()),
+            UploadEligibility::Allowed
+        );
+    }
+
+    #[test]
+    fn deleted_is_refused_for_everyone_including_owner() {
+        let deleted = metadata(BlobStatus::Deleted, &[]);
+        for uploader in [OWNER, OTHER] {
+            assert_eq!(
+                existing_blob_upload_eligibility(Some(&deleted), false, uploader),
+                UploadEligibility::Deleted
+            );
+        }
+    }
+
+    #[test]
+    fn visible_statuses_stay_allowed() {
+        for status in [
+            BlobStatus::Active,
+            BlobStatus::Pending,
+            BlobStatus::AgeRestricted,
+        ] {
+            let existing = metadata(status, &[]);
+            for uploader in [OWNER, OTHER] {
+                assert_eq!(
+                    existing_blob_upload_eligibility(Some(&existing), false, uploader),
+                    UploadEligibility::Allowed
+                );
+            }
+        }
+    }
+}

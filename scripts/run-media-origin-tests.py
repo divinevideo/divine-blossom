@@ -66,6 +66,12 @@ class Storage(BaseHTTPRequestHandler):
         if self.path == "/audio/extract":
             self.server.reads.append(("POST", "extract", body["sha256"]))
             return self.reply_json(422, {"error": "no_audio_track"})
+        if self.path == "/upload/synthetic-session/complete":
+            assert self.headers["Authorization"].startswith("Nostr ")
+            self.server.reads.append(("POST", "complete", body["sha256"]))
+            return self.reply_json(200, {
+                "sha256": body["sha256"], "size": 15, "contentType": "video/mp4",
+            })
         assert self.path == "/upload/init"
         assert self.headers["Authorization"].startswith("Nostr ")
         self.server.reads.append(("POST", "upload", body["sha256"]))
@@ -175,6 +181,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     ("creator_storage_cleanup_remains_mandatory_contract", "b2", "false"),
                     ("upload_dedup_b2_transport_contract", "b2", "true"),
                     ("upload_dedup_b2_visibility_contract", "b2", "false"),
+                    ("upload_hidden_media_refused_contract", "b2", "false"),
                     ("audio_route_single_origin_miss_contract", "b2", "false"),
                     ("audio_route_confirmed_absence_contract", "b2", "true"),
                 ]
@@ -290,8 +297,17 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     elif test == "upload_dedup_b2_visibility_contract":
                         assert reads == [
                             ("HEAD", "b2", "a" * 64),
-                            *(("POST", "upload", key * 64) for key in "bcde024"),
+                            *(("POST", "upload", key * 64) for key in "de024"),
                             ("HEAD", "b2", "3" * 64), ("POST", "upload", "3" * 64),
+                        ], reads
+                    elif test == "upload_hidden_media_refused_contract":
+                        # Refused media never reaches the upload service, at init or
+                        # at completion. Only the allowed cases do.
+                        assert reads == [
+                            ("HEAD", "b2", "3" * 64), ("POST", "upload", "3" * 64),
+                            ("POST", "upload", "6" * 64), ("POST", "complete", "6" * 64),
+                            ("POST", "upload", "4" * 64), ("POST", "complete", "4" * 64),
+                            ("HEAD", "b2", "a" * 64),
                         ], reads
                     elif test == "audio_route_single_origin_miss_contract":
                         audio = "7" * 64

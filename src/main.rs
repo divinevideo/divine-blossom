@@ -3302,11 +3302,7 @@ fn preflight_small_proxied_upload(
             "Upload hash does not match authorization".into(),
         ));
     }
-    if get_tombstone(&hash)?.is_some() {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
     req.set_body(bytes);
     Ok(hash)
 }
@@ -3943,12 +3939,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
     hasher.update(&body_bytes);
     let hash = hex::encode(hasher.finalize());
 
-    // Check for tombstone (legally removed content cannot be re-uploaded)
-    if let Ok(Some(_tombstone)) = get_tombstone(&hash) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
 
     // Check if blob already exists (first-uploader-wins) on this inline GCS path
     if storage::blob_exists_in_gcs(&hash)? {
@@ -4320,11 +4311,9 @@ fn publish_upload_service_upload_with_policy(
     let thumbnail_url = upload.thumbnail_url;
     let dim = upload.dim;
 
-    if let Ok(Some(_tombstone)) = get_tombstone(&hash) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    // Last check before refs and derivative work. A completion that carried no
+    // hash reaches here without the pre-proxy check if no session hash was recorded.
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
 
     let auth_event_json = serde_json::to_string(&auth).unwrap_or_default();
 
@@ -4343,8 +4332,8 @@ fn publish_upload_service_upload_with_policy(
             None
         };
 
-    // Read authoritative metadata before updating the full record.
-    if let Some(mut metadata) = get_blob_metadata_uncached(&hash)? {
+    // Reuse the authoritative metadata read from the eligibility check.
+    if let Some(mut metadata) = existing_metadata {
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
@@ -4538,6 +4527,37 @@ fn publish_upload_service_upload_with_policy(
     Ok(resp)
 }
 
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Refuse an upload whose bytes match media we hide, before any session, ref,
+/// user-list entry, or derivative work exists. Banned, held, legal-hold, and
+/// non-owner restricted media share one refusal so the reason never leaks.
+/// Every refusal is logged so repeat re-uploads of hidden media are visible.
+fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
+    use blossom_core::upload_eligibility::{
+        existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
+    };
+    let hash = hash.to_ascii_lowercase();
+    let tombstoned = get_tombstone(&hash)?.is_some();
+    let metadata = get_blob_metadata_uncached(&hash)?;
+    let outcome = existing_blob_upload_eligibility(metadata.as_ref(), tombstoned, uploader);
+    let message = match outcome {
+        UploadEligibility::Allowed => return Ok(metadata),
+        UploadEligibility::Refused => REFUSED_MESSAGE,
+        UploadEligibility::Deleted => DELETED_MESSAGE,
+    };
+    eprintln!(
+        "[UPLOAD-REFUSED] hash={} uploader={} outcome={:?} at={}",
+        hash,
+        uploader,
+        outcome,
+        current_timestamp()
+    );
+    Err(BlossomError::Forbidden(message.into()))
+}
+
 fn b2_resumable_duplicate_metadata(hash: &str) -> Result<Option<BlobMetadata>> {
     let Some(metadata) = get_blob_metadata_uncached(hash)? else {
         return Ok(None);
@@ -4553,7 +4573,11 @@ fn b2_resumable_duplicate_metadata(hash: &str) -> Result<Option<BlobMetadata>> {
     Ok(Some(metadata))
 }
 
-fn resumable_duplicate(hash: &str, base_url: &str) -> Result<Option<serde_json::Value>> {
+fn resumable_duplicate(
+    hash: &str,
+    base_url: &str,
+    uploader: &str,
+) -> Result<Option<serde_json::Value>> {
     let policy = storage::media_read_policy()?;
     let metadata = if policy.primary == StorageProvider::B2 {
         let hash = hash.to_ascii_lowercase();
@@ -4565,6 +4589,7 @@ fn resumable_duplicate(hash: &str, base_url: &str) -> Result<Option<serde_json::
             return Ok(None);
         }
         let probe = storage::blob_exists_for_upload(&hash, policy);
+        let _ = require_upload_eligible(&hash, uploader)?;
         if matches!(probe, Ok(false)) {
             return Ok(None);
         }
@@ -4579,6 +4604,7 @@ fn resumable_duplicate(hash: &str, base_url: &str) -> Result<Option<serde_json::
         if !storage::blob_exists_for_upload(hash, policy)? {
             return Ok(None);
         }
+        require_upload_eligible(hash, uploader)?;
         get_blob_metadata(hash)?
     };
     let payload = if let Some(metadata) = metadata {
@@ -4646,13 +4672,9 @@ fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<
         }
     }
 
-    if let Ok(Some(_tombstone)) = get_tombstone(&init_request.sha256) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&init_request.sha256, &auth.pubkey)?;
 
-    if let Some(payload) = resumable_duplicate(&init_request.sha256, &base_url)? {
+    if let Some(payload) = resumable_duplicate(&init_request.sha256, &base_url, &auth.pubkey)? {
         let mut resp = json_response(StatusCode::CONFLICT, &payload);
         add_upload_capability_headers(&mut resp, &control_host);
         add_cors_headers(&mut resp);
@@ -4682,6 +4704,8 @@ fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<
         serde_json::from_str(&response_body).map_err(|e| {
             BlossomError::Internal(format!("Invalid upload service init response: {}", e))
         })?;
+
+    crate::metadata::put_resumable_session_hash(&init_response.upload_id, &init_request.sha256)?;
 
     let mut resp = json_response(StatusCode::OK, &init_response);
     add_upload_capability_headers(&mut resp, &control_host);
@@ -4728,7 +4752,20 @@ fn handle_upload_complete(
     let expected_request_hash =
         parse_resumable_complete_request_body(&request_body).map_err(BlossomError::BadRequest)?;
 
+    if let Some(ref request_hash) = expected_request_hash {
+        if !is_valid_sha256_hex(request_hash) {
+            return Err(BlossomError::BadRequest(
+                "Invalid sha256 in completion request".into(),
+            ));
+        }
+    }
+
     if let Some(expected_hash) = auth.get_hash() {
+        if !is_valid_sha256_hex(expected_hash) {
+            return Err(BlossomError::AuthInvalid(
+                "Invalid hash tag in auth event".into(),
+            ));
+        }
         if let Some(ref request_hash) = expected_request_hash {
             if expected_hash.to_lowercase() != request_hash.to_lowercase() {
                 return Err(BlossomError::AuthInvalid(
@@ -4736,6 +4773,29 @@ fn handle_upload_complete(
                 ));
             }
         }
+    }
+
+    // The upload service finalizes the object and starts derivative work on
+    // completion, so refuse before proxying whenever the hash is known (from
+    // the request, the auth tag, or the hash recorded at init). Media can be
+    // hidden after init, so this repeats the init decision.
+    let session_hash = crate::metadata::get_resumable_session_hash(upload_id)?;
+    if let (Some(ref recorded), Some(supplied)) = (
+        &session_hash,
+        expected_request_hash.as_deref().or_else(|| auth.get_hash()),
+    ) {
+        if !recorded.eq_ignore_ascii_case(supplied) {
+            return Err(BlossomError::Conflict(
+                "Completion request hash did not match upload session".into(),
+            ));
+        }
+    }
+    if let Some(known_hash) = expected_request_hash
+        .as_deref()
+        .or_else(|| auth.get_hash())
+        .or(session_hash.as_deref())
+    {
+        let _ = require_upload_eligible(known_hash, &auth.pubkey)?;
     }
 
     let mut proxy_req = Request::new(
@@ -4902,6 +4962,17 @@ fn handle_upload_service_proxy(
 ) -> Result<Response> {
     let encoding_requested = upload_encoding_requested(&req)?;
     let auth_header = extract_authorization_header(&req)?;
+
+    if expected_hash.is_none() {
+        if let Some(auth_hash) = auth.get_hash() {
+            if !is_valid_sha256_hex(auth_hash) {
+                return Err(BlossomError::AuthInvalid(
+                    "Invalid hash tag in auth event".into(),
+                ));
+            }
+            let _ = require_upload_eligible(auth_hash, &auth.pubkey)?;
+        }
+    }
 
     // Get the body to forward
     let body = req.take_body();
