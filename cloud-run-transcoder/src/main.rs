@@ -357,7 +357,8 @@ fn derivative_failure_sentry_level(error_code: &str) -> Option<sentry::Level> {
     match error_code {
         // Expected terminal rejection when a copy-only source cannot be
         // packaged as HLS via stream copy. The terminal status webhook
-        // carries the rejection code.
+        // carries the rejection code, and run_ffmpeg_hls counts it as the
+        // archive_remux_incompatible hls_counter event.
         "archive_remux_incompatible" => None,
         // User-caused invalid media (corrupt uploads, missing moov atom, etc.) are warnings,
         // not errors — they don't indicate system failures.
@@ -8031,6 +8032,7 @@ async fn run_ffmpeg_hls(
                 });
             }
             Ok(false) if policy == MediaPolicy::CopyOnly => {
+                hls_claim::count("archive_remux_incompatible");
                 return Err(TerminalTranscode(anyhow!("archive_remux_incompatible")).into());
             }
             Ok(false) => hls_claim::count("stream_copy_rejected"),

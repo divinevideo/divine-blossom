@@ -1074,8 +1074,33 @@ async fn impossible_file_sizes_skip_media_probing() {
     }
 }
 
+/// Records the `event` field of each `hls_counter` log line on this thread.
+#[derive(Clone, Default)]
+struct HlsCounterEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HlsCounterEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct EventField<'a>(&'a mut Vec<String>);
+        impl tracing::field::Visit for EventField<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" {
+                    self.0.push(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        if event.metadata().target() == "divine_transcoder::hls_counter" {
+            event.record(&mut EventField(&mut self.0.lock().unwrap()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn archive_copy_only_rejection_is_terminal_without_encoding() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let counters = HlsCounterEvents::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(counters.clone()));
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("incompatible.mp4");
     tokio::fs::write(&input, []).await.unwrap();
@@ -1108,6 +1133,11 @@ async fn archive_copy_only_rejection_is_terminal_without_encoding() {
         );
         assert_eq!(error.to_string(), "archive_remux_incompatible");
     }
+    // Sentry skips this code, so the counter is the transcoder's only signal.
+    assert_eq!(
+        *counters.0.lock().unwrap(),
+        ["archive_remux_incompatible", "archive_remux_incompatible"]
+    );
 }
 
 /// Runs tool interception in its own process so PATH/failure injection cannot
