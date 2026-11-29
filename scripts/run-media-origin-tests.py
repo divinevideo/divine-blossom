@@ -324,7 +324,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                         # A signed hash stops before the fetch. An unsigned mirror is
                         # fetched, then refused before it attaches. Allowed media mirrors.
                         assert reads == [
-                            ("POST", "migrate", key * 64) for key in "bcd9e84"
+                            ("POST", "migrate", key * 64) for key in "bcd9e2784"
                         ], reads
                     elif test == "audio_route_single_origin_miss_contract":
                         audio = Storage.restored_audio_hash

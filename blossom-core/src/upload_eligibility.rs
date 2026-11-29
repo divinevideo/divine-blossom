@@ -19,14 +19,16 @@ pub enum UploadEligibility {
 pub const REFUSED_MESSAGE: &str = "This content can't be uploaded";
 pub const DELETED_MESSAGE: &str = "This was deleted and can't be re-uploaded";
 
-/// Decide from the stored state alone. `tombstoned` covers legal-hold removals,
-/// which may outlive the metadata record.
+/// Decide from the stored state alone. `tombstoned` covers legal-hold removals
+/// and `quarantined` covers active quarantine holds, both of which can exist
+/// without a metadata record.
 pub fn existing_blob_upload_eligibility(
     metadata: Option<&BlobMetadata>,
     tombstoned: bool,
+    quarantined: bool,
     uploader: &str,
 ) -> UploadEligibility {
-    if tombstoned {
+    if tombstoned || quarantined {
         return UploadEligibility::Refused;
     }
     let Some(metadata) = metadata else {
@@ -75,7 +77,7 @@ mod tests {
     #[test]
     fn new_hash_is_allowed() {
         assert_eq!(
-            existing_blob_upload_eligibility(None, false, OTHER),
+            existing_blob_upload_eligibility(None, false, false, OTHER),
             UploadEligibility::Allowed
         );
     }
@@ -83,14 +85,24 @@ mod tests {
     #[test]
     fn legal_hold_tombstone_is_refused_even_without_metadata() {
         assert_eq!(
-            existing_blob_upload_eligibility(None, true, OWNER),
+            existing_blob_upload_eligibility(None, true, false, OWNER),
             UploadEligibility::Refused
         );
         let active = metadata(BlobStatus::Active, &[]);
         assert_eq!(
-            existing_blob_upload_eligibility(Some(&active), true, OWNER),
+            existing_blob_upload_eligibility(Some(&active), true, false, OWNER),
             UploadEligibility::Refused
         );
+    }
+
+    #[test]
+    fn quarantine_hold_without_metadata_is_refused() {
+        for uploader in [OWNER, OTHER] {
+            assert_eq!(
+                existing_blob_upload_eligibility(None, false, true, uploader),
+                UploadEligibility::Refused
+            );
+        }
     }
 
     #[test]
@@ -98,7 +110,7 @@ mod tests {
         let banned = metadata(BlobStatus::Banned, &[]);
         for uploader in [OWNER, OTHER] {
             assert_eq!(
-                existing_blob_upload_eligibility(Some(&banned), false, uploader),
+                existing_blob_upload_eligibility(Some(&banned), false, false, uploader),
                 UploadEligibility::Refused
             );
         }
@@ -114,7 +126,11 @@ mod tests {
             let held = metadata(status, &["review:synthetic"]);
             for uploader in [OWNER, OTHER] {
                 assert_eq!(
-                    existing_blob_upload_eligibility(Some(&held), false, uploader),
+                    existing_blob_upload_eligibility(Some(&held), false, false, uploader),
+                    UploadEligibility::Refused
+                );
+                assert_eq!(
+                    existing_blob_upload_eligibility(Some(&held), false, true, uploader),
                     UploadEligibility::Refused
                 );
             }
@@ -125,11 +141,11 @@ mod tests {
     fn restricted_is_refused_for_non_owners_only() {
         let restricted = metadata(BlobStatus::Restricted, &[]);
         assert_eq!(
-            existing_blob_upload_eligibility(Some(&restricted), false, OTHER),
+            existing_blob_upload_eligibility(Some(&restricted), false, false, OTHER),
             UploadEligibility::Refused
         );
         assert_eq!(
-            existing_blob_upload_eligibility(Some(&restricted), false, &OWNER.to_uppercase()),
+            existing_blob_upload_eligibility(Some(&restricted), false, false, &OWNER.to_uppercase()),
             UploadEligibility::Allowed
         );
     }
@@ -139,7 +155,7 @@ mod tests {
         let deleted = metadata(BlobStatus::Deleted, &[]);
         for uploader in [OWNER, OTHER] {
             assert_eq!(
-                existing_blob_upload_eligibility(Some(&deleted), false, uploader),
+                existing_blob_upload_eligibility(Some(&deleted), false, false, uploader),
                 UploadEligibility::Deleted
             );
         }
@@ -155,7 +171,7 @@ mod tests {
             let existing = metadata(status, &[]);
             for uploader in [OWNER, OTHER] {
                 assert_eq!(
-                    existing_blob_upload_eligibility(Some(&existing), false, uploader),
+                    existing_blob_upload_eligibility(Some(&existing), false, false, uploader),
                     UploadEligibility::Allowed
                 );
             }

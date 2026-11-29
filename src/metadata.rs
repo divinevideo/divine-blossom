@@ -278,12 +278,25 @@ fn parse_blob_refs_lookup(
     }
 }
 
-/// Get blob metadata directly from KV store (bypasses cache)
-pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+/// Get blob metadata directly from KV store (bypasses cache), alongside whether
+/// the hash carries any active quarantine hold even when metadata is absent.
+pub fn get_blob_metadata_uncached_with_hold_state(hash: &str) -> Result<(Option<BlobMetadata>, bool)> {
     let store = open_store()?;
     let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
     let metadata = parse_blob_metadata_lookup(store.lookup(&key))?;
-    overlay_quarantine_holds(hash, metadata)
+    let holds = get_quarantine_holds(hash)?;
+    let active_ids = holds.active_ids();
+    let quarantined = !active_ids.is_empty();
+    let metadata = metadata.map(|mut meta| {
+        meta.quarantine_hold_ids = active_ids;
+        meta
+    });
+    Ok((metadata, quarantined))
+}
+
+/// Get blob metadata directly from KV store (bypasses cache)
+pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+    Ok(get_blob_metadata_uncached_with_hold_state(hash)?.0)
 }
 
 /// Replica publication cannot use a POP's stale view of a new age gate or
@@ -1903,7 +1916,7 @@ pub fn get_tombstone(hash: &str) -> Result<Option<String>> {
 const RESUMABLE_SESSION_HASH_PREFIX: &str = "resumable_session:v1:";
 const RESUMABLE_SESSION_HASH_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-fn is_valid_resumable_session_id(upload_id: &str) -> bool {
+pub fn is_valid_resumable_session_id(upload_id: &str) -> bool {
     !upload_id.is_empty()
         && upload_id.len() <= 128
         && upload_id

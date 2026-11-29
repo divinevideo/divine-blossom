@@ -6353,19 +6353,27 @@ mod tests {
         assert_upload_refused(resumable_init(&mid_hold), "This content can't be uploaded");
     }
 
-    fn resumable_complete_with_body(
+    fn resumable_complete_at_id(
+        upload_id: &str,
         body: Option<&str>,
     ) -> crate::error::Result<fastly::Response> {
         let authenticated = crate::upload_routing_tests::upload_request(true);
         let authorization = authenticated.get_header("Authorization").unwrap();
-        let mut req =
-            Request::post("https://media.example.com/upload/synthetic-session/complete");
+        let mut req = Request::post(format!(
+            "https://media.example.com/upload/{upload_id}/complete"
+        ));
         req.set_header("Authorization", authorization);
         if let Some(body) = body {
             req.set_header("Content-Type", "application/json");
             req.set_body(body);
         }
         crate::handle_request(req)
+    }
+
+    fn resumable_complete_with_body(
+        body: Option<&str>,
+    ) -> crate::error::Result<fastly::Response> {
+        resumable_complete_at_id("synthetic-session", body)
     }
 
     fn resumable_complete(hash: &str) -> crate::error::Result<fastly::Response> {
@@ -6405,16 +6413,21 @@ mod tests {
         let restricted = "d".repeat(64);
         let deleted = "e".repeat(64);
         let tombstoned = "9".repeat(64);
+        let held_no_meta = "2".repeat(64);
+        let vanished_held = "7".repeat(64);
         seed_origin_metadata(&banned, &owner, "banned");
         seed_origin_metadata(&held, &owner, "active");
         seed_origin_metadata(&restricted, &owner, "restricted");
         seed_origin_metadata(&deleted, &owner, "deleted");
-        store
-            .insert(
-                &format!("quarantine:v1:{held}"),
-                r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
-            )
-            .unwrap();
+        store.insert(&format!("blob:{vanished_held}"), "null").unwrap();
+        for quarantined_hash in [&held, &held_no_meta, &vanished_held] {
+            store
+                .insert(
+                    &format!("quarantine:v1:{quarantined_hash}"),
+                    r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        }
         crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
 
         for (hash, message) in [
@@ -6422,6 +6435,8 @@ mod tests {
             (&held, "This content can't be uploaded"),
             (&restricted, "This content can't be uploaded"),
             (&tombstoned, "This content can't be uploaded"),
+            (&held_no_meta, "This content can't be uploaded"),
+            (&vanished_held, "This content can't be uploaded"),
             (&deleted, "This was deleted and can't be re-uploaded"),
         ] {
             assert_upload_refused(resumable_init(hash), message);
@@ -6430,11 +6445,14 @@ mod tests {
             assert_no_association(hash);
         }
 
-        // A hashless completion still enforces a ban applied after init.
+        // A hashless completion still enforces a ban applied after init, and a
+        // percent-encoded upload_id is rejected before reaching the upload service.
         let mid_ban = "3".repeat(64);
         seed_origin_metadata(&mid_ban, &owner, "active");
         assert_resumable_session(resumable_init(&mid_ban).unwrap());
         seed_origin_metadata(&mid_ban, &owner, "banned");
+        let encoded_err = resumable_complete_at_id("%73ynthetic-session", None).unwrap_err();
+        assert_eq!(encoded_err.status_code().as_u16(), 400);
         assert_upload_refused(
             resumable_complete_with_body(None),
             "This content can't be uploaded",
@@ -6484,16 +6502,21 @@ mod tests {
         let restricted = "d".repeat(64);
         let deleted = "e".repeat(64);
         let tombstoned = "9".repeat(64);
+        let held_no_meta = "2".repeat(64);
+        let vanished_held = "7".repeat(64);
         seed_origin_metadata(&banned, &owner, "banned");
         seed_origin_metadata(&held, &owner, "active");
         seed_origin_metadata(&restricted, &owner, "restricted");
         seed_origin_metadata(&deleted, &owner, "deleted");
-        store
-            .insert(
-                &format!("quarantine:v1:{held}"),
-                r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
-            )
-            .unwrap();
+        store.insert(&format!("blob:{vanished_held}"), "null").unwrap();
+        for quarantined_hash in [&held, &held_no_meta, &vanished_held] {
+            store
+                .insert(
+                    &format!("quarantine:v1:{quarantined_hash}"),
+                    r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        }
         crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
 
         for (hash, message) in [
@@ -6502,6 +6525,8 @@ mod tests {
             (&restricted, "This content can't be uploaded"),
             (&tombstoned, "This content can't be uploaded"),
             (&deleted, "This was deleted and can't be re-uploaded"),
+            (&held_no_meta, "This content can't be uploaded"),
+            (&vanished_held, "This content can't be uploaded"),
         ] {
             // A signed hash is refused before the upload service fetches anything.
             assert_upload_refused(mirror(hash, Some(hash)), message);

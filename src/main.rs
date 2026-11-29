@@ -4554,8 +4554,10 @@ fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMeta
     };
     let hash = hash.to_ascii_lowercase();
     let tombstoned = get_tombstone(&hash)?.is_some();
-    let metadata = get_blob_metadata_uncached(&hash)?;
-    let outcome = existing_blob_upload_eligibility(metadata.as_ref(), tombstoned, uploader);
+    let (metadata, quarantined) =
+        crate::metadata::get_blob_metadata_uncached_with_hold_state(&hash)?;
+    let outcome =
+        existing_blob_upload_eligibility(metadata.as_ref(), tombstoned, quarantined, uploader);
     let message = match outcome {
         UploadEligibility::Allowed => return Ok(metadata),
         UploadEligibility::Refused => REFUSED_MESSAGE,
@@ -4770,6 +4772,9 @@ fn handle_upload_complete(
         .strip_prefix("/upload/")
         .and_then(|suffix| suffix.strip_suffix("/complete"))
         .ok_or_else(|| BlossomError::BadRequest("Invalid upload complete path".into()))?;
+    if !crate::metadata::is_valid_resumable_session_id(upload_id) {
+        return Err(BlossomError::BadRequest("Invalid upload ID".into()));
+    }
     let request_body = req.take_body().into_string();
     let expected_request_hash =
         parse_resumable_complete_request_body(&request_body).map_err(BlossomError::BadRequest)?;
