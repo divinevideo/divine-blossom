@@ -6545,6 +6545,16 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
     // Get expected hash from auth event's x tag (optional per BUD-04)
     let expected_hash = auth.get_hash();
 
+    // Refuse hidden media before the upload service fetches anything.
+    if let Some(hash) = expected_hash {
+        if !is_valid_sha256_hex(hash) {
+            return Err(BlossomError::AuthInvalid(
+                "Invalid hash tag in auth event".into(),
+            ));
+        }
+        let _ = require_upload_eligible(hash, &auth.pubkey)?;
+    }
+
     let base_url = get_base_url(&req);
 
     // Proxy to Cloud Run /migrate endpoint which handles the actual work
@@ -6604,8 +6614,18 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         .unwrap_or("application/octet-stream")
         .to_string();
 
+    if !is_valid_sha256_hex(&hash) {
+        return Err(BlossomError::Internal(
+            "Invalid sha256 in mirror response".into(),
+        ));
+    }
+
+    // An unsigned mirror only learns the hash here, and a ban can land while the
+    // fetch runs. Check before any metadata, transcription, or descriptor.
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
+
     // Check if metadata already exists
-    if let Some(mut metadata) = get_blob_metadata(&hash)? {
+    if let Some(mut metadata) = existing_metadata {
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }

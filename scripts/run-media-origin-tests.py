@@ -66,6 +66,11 @@ class Storage(BaseHTTPRequestHandler):
         if self.path == "/audio/extract":
             self.server.reads.append(("POST", "extract", body["sha256"]))
             return self.reply_json(422, {"error": "no_audio_track"})
+        if self.path == "/migrate":
+            # Report the source URL's last segment as the fetched blob's hash.
+            sha256 = body.get("expected_hash") or body["source_url"].rsplit("/", 1)[1]
+            self.server.reads.append(("POST", "migrate", sha256))
+            return self.reply_json(200, {"sha256": sha256, "size": 15, "type": "video/mp4"})
         if self.path == "/upload/synthetic-session/complete":
             assert self.headers["Authorization"].startswith("Nostr ")
             self.server.reads.append(("POST", "complete", body["sha256"]))
@@ -182,6 +187,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     ("upload_dedup_b2_transport_contract", "b2", "true"),
                     ("upload_dedup_b2_visibility_contract", "b2", "false"),
                     ("upload_hidden_media_refused_contract", "b2", "false"),
+                    ("mirror_hidden_media_refused_contract", "b2", "false"),
                     ("audio_route_single_origin_miss_contract", "b2", "false"),
                     ("audio_route_confirmed_absence_contract", "b2", "true"),
                 ]
@@ -308,6 +314,12 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("POST", "upload", "6" * 64), ("POST", "complete", "6" * 64),
                             ("POST", "upload", "4" * 64), ("POST", "complete", "4" * 64),
                             ("HEAD", "b2", "a" * 64),
+                        ], reads
+                    elif test == "mirror_hidden_media_refused_contract":
+                        # A signed hash stops before the fetch. An unsigned mirror is
+                        # fetched, then refused before it attaches. Allowed media mirrors.
+                        assert reads == [
+                            ("POST", "migrate", key * 64) for key in "bcd9e84"
                         ], reads
                     elif test == "audio_route_single_origin_miss_contract":
                         audio = "7" * 64

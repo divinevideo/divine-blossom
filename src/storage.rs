@@ -6357,6 +6357,75 @@ mod tests {
         assert_eq!(resumable_init(&active).unwrap().get_status().as_u16(), 409);
     }
 
+    fn mirror(hash: &str, signed_hash: Option<&str>) -> crate::error::Result<fastly::Response> {
+        let mut req = Request::put("https://media.example.com/mirror");
+        req.set_header(
+            "Authorization",
+            crate::upload_routing_tests::upload_authorization(signed_hash),
+        );
+        req.set_header("Content-Type", "application/json");
+        req.set_body(
+            serde_json::json!({"url": format!("https://source.example.com/{hash}")}).to_string(),
+        );
+        crate::handle_request(req)
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn mirror_hidden_media_refused_contract() {
+        let store = crate::metadata::open_store().unwrap();
+        let owner = "a".repeat(64);
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let banned = "b".repeat(64);
+        let held = "c".repeat(64);
+        let restricted = "d".repeat(64);
+        let deleted = "e".repeat(64);
+        let tombstoned = "9".repeat(64);
+        seed_origin_metadata(&banned, &owner, "banned");
+        seed_origin_metadata(&held, &owner, "active");
+        seed_origin_metadata(&restricted, &owner, "restricted");
+        seed_origin_metadata(&deleted, &owner, "deleted");
+        store
+            .insert(
+                &format!("quarantine:v1:{held}"),
+                r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+            )
+            .unwrap();
+        crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
+
+        for (hash, message) in [
+            (&banned, "This content can't be uploaded"),
+            (&held, "This content can't be uploaded"),
+            (&restricted, "This content can't be uploaded"),
+            (&tombstoned, "This content can't be uploaded"),
+            (&deleted, "This was deleted and can't be re-uploaded"),
+        ] {
+            // A signed hash is refused before the upload service fetches anything.
+            assert_upload_refused(mirror(hash, Some(hash)), message);
+            // Without one, the hash the upload service reports is checked before
+            // any metadata write, transcription trigger, or descriptor.
+            assert_upload_refused(mirror(hash, None), message);
+            assert_no_association(hash);
+        }
+        let banned_after = crate::metadata::get_blob_metadata_uncached(&banned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(banned_after.transcript_status, None);
+        assert!(crate::metadata::get_blob_metadata_uncached(&tombstoned)
+            .unwrap()
+            .is_none());
+
+        // Visible media and owner-restricted media still mirror as before.
+        let active = "8".repeat(64);
+        let owner_restricted = "4".repeat(64);
+        seed_origin_metadata(&active, &owner, "active");
+        seed_origin_metadata(&owner_restricted, &uploader, "restricted");
+        for hash in [&active, &owner_restricted] {
+            let mirrored = mirror(hash, Some(hash)).unwrap();
+            assert_eq!(mirrored.get_status().as_u16(), 200);
+        }
+    }
+
     fn seed_audio_route(source: &str, audio: &str) {
         seed_origin_metadata(source, &"b".repeat(64), "active");
         crate::metadata::put_audio_mapping(&crate::AudioMapping {
