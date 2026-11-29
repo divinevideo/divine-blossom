@@ -56,7 +56,7 @@ where
     T: DeserializeOwned + Serialize,
     F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
 {
-    with_json_store_io(key, operation, false, |lookup, write| {
+    with_json_store_io(key, operation, None, |lookup, write| {
         update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
     })
 }
@@ -70,7 +70,7 @@ type JsonWrite<'a> =
 fn with_json_store_io<R>(
     key: &str,
     operation: &str,
-    diagnose_status_failure: bool,
+    diagnostic_route: Option<&str>,
     run: impl FnOnce(&mut JsonLookup<'_>, &mut JsonWrite<'_>) -> std::result::Result<R, String>,
 ) -> Result<R> {
     let store = open_store()?;
@@ -145,8 +145,9 @@ fn with_json_store_io<R>(
         },
     );
     if result.is_err() {
-        if diagnose_status_failure {
+        if let Some(route) = diagnostic_route {
             crate::request_log::emit_transcode_cas_failure(
+                route,
                 tracker.borrow().pattern(),
                 conflicts.get(),
                 origin_reads.get(),
@@ -1114,7 +1115,7 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
     with_json_store_io(
         &key,
         TRANSCODE_ADMISSION_OPERATION,
-        true,
+        Some("transcode_admission"),
         |lookup, write| mark_transcode_admitted_with_io(before, lookup, write),
     )?;
     invalidate_metadata_cache(&before.sha256);
@@ -1309,9 +1310,12 @@ pub fn update_transcode_status_with_metadata(
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = with_json_store_io(&key, "blob metadata", true, |lookup, write| {
-        update_transcode_status_with_io(status, new_size, dim, update, lookup, write)
-    })?
+    let result = with_json_store_io(
+        &key,
+        "blob metadata",
+        Some("transcode_status"),
+        |lookup, write| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),
+    )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
