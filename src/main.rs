@@ -72,7 +72,7 @@ use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
     delete_blob as storage_delete, delivery_probe_sample, dispatch_vanish_timing_log,
     download_blob_read_through, download_blob_with_fallback, download_thumbnail,
-    begin_vanish_phase, erase_vanish_batch, finish_vanish_phase, plan_vanish_physical,
+    begin_vanish_phase, erase_vanish_batch, finish_vanish_phase_by_stage, plan_vanish_physical,
     probe_erased_delivery,
     trigger_audio_extraction, vanish_complete, vanish_needs_physical,
     trigger_cloud_run_delete_blob, upload_blob, write_audit_log, write_vanish_audit_log,
@@ -5417,19 +5417,66 @@ const _: () = assert!(B2_VANISH_KV_FANOUT * 2 <= B2_VANISH_MAX_HASHES_PER_WAVE);
 // The phase intents recorded here are bounded KV writes only.
 const _: () = assert!(B2_VANISH_MAX_STORAGE_BACKEND_REQUESTS <= COMPUTE_BACKEND_REQUEST_LIMIT);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct VanishExecution {
     fully_deleted: u32,
     unlinked: u32,
     errors: u32,
     malformed_hash_exceptions: u32,
     pending: u32,
+    /// Hashes left on the list because this request's credentials leave too
+    /// few Compute secret slots for the physical wave. Not an error and not
+    /// pending: retrying with the same credentials cannot make progress.
+    budget_refused: u32,
+    error_stages: VanishErrorStages,
     finalized: bool,
 }
 
 impl VanishExecution {
     fn vanished(&self) -> bool {
-        self.finalized && self.errors == 0 && self.pending == 0
+        self.finalized && self.errors == 0 && self.pending == 0 && self.budget_refused == 0
+    }
+
+    fn add_error(&mut self, stage: VanishErrorStage) {
+        self.errors = self.errors.saturating_add(1);
+        self.error_stages.record(stage, 1);
+    }
+}
+
+/// Where in a vanish call each counted error came from. Compute stderr is not
+/// retained, so the timing record is the only place a caller can tell a
+/// storage failure from a KV bookkeeping failure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct VanishErrorStages {
+    phase_begin: u32,
+    storage_failed: u32,
+    phase_record: u32,
+    final_intent: u32,
+    list_update: u32,
+    other: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VanishErrorStage {
+    PhaseBegin,
+    StorageFailed,
+    PhaseRecord,
+    FinalIntent,
+    ListUpdate,
+    Other,
+}
+
+impl VanishErrorStages {
+    fn record(&mut self, stage: VanishErrorStage, count: u32) {
+        let slot = match stage {
+            VanishErrorStage::PhaseBegin => &mut self.phase_begin,
+            VanishErrorStage::StorageFailed => &mut self.storage_failed,
+            VanishErrorStage::PhaseRecord => &mut self.phase_record,
+            VanishErrorStage::FinalIntent => &mut self.final_intent,
+            VanishErrorStage::ListUpdate => &mut self.list_update,
+            VanishErrorStage::Other => &mut self.other,
+        };
+        *slot = slot.saturating_add(count);
     }
 }
 
@@ -5670,6 +5717,8 @@ struct VanishTimingCounters {
     errors: u32,
     malformed_hash_exceptions: u32,
     pending: u32,
+    budget_refused: u32,
+    error_stages: VanishErrorStages,
     prepare_ms: u128,
     kv_finalize_ms: u128,
     total_ms: u128,
@@ -5690,6 +5739,13 @@ fn vanish_timing_record(
         "errors": counters.errors,
         "malformed_hash_exceptions": counters.malformed_hash_exceptions,
         "pending": counters.pending,
+        "budget_refused": counters.budget_refused,
+        "phase_begin_errors": counters.error_stages.phase_begin,
+        "storage_failed_errors": counters.error_stages.storage_failed,
+        "phase_record_errors": counters.error_stages.phase_record,
+        "final_intent_errors": counters.error_stages.final_intent,
+        "list_update_errors": counters.error_stages.list_update,
+        "other_errors": counters.error_stages.other,
         "prepare_ms": counters.prepare_ms.min(u128::from(u64::MAX)) as u64,
         "cloud_run_cleanup_ms": storage_timings.cloud_run_cleanup_ms,
         "fos_main_ms": storage_timings.fos_main_ms,
@@ -5711,14 +5767,7 @@ fn vanish_timing_record(
 /// Execute one bounded account-erasure batch.
 fn execute_vanish(pubkey: &str) -> VanishExecution {
     let started = Instant::now();
-    let mut execution = VanishExecution {
-        fully_deleted: 0,
-        unlinked: 0,
-        errors: 0,
-        malformed_hash_exceptions: 0,
-        pending: 0,
-        finalized: false,
-    };
+    let mut execution = VanishExecution::default();
     let hashes = match get_user_blobs(pubkey) {
         Ok(hashes) => hashes,
         Err(error) => {
@@ -5726,7 +5775,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 "[VANISH] pubkey={} failed to get user blobs: {}",
                 pubkey, error
             );
-            execution.errors = 1;
+            execution.add_error(VanishErrorStage::Other);
             return execution;
         }
     };
@@ -5784,6 +5833,9 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         let prepared = prepare_vanish_wave(pubkey, &valid);
         prepare_ms = prepare_ms.saturating_add(prepare_started.elapsed().as_millis());
         execution.errors = execution.errors.saturating_add(prepared.errors);
+        execution
+            .error_stages
+            .record(VanishErrorStage::Other, prepared.errors);
         retry_hashes.extend(prepared.retry_hashes);
         for (hash, outcome) in prepared.completed {
             shared_updates.record_unlinked(&hash);
@@ -5805,7 +5857,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                         "[VANISH] pubkey={} hash={} failed to clean up derived audio: {}",
                         pubkey, blob.hash, error
                     );
-                    execution.errors += 1;
+                    execution.add_error(VanishErrorStage::Other);
                     retry_hashes.push(blob.hash);
                 }
             }
@@ -5829,7 +5881,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                         "[VANISH] pubkey={} hash={} failed to open purge phase: {}",
                         pubkey, hash, error
                     );
-                    execution.errors += 1;
+                    execution.add_error(VanishErrorStage::PhaseBegin);
                     retry_hashes.push(hash.clone());
                     phase_blocked.insert(hash.to_lowercase());
                 }
@@ -5863,6 +5915,10 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         for hash in &physical_plan.skipped {
             phase_blocked.insert(hash.to_lowercase());
         }
+        // Hashes this request's credentials cannot afford to erase. They stay on
+        // the list for a caller with a cheaper credential, and are neither an
+        // error nor pending work for this caller.
+        let mut budget_refused_hashes: HashSet<String> = HashSet::new();
         let (physical_hashes, storage_result) = if physical_plan.run.is_empty() {
             (Vec::new(), crate::storage::VanishStorageResult::default())
         } else {
@@ -5878,16 +5934,15 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                     (Vec::new(), crate::storage::VanishStorageResult::default())
                 }
                 crate::storage::VanishPhysicalSecretBudget::Exhausted => {
-                    let mut failed = crate::storage::VanishStorageResult::default();
                     for hash in &physical_plan.run {
                         eprintln!(
                             "[VANISH] pubkey={} hash={} physical erasure cannot fit in 5-secret budget under current auth",
                             pubkey, hash
                         );
-                        failed.failed_hashes.insert(hash.clone());
+                        budget_refused_hashes.insert(hash.to_lowercase());
                         phase_blocked.insert(hash.to_lowercase());
                     }
-                    (Vec::new(), failed)
+                    (Vec::new(), crate::storage::VanishStorageResult::default())
                 }
             }
         };
@@ -5910,17 +5965,25 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             let Some(epoch) = wave_epochs.get(&hash.to_lowercase()) else {
                 continue;
             };
-            if let Err(error) = finish_vanish_phase(
+            if let Err((stage, error)) = finish_vanish_phase_by_stage(
                 hash,
                 epoch,
                 &storage_result.failed_hashes,
                 &storage_result.remaining_hashes,
             ) {
+                let stage = match stage {
+                    crate::storage::VanishFinishStage::PhaseRecord => {
+                        VanishErrorStage::PhaseRecord
+                    }
+                    crate::storage::VanishFinishStage::FinalIntent => {
+                        VanishErrorStage::FinalIntent
+                    }
+                };
                 eprintln!(
-                    "[VANISH] pubkey={} hash={} failed to record purge phase: {}",
-                    pubkey, hash, error
+                    "[VANISH] pubkey={} hash={} failed to record purge phase stage={:?}: {}",
+                    pubkey, hash, stage, error
                 );
-                execution.errors += 1;
+                execution.add_error(stage);
             }
         }
         // Repair a crash between recording the outcome and queueing the intent,
@@ -5933,7 +5996,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                         "[VANISH] pubkey={} hash={} failed to ensure final purge intent: {}",
                         pubkey, hash, error
                     );
-                    execution.errors += 1;
+                    execution.add_error(VanishErrorStage::FinalIntent);
                 }
             }
         }
@@ -5941,7 +6004,13 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         let finalize_started = Instant::now();
         let mut failed_derived_sources = HashSet::new();
         let mut deferred_derived_sources = HashSet::new();
+        let mut derived_finalize_failed = HashSet::new();
+        let mut budget_refused_sources = HashSet::new();
         for plan in &derived_cleanup {
+            if budget_refused_hashes.contains(&plan.audio_hash) {
+                budget_refused_sources.insert(plan.source_hash.clone());
+                continue;
+            }
             if storage_result.failed_hashes.contains(&plan.audio_hash) {
                 failed_derived_sources.insert(plan.source_hash.clone());
                 continue;
@@ -5966,6 +6035,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                     pubkey, plan.source_hash, error
                 );
                 failed_derived_sources.insert(plan.source_hash.clone());
+                derived_finalize_failed.insert(plan.source_hash.clone());
                 continue;
             }
             if crate::storage::phase_or_cdn_invalidation_active(&plan.audio_hash) {
@@ -5974,6 +6044,13 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         }
         let mut finalize_blobs = Vec::new();
         for blob in erase {
+            if budget_refused_hashes.contains(&blob.hash.to_lowercase())
+                || budget_refused_sources.contains(&blob.hash)
+            {
+                execution.budget_refused = execution.budget_refused.saturating_add(1);
+                retry_hashes.push(blob.hash);
+                continue;
+            }
             match vanish_blob_disposition(
                 &blob.hash,
                 &storage_result.failed_hashes,
@@ -5986,7 +6063,11 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                         "[VANISH] pubkey={} hash={} required storage erasure failed",
                         pubkey, blob.hash
                     );
-                    execution.errors += 1;
+                    execution.add_error(if derived_finalize_failed.contains(&blob.hash) {
+                        VanishErrorStage::Other
+                    } else {
+                        VanishErrorStage::StorageFailed
+                    });
                     retry_hashes.push(blob.hash);
                 }
                 VanishBlobDisposition::Deferred => {
@@ -6016,6 +6097,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
             }
         }
+        let errors_before_finalize = execution.errors;
         finalize_erased_vanish_wave(
             pubkey,
             finalize_blobs,
@@ -6023,6 +6105,10 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             &mut completed_outcomes,
             &mut retry_hashes,
             &mut execution.errors,
+        );
+        execution.error_stages.record(
+            VanishErrorStage::Other,
+            execution.errors.saturating_sub(errors_before_finalize),
         );
         kv_finalize_ms = kv_finalize_ms.saturating_add(finalize_started.elapsed().as_millis());
         last_wave = wave_started.elapsed();
@@ -6038,7 +6124,8 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         }
     }
     execution.pending = vanish_pending_count(hashes.len(), offset, deferred_pending);
-    let expected_account_complete = execution.pending == 0 && execution.errors == 0;
+    let expected_account_complete =
+        execution.pending == 0 && execution.errors == 0 && execution.budget_refused == 0;
     let shared_started = Instant::now();
     // One write per hot key per call, once after the last wave. Unique-key work
     // already ran per wave. A crash here leaves completed hashes on the account
@@ -6068,8 +6155,12 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 "[VANISH] pubkey={} failed shared KV update: {}",
                 pubkey, error
             );
-            execution.errors +=
+            let count =
                 vanish_shared_update_error_count(completed_outcomes.len(), completed_malformed);
+            execution.errors += count;
+            execution
+                .error_stages
+                .record(VanishErrorStage::ListUpdate, count);
             false
         }
     };
@@ -6081,7 +6172,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 "[VANISH] pubkey={} failed to remove account from user index: {}",
                 pubkey, error
             );
-            execution.errors += 1;
+            execution.add_error(VanishErrorStage::Other);
         } else {
             execution.finalized = true;
         }
@@ -6128,6 +6219,8 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             errors: execution.errors,
             malformed_hash_exceptions: execution.malformed_hash_exceptions,
             pending: execution.pending,
+            budget_refused: execution.budget_refused,
+            error_stages: execution.error_stages,
             prepare_ms,
             kv_finalize_ms,
             total_ms: started.elapsed().as_millis(),
@@ -6144,23 +6237,30 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     }
 
     eprintln!(
-        "[VANISH] pubkey={} fully_deleted={} unlinked={} errors={} malformed_hash_exceptions={} pending={} vanished={}",
+        "[VANISH] pubkey={} fully_deleted={} unlinked={} errors={} malformed_hash_exceptions={} pending={} budget_refused={} error_stages={:?} vanished={}",
         pubkey,
         execution.fully_deleted,
         execution.unlinked,
         execution.errors,
         execution.malformed_hash_exceptions,
         execution.pending,
+        execution.budget_refused,
+        execution.error_stages,
         execution.vanished()
     );
     execution
 }
 
-fn vanish_response_status(errors: u32, pending: u32) -> StatusCode {
+/// Status for a vanish response. Remaining work wins, then a real failure.
+/// A budget refusal alone is 409: the request was understood, but these
+/// credentials cannot afford the erasure, so the same retry cannot progress.
+fn vanish_response_status(errors: u32, pending: u32, budget_refused: u32) -> StatusCode {
     if pending > 0 {
         StatusCode::ACCEPTED
     } else if errors > 0 {
         StatusCode::INTERNAL_SERVER_ERROR
+    } else if budget_refused > 0 {
+        StatusCode::CONFLICT
     } else {
         StatusCode::OK
     }
@@ -6326,7 +6426,7 @@ fn run_vanish_request_with_ops(
                 "[VANISH] pubkey={} failed to deliver completion audit: {}",
                 pubkey, error
             );
-            execution.errors += 1;
+            execution.add_error(VanishErrorStage::Other);
         }
     }
     if execution.vanished() {
@@ -6335,7 +6435,7 @@ fn run_vanish_request_with_ops(
                 "[VANISH] pubkey={} failed to clear in-progress state: {}",
                 pubkey, error
             );
-            execution.errors += 1;
+            execution.add_error(VanishErrorStage::Other);
         }
     }
     Ok(execution)
@@ -6362,10 +6462,11 @@ fn handle_vanish(req: Request) -> Result<Response> {
         "errors": execution.errors,
         "malformed_hash_exceptions": execution.malformed_hash_exceptions,
         "pending": execution.pending,
+        "budget_refused": execution.budget_refused,
     });
 
     let mut resp = json_response(
-        vanish_response_status(execution.errors, execution.pending),
+        vanish_response_status(execution.errors, execution.pending, execution.budget_refused),
         &result,
     );
     if execution.pending > 0 {
@@ -6417,10 +6518,11 @@ fn handle_admin_vanish(req: Request) -> Result<Response> {
         "errors": execution.errors,
         "malformed_hash_exceptions": execution.malformed_hash_exceptions,
         "pending": execution.pending,
+        "budget_refused": execution.budget_refused,
     });
 
     let mut resp = json_response(
-        vanish_response_status(execution.errors, execution.pending),
+        vanish_response_status(execution.errors, execution.pending, execution.budget_refused),
         &result,
     );
     if execution.pending > 0 {
@@ -8262,7 +8364,8 @@ mod tests {
         vanish_shared_update_error_count, vanish_storage_hashes, vanish_timing_record,
         AudioReuseAvailability, DerivativeObservation, PreparedDerivedAudioCleanup,
         TranscodeFetchAction, TranscriptFetchAction, TranscriptPendingState, VanishBlobDisposition,
-        VanishExecution, VanishRequestOps, VanishTimingCounters, B2_VANISH_KV_FANOUT,
+        VanishErrorStage, VanishErrorStages, VanishExecution, VanishRequestOps,
+        VanishTimingCounters, B2_VANISH_KV_FANOUT,
         DELIVERY_PROBE_BUDGET_RESERVE, VANISH_KV_FANOUT, VANISH_TIME_BUDGET,
     };
     use crate::blossom::{
@@ -8506,24 +8609,69 @@ mod tests {
 
     fn vanish_execution(errors: u32, pending: u32, finalized: bool) -> VanishExecution {
         VanishExecution {
-            fully_deleted: 0,
-            unlinked: 0,
             errors,
-            malformed_hash_exceptions: 0,
             pending,
             finalized,
+            ..VanishExecution::default()
         }
     }
 
     #[test]
     fn vanish_response_distinguishes_continuation_from_terminal_failure() {
-        assert_eq!(vanish_response_status(0, 0), StatusCode::OK);
-        assert_eq!(vanish_response_status(0, 1), StatusCode::ACCEPTED);
+        assert_eq!(vanish_response_status(0, 0, 0), StatusCode::OK);
+        assert_eq!(vanish_response_status(0, 1, 0), StatusCode::ACCEPTED);
         assert_eq!(
-            vanish_response_status(1, 0),
+            vanish_response_status(1, 0, 0),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        assert_eq!(vanish_response_status(1, 1), StatusCode::ACCEPTED);
+        assert_eq!(vanish_response_status(1, 1, 0), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn vanish_budget_refusal_is_its_own_outcome() {
+        // A refusal alone is not a server error and not pending work.
+        assert_eq!(vanish_response_status(0, 0, 1), StatusCode::CONFLICT);
+        // Real failures and remaining work still take precedence.
+        assert_eq!(
+            vanish_response_status(1, 0, 1),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(vanish_response_status(0, 1, 1), StatusCode::ACCEPTED);
+        // An account with refused hashes is never reported vanished.
+        let refused = VanishExecution {
+            budget_refused: 1,
+            finalized: true,
+            ..VanishExecution::default()
+        };
+        assert!(!refused.vanished());
+    }
+
+    #[test]
+    fn vanish_errors_are_attributed_to_one_stage_each() {
+        let mut execution = VanishExecution::default();
+        for stage in [
+            VanishErrorStage::PhaseBegin,
+            VanishErrorStage::StorageFailed,
+            VanishErrorStage::PhaseRecord,
+            VanishErrorStage::FinalIntent,
+            VanishErrorStage::FinalIntent,
+            VanishErrorStage::ListUpdate,
+            VanishErrorStage::Other,
+        ] {
+            execution.add_error(stage);
+        }
+        assert_eq!(execution.errors, 7);
+        assert_eq!(
+            execution.error_stages,
+            VanishErrorStages {
+                phase_begin: 1,
+                storage_failed: 1,
+                phase_record: 1,
+                final_intent: 2,
+                list_update: 1,
+                other: 1,
+            }
+        );
     }
 
     #[test]
@@ -8651,11 +8799,7 @@ mod tests {
     fn concurrent_vanish_addition_is_reported_as_pending() {
         let mut execution = VanishExecution {
             fully_deleted: 10,
-            unlinked: 0,
-            errors: 0,
-            malformed_hash_exceptions: 0,
-            pending: 0,
-            finalized: false,
+            ..VanishExecution::default()
         };
 
         assert!(!reconcile_vanish_list_completion(
@@ -8665,7 +8809,7 @@ mod tests {
         ));
         assert_eq!(execution.pending, 1);
         assert_eq!(
-            vanish_response_status(execution.errors, execution.pending),
+            vanish_response_status(execution.errors, execution.pending, execution.budget_refused),
             StatusCode::ACCEPTED
         );
     }
@@ -9832,6 +9976,15 @@ mod tests {
             errors: 0,
             malformed_hash_exceptions: 0,
             pending: 0,
+            budget_refused: 3,
+            error_stages: VanishErrorStages {
+                phase_begin: 1,
+                storage_failed: 2,
+                phase_record: 3,
+                final_intent: 4,
+                list_update: 5,
+                other: 6,
+            },
             prepare_ms: 12,
             kv_finalize_ms: 34,
             total_ms: 56,
@@ -9864,6 +10017,13 @@ mod tests {
         assert_eq!(record["selected"], 4);
         assert_eq!(record["fully_deleted"], 2);
         assert_eq!(record["total_ms"], 56);
+        assert_eq!(record["budget_refused"], 3);
+        assert_eq!(record["phase_begin_errors"], 1);
+        assert_eq!(record["storage_failed_errors"], 2);
+        assert_eq!(record["phase_record_errors"], 3);
+        assert_eq!(record["final_intent_errors"], 4);
+        assert_eq!(record["list_update_errors"], 5);
+        assert_eq!(record["other_errors"], 6);
     }
 
     #[test]

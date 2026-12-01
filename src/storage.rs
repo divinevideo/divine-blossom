@@ -4070,16 +4070,38 @@ pub(crate) fn finish_vanish_phase(
     failed: &HashSet<String>,
     remaining: &HashSet<String>,
 ) -> Result<bool> {
+    finish_vanish_phase_by_stage(hash, epoch, failed, remaining).map_err(|(_, error)| error)
+}
+
+/// Which half of [`finish_vanish_phase`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VanishFinishStage {
+    /// Reading or writing the phase record.
+    PhaseRecord,
+    /// Queueing the blocking final purge intent.
+    FinalIntent,
+}
+
+/// [`finish_vanish_phase`], reporting which step failed so vanish timing can
+/// tell a phase-record write from a final-intent enqueue.
+pub(crate) fn finish_vanish_phase_by_stage(
+    hash: &str,
+    epoch: &str,
+    failed: &HashSet<String>,
+    remaining: &HashSet<String>,
+) -> std::result::Result<bool, (VanishFinishStage, BlossomError)> {
     if !phase_or_cdn_invalidation_active(hash) {
         return Ok(false);
     }
     let replica_satisfied = b2_replica_enabled() || !b2_replica_required_for_cdn();
     let outcome = vanish_physical_outcome(hash, failed, remaining, replica_satisfied);
-    crate::b2_cdn_phase::record_physical(hash, epoch, outcome)?;
-    if !crate::b2_cdn_phase::final_purge_pending(hash)? {
+    let record = |error| (VanishFinishStage::PhaseRecord, error);
+    crate::b2_cdn_phase::record_physical(hash, epoch, outcome).map_err(record)?;
+    if !crate::b2_cdn_phase::final_purge_pending(hash).map_err(record)? {
         return Ok(false);
     }
-    crate::b2_cdn_purge::enqueue(hash, crate::b2_cdn_purge::Phase::Final)?;
+    crate::b2_cdn_purge::enqueue(hash, crate::b2_cdn_purge::Phase::Final)
+        .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
     Ok(true)
 }
 
