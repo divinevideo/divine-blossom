@@ -355,6 +355,14 @@ fn route_request(req: Request) -> Result<Response> {
             Ok(response)
         }
 
+        (Method::GET, p) if p.starts_with("/internal/media-status/") => {
+            let result = handle_media_status(&req, p);
+            let mut response = result.unwrap_or_else(|error| error_response(&error));
+            add_no_cache_headers(&mut response);
+            response.set_header("Surrogate-Control", "no-store");
+            Ok(response)
+        }
+
         // Admin: Moderation webhook from divine-moderation-service
         (Method::POST, "/admin/moderate") => handle_admin_moderate(req),
 
@@ -7027,6 +7035,57 @@ fn handle_media_processing_policy(req: &Request, path: &str) -> Result<Response>
     Ok(json_response(StatusCode::OK, &serde_json::json!({"sha256":hash,"policy":policy})))
 }
 
+/// Report a blob's exact moderation status to services that may only process
+/// publicly active media, such as offline AI-processing pilots.
+///
+/// Public blob routes hide banned, deleted and restricted media behind a 404 and
+/// serve pending media like active media. This route reveals the exact status, so
+/// it accepts only the dedicated `media_status_read_token`; neither the moderation
+/// webhook secret nor the admin token grants it. The record comes from the KV
+/// origin, never the POP-local cache, which can still say `active` after a ban.
+/// Callers must treat anything other than a 200 with `status: "active"` and
+/// `quarantined: false` as ineligible.
+fn handle_media_status(req: &Request, path: &str) -> Result<Response> {
+    let Some(provided) = admin::extract_bearer_token(req) else {
+        return Err(BlossomError::AuthRequired("Media status token required".into()));
+    };
+    admin::validate_bearer_token_against_secret_keys(&provided, &["media_status_read_token"])?;
+    let hash = path.strip_prefix("/internal/media-status/").unwrap_or("");
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(BlossomError::BadRequest("Invalid media hash".into()));
+    }
+    let hash = hash.to_lowercase();
+    let metadata = match crate::kv_origin::lookup(&format!("blob:{hash}"))? {
+        // Without origin reads the answer could only come from a possibly stale cache.
+        None => {
+            let mut response = json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error":"Media status is not available"}),
+            );
+            response.set_header("Retry-After", "5");
+            return Ok(response);
+        }
+        Some(None) => None,
+        Some(Some(entry)) => serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
+            .map_err(|_| BlossomError::MetadataError("Invalid media status metadata".into()))?,
+    };
+    let Some(metadata) = metadata else {
+        return Err(BlossomError::NotFound("Blob not found".into()));
+    };
+    if !metadata.sha256.eq_ignore_ascii_case(&hash) {
+        return Err(BlossomError::MetadataError("Media status hash mismatch".into()));
+    }
+    let quarantined = !get_quarantine_holds(&hash)?.active_ids().is_empty();
+    Ok(json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "sha256": hash,
+            "status": metadata.status.as_api_str(),
+            "quarantined": quarantined,
+        }),
+    ))
+}
+
 fn validate_transcoder_webhook(req: &Request, label: &str) -> Result<()> {
     let Some(provided) = admin::extract_bearer_token(req) else {
         eprintln!("[{}] Missing or invalid Authorization header", label);
@@ -9811,6 +9870,10 @@ mod derived_origin_provenance_tests {
 #[cfg(test)]
 #[path = "media_processing_policy_tests.rs"]
 mod media_processing_policy_tests;
+
+#[cfg(test)]
+#[path = "media_status_tests.rs"]
+mod media_status_tests;
 
 #[cfg(test)]
 #[path = "bunny_edge_purge_tests.rs"]
