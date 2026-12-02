@@ -54,6 +54,32 @@ nonzero; discovery errors do not discard pending worker results. Dry-run lists
 eligible hashes, skips done entries, and does not read the repair credential,
 submit requests, or modify state files.
 
+## Edge cache after a successful backfill (required)
+
+`/backfill-fmp4` publishes MP4 variants without a status callback or an edge
+purge, but the public alias (`/<sha256>/720p.mp4`, `/<sha256>/480p.mp4`) may
+already be cached. Copy-only media and media whose transcode failed terminally
+serve the original MP4 there while the variant is missing, marked
+`X-Blossom-Fallback: original`. Forced repairs replace existing variants at the
+same URL. Either way the edge keeps the old response for its 365-day TTL until
+it is purged.
+
+For every hash the endpoint wrote (status `ok`, including a 500 that left some
+MP4 writes in place), purge by surrogate key on both services that cache media:
+
+```sh
+fastly purge --key <sha256> --service-id pOvEEWykEbpnylqst1KTrR
+fastly purge --key <sha256> --service-id ML7R82HKfmTaqTpHExIDVN
+```
+
+Purge by key only, never `--all`. Then request each written alias with `HEAD`
+and confirm the response no longer carries `X-Blossom-Fallback: original`. Hashes
+the endpoint reported as `already_exists` need no purge.
+
+Browsers may still reuse a fallback or replaced variant they already fetched for
+up to one day (`Cache-Control: public, max-age=86400`); an edge purge does not
+reach them.
+
 ## Tagged revision validation (operator step)
 
 This change does not deploy. For later validation, follow the deployment runbook
