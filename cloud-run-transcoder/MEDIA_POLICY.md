@@ -82,9 +82,10 @@ Existing derivatives still serve normally. When a progressive MP4 alias
 `video/mp4`, the edge serves the original MP4 directly with
 `X-Blossom-Fallback: original` instead of triggering an impossible re-encode.
 This applies to copy-only media and to media whose transcoding permanently
-failed; a surviving TS rendition still takes precedence and gets an fMP4 remux
-(202). If the original cannot be read, the alias keeps its previous 422 or
-terminal-failure response. Originals stored as another type still return 422 so
+failed. For encoding-permitted media with a permanently failed transcode, a
+surviving TS rendition still takes precedence: GET gets an fMP4 remux (202) and
+HEAD does not advertise the original. If GET cannot read the original, the alias
+keeps its previous 422 or terminal-failure response; HEAD answers from metadata. Originals stored as another type still return 422 so
 clients do not receive mismatched container bytes. Compatible HLS packaging
 remains available, and original bytes are never replaced.
 
