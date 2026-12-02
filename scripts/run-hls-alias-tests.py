@@ -152,10 +152,11 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     (f"/hls-test/{'8' * 64}/hls/stream_480p.mp4", None),
                     (f"/hls-test/{'6' * 64}/hls/stream_480p.mp4", None),
                     (f"/hls-test/{'6' * 64}/hls/stream_480p.ts", "bytes=0-0"),
+                    (f"/hls-test/{'5' * 64}/hls/stream_480p.mp4", None),
                     *provenance,
                 }
                 # Alias, canonical, admin and signed requests may share the cached origin master.
-                assert set(origin.reads) == required and len(origin.reads) <= 30, origin.reads
+                assert set(origin.reads) == required and len(origin.reads) <= 36, origin.reads
                 # One storage read per playlist proves the provenance repeats were cache hits,
                 # and that the refill replaced the seeded unreadable variant entry.
                 for read in provenance:

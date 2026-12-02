@@ -359,6 +359,31 @@ fn hls_alias_copy_only_missing_mp4_uses_original_fallback() {
         assert_eq!(ts_head.get_status(), StatusCode::NOT_FOUND);
         assert!(ts_head.get_header_str("X-Blossom-Fallback").is_none());
 
+        // An archive original that cannot be read (here no B2 binding; in production,
+        // an exhausted per-request secret budget) keeps the previous 422 instead of
+        // turning the fallback into a server error.
+        let archive_hash = "5".repeat(64);
+        let archive_meta: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": archive_hash, "size": 14, "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "transcode_status": "complete",
+            "archive_storage": {"bucket": "archive-test", "file_id": "synthetic-file"}
+        }))
+        .unwrap();
+        put_blob_metadata(&archive_meta).unwrap();
+        for req in [
+            Request::get(format!("https://media.example.test/{archive_hash}/480p.mp4")),
+            Request::get(format!(
+                "https://media.example.test/admin/api/blob/{archive_hash}/480p.mp4"
+            ))
+            .with_header("Authorization", "Bearer synthetic-admin-token"),
+        ] {
+            let resp = response(req);
+            assert_eq!(resp.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(resp.get_header_str("X-Blossom-Fallback").is_none());
+            assert!(resp.get_header_str("Cache-Control").unwrap().contains("no-store"));
+        }
+
         // Access control still blocks banned copy-only media before fallback.
         metadata(&hash, "banned", "complete");
         assert_eq!(response(Request::get(&url)).get_status(), StatusCode::NOT_FOUND);

@@ -2933,6 +2933,34 @@ fn serve_original_as_quality_variant(
     Ok(resp)
 }
 
+/// Try the original-MP4 fallback, keeping the caller's previous
+/// variant-unavailable response when the original cannot be read.
+///
+/// `None` means the read failed for a reason other than absence, such as an
+/// archive original needing B2 credentials after auth and the derivative miss
+/// have already spent the request's Compute secret lookups. Returning the
+/// previous 422 or terminal-failure response keeps that case no worse than
+/// before the fallback existed.
+fn try_serve_original_as_quality_variant(
+    req: &Request,
+    hash: &str,
+    meta: &BlobMetadata,
+    range: Option<&str>,
+    is_admin: bool,
+) -> Option<Result<Response>> {
+    match serve_original_as_quality_variant(req, hash, meta, range, is_admin) {
+        Err(error @ BlossomError::NotFound(_)) => Some(Err(error)),
+        Err(error) => {
+            eprintln!(
+                "[VARIANT_FALLBACK] hash={} original read failed, keeping variant response: {}",
+                hash, error
+            );
+            None
+        }
+        ok => Some(ok),
+    }
+}
+
 /// Build a HEAD response backed by the original MP4 blob for a missing
 /// progressive quality variant. Caller must already have enforced access control.
 fn head_original_as_quality_variant(hash: &str, meta: &BlobMetadata) -> Result<Response> {
@@ -3003,13 +3031,15 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
         Err(BlossomError::NotFound(_)) => {
             if content_type == "video/mp4" && !meta.allows_video_encoding() {
                 if can_fallback_quality_variant_to_original(content_type, meta) {
-                    return serve_original_as_quality_variant(
+                    if let Some(resp) = try_serve_original_as_quality_variant(
                         &req,
                         &hash,
                         meta,
                         range.as_deref(),
                         is_admin,
-                    );
+                    ) {
+                        return resp;
+                    }
                 }
                 return Ok(derivative_failure_response(
                     Some("copy_only_variant_unavailable"),
@@ -3047,13 +3077,15 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
             ) {
                 TranscodeFetchAction::Terminal => {
                     if can_fallback_quality_variant_to_original(content_type, meta) {
-                        return serve_original_as_quality_variant(
+                        if let Some(resp) = try_serve_original_as_quality_variant(
                             &req,
                             &hash,
                             meta,
                             range.as_deref(),
                             is_admin,
-                        );
+                        ) {
+                            return resp;
+                        }
                     }
                     Ok(derivative_failure_response(
                         meta.transcode_error_code.as_deref(),
@@ -3220,13 +3252,15 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
         Err(BlossomError::NotFound(_)) => {
             if content_type == "video/mp4" && !meta.allows_video_encoding() {
                 if can_fallback_quality_variant_to_original(content_type, &meta) {
-                    return serve_original_as_quality_variant(
+                    if let Some(resp) = try_serve_original_as_quality_variant(
                         &req,
                         &hash,
                         &meta,
                         range.as_deref(),
                         true,
-                    );
+                    ) {
+                        return resp;
+                    }
                 }
                 return Ok(derivative_failure_response(
                     Some("copy_only_variant_unavailable"),
@@ -3263,13 +3297,15 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
             ) {
                 TranscodeFetchAction::Terminal => {
                     if can_fallback_quality_variant_to_original(content_type, &meta) {
-                        return serve_original_as_quality_variant(
+                        if let Some(resp) = try_serve_original_as_quality_variant(
                             &req,
                             &hash,
                             &meta,
                             range.as_deref(),
                             true,
-                        );
+                        ) {
+                            return resp;
+                        }
                     }
                     Ok(derivative_failure_response(
                         meta.transcode_error_code.as_deref(),
