@@ -273,15 +273,98 @@ fn hls_alias_failed_admission_keeps_playback_retryable() {
 #[test]
 #[ignore = "requires local synthetic metadata and HLS origin"]
 fn hls_alias_copy_only_missing_mp4_uses_original_fallback() {
-    let hash = "9".repeat(64);
-    metadata(&hash, "active", "complete");
-    let url = format!("https://media.example.test/{hash}/480p.mp4");
-    for req in [Request::get(&url), Request::head(&url),
-        Request::get(format!("https://media.example.test/admin/api/blob/{hash}/480p.mp4"))
-            .with_header("Authorization", "Bearer synthetic-admin-token")] {
-        let resp = response(req);
-        assert_eq!(resp.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(resp.get_header_str("Cache-Control").unwrap().contains("no-store"));
-        assert!(resp.get_header_str("Retry-After").is_none());
-    }
+    crate::storage::with_uncached_storage_for_test(|| {
+        let hash = "9".repeat(64);
+        let value: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": hash, "size": 14, "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "transcode_status": "complete"
+        }))
+        .unwrap();
+        put_blob_metadata(&value).unwrap();
+
+        let url = format!("https://media.example.test/{hash}/480p.mp4");
+
+        // Full GET falls back to the original MP4 without triggering transcode.
+        let mut full = response(Request::get(&url));
+        assert_eq!(full.get_status(), StatusCode::OK);
+        assert_eq!(full.get_header_str("Content-Type"), Some("video/mp4"));
+        assert_eq!(full.get_header_str("X-Blossom-Fallback"), Some("original"));
+        assert_eq!(full.get_header_str("Content-Length"), Some("14"));
+        assert_eq!(full.get_header_str("X-Content-Length"), Some("14"));
+        assert!(full.get_header_str("Cache-Control").unwrap().contains("public"));
+        assert_eq!(full.take_body_bytes(), b"original-video");
+
+        // Ranged GET preserves 206 Partial Content and Content-Range.
+        let mut ranged_req = Request::get(&url);
+        ranged_req.set_header("Range", "bytes=0-3");
+        let mut ranged = response(ranged_req);
+        assert_eq!(ranged.get_status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.get_header_str("Content-Range"), Some("bytes 0-3/14"));
+        assert_eq!(ranged.get_header_str("X-Blossom-Fallback"), Some("original"));
+        assert_eq!(ranged.take_body_bytes(), b"orig");
+
+        // HEAD returns 200 with original size and fallback marker.
+        let head = response(Request::head(&url));
+        assert_eq!(head.get_status(), StatusCode::OK);
+        assert_eq!(head.get_header_str("Content-Type"), Some("video/mp4"));
+        assert_eq!(head.get_header_str("Content-Length"), Some("14"));
+        assert_eq!(head.get_header_str("X-Blossom-Fallback"), Some("original"));
+
+        // Admin route also falls back to original with private cache headers.
+        let mut admin = response(
+            Request::get(format!("https://media.example.test/admin/api/blob/{hash}/480p.mp4"))
+                .with_header("Authorization", "Bearer synthetic-admin-token"),
+        );
+        assert_eq!(admin.get_status(), StatusCode::OK);
+        assert_eq!(admin.get_header_str("X-Blossom-Fallback"), Some("original"));
+        assert!(admin.get_header_str("Cache-Control").unwrap().contains("private"));
+        assert_eq!(admin.take_body_bytes(), b"original-video");
+
+        // Terminal transcode failure on an allow-encode MP4 also falls back to original.
+        let term_hash = "7".repeat(64);
+        let term_meta: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": term_hash, "size": 14, "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "video_encoding_allowed": true,
+            "transcode_status": "failed", "transcode_terminal": true
+        }))
+        .unwrap();
+        put_blob_metadata(&term_meta).unwrap();
+        let term_url = format!("https://media.example.test/{term_hash}/480p.mp4");
+        let mut term_resp = response(Request::get(&term_url));
+        assert_eq!(term_resp.get_status(), StatusCode::OK);
+        assert_eq!(term_resp.get_header_str("X-Blossom-Fallback"), Some("original"));
+        assert_eq!(term_resp.take_body_bytes(), b"original-video");
+        let term_head = response(Request::head(&term_url));
+        assert_eq!(term_head.get_status(), StatusCode::OK);
+        assert_eq!(term_head.get_header_str("X-Blossom-Fallback"), Some("original"));
+
+        // Access control still blocks banned copy-only media before fallback.
+        metadata(&hash, "banned", "complete");
+        assert_eq!(response(Request::get(&url)).get_status(), StatusCode::NOT_FOUND);
+        assert_eq!(response(Request::head(&url)).get_status(), StatusCode::NOT_FOUND);
+
+        // Non-MP4 copy-only original still returns 422 rather than lying about Content-Type.
+        let webm_hash = "8".repeat(64);
+        let webm_meta: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": webm_hash, "size": 14, "type": "video/webm",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "transcode_status": "complete"
+        }))
+        .unwrap();
+        put_blob_metadata(&webm_meta).unwrap();
+        let webm_url = format!("https://media.example.test/{webm_hash}/480p.mp4");
+        for req in [
+            Request::get(&webm_url),
+            Request::head(&webm_url),
+            Request::get(format!("https://media.example.test/admin/api/blob/{webm_hash}/480p.mp4"))
+                .with_header("Authorization", "Bearer synthetic-admin-token"),
+        ] {
+            let resp = response(req);
+            assert_eq!(resp.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(resp.get_header_str("Cache-Control").unwrap().contains("no-store"));
+            assert!(resp.get_header_str("Retry-After").is_none());
+        }
+    });
 }

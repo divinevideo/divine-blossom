@@ -2864,6 +2864,94 @@ fn handle_head_audio(path: &str) -> Result<Response> {
     Err(BlossomError::NotFound("Audio not yet extracted".into()))
 }
 
+/// Whether a missing progressive MP4 quality variant (`/720p.mp4`, `/480p.mp4`, etc.)
+/// can be fulfilled directly from the original blob without re-encoding.
+fn can_fallback_quality_variant_to_original(content_type: &str, meta: &BlobMetadata) -> bool {
+    content_type == "video/mp4" && meta.mime_type.eq_ignore_ascii_case("video/mp4")
+}
+
+/// Serve the original MP4 blob directly for a missing progressive quality variant.
+///
+/// Used for copy-only media (such as Classic Vines that intentionally have no
+/// upscaled 720p derivative) and blobs whose transcode permanently failed, so
+/// clients requesting `/{hash}/720p.mp4` get playable video in one round trip
+/// instead of a 422 error. Caller must already have enforced access control.
+fn serve_original_as_quality_variant(
+    req: &Request,
+    hash: &str,
+    meta: &BlobMetadata,
+    range: Option<&str>,
+    is_admin: bool,
+) -> Result<Response> {
+    if should_hide_direct_blob(hash, is_admin)? {
+        return Err(BlossomError::NotFound("Content not found".into()));
+    }
+
+    let result = if let Some(storage) = meta.archive_storage.as_ref() {
+        crate::storage::download_archive_original(hash, range, storage)?
+    } else {
+        download_blob_read_through(hash, range, Some(meta.size))?
+    };
+    if result.b2_missing {
+        canary::queue_canonical_b2_miss(req, hash, &result.response);
+    }
+
+    let mut resp = result.response;
+    let c2pa_manifest_id = resp
+        .get_header_str("x-goog-meta-c2pa-manifest-id")
+        .or_else(|| resp.get_header_str("x-amz-meta-c2pa-manifest-id"))
+        .map(|s| s.to_string());
+    let source_sha256 = resp
+        .get_header_str("x-goog-meta-source-sha256")
+        .or_else(|| resp.get_header_str("x-amz-meta-source-sha256"))
+        .map(|s| s.to_string());
+
+    let is_partial = resp.get_status() == StatusCode::PARTIAL_CONTENT;
+    resp.set_header("Content-Type", &meta.mime_type);
+    resp.set_header("X-Sha256", &meta.sha256);
+    resp.set_header("X-Content-Length", meta.size.to_string());
+    resp.set_header("X-Blossom-Fallback", "original");
+    if !is_partial && meta.size > 0 {
+        resp.set_header("Content-Length", meta.size.to_string());
+    }
+    resp.set_header("Accept-Ranges", "bytes");
+    if is_admin {
+        resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
+        add_private_cache_headers(&mut resp, hash);
+    } else if status_requires_private_response(meta.status) {
+        add_private_cache_headers(&mut resp, hash);
+    } else {
+        add_derivative_cache_headers(&mut resp, hash);
+    }
+    add_cors_headers(&mut resp);
+    if let Some(c2pa) = c2pa_manifest_id {
+        resp.set_header("X-C2PA-Manifest-Id", &c2pa);
+    }
+    if let Some(source_hash) = source_sha256 {
+        resp.set_header("X-Source-Sha256", &source_hash);
+    }
+    Ok(resp)
+}
+
+/// Build a HEAD response backed by the original MP4 blob for a missing
+/// progressive quality variant. Caller must already have enforced access control.
+fn head_original_as_quality_variant(hash: &str, meta: &BlobMetadata) -> Result<Response> {
+    if should_hide_direct_blob(hash, false)? {
+        return Err(BlossomError::NotFound("Content not found".into()));
+    }
+
+    let mut resp = Response::from_status(StatusCode::OK);
+    resp.set_header("Content-Type", &meta.mime_type);
+    resp.set_header("Content-Length", meta.size.to_string());
+    resp.set_header("X-Sha256", &meta.sha256);
+    resp.set_header("X-Content-Length", meta.size.to_string());
+    resp.set_header("X-Blossom-Fallback", "original");
+    resp.set_header("Accept-Ranges", "bytes");
+    add_derivative_cache_headers(&mut resp, hash);
+    add_cors_headers(&mut resp);
+    Ok(resp)
+}
+
 /// GET /<sha256>/720p or /<sha256>/480p - Direct access to transcoded quality variant
 fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
     let (hash, ts_filename, content_type) = parse_quality_variant_path(path)
@@ -2914,6 +3002,15 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
         }
         Err(BlossomError::NotFound(_)) => {
             if content_type == "video/mp4" && !meta.allows_video_encoding() {
+                if can_fallback_quality_variant_to_original(content_type, meta) {
+                    return serve_original_as_quality_variant(
+                        &req,
+                        &hash,
+                        meta,
+                        range.as_deref(),
+                        is_admin,
+                    );
+                }
                 return Ok(derivative_failure_response(
                     Some("copy_only_variant_unavailable"),
                     Some("Use the original video; this media does not permit re-encoding"),
@@ -2948,11 +3045,22 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
                 meta.transcode_terminal,
                 unix_timestamp_secs(),
             ) {
-                TranscodeFetchAction::Terminal => Ok(derivative_failure_response(
-                    meta.transcode_error_code.as_deref(),
-                    meta.transcode_error_message.as_deref(),
-                    "Video transcoding permanently failed",
-                )),
+                TranscodeFetchAction::Terminal => {
+                    if can_fallback_quality_variant_to_original(content_type, meta) {
+                        return serve_original_as_quality_variant(
+                            &req,
+                            &hash,
+                            meta,
+                            range.as_deref(),
+                            is_admin,
+                        );
+                    }
+                    Ok(derivative_failure_response(
+                        meta.transcode_error_code.as_deref(),
+                        meta.transcode_error_message.as_deref(),
+                        "Video transcoding permanently failed",
+                    ))
+                }
                 TranscodeFetchAction::Accepted {
                     retry_after_secs, ..
                 } => {
@@ -3004,11 +3112,29 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
     let gcs_path = format!("{}/hls/{}", hash, ts_filename);
     match download_hls_content(&gcs_path, None) {
         Err(BlossomError::NotFound(_)) if content_type == "video/mp4" && !metadata.allows_video_encoding() => {
+            if can_fallback_quality_variant_to_original(content_type, &metadata) {
+                return head_original_as_quality_variant(&hash, &metadata);
+            }
             return Ok(derivative_failure_response(
                 Some("copy_only_variant_unavailable"),
                 Some("Use the original video; this media does not permit re-encoding"),
                 "Use the original video",
             ));
+        }
+        Err(BlossomError::NotFound(_))
+            if can_fallback_quality_variant_to_original(content_type, &metadata)
+                && matches!(
+                    decide_transcode_fetch_action(
+                        metadata.transcode_status,
+                        metadata.transcode_retry_after,
+                        metadata.transcode_attempt_count,
+                        metadata.transcode_terminal,
+                        unix_timestamp_secs(),
+                    ),
+                    TranscodeFetchAction::Terminal
+                ) =>
+        {
+            return head_original_as_quality_variant(&hash, &metadata);
         }
         result => { result?; }
     }
@@ -3086,6 +3212,15 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
         }
         Err(BlossomError::NotFound(_)) => {
             if content_type == "video/mp4" && !meta.allows_video_encoding() {
+                if can_fallback_quality_variant_to_original(content_type, &meta) {
+                    return serve_original_as_quality_variant(
+                        &req,
+                        &hash,
+                        &meta,
+                        range.as_deref(),
+                        true,
+                    );
+                }
                 return Ok(derivative_failure_response(
                     Some("copy_only_variant_unavailable"),
                     Some("Use the original video; this media does not permit re-encoding"),
@@ -3119,11 +3254,22 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
                 meta.transcode_terminal,
                 unix_timestamp_secs(),
             ) {
-                TranscodeFetchAction::Terminal => Ok(derivative_failure_response(
-                    meta.transcode_error_code.as_deref(),
-                    meta.transcode_error_message.as_deref(),
-                    "Video transcoding permanently failed",
-                )),
+                TranscodeFetchAction::Terminal => {
+                    if can_fallback_quality_variant_to_original(content_type, &meta) {
+                        return serve_original_as_quality_variant(
+                            &req,
+                            &hash,
+                            &meta,
+                            range.as_deref(),
+                            true,
+                        );
+                    }
+                    Ok(derivative_failure_response(
+                        meta.transcode_error_code.as_deref(),
+                        meta.transcode_error_message.as_deref(),
+                        "Video transcoding permanently failed",
+                    ))
+                }
                 TranscodeFetchAction::Accepted {
                     retry_after_secs, ..
                 } => {
