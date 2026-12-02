@@ -3121,6 +3121,8 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
                 "Use the original video",
             ));
         }
+        // GET asks for an fMP4 remux while the TS rendition survives, so only
+        // advertise the original once that TS counterpart is gone too.
         Err(BlossomError::NotFound(_))
             if can_fallback_quality_variant_to_original(content_type, &metadata)
                 && matches!(
@@ -3132,7 +3134,12 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
                         unix_timestamp_secs(),
                     ),
                     TranscodeFetchAction::Terminal
-                ) =>
+                )
+                && download_hls_content(
+                    &format!("{}/hls/{}", hash, ts_filename.replace(".mp4", ".ts")),
+                    Some("bytes=0-0"),
+                )
+                .is_err() =>
         {
             return head_original_as_quality_variant(&hash, &metadata);
         }

@@ -18,6 +18,12 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == "/backfill-fmp4":
+            self.server.backfills += 1
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         assert self.path == "/transcode/queue"
         body = self.rfile.read(int(self.headers["Content-Length"]))
         payload = json.loads(body)
@@ -54,6 +60,7 @@ class Origin(BaseHTTPRequestHandler):
             prefix + "stream_480p.mp4": b"segment-bytes",
             f"/hls-test/{'9' * 64}": b"original-video",
             f"/hls-test/{'7' * 64}": b"original-video",
+            f"/hls-test/{'6' * 64}/hls/stream_480p.ts": b"segment-bytes",
             PROVENANCE_PREFIX + "master.m3u8": master,
             PROVENANCE_PREFIX + "stream_480p.m3u8": variant,
         }
@@ -79,6 +86,7 @@ def main(use_hetzner=False):
         origin.reads = []
         origin.admissions = 0
         origin.fallback_admissions = 0
+        origin.backfills = 0
         origin.use_hetzner = use_hetzner
         thread = threading.Thread(target=origin.serve_forever, daemon=True)
         thread.start()
@@ -142,6 +150,8 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     (f"/hls-test/{'7' * 64}/hls/stream_480p.ts", "bytes=0-0"),
                     (f"/hls-test/{'7' * 64}", None),
                     (f"/hls-test/{'8' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'6' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'6' * 64}/hls/stream_480p.ts", "bytes=0-0"),
                     *provenance,
                 }
                 # Alias, canonical, admin and signed requests may share the cached origin master.

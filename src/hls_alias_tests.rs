@@ -340,6 +340,25 @@ fn hls_alias_copy_only_missing_mp4_uses_original_fallback() {
         assert_eq!(term_head.get_status(), StatusCode::OK);
         assert_eq!(term_head.get_header_str("X-Blossom-Fallback"), Some("original"));
 
+        // A surviving TS rendition makes GET request an fMP4 remux, so HEAD must
+        // not advertise the original for that terminal blob either.
+        let ts_hash = "6".repeat(64);
+        let ts_meta: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": ts_hash, "size": 14, "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "video_encoding_allowed": true,
+            "transcode_status": "failed", "transcode_terminal": true
+        }))
+        .unwrap();
+        put_blob_metadata(&ts_meta).unwrap();
+        let ts_url = format!("https://media.example.test/{ts_hash}/480p.mp4");
+        let ts_get = response(Request::get(&ts_url));
+        assert_eq!(ts_get.get_status(), StatusCode::ACCEPTED);
+        assert!(ts_get.get_header_str("X-Blossom-Fallback").is_none());
+        let ts_head = response(Request::head(&ts_url));
+        assert_eq!(ts_head.get_status(), StatusCode::NOT_FOUND);
+        assert!(ts_head.get_header_str("X-Blossom-Fallback").is_none());
+
         // Access control still blocks banned copy-only media before fallback.
         metadata(&hash, "banned", "complete");
         assert_eq!(response(Request::get(&url)).get_status(), StatusCode::NOT_FOUND);
