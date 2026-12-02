@@ -78,11 +78,14 @@ do not persist it; use direct PUT for copy-only ingestion. A malformed opt-out
 value is rejected rather than silently treated as permission to encode.
 
 Existing derivatives still serve normally. When a progressive MP4 alias
-(`/720p.mp4`, `/480p.mp4`, etc.) is missing on copy-only media whose original
-is already `video/mp4` (or whose transcoding permanently failed), the edge
-serves the original MP4 directly with `X-Blossom-Fallback: original` instead of
-triggering an impossible re-encode. Non-MP4 copy-only originals still return 422
-so clients do not receive mismatched container bytes. Compatible HLS packaging
+(`/720p.mp4`, `/480p.mp4`, etc.) is missing and the stored original type is
+`video/mp4`, the edge serves the original MP4 directly with
+`X-Blossom-Fallback: original` instead of triggering an impossible re-encode.
+This applies to copy-only media and to media whose transcoding permanently
+failed; a surviving TS rendition still takes precedence and gets an fMP4 remux
+(202). If the original cannot be read, the alias keeps its previous 422 or
+terminal-failure response. Originals stored as another type still return 422 so
+clients do not receive mismatched container bytes. Compatible HLS packaging
 remains available, and original bytes are never replaced.
 
 Deploy the upload service suppression first: an older uploader ignores the header
