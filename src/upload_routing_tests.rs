@@ -3,6 +3,16 @@ use super::*;
 use base64::Engine;
 use k256::schnorr::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 
+/// Pubkey that signs `upload_request(true)`.
+pub(super) fn upload_request_pubkey() -> String {
+    hex::encode(
+        SigningKey::from_bytes(&[7u8; 32])
+            .unwrap()
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+
 pub(super) fn upload_request(authenticated: bool) -> Request {
     let body = b"synthetic image";
     let mut request = Request::put("https://media.divine.video/upload");
@@ -10,40 +20,49 @@ pub(super) fn upload_request(authenticated: bool) -> Request {
     request.set_header("Content-Length", body.len().to_string());
     request.set_body(body.as_slice());
     if authenticated {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
-        let mut event = blossom::BlossomAuthEvent {
-            id: String::new(),
-            pubkey: hex::encode(key.verifying_key().to_bytes()),
-            created_at: now,
-            kind: 24242,
-            tags: vec![
-                vec!["t".into(), "upload".into()],
-                vec!["expiration".into(), (now + 300).to_string()],
-            ],
-            content: String::new(),
-            sig: String::new(),
-        };
-        let serialized = serde_json::to_vec(&serde_json::json!([
-            0,
-            event.pubkey,
-            now,
-            24242,
-            event.tags,
-            ""
-        ]))
-        .unwrap();
-        event.id = hex::encode(Sha256::digest(serialized));
-        let signature: Signature = key.sign_prehash(&hex::decode(&event.id).unwrap()).unwrap();
-        event.sig = hex::encode(signature.to_bytes());
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap());
-        request.set_header("Authorization", format!("Nostr {encoded}"));
+        request.set_header("Authorization", upload_authorization(None));
     }
     request
+}
+
+/// Signed `Nostr` upload authorization, optionally carrying an `x` hash tag.
+pub(super) fn upload_authorization(hash: Option<&str>) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
+    let mut tags: Vec<Vec<String>> = vec![
+        vec!["t".into(), "upload".into()],
+        vec!["expiration".into(), (now + 300).to_string()],
+    ];
+    if let Some(hash) = hash {
+        tags.push(vec!["x".into(), hash.into()]);
+    }
+    let mut event = blossom::BlossomAuthEvent {
+        id: String::new(),
+        pubkey: hex::encode(key.verifying_key().to_bytes()),
+        created_at: now,
+        kind: 24242,
+        tags,
+        content: String::new(),
+        sig: String::new(),
+    };
+    let serialized = serde_json::to_vec(&serde_json::json!([
+        0,
+        event.pubkey,
+        now,
+        24242,
+        event.tags,
+        ""
+    ]))
+    .unwrap();
+    event.id = hex::encode(Sha256::digest(serialized));
+    let signature: Signature = key.sign_prehash(&hex::decode(&event.id).unwrap()).unwrap();
+    event.sig = hex::encode(signature.to_bytes());
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap());
+    format!("Nostr {encoded}")
 }
 
 #[test]
@@ -85,8 +104,33 @@ fn canonical_upload_routing_contract() {
         let hash = hex::encode(Sha256::digest(b"synthetic image"));
         let store = crate::metadata::open_store().unwrap();
         let auth = validate_auth(&upload_request(true), AuthAction::Upload).unwrap();
-        for status in ["active", "deleted"] {
-            let value = serde_json::json!({"sha256": hash, "size": 15, "type": "image/jpeg", "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64), "status": status}).to_string();
+        let other_owner = "b".repeat(64);
+        for (owner, status, expected_message) in [
+            (
+                other_owner.as_str(),
+                "banned",
+                Some("This content can't be uploaded"),
+            ),
+            (
+                other_owner.as_str(),
+                "restricted",
+                Some("This content can't be uploaded"),
+            ),
+            (
+                other_owner.as_str(),
+                "deleted",
+                Some("This was deleted and can't be re-uploaded"),
+            ),
+            (other_owner.as_str(), "active", None),
+            (other_owner.as_str(), "pending", None),
+            (other_owner.as_str(), "age_restricted", None),
+            (auth.pubkey.as_str(), "restricted", None),
+        ] {
+            let value = serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": owner, "status": status
+            })
+            .to_string();
             let key = format!("blob:{hash}");
             store.insert(&key, value.as_str()).unwrap();
             let generation = store.lookup(&key).unwrap().current_generation();
@@ -105,16 +149,27 @@ fn canonical_upload_routing_contract() {
                 transcript_error_message: None,
                 transcript_terminal: false,
             };
-            let response = publish_upload_service_upload_with_policy(
+            let result = publish_upload_service_upload_with_policy(
                 auth.clone(),
                 "https://media.divine.video".into(),
                 upload,
                 true,
                 true,
                 StatusCode::CREATED,
-            )
-            .unwrap();
-            assert_eq!(response.get_status(), StatusCode::OK);
+            );
+            if let Some(message) = expected_message {
+                let error = result.expect_err("hidden or deleted media must refuse attach");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+                assert_eq!(error.message(), message);
+                assert!(crate::metadata::get_blob_refs(&hash).unwrap().is_empty());
+                assert!(!crate::metadata::get_user_blobs(&auth.pubkey)
+                    .unwrap()
+                    .iter()
+                    .any(|listed| listed == &hash));
+            } else {
+                let response = result.unwrap();
+                assert_eq!(response.get_status(), StatusCode::OK);
+            }
             let mut after = store.lookup(&key).unwrap();
             assert_eq!(
                 after.current_generation(),

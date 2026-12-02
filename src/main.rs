@@ -69,14 +69,15 @@ use crate::metadata::{
     TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
 use crate::storage::{
-    b2_replica_enabled, blob_exists, check_funnelcake_audio_reuse, current_timestamp,
+    audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
     delete_blob as storage_delete, delivery_probe_sample, dispatch_vanish_timing_log,
     download_blob_read_through, download_blob_with_fallback, download_thumbnail,
     begin_vanish_phase, erase_vanish_batch, finish_vanish_phase, plan_vanish_physical,
     probe_erased_delivery,
     trigger_audio_extraction, vanish_complete, vanish_needs_physical,
     trigger_cloud_run_delete_blob, upload_blob, write_audit_log, write_vanish_audit_log,
-    DeliveryProbeCounts, VanishAuditInitiator, VanishAuditPhase, VanishStorageTimings,
+    AudioBlobPresence, DeliveryProbeCounts, VanishAuditInitiator, VanishAuditPhase,
+    VanishStorageTimings,
     B2_VANISH_MAX_HASHES_PER_WAVE, B2_VANISH_MAX_STORAGE_BACKEND_REQUESTS, DELIVERY_PROBE_LIMIT,
 };
 use crate::viewer_auth::{ViewerAuthDiagnostics, ViewerAuthState};
@@ -85,6 +86,7 @@ use blossom_core::cache_policy::{
     status_requires_private_response, BlobCachePolicy, CacheHeaders,
 };
 use blossom_core::request_diagnostics::{diagnostic_probe_id, route_category};
+use blossom_core::storage_origin::StorageProvider;
 use blossom_core::subtitle_lang::sanitize_subtitle_lang;
 use blossom_core::upload_log::{
     record_failure, record_response, record_send_attempt, OriginSendResult, UploadLogRecord,
@@ -225,15 +227,28 @@ where
     } else {
         None
     };
-    let is_admin = hash.is_some() && admin::validate_bearer_token(&req).is_ok();
+    let bearer = if hash.is_some() {
+        admin::extract_bearer_token(&req)
+    } else {
+        None
+    };
     let response = handler(req)?;
     if let Some(hash) = hash {
         // Some public HEAD handlers do not consume auth and still produce public
         // cache headers. A token alone must not exempt such a response: only an
-        // actual private reviewer response may bypass the final policy read.
-        let private_review = is_admin
-            && response.get_header_str("Cache-Control") == Some("private, no-store")
+        // actual private reviewer response may bypass the final policy read, and
+        // deferring secret verification avoids burning Compute's 5-secret budget
+        // on public origin-fallback reads that carry a Bearer header.
+        let private_headers = response.get_header_str("Cache-Control") == Some("private, no-store")
             && response.get_header_str("Surrogate-Control") == Some("no-store");
+        let private_review = private_headers
+            && bearer.as_deref().is_some_and(|token| {
+                admin::validate_bearer_token_against_secret_keys(
+                    token,
+                    &["admin_token", "webhook_secret"],
+                )
+                .is_ok()
+            });
         if !private_review && !get_quarantine_holds(&hash)?.active_ids().is_empty() {
             return Err(BlossomError::NotFound("Content not found".into()));
         }
@@ -585,11 +600,12 @@ fn should_hide_direct_blob(hash: &str, is_admin: bool) -> Result<bool> {
     Ok(is_alias_only_audio_blob(true, &blob_refs))
 }
 
-fn audio_lookup_unavailable_response() -> Response {
-    let mut resp = Response::from_status(StatusCode::SERVICE_UNAVAILABLE);
-    resp.set_header("Content-Type", "application/json");
+fn audio_unavailable_response(error: &str) -> Response {
+    let mut resp = json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &serde_json::json!({"error": error}),
+    );
     resp.set_header("Retry-After", "30");
-    resp.set_body(r#"{"error":"permission_lookup_unavailable"}"#);
     add_no_cache_headers(&mut resp);
     add_cors_headers(&mut resp);
     resp
@@ -2671,7 +2687,9 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
     match permission {
         AudioReuseAvailability::Allowed => {}
         AudioReuseAvailability::Denied => return Ok(audio_reuse_denied_response()),
-        AudioReuseAvailability::LookupUnavailable => return Ok(audio_lookup_unavailable_response()),
+        AudioReuseAvailability::LookupUnavailable => {
+            return Ok(audio_unavailable_response("permission_lookup_unavailable"));
+        }
     }
 
     // Admin responses stay private; otherwise the source video's moderation
@@ -2698,26 +2716,29 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
 
     // 5. Check cache: source->audio mapping
     if let Some(mapping) = get_audio_mapping(&hash)? {
-        // Verify the audio blob still exists in GCS
-        if blob_exists(&mapping.audio_sha256)? {
-            add_to_audio_source_refs(&mapping.audio_sha256, &hash).map_err(|e| {
-                BlossomError::Internal(format!("Failed to persist audio source refs: {}", e))
-            })?;
-            // Serve cached audio via redirect or proxy
-            let result = download_blob_with_fallback(&mapping.audio_sha256, range.as_deref())?;
-            let mut resp = result.response;
-            add_audio_response_headers(
-                &mut resp,
-                &hash,
-                audio_cache_policy,
-                &mapping.mime_type,
-                mapping.size_bytes,
-                mapping.duration_seconds,
-            );
-            return Ok(resp);
+        match audio_blob_presence(&mapping.audio_sha256)? {
+            AudioBlobPresence::ServingOriginMiss => {
+                return Ok(audio_unavailable_response("audio_storage_unavailable"));
+            }
+            AudioBlobPresence::Missing => clear_stale_audio_mapping(&hash, &mapping.audio_sha256),
+            AudioBlobPresence::Present => {
+                add_to_audio_source_refs(&mapping.audio_sha256, &hash).map_err(|e| {
+                    BlossomError::Internal(format!("Failed to persist audio source refs: {}", e))
+                })?;
+                // Serve cached audio via redirect or proxy
+                let result = download_blob_with_fallback(&mapping.audio_sha256, range.as_deref())?;
+                let mut resp = result.response;
+                add_audio_response_headers(
+                    &mut resp,
+                    &hash,
+                    audio_cache_policy,
+                    &mapping.mime_type,
+                    mapping.size_bytes,
+                    mapping.duration_seconds,
+                );
+                return Ok(resp);
+            }
         }
-        // Audio blob gone, fall through to re-extract
-        clear_stale_audio_mapping(&hash, &mapping.audio_sha256);
     }
 
     // 6. Trigger Cloud Run audio extraction (synchronous)
@@ -2828,7 +2849,9 @@ fn handle_head_audio(path: &str) -> Result<Response> {
     match permission {
         AudioReuseAvailability::Allowed => {}
         AudioReuseAvailability::Denied => return Ok(audio_reuse_denied_response()),
-        AudioReuseAvailability::LookupUnavailable => return Ok(audio_lookup_unavailable_response()),
+        AudioReuseAvailability::LookupUnavailable => {
+            return Ok(audio_unavailable_response("permission_lookup_unavailable"));
+        }
     }
 
     if !is_video_mime_type(&metadata.mime_type) {
@@ -2842,22 +2865,27 @@ fn handle_head_audio(path: &str) -> Result<Response> {
 
     // Check if audio mapping exists
     if let Some(mapping) = get_audio_mapping(&hash)? {
-        if blob_exists(&mapping.audio_sha256)? {
-            add_to_audio_source_refs(&mapping.audio_sha256, &hash).map_err(|e| {
-                BlossomError::Internal(format!("Failed to persist audio source refs: {}", e))
-            })?;
-            let mut resp = Response::from_status(StatusCode::OK);
-            add_audio_response_headers(
-                &mut resp,
-                &hash,
-                blob_cache_policy(metadata.status),
-                &mapping.mime_type,
-                mapping.size_bytes,
-                mapping.duration_seconds,
-            );
-            return Ok(resp);
+        match audio_blob_presence(&mapping.audio_sha256)? {
+            AudioBlobPresence::ServingOriginMiss => {
+                return Ok(audio_unavailable_response("audio_storage_unavailable"));
+            }
+            AudioBlobPresence::Missing => clear_stale_audio_mapping(&hash, &mapping.audio_sha256),
+            AudioBlobPresence::Present => {
+                add_to_audio_source_refs(&mapping.audio_sha256, &hash).map_err(|e| {
+                    BlossomError::Internal(format!("Failed to persist audio source refs: {}", e))
+                })?;
+                let mut resp = Response::from_status(StatusCode::OK);
+                add_audio_response_headers(
+                    &mut resp,
+                    &hash,
+                    blob_cache_policy(metadata.status),
+                    &mapping.mime_type,
+                    mapping.size_bytes,
+                    mapping.duration_seconds,
+                );
+                return Ok(resp);
+            }
         }
-        clear_stale_audio_mapping(&hash, &mapping.audio_sha256);
     }
 
     // No audio extracted yet
@@ -3295,11 +3323,7 @@ fn preflight_small_proxied_upload(
             "Upload hash does not match authorization".into(),
         ));
     }
-    if get_tombstone(&hash)?.is_some() {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
     req.set_body(bytes);
     Ok(hash)
 }
@@ -3936,15 +3960,10 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
     hasher.update(&body_bytes);
     let hash = hex::encode(hasher.finalize());
 
-    // Check for tombstone (legally removed content cannot be re-uploaded)
-    if let Ok(Some(_tombstone)) = get_tombstone(&hash) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
 
-    // Check if blob already exists (first-uploader-wins)
-    if blob_exists(&hash)? {
+    // TODO(#240): Check if blob already exists (first-uploader-wins) on this inline GCS path
+    if storage::blob_exists_in_gcs(&hash)? {
         // Return existing blob descriptor but track this re-uploader
         if let Some(mut metadata) = get_blob_metadata(&hash)? {
             if !encoding_requested && metadata.video_encoding_allowed {
@@ -4313,11 +4332,9 @@ fn publish_upload_service_upload_with_policy(
     let thumbnail_url = upload.thumbnail_url;
     let dim = upload.dim;
 
-    if let Ok(Some(_tombstone)) = get_tombstone(&hash) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    // Last check before refs and derivative work. A completion that carried no
+    // hash reaches here without the pre-proxy check if no session hash was recorded.
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
 
     let auth_event_json = serde_json::to_string(&auth).unwrap_or_default();
 
@@ -4336,8 +4353,8 @@ fn publish_upload_service_upload_with_policy(
             None
         };
 
-    // Read authoritative metadata before updating the full record.
-    if let Some(mut metadata) = get_blob_metadata_uncached(&hash)? {
+    // Reuse the authoritative metadata read from the eligibility check.
+    if let Some(mut metadata) = existing_metadata {
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
@@ -4531,6 +4548,105 @@ fn publish_upload_service_upload_with_policy(
     Ok(resp)
 }
 
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Refuse an upload whose bytes match media we hide, before any session, ref,
+/// user-list entry, or derivative work exists. Banned, held, legal-hold, and
+/// non-owner restricted media share one refusal so the reason never leaks.
+/// Every refusal is logged so repeat re-uploads of hidden media are visible.
+fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
+    use blossom_core::upload_eligibility::{
+        existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
+    };
+    let hash = hash.to_ascii_lowercase();
+    let tombstoned = get_tombstone(&hash)?.is_some();
+    let (metadata, quarantined) =
+        crate::metadata::get_blob_metadata_uncached_with_hold_state(&hash)?;
+    let outcome =
+        existing_blob_upload_eligibility(metadata.as_ref(), tombstoned, quarantined, uploader);
+    let message = match outcome {
+        UploadEligibility::Allowed => return Ok(metadata),
+        UploadEligibility::Refused => REFUSED_MESSAGE,
+        UploadEligibility::Deleted => DELETED_MESSAGE,
+    };
+    eprintln!(
+        "[UPLOAD-REFUSED] hash={} uploader={} outcome={:?} at={}",
+        hash,
+        uploader,
+        outcome,
+        current_timestamp()
+    );
+    Err(BlossomError::Forbidden(message.into()))
+}
+
+fn b2_resumable_duplicate_metadata(hash: &str) -> Result<Option<BlobMetadata>> {
+    let Some(metadata) = get_blob_metadata_uncached(hash)? else {
+        return Ok(None);
+    };
+    if metadata.sha256 != hash
+        || metadata.access_for(None, false) != BlobAccess::Allowed
+        || should_hide_direct_blob(hash, false)?
+        || get_tombstone(hash)?.is_some()
+        || !crate::metadata::blob_uploaders_allow_dedup(&metadata)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(metadata))
+}
+
+fn resumable_duplicate(
+    hash: &str,
+    base_url: &str,
+    uploader: &str,
+) -> Result<Option<serde_json::Value>> {
+    let hash = hash.to_ascii_lowercase();
+    let policy = storage::media_read_policy()?;
+    let metadata = if policy.primary == StorageProvider::B2 {
+        match b2_resumable_duplicate_metadata(&hash) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                eprintln!("[UPLOAD-INIT] b2 duplicate metadata check failed for {hash}: {error}");
+                return Ok(None);
+            }
+        }
+        let probe = storage::blob_exists_for_upload(&hash, policy);
+        let _ = require_upload_eligible(&hash, uploader)?;
+        if matches!(probe, Ok(false)) {
+            return Ok(None);
+        }
+        // The probe can outlive a hold or erasure mutation. Re-read policy
+        // before returning its result.
+        let metadata = match b2_resumable_duplicate_metadata(&hash) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                eprintln!(
+                    "[UPLOAD-INIT] b2 duplicate metadata re-read failed for {hash}: {error}"
+                );
+                probe?;
+                return Ok(None);
+            }
+        };
+        probe?;
+        Some(metadata)
+    } else {
+        if !storage::blob_exists_for_upload(&hash, policy)? {
+            return Ok(None);
+        }
+        require_upload_eligible(&hash, uploader)?;
+        get_blob_metadata(&hash)?
+    };
+    let payload = if let Some(metadata) = metadata {
+        serde_json::json!({"error": "Blob already exists", "descriptor": metadata.to_descriptor(base_url)})
+    } else {
+        serde_json::json!({"error": "Blob already exists", "sha256": hash})
+    };
+    Ok(Some(payload))
+}
+
 fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     let auth = validate_auth(&req, AuthAction::Upload)?;
     if !upload_encoding_requested(&req)? {
@@ -4588,24 +4704,9 @@ fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<
         }
     }
 
-    if let Ok(Some(_tombstone)) = get_tombstone(&init_request.sha256) {
-        return Err(BlossomError::Forbidden(
-            "This content has been removed and cannot be re-uploaded".into(),
-        ));
-    }
+    let _ = require_upload_eligible(&init_request.sha256, &auth.pubkey)?;
 
-    if blob_exists(&init_request.sha256)? {
-        let payload = if let Some(metadata) = get_blob_metadata(&init_request.sha256)? {
-            serde_json::json!({
-                "error": "Blob already exists",
-                "descriptor": metadata.to_descriptor(&base_url),
-            })
-        } else {
-            serde_json::json!({
-                "error": "Blob already exists",
-                "sha256": init_request.sha256,
-            })
-        };
+    if let Some(payload) = resumable_duplicate(&init_request.sha256, &base_url, &auth.pubkey)? {
         let mut resp = json_response(StatusCode::CONFLICT, &payload);
         add_upload_capability_headers(&mut resp, &control_host);
         add_cors_headers(&mut resp);
@@ -4635,6 +4736,8 @@ fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<
         serde_json::from_str(&response_body).map_err(|e| {
             BlossomError::Internal(format!("Invalid upload service init response: {}", e))
         })?;
+
+    crate::metadata::put_resumable_session_hash(&init_response.upload_id, &init_request.sha256)?;
 
     let mut resp = json_response(StatusCode::OK, &init_response);
     add_upload_capability_headers(&mut resp, &control_host);
@@ -4677,11 +4780,27 @@ fn handle_upload_complete(
         .strip_prefix("/upload/")
         .and_then(|suffix| suffix.strip_suffix("/complete"))
         .ok_or_else(|| BlossomError::BadRequest("Invalid upload complete path".into()))?;
+    if !crate::metadata::is_valid_resumable_session_id(upload_id) {
+        return Err(BlossomError::BadRequest("Invalid upload ID".into()));
+    }
     let request_body = req.take_body().into_string();
     let expected_request_hash =
         parse_resumable_complete_request_body(&request_body).map_err(BlossomError::BadRequest)?;
 
+    if let Some(ref request_hash) = expected_request_hash {
+        if !is_valid_sha256_hex(request_hash) {
+            return Err(BlossomError::BadRequest(
+                "Invalid sha256 in completion request".into(),
+            ));
+        }
+    }
+
     if let Some(expected_hash) = auth.get_hash() {
+        if !is_valid_sha256_hex(expected_hash) {
+            return Err(BlossomError::AuthInvalid(
+                "Invalid hash tag in auth event".into(),
+            ));
+        }
         if let Some(ref request_hash) = expected_request_hash {
             if expected_hash.to_lowercase() != request_hash.to_lowercase() {
                 return Err(BlossomError::AuthInvalid(
@@ -4689,6 +4808,29 @@ fn handle_upload_complete(
                 ));
             }
         }
+    }
+
+    // The upload service finalizes the object and starts derivative work on
+    // completion, so refuse before proxying whenever the hash is known (from
+    // the request, the auth tag, or the hash recorded at init). Media can be
+    // hidden after init, so this repeats the init decision.
+    let session_hash = crate::metadata::get_resumable_session_hash(upload_id)?;
+    if let (Some(ref recorded), Some(supplied)) = (
+        &session_hash,
+        expected_request_hash.as_deref().or_else(|| auth.get_hash()),
+    ) {
+        if !recorded.eq_ignore_ascii_case(supplied) {
+            return Err(BlossomError::Conflict(
+                "Completion request hash did not match upload session".into(),
+            ));
+        }
+    }
+    if let Some(known_hash) = expected_request_hash
+        .as_deref()
+        .or_else(|| auth.get_hash())
+        .or(session_hash.as_deref())
+    {
+        let _ = require_upload_eligible(known_hash, &auth.pubkey)?;
     }
 
     let mut proxy_req = Request::new(
@@ -4855,6 +4997,17 @@ fn handle_upload_service_proxy(
 ) -> Result<Response> {
     let encoding_requested = upload_encoding_requested(&req)?;
     let auth_header = extract_authorization_header(&req)?;
+
+    if expected_hash.is_none() {
+        if let Some(auth_hash) = auth.get_hash() {
+            if !is_valid_sha256_hex(auth_hash) {
+                return Err(BlossomError::AuthInvalid(
+                    "Invalid hash tag in auth event".into(),
+                ));
+            }
+            let _ = require_upload_eligible(auth_hash, &auth.pubkey)?;
+        }
+    }
 
     // Get the body to forward
     let body = req.take_body();
@@ -6427,6 +6580,16 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
     // Get expected hash from auth event's x tag (optional per BUD-04)
     let expected_hash = auth.get_hash();
 
+    // Refuse hidden media before the upload service fetches anything.
+    if let Some(hash) = expected_hash {
+        if !is_valid_sha256_hex(hash) {
+            return Err(BlossomError::AuthInvalid(
+                "Invalid hash tag in auth event".into(),
+            ));
+        }
+        let _ = require_upload_eligible(hash, &auth.pubkey)?;
+    }
+
     let base_url = get_base_url(&req);
 
     // Proxy to Cloud Run /migrate endpoint which handles the actual work
@@ -6486,8 +6649,18 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         .unwrap_or("application/octet-stream")
         .to_string();
 
+    if !is_valid_sha256_hex(&hash) {
+        return Err(BlossomError::Internal(
+            "Invalid sha256 in mirror response".into(),
+        ));
+    }
+
+    // An unsigned mirror only learns the hash here, and a ban can land while the
+    // fetch runs. Check before any metadata, transcription, or descriptor.
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
+
     // Check if metadata already exists
-    if let Some(mut metadata) = get_blob_metadata(&hash)? {
+    if let Some(mut metadata) = existing_metadata {
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }

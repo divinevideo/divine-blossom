@@ -47,6 +47,8 @@ const FALLBACK_BACKENDS: &[(&str, &str, &str)] = &[];
 #[cfg(test)]
 std::thread_local! {
     static TEST_STORAGE_CACHE_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NEXT_UPLOAD_PROBE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Viceroy does not implement the HTTP cache host calls used for originals.
@@ -61,6 +63,14 @@ pub(crate) fn with_uncached_storage_for_test<T>(operation: impl FnOnce() -> T) -
     }
     let _reset = Reset(TEST_STORAGE_CACHE_BYPASS.with(|value| value.replace(true)));
     operation()
+}
+
+/// Simulate a policy or vanish state change while `blob_exists_for_upload` runs.
+#[cfg(test)]
+pub(crate) fn on_next_upload_probe_for_test(hook: impl FnOnce() + 'static) {
+    NEXT_UPLOAD_PROBE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
 }
 
 /// GCS region for signing (use "auto" for path-style)
@@ -227,10 +237,10 @@ impl S3Config {
     }
 }
 
-fn media_read_policy() -> Result<MediaReadPolicy> {
+pub(crate) fn media_read_policy() -> Result<MediaReadPolicy> {
     MediaReadPolicy::parse(
-        get_config("media_read_primary").ok().as_deref(),
-        get_config("gcs_fallback_enabled").ok().as_deref(),
+        optional_config("media_read_primary")?.as_deref(),
+        optional_config("gcs_fallback_enabled")?.as_deref(),
     )
     .map_err(|e| BlossomError::StorageError(e.into()))
 }
@@ -269,6 +279,20 @@ impl MediaFetchError {
         match self {
             Self::Configuration(error) => error,
             Self::Transport => BlossomError::StorageError("media origin request failed".into()),
+        }
+    }
+
+    fn log_secondary(&self) {
+        match self {
+            Self::Configuration(error) => {
+                eprintln!(
+                    "[MEDIA_ORIGIN] op=head fallback=gcs secondary_error={}",
+                    error.message()
+                );
+            }
+            Self::Transport => {
+                eprintln!("[MEDIA_ORIGIN] op=head fallback=gcs secondary_error=transport");
+            }
         }
     }
 }
@@ -1536,21 +1560,137 @@ fn write_back_if_eligible(
     result
 }
 
-/// Check if a blob exists in GCS
-pub fn blob_exists(hash: &str) -> Result<bool> {
-    let config = S3Config::load_gcs()?;
-    let path = format!("/{}/{}", config.bucket, hash);
-
-    let mut req = Request::new(Method::HEAD, format!("{}{}", config.endpoint(), path));
+fn head_media_origin(
+    provider: StorageProvider,
+    key: &str,
+) -> std::result::Result<Response, MediaFetchError> {
+    let (config, backend) = match provider {
+        StorageProvider::Gcs => (S3Config::load_gcs(), GCS_BACKEND),
+        StorageProvider::B2 => (S3Config::load_b2_media(), B2_MEDIA_BACKEND),
+    };
+    let config = config.map_err(MediaFetchError::Configuration)?;
+    let mut req = Request::new(
+        Method::HEAD,
+        format!("{}{}", config.endpoint(), config.object_path(key)),
+    );
     req.set_stale_if_error(0);
     req.set_header("Host", config.host());
+    sign_request(&mut req, &config, Some("UNSIGNED-PAYLOAD".into()))
+        .map_err(MediaFetchError::Configuration)?;
+    req.set_pass(true);
+    req.send(backend).map_err(|error| {
+        eprintln!("[MEDIA_ORIGIN] op=head backend={backend} send_error={error}");
+        MediaFetchError::Transport
+    })
+}
 
-    sign_request(&mut req, &config, Some("UNSIGNED-PAYLOAD".into()))?;
+fn head_exists_status(status: StatusCode, require_confirmed_absence: bool) -> Result<bool> {
+    match status {
+        StatusCode::OK => Ok(true),
+        StatusCode::NOT_FOUND => Ok(false),
+        _ if !require_confirmed_absence => Ok(false),
+        other => Err(BlossomError::StorageError(format!(
+            "Blob existence check failed with status: {other}"
+        ))),
+    }
+}
 
-    let resp = req
-        .send(GCS_BACKEND)
-        .map_err(|e| BlossomError::StorageError(format!("Failed to check blob: {}", e)))?;
+fn check_blob_exists(
+    hash: &str,
+    policy: MediaReadPolicy,
+    require_confirmed_absence: bool,
+) -> Result<AudioBlobPresence> {
+    let response = head_media_origin(policy.primary, hash);
+    let should_fallback = match &response {
+        Ok(resp) => policy.should_fallback(resp.get_status().as_u16()),
+        Err(MediaFetchError::Transport) => policy.should_fallback(503),
+        Err(MediaFetchError::Configuration(_)) => false,
+    };
+    if should_fallback {
+        if !crate::request_bindings::has_secret_budget(&["gcs_access_key", "gcs_secret_key"]) {
+            eprintln!(
+                "[MEDIA_ORIGIN] op=head primary=b2 fallback=gcs skipped=secret_budget_exhausted"
+            );
+            let b2_missing = response
+                .as_ref()
+                .is_ok_and(|resp| resp.get_status() == StatusCode::NOT_FOUND);
+            let resp = response.map_err(MediaFetchError::into_storage_error)?;
+            return if head_exists_status(resp.get_status(), require_confirmed_absence)? {
+                Ok(AudioBlobPresence::Present)
+            } else if b2_missing {
+                Ok(AudioBlobPresence::ServingOriginMiss)
+            } else {
+                Ok(AudioBlobPresence::Missing)
+            };
+        }
+        let cause = match &response {
+            Ok(resp) => format!("http_{}", resp.get_status().as_u16()),
+            Err(_) => "transport".to_string(),
+        };
+        eprintln!("[MEDIA_ORIGIN] op=head primary=b2 fallback=gcs cause={cause}");
+        return match (response, head_media_origin(StorageProvider::Gcs, hash)) {
+            (_, Ok(fallback)) if fallback.get_status() == StatusCode::OK => {
+                Ok(AudioBlobPresence::Present)
+            }
+            (Err(primary), Err(fallback)) => {
+                fallback.log_secondary();
+                Err(primary.into_storage_error())
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error.into_storage_error()),
+            (Ok(primary), Ok(fallback)) if fallback.get_status() == StatusCode::NOT_FOUND => {
+                if head_exists_status(primary.get_status(), require_confirmed_absence)? {
+                    Ok(AudioBlobPresence::Present)
+                } else {
+                    Ok(AudioBlobPresence::Missing)
+                }
+            }
+            (_, Ok(fallback)) => {
+                if head_exists_status(fallback.get_status(), require_confirmed_absence)? {
+                    Ok(AudioBlobPresence::Present)
+                } else {
+                    Ok(AudioBlobPresence::Missing)
+                }
+            }
+        };
+    }
+    let resp = response.map_err(MediaFetchError::into_storage_error)?;
+    if head_exists_status(resp.get_status(), require_confirmed_absence)? {
+        Ok(AudioBlobPresence::Present)
+    } else if policy.primary == StorageProvider::B2 && !policy.gcs_fallback_enabled {
+        // TODO(#240): A GCS writer can still own the audio while only B2 serves reads.
+        Ok(AudioBlobPresence::ServingOriginMiss)
+    } else {
+        Ok(AudioBlobPresence::Missing)
+    }
+}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AudioBlobPresence {
+    Present,
+    Missing,
+    ServingOriginMiss,
+}
+
+pub(crate) fn audio_blob_presence(hash: &str) -> Result<AudioBlobPresence> {
+    let policy = media_read_policy()?;
+    check_blob_exists(hash, policy, true)
+}
+
+/// Check the configured media origins for upload deduplication. Unexpected HTTP
+/// statuses leave the upload eligible, while configuration and transport errors propagate.
+pub(crate) fn blob_exists_for_upload(hash: &str, policy: MediaReadPolicy) -> Result<bool> {
+    let result = check_blob_exists(hash, policy, false);
+    #[cfg(test)]
+    if let Some(hook) = NEXT_UPLOAD_PROBE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    Ok(matches!(result?, AudioBlobPresence::Present))
+}
+
+/// TODO(#240): Check if a blob exists directly in GCS (used by legacy GCS-writing paths).
+pub fn blob_exists_in_gcs(hash: &str) -> Result<bool> {
+    let resp = head_media_origin(StorageProvider::Gcs, hash)
+        .map_err(MediaFetchError::into_storage_error)?;
     Ok(resp.get_status() == StatusCode::OK)
 }
 
@@ -4538,7 +4678,7 @@ fn upload_blob_streaming_simple(
     let hash = compute_hash_from_gcs(temp_key)?;
 
     // Check if blob already exists at final location
-    if blob_exists(&hash)? {
+    if blob_exists_in_gcs(&hash)? {
         let _ = delete_blob(temp_key);
         return Ok(hash);
     }
@@ -4636,7 +4776,7 @@ fn upload_blob_streaming_multipart(
     let hash = compute_hash_from_gcs(temp_key)?;
 
     // Check if blob already exists at final location
-    if blob_exists(&hash)? {
+    if blob_exists_in_gcs(&hash)? {
         let _ = delete_blob(temp_key);
         return Ok(hash);
     }
@@ -6003,6 +6143,525 @@ mod tests {
         let (response, source) = super::download_media_object("missing", None, false, false).unwrap();
         assert_eq!(source, "b2");
         assert_eq!(response.get_status(), fastly::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn blob_exists_b2_without_gcs_contract() {
+        assert_eq!(
+            super::audio_blob_presence("hit").unwrap(),
+            super::AudioBlobPresence::Present
+        );
+        assert_eq!(
+            super::audio_blob_presence("missing").unwrap(),
+            super::AudioBlobPresence::ServingOriginMiss
+        );
+        assert!(super::audio_blob_presence("forbidden").is_err());
+        assert!(super::audio_blob_presence("transient").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn blob_exists_b2_with_gcs_fallback_contract() {
+        assert_eq!(
+            super::audio_blob_presence("hit").unwrap(),
+            super::AudioBlobPresence::Present
+        );
+        assert_eq!(
+            super::audio_blob_presence("missing").unwrap(),
+            super::AudioBlobPresence::Present
+        );
+        assert_eq!(
+            super::audio_blob_presence("absent_everywhere").unwrap(),
+            super::AudioBlobPresence::Missing
+        );
+        assert_eq!(
+            super::audio_blob_presence("transient").unwrap(),
+            super::AudioBlobPresence::Present
+        );
+        assert!(super::audio_blob_presence("transient_b2_only").is_err());
+        assert_eq!(
+            super::audio_blob_presence("transport").unwrap(),
+            super::AudioBlobPresence::Present
+        );
+        assert!(super::audio_blob_presence("transport_b2_only").is_err());
+        assert!(super::audio_blob_presence("forbidden").is_err());
+
+        // Exhaust 3 secret slots first so the 2 B2 secrets leave 0 room for GCS fallback.
+        let _scope = crate::request_bindings::begin();
+        for key in ["fos_access_key", "fos_secret_key", "webhook_secret"] {
+            assert!(crate::request_bindings::secret(key).unwrap().is_some());
+        }
+        assert_eq!(
+            super::audio_blob_presence("missing").unwrap(),
+            super::AudioBlobPresence::ServingOriginMiss
+        );
+        assert!(super::audio_blob_presence("transient").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_dedup_gcs_status_contract() {
+        for hash in ["f".repeat(64), "5".repeat(64)] {
+            assert_resumable_session(resumable_init(&hash).unwrap());
+        }
+        seed_origin_metadata(&"a".repeat(64), &"b".repeat(64), "active");
+        assert_eq!(
+            resumable_init(&"A".repeat(64)).unwrap().get_status().as_u16(),
+            409
+        );
+        for key in ["forbidden", "unavailable"] {
+            assert!(!super::blob_exists_in_gcs(key).unwrap());
+            assert!(super::audio_blob_presence(key).is_err());
+        }
+        assert!(super::blob_exists_in_gcs("disconnect").is_err());
+    }
+
+    fn resumable_init(hash: &str) -> crate::error::Result<fastly::Response> {
+        let authenticated = crate::upload_routing_tests::upload_request(true);
+        let authorization = authenticated.get_header("Authorization").unwrap();
+        let mut req = Request::post("https://media.example.com/upload/init");
+        req.set_header("Authorization", authorization);
+        req.set_body(
+            serde_json::json!({"sha256": hash, "size": 15, "contentType": "video/mp4"}).to_string(),
+        );
+        crate::handle_request(req)
+    }
+
+    fn assert_resumable_session(mut response: fastly::Response) {
+        assert_eq!(response.get_status().as_u16(), 200);
+        let session: crate::ResumableUploadInitResponse =
+            serde_json::from_str(&response.take_body().into_string()).unwrap();
+        assert_eq!(session.upload_id, "synthetic-session");
+    }
+
+    fn seed_origin_metadata(hash: &str, owner: &str, status: &str) {
+        let metadata = serde_json::json!({
+            "sha256": hash, "size": 15, "type": "video/mp4", "owner": owner,
+            "uploaded": "2026-01-01T00:00:00Z", "status": status,
+        });
+        crate::metadata::open_store()
+            .unwrap()
+            .insert(&format!("blob:{hash}"), metadata.to_string())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_dedup_b2_transport_contract() {
+        let owner = "a".repeat(64);
+        for hash in ["f".repeat(64), "5".repeat(64)] {
+            seed_origin_metadata(&hash, &owner, "active");
+            let error = resumable_init(&hash).unwrap_err();
+            assert_eq!(error.message(), "media origin request failed");
+        }
+        let recovered = "1".repeat(64);
+        seed_origin_metadata(&recovered, &owner, "active");
+        assert_eq!(
+            resumable_init(&recovered).unwrap().get_status().as_u16(),
+            409
+        );
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_dedup_b2_visibility_contract() {
+        let store = crate::metadata::open_store().unwrap();
+        let owner = "a".repeat(64);
+        let vanishing_owner = "d".repeat(64);
+        let allowed = "a".repeat(64);
+        seed_origin_metadata(&allowed, &owner, "active");
+        let mut duplicate = resumable_init(&allowed).unwrap();
+        assert_eq!(duplicate.get_status().as_u16(), 409);
+        let body: serde_json::Value =
+            serde_json::from_str(&duplicate.take_body().into_string()).unwrap();
+        assert_eq!(body["descriptor"]["sha256"], allowed);
+
+        let restricted = "b".repeat(64);
+        let held = "c".repeat(64);
+        let vanishing = "d".repeat(64);
+        let unknown = "e".repeat(64);
+        let alias_only = "0".repeat(64);
+        let vanishing_ref = "2".repeat(64);
+        let absent = "3".repeat(64);
+        let too_many_refs = "4".repeat(64);
+        seed_origin_metadata(&restricted, &owner, "restricted");
+        for hash in [&held, &alias_only, &vanishing_ref, &absent, &too_many_refs] {
+            seed_origin_metadata(hash, &owner, "active");
+        }
+        seed_origin_metadata(&vanishing, &vanishing_owner, "active");
+        store
+            .insert(
+                &format!("quarantine:v1:{held}"),
+                r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+            )
+            .unwrap();
+        store
+            .insert(&format!("vanish_in_progress:v1:{vanishing_owner}"), "{}")
+            .unwrap();
+        store
+            .insert(
+                &format!("refs:{vanishing_ref}"),
+                serde_json::json!([vanishing_owner]).to_string(),
+            )
+            .unwrap();
+        let refs: Vec<_> = (0..16).map(|index| format!("{index:064x}")).collect();
+        store
+            .insert(
+                &format!("refs:{too_many_refs}"),
+                serde_json::to_string(&refs).unwrap(),
+            )
+            .unwrap();
+        crate::metadata::add_to_audio_source_refs(&alias_only, &owner).unwrap();
+        // Hidden media is refused before a session opens.
+        for hash in [&restricted, &held] {
+            assert_upload_refused(resumable_init(hash), "This content can't be uploaded");
+        }
+        for hash in [
+            &vanishing,
+            &unknown,
+            &alias_only,
+            &vanishing_ref,
+            &too_many_refs,
+            &absent,
+        ] {
+            assert_resumable_session(resumable_init(hash).unwrap());
+        }
+
+        let mid_vanish = "ab".repeat(32);
+        let mid_hold = "ac".repeat(32);
+        let mid_hold_owner = "9".repeat(64);
+        seed_origin_metadata(&mid_vanish, &owner, "active");
+        seed_origin_metadata(&mid_hold, &mid_hold_owner, "active");
+
+        let vanish_key = format!("vanish_in_progress:v1:{owner}");
+        let vanish_store = crate::metadata::open_store().unwrap();
+        super::on_next_upload_probe_for_test(move || {
+            vanish_store.insert(&vanish_key, "{}").unwrap();
+        });
+        assert_resumable_session(resumable_init(&mid_vanish).unwrap());
+
+        let hold_key = format!("quarantine:v1:{mid_hold}");
+        super::on_next_upload_probe_for_test(move || {
+            store
+                .insert(
+                    &hold_key,
+                    r#"{"version":1,"holds":{"review:mid-probe":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        });
+        assert_upload_refused(resumable_init(&mid_hold), "This content can't be uploaded");
+    }
+
+    fn resumable_complete_at_id(
+        upload_id: &str,
+        body: Option<&str>,
+    ) -> crate::error::Result<fastly::Response> {
+        let authenticated = crate::upload_routing_tests::upload_request(true);
+        let authorization = authenticated.get_header("Authorization").unwrap();
+        let mut req = Request::post(format!(
+            "https://media.example.com/upload/{upload_id}/complete"
+        ));
+        req.set_header("Authorization", authorization);
+        if let Some(body) = body {
+            req.set_header("Content-Type", "application/json");
+            req.set_body(body);
+        }
+        crate::handle_request(req)
+    }
+
+    fn resumable_complete_with_body(
+        body: Option<&str>,
+    ) -> crate::error::Result<fastly::Response> {
+        resumable_complete_at_id("synthetic-session", body)
+    }
+
+    fn resumable_complete(hash: &str) -> crate::error::Result<fastly::Response> {
+        resumable_complete_with_body(Some(&serde_json::json!({"sha256": hash}).to_string()))
+    }
+
+    fn assert_upload_refused(result: crate::error::Result<fastly::Response>, message: &str) {
+        let response = result.unwrap_or_else(|error| crate::error_response(&error));
+        assert_eq!(response.get_status().as_u16(), 403);
+        let error = result_message(response);
+        assert_eq!(error, message);
+    }
+
+    fn result_message(mut response: fastly::Response) -> String {
+        let body: serde_json::Value =
+            serde_json::from_str(&response.take_body().into_string()).unwrap();
+        body["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn assert_no_association(hash: &str) {
+        assert!(crate::metadata::get_blob_refs(hash).unwrap().is_empty());
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        assert!(!crate::metadata::get_user_blobs(&uploader)
+            .unwrap()
+            .iter()
+            .any(|listed| listed == hash));
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_hidden_media_refused_contract() {
+        let store = crate::metadata::open_store().unwrap();
+        let owner = "a".repeat(64);
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let banned = "b".repeat(64);
+        let held = "c".repeat(64);
+        let restricted = "d".repeat(64);
+        let deleted = "e".repeat(64);
+        let tombstoned = "9".repeat(64);
+        let held_no_meta = "2".repeat(64);
+        let vanished_held = "7".repeat(64);
+        seed_origin_metadata(&banned, &owner, "banned");
+        seed_origin_metadata(&held, &owner, "active");
+        seed_origin_metadata(&restricted, &owner, "restricted");
+        seed_origin_metadata(&deleted, &owner, "deleted");
+        store.insert(&format!("blob:{vanished_held}"), "null").unwrap();
+        for quarantined_hash in [&held, &held_no_meta, &vanished_held] {
+            store
+                .insert(
+                    &format!("quarantine:v1:{quarantined_hash}"),
+                    r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        }
+        crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
+
+        for (hash, message) in [
+            (&banned, "This content can't be uploaded"),
+            (&held, "This content can't be uploaded"),
+            (&restricted, "This content can't be uploaded"),
+            (&tombstoned, "This content can't be uploaded"),
+            (&held_no_meta, "This content can't be uploaded"),
+            (&vanished_held, "This content can't be uploaded"),
+            (&deleted, "This was deleted and can't be re-uploaded"),
+        ] {
+            assert_upload_refused(resumable_init(hash), message);
+            // A session opened before the media was hidden must not finish into a ref.
+            assert_upload_refused(resumable_complete(hash), message);
+            assert_no_association(hash);
+        }
+
+        // A hashless completion still enforces a ban applied after init, and a
+        // percent-encoded upload_id is rejected before reaching the upload service.
+        let mid_ban = "3".repeat(64);
+        seed_origin_metadata(&mid_ban, &owner, "active");
+        assert_resumable_session(resumable_init(&mid_ban).unwrap());
+        seed_origin_metadata(&mid_ban, &owner, "banned");
+        let encoded_err = resumable_complete_at_id("%73ynthetic-session", None).unwrap_err();
+        assert_eq!(encoded_err.status_code().as_u16(), 400);
+        assert_upload_refused(
+            resumable_complete_with_body(None),
+            "This content can't be uploaded",
+        );
+        assert_no_association(&mid_ban);
+
+        // Media anyone signed in may see, plus owner-restricted media, attaches as before.
+        let age_restricted = "6".repeat(64);
+        let owner_restricted = "4".repeat(64);
+        seed_origin_metadata(&age_restricted, &owner, "age_restricted");
+        seed_origin_metadata(&owner_restricted, &uploader, "restricted");
+        for hash in [&age_restricted, &owner_restricted] {
+            assert_resumable_session(resumable_init(hash).unwrap());
+            let completed = resumable_complete(hash).unwrap();
+            assert_eq!(completed.get_status().as_u16(), 200);
+            assert_eq!(
+                crate::metadata::get_blob_refs(hash).unwrap(),
+                [uploader.clone()]
+            );
+        }
+        let active = "a".repeat(64);
+        seed_origin_metadata(&active, &owner, "active");
+        assert_eq!(resumable_init(&active).unwrap().get_status().as_u16(), 409);
+    }
+
+    fn mirror(hash: &str, signed_hash: Option<&str>) -> crate::error::Result<fastly::Response> {
+        let mut req = Request::put("https://media.example.com/mirror");
+        req.set_header(
+            "Authorization",
+            crate::upload_routing_tests::upload_authorization(signed_hash),
+        );
+        req.set_header("Content-Type", "application/json");
+        req.set_body(
+            serde_json::json!({"url": format!("https://source.example.com/{hash}")}).to_string(),
+        );
+        crate::handle_request(req)
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn mirror_hidden_media_refused_contract() {
+        let store = crate::metadata::open_store().unwrap();
+        let owner = "a".repeat(64);
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let banned = "b".repeat(64);
+        let held = "c".repeat(64);
+        let restricted = "d".repeat(64);
+        let deleted = "e".repeat(64);
+        let tombstoned = "9".repeat(64);
+        let held_no_meta = "2".repeat(64);
+        let vanished_held = "7".repeat(64);
+        seed_origin_metadata(&banned, &owner, "banned");
+        seed_origin_metadata(&held, &owner, "active");
+        seed_origin_metadata(&restricted, &owner, "restricted");
+        seed_origin_metadata(&deleted, &owner, "deleted");
+        store.insert(&format!("blob:{vanished_held}"), "null").unwrap();
+        for quarantined_hash in [&held, &held_no_meta, &vanished_held] {
+            store
+                .insert(
+                    &format!("quarantine:v1:{quarantined_hash}"),
+                    r#"{"version":1,"holds":{"review:synthetic":{"version":1,"active":true}}}"#,
+                )
+                .unwrap();
+        }
+        crate::metadata::put_tombstone(&tombstoned, "synthetic legal hold").unwrap();
+
+        for (hash, message) in [
+            (&banned, "This content can't be uploaded"),
+            (&held, "This content can't be uploaded"),
+            (&restricted, "This content can't be uploaded"),
+            (&tombstoned, "This content can't be uploaded"),
+            (&deleted, "This was deleted and can't be re-uploaded"),
+            (&held_no_meta, "This content can't be uploaded"),
+            (&vanished_held, "This content can't be uploaded"),
+        ] {
+            // A signed hash is refused before the upload service fetches anything.
+            assert_upload_refused(mirror(hash, Some(hash)), message);
+            // Without one, the hash the upload service reports is checked before
+            // any metadata write, transcription trigger, or descriptor.
+            assert_upload_refused(mirror(hash, None), message);
+            assert_no_association(hash);
+        }
+        let banned_after = crate::metadata::get_blob_metadata_uncached(&banned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(banned_after.transcript_status, None);
+        assert!(crate::metadata::get_blob_metadata_uncached(&tombstoned)
+            .unwrap()
+            .is_none());
+
+        // Visible media and owner-restricted media still mirror as before.
+        let active = "8".repeat(64);
+        let owner_restricted = "4".repeat(64);
+        seed_origin_metadata(&active, &owner, "active");
+        seed_origin_metadata(&owner_restricted, &uploader, "restricted");
+        for hash in [&active, &owner_restricted] {
+            let mirrored = mirror(hash, Some(hash)).unwrap();
+            assert_eq!(mirrored.get_status().as_u16(), 200);
+        }
+    }
+
+    fn seed_audio_route(source: &str, audio: &str) {
+        seed_origin_metadata(source, &"b".repeat(64), "active");
+        crate::metadata::put_audio_mapping(&crate::AudioMapping {
+            source_sha256: source.into(),
+            audio_sha256: audio.into(),
+            duration_seconds: 1.0,
+            size_bytes: 15,
+            mime_type: "audio/mp4".into(),
+        })
+        .unwrap();
+        crate::metadata::add_to_audio_source_refs(audio, source).unwrap();
+    }
+
+    fn request_audio(method: fastly::http::Method, source: &str) -> fastly::Response {
+        let request = Request::new(
+            method,
+            format!("https://media.example.com/{source}.audio.m4a"),
+        );
+        crate::handle_request(request).unwrap_or_else(|error| crate::error_response(&error))
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn audio_route_single_origin_miss_contract() {
+        use fastly::http::Method;
+
+        let source = "6".repeat(64);
+        let audio = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(b"synthetic audio"))
+        };
+        seed_audio_route(&source, &audio);
+        for method in [Method::GET, Method::HEAD] {
+            let response = request_audio(method, &source);
+            assert_eq!(response.get_status().as_u16(), 503);
+            assert_eq!(response.get_header_str("Retry-After"), Some("30"));
+            assert_eq!(response.get_header_str("Cache-Control"), Some("no-store"));
+            let mapping = crate::metadata::get_audio_mapping(&source)
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapping.audio_sha256, audio);
+            assert_eq!(
+                crate::metadata::get_audio_source_refs(&audio).unwrap(),
+                [source.clone()]
+            );
+        }
+
+        let mut response =
+            super::with_uncached_storage_for_test(|| request_audio(Method::GET, &source));
+        assert_eq!(response.get_status().as_u16(), 200);
+        assert_eq!(response.get_header_str("Content-Type"), Some("audio/mp4"));
+        assert_eq!(response.take_body().into_string(), "synthetic audio");
+
+        let response = request_audio(Method::HEAD, &source);
+        assert_eq!(response.get_status().as_u16(), 200);
+        assert_eq!(response.get_header_str("X-Audio-Size"), Some("15"));
+        assert_eq!(
+            crate::metadata::get_audio_source_refs(&audio).unwrap(),
+            [source]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn audio_route_confirmed_absence_contract() {
+        use fastly::http::Method;
+
+        let audio = "8".repeat(64);
+        for (method, source, status) in [
+            (Method::GET, "6".repeat(64), 422),
+            (Method::HEAD, "9".repeat(64), 404),
+        ] {
+            seed_audio_route(&source, &audio);
+            assert_eq!(request_audio(method, &source).get_status().as_u16(), status);
+            assert!(crate::metadata::get_audio_mapping(&source)
+                .unwrap()
+                .is_none());
+            assert!(crate::metadata::get_audio_source_refs(&audio)
+                .unwrap()
+                .is_empty());
+        }
+
+        // An arbitrary Bearer header must not burn the 5-secret Compute budget before B2->GCS audio fallback.
+        let fallback_source = "d".repeat(64);
+        let fallback_audio = "3".repeat(64);
+        seed_audio_route(&fallback_source, &fallback_audio);
+        let mut req = Request::head(format!(
+            "https://media.example.com/{fallback_source}.audio.m4a"
+        ));
+        req.set_header("Authorization", "Bearer not-an-admin-token");
+        let resp = crate::handle_request(req).unwrap();
+        assert_eq!(resp.get_status().as_u16(), 200);
+    }
+
+    #[test]
+    #[ignore = "requires unavailable synthetic bindings; run-media-origin-tests.py"]
+    fn blob_exists_unavailable_config_contract() {
+        let error = super::audio_blob_presence("hit").unwrap_err().to_string();
+        assert!(error.contains("Config store unavailable"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn creator_storage_cleanup_remains_mandatory_contract() {
+        let hash = "a".repeat(64);
+        super::delete_blob(&hash).unwrap();
+        crate::delete_blob_gcs_artifacts(&hash).unwrap();
+        super::delete_blob_from_fos(&hash).unwrap();
     }
 
     #[test]
