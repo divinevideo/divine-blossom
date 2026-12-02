@@ -384,6 +384,23 @@ fn hls_alias_copy_only_missing_mp4_uses_original_fallback() {
             assert!(resp.get_header_str("Cache-Control").unwrap().contains("no-store"));
         }
 
+        // A transient origin failure on the original, which read-through reports as
+        // NotFound, keeps the uncacheable 422 rather than an edge-cacheable 404.
+        let flaky_hash = "4".repeat(64);
+        let flaky_meta: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": flaky_hash, "size": 14, "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "transcode_status": "complete"
+        }))
+        .unwrap();
+        put_blob_metadata(&flaky_meta).unwrap();
+        let flaky = response(Request::get(format!(
+            "https://media.example.test/{flaky_hash}/480p.mp4"
+        )));
+        assert_eq!(flaky.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(flaky.get_header_str("X-Blossom-Fallback").is_none());
+        assert!(flaky.get_header_str("Cache-Control").unwrap().contains("no-store"));
+
         // Access control still blocks banned copy-only media before fallback.
         metadata(&hash, "banned", "complete");
         assert_eq!(response(Request::get(&url)).get_status(), StatusCode::NOT_FOUND);

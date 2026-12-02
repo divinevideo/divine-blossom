@@ -65,6 +65,8 @@ class Origin(BaseHTTPRequestHandler):
             PROVENANCE_PREFIX + "stream_480p.m3u8": variant,
         }
         status, body = (200, bodies[self.path]) if self.path in bodies else (404, b"missing")
+        if self.path == f"/hls-test/{'4' * 64}":
+            status, body = 503, b"unavailable"
         total_len = len(body)
         if status == 200 and self.headers.get("Range") == "bytes=0-3":
             status, body = 206, body[:4]
@@ -153,10 +155,12 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     (f"/hls-test/{'6' * 64}/hls/stream_480p.mp4", None),
                     (f"/hls-test/{'6' * 64}/hls/stream_480p.ts", "bytes=0-0"),
                     (f"/hls-test/{'5' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'4' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'4' * 64}", None),
                     *provenance,
                 }
                 # Alias, canonical, admin and signed requests may share the cached origin master.
-                assert set(origin.reads) == required and len(origin.reads) <= 36, origin.reads
+                assert set(origin.reads) == required and len(origin.reads) <= 40, origin.reads
                 # One storage read per playlist proves the provenance repeats were cache hits,
                 # and that the refill replaced the seeded unreadable variant entry.
                 for read in provenance:

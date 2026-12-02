@@ -2936,20 +2936,21 @@ fn serve_original_as_quality_variant(
 /// Try the original-MP4 fallback, keeping the caller's previous
 /// variant-unavailable response when the original cannot be read.
 ///
-/// `None` means the read failed for a reason other than absence, such as an
-/// archive original needing B2 credentials after auth and the derivative miss
-/// have already spent the request's Compute secret lookups. Returning the
-/// previous 422 or terminal-failure response keeps that case no worse than
-/// before the fallback existed.
+/// `None` means the read failed for any reason. Storage absence, a transient
+/// origin error that read-through reports as `NotFound`, and an archive original
+/// needing B2 credentials after auth and the derivative miss have spent the
+/// request's Compute secret lookups all keep the previous uncacheable 422 or
+/// terminal-failure response, so a failed fallback is no worse than before it
+/// existed and never becomes an edge-cached 404 or a 500.
 fn try_serve_original_as_quality_variant(
     req: &Request,
     hash: &str,
     meta: &BlobMetadata,
     range: Option<&str>,
     is_admin: bool,
-) -> Option<Result<Response>> {
+) -> Option<Response> {
     match serve_original_as_quality_variant(req, hash, meta, range, is_admin) {
-        Err(error @ BlossomError::NotFound(_)) => Some(Err(error)),
+        Ok(resp) => Some(resp),
         Err(error) => {
             eprintln!(
                 "[VARIANT_FALLBACK] hash={} original read failed, keeping variant response: {}",
@@ -2957,7 +2958,6 @@ fn try_serve_original_as_quality_variant(
             );
             None
         }
-        ok => Some(ok),
     }
 }
 
@@ -3038,7 +3038,7 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
                         range.as_deref(),
                         is_admin,
                     ) {
-                        return resp;
+                        return Ok(resp);
                     }
                 }
                 return Ok(derivative_failure_response(
@@ -3084,7 +3084,7 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
                             range.as_deref(),
                             is_admin,
                         ) {
-                            return resp;
+                            return Ok(resp);
                         }
                     }
                     Ok(derivative_failure_response(
@@ -3259,7 +3259,7 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
                         range.as_deref(),
                         true,
                     ) {
-                        return resp;
+                        return Ok(resp);
                     }
                 }
                 return Ok(derivative_failure_response(
@@ -3304,7 +3304,7 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
                             range.as_deref(),
                             true,
                         ) {
-                            return resp;
+                            return Ok(resp);
                         }
                     }
                     Ok(derivative_failure_response(
