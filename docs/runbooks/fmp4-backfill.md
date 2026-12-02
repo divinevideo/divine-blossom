@@ -67,7 +67,8 @@ it is purged.
 Treat every hash a run submitted as possibly written. That is everything the
 run added to the done file and everything it added to the failed file: a 500 can
 leave sibling MP4s published, and a timeout or lost response can follow a
-successful write. After the run has stopped writing, purge each of those hashes
+successful write. After the run has stopped writing (for a timeout, after the
+worker and its storage writes have settled, not just the script), purge each of those hashes
 by surrogate key on both services that cache media:
 
 ```sh
@@ -80,11 +81,13 @@ Bunny delivery zone also serves media, purge the hash there too. A later
 `already_exists` response does not clear a purge still owed from an earlier
 attempt; purge that hash anyway.
 
-Then verify playback for each hash the run recorded as done: an anonymous `GET`
-of each alias (a `Range: bytes=0-0` request is enough) must return `200` or `206`
-with `Content-Type: video/mp4` and no `X-Blossom-Fallback` header. A `404` or a
-`202` means the variant is still missing; record the hash as failed rather than
-done. For a forced replacement, also compare the `ETag` or bytes with the newly
+Then verify playback for each hash the run recorded as done. Check the aliases
+whose TS rendition exists in storage, since the endpoint skips a variant without
+one and can still report `ok`. An anonymous `GET` of each such alias (a
+`Range: bytes=0-0` request is enough) must return `200` or `206` with
+`Content-Type: video/mp4` and no `X-Blossom-Fallback` header. A `404` or a `202`
+means the variant is still missing: remove the hash from the done file and add it
+to the failed file, because the script skips any hash still listed as done. For a forced replacement, also compare the `ETag` or bytes with the newly
 written object so a stale copy of the old variant does not pass.
 
 Browsers may still reuse a fallback or replaced variant they already fetched for
