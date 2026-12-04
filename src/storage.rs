@@ -6387,6 +6387,23 @@ mod tests {
         assert_eq!(error, message);
     }
 
+    /// Hashes `GET /list/<account>` returns when signed by the account itself.
+    fn owner_listing(account: &str) -> Vec<String> {
+        let mut request =
+            fastly::Request::get(format!("https://media.divine.video/list/{account}"));
+        request.set_header(
+            "Authorization",
+            crate::upload_routing_tests::signed_authorization("list", None),
+        );
+        let mut response = crate::handle_request(request).unwrap();
+        assert_eq!(response.get_status().as_u16(), 200);
+        let body: Vec<serde_json::Value> =
+            serde_json::from_str(&response.take_body().into_string()).unwrap();
+        body.iter()
+            .map(|descriptor| descriptor["sha256"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     fn result_message(mut response: fastly::Response) -> String {
         let body: serde_json::Value =
             serde_json::from_str(&response.take_body().into_string()).unwrap();
@@ -6496,6 +6513,14 @@ mod tests {
             .unwrap()
             .contains(&in_flight));
 
+        // A soft-deleted entry the fallback put back stays out of the owner's own listing
+        // while the vanish runs, though the listing still shows the owner's restricted media.
+        let restored = "3".repeat(64);
+        seed_origin_metadata(&restored, &"a".repeat(64), "deleted");
+        crate::metadata::add_to_user_list(&uploader, &restored).unwrap();
+        assert!(!owner_listing(&uploader).contains(&restored));
+        assert!(owner_listing(&uploader).contains(&in_flight));
+
         // After the drain no completion reaches the upload service, including one for a
         // session the upload service opened without asking the edge.
         let drained = since - crate::metadata::VANISH_UPLOAD_DRAIN.as_secs();
@@ -6526,6 +6551,8 @@ mod tests {
             .is_some_and(|upgraded| upgraded >= since));
 
         crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
+        // Outside a vanish the owner's listing is unchanged from before.
+        assert!(owner_listing(&uploader).contains(&restored));
         assert_resumable_session(resumable_init(&fresh).unwrap());
     }
 

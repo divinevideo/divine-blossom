@@ -6532,7 +6532,14 @@ fn handle_list(req: Request, path: &str) -> Result<Response> {
         .unwrap_or(false);
 
     // Get blobs with metadata
-    let blobs = list_blobs_with_metadata(pubkey, is_owner)?;
+    let mut blobs = list_blobs_with_metadata(pubkey, is_owner)?;
+    // While the account's vanish runs, its list may briefly hold an entry that a soft delete
+    // already removed: the vanish fallback can overwrite the list from a snapshot taken just
+    // before that removal (issue #427). The list then stays nonempty and the vanish erases the
+    // entry on its next pass; until then the owner's view leaves out deleted blobs.
+    if is_owner && crate::metadata::is_vanish_in_progress(pubkey)? {
+        blobs.retain(|metadata| metadata.status != BlobStatus::Deleted);
+    }
 
     // Convert to descriptors
     let base_url = get_base_url(&req);
