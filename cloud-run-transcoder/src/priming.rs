@@ -23,6 +23,13 @@
 //!   empty edit that kept it in step with the first part.
 //! - Priming that a source did signal ends up ahead of the picture in the
 //!   `.ts` too, so it never counts as silence in the picture.
+//!
+//! Scope: detection runs for every copy-only remux. Copy-only is an encoding
+//! permission, not provenance: besides classic Vines and legacy records it
+//! covers uploads sent with `X-Divine-Video-Processing: copy-only`. Exact
+//! digital silence of 10–80 ms that such an upload opens with on purpose looks
+//! the same as priming, so it is skipped too and the sound plays that much
+//! earlier against the picture. That retiming is accepted.
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;

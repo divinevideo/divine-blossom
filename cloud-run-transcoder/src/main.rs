@@ -9446,8 +9446,13 @@ async fn remux_variant(
     variant: &str,
     policy: MediaPolicy,
 ) -> Result<()> {
-    // Classic Vines and legacy records (copy-only) are where unsignalled
-    // priming comes from. New uploads keep their sound timing as it is.
+    // Unsignalled priming comes from classic Vines and legacy records, but
+    // copy-only is an encoding permission, not provenance: it also covers
+    // uploads sent with `X-Divine-Video-Processing: copy-only`. Detection
+    // cannot tell 10–80 ms of deliberate digital silence from priming, so such
+    // an upload that opens with one has it skipped and its sound moved earlier
+    // against the picture by as much. That retiming is accepted. Allow-encode
+    // uploads are never checked and keep their sound timing as it is.
     if policy == MediaPolicy::CopyOnly {
         if let Some(skip) = find_unsignalled_priming(ts_path, variant).await {
             let audio = AudioRemux::CopySkippingPriming(skip);
