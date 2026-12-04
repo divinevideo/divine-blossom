@@ -942,23 +942,64 @@ fn vanish_lock_key(pubkey: &str) -> String {
     format!("{}{}", VANISH_LOCK_PREFIX, pubkey.to_lowercase())
 }
 
+fn vanish_lock_value(acquired_at: u64) -> String {
+    serde_json::json!({"version": 1, "acquired_at": acquired_at}).to_string()
+}
+
+/// A lock whose holder can no longer be running. Fastly may keep an expired item for
+/// up to a day before deleting it, so the lease time in the value, not the item TTL,
+/// decides when a crashed holder's lock can be taken over.
+fn vanish_lock_lapsed(body: &[u8], now: u64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|lock| lock.get("acquired_at")?.as_u64())
+        .is_some_and(|acquired_at| now.saturating_sub(acquired_at) >= VANISH_LOCK_TTL.as_secs())
+}
+
 /// Take the account's vanish lock, so two vanish requests for one account never overlap
 /// (issue #427). The lock is created add-only on its own key; `false` means another
-/// request holds it.
+/// request holds it. A lapsed lock is replaced only by a write conditioned on the
+/// generation read, so two requests cannot both take it over.
 pub fn acquire_vanish_lock(pubkey: &str) -> Result<bool> {
+    let store = open_store()?;
+    let key = vanish_lock_key(pubkey);
+    let now = unix_now();
+    let failed = |error: KVStoreError| {
+        BlossomError::MetadataError(format!("Failed to take vanish lock: {error}"))
+    };
     match observe_kv(
         KvOperation::InsertAdd,
-        open_store()?
+        store
             .build_insert()
             .mode(InsertMode::Add)
             .time_to_live(VANISH_LOCK_TTL)
-            .execute(&vanish_lock_key(pubkey), r#"{"version":1}"#),
+            .execute(&key, vanish_lock_value(now)),
+    ) {
+        Ok(()) => return Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => {}
+        Err(error) => return Err(failed(error)),
+    }
+    let mut held = match store.lookup(&key) {
+        Ok(held) => held,
+        // Released or expired since the add lost: the next request takes it.
+        Err(KVStoreError::ItemNotFound) => return Ok(false),
+        Err(error) => return Err(failed(error)),
+    };
+    let generation = held.current_generation();
+    if !vanish_lock_lapsed(&held.take_body().into_bytes(), now) {
+        return Ok(false);
+    }
+    match observe_kv(
+        KvOperation::InsertCas,
+        store
+            .build_insert()
+            .if_generation_match(generation)
+            .time_to_live(VANISH_LOCK_TTL)
+            .execute(&key, vanish_lock_value(now)),
     ) {
         Ok(()) => Ok(true),
         Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
-        Err(error) => Err(BlossomError::MetadataError(format!(
-            "Failed to take vanish lock: {error}"
-        ))),
+        Err(error) => Err(failed(error)),
     }
 }
 
@@ -2611,6 +2652,21 @@ mod tests {
         assert!(!vanish_list_fallback_permitted(None, u64::MAX));
         // A clock behind the marker never counts as old.
         assert!(!vanish_list_fallback_permitted(Some(since), since - 1));
+    }
+
+    #[test]
+    fn vanish_lock_lapses_only_after_its_holder_can_no_longer_run() {
+        use super::{vanish_lock_lapsed, vanish_lock_value, VANISH_LOCK_TTL};
+        let ttl = VANISH_LOCK_TTL.as_secs();
+        // Fastly ends a request after 120 seconds.
+        assert!(ttl > 120);
+        let acquired = 1_000_000;
+        let lock = vanish_lock_value(acquired);
+        assert!(!vanish_lock_lapsed(lock.as_bytes(), acquired + ttl - 1));
+        assert!(vanish_lock_lapsed(lock.as_bytes(), acquired + ttl));
+        // A lock without a lease time is never taken over early.
+        assert!(!vanish_lock_lapsed(br#"{"version":1}"#, u64::MAX));
+        assert!(!vanish_lock_lapsed(b"{", u64::MAX));
     }
 
     #[test]

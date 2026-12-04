@@ -6418,6 +6418,24 @@ mod tests {
         crate::metadata::release_vanish_lock(&other).unwrap();
         // Releasing a lock that is already gone is not an error.
         crate::metadata::release_vanish_lock(&other).unwrap();
+
+        // A crashed holder's lock is taken over once its lease has lapsed, even while
+        // the store still keeps the item.
+        let store = crate::metadata::open_store().unwrap();
+        let lapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - crate::metadata::VANISH_LOCK_TTL.as_secs();
+        store
+            .insert(
+                &format!("vanish_lock:v1:{account}"),
+                serde_json::json!({"version": 1, "acquired_at": lapsed}).to_string(),
+            )
+            .unwrap();
+        assert!(crate::metadata::acquire_vanish_lock(&account).unwrap());
+        assert!(!crate::metadata::acquire_vanish_lock(&account).unwrap());
+        crate::metadata::release_vanish_lock(&account).unwrap();
     }
 
     #[test]

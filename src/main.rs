@@ -6328,6 +6328,11 @@ trait VanishRequestOps {
     fn clear_in_progress(&self, pubkey: &str) -> Result<()>;
     fn acquire_lock(&self, pubkey: &str) -> Result<bool>;
     fn release_lock(&self, pubkey: &str) -> Result<()>;
+    fn prepare_audit(
+        &self,
+        pubkey: &str,
+        initiator: VanishAuditInitiator,
+    ) -> Result<VanishAuditState>;
 }
 
 struct DefaultVanishRequestOps;
@@ -6361,17 +6366,24 @@ impl VanishRequestOps for DefaultVanishRequestOps {
     fn release_lock(&self, pubkey: &str) -> Result<()> {
         crate::metadata::release_vanish_lock(pubkey)
     }
+
+    fn prepare_audit(
+        &self,
+        pubkey: &str,
+        initiator: VanishAuditInitiator,
+    ) -> Result<VanishAuditState> {
+        ensure_vanish_authorization_audit(pubkey, initiator)
+    }
 }
 
 /// Run one vanish request under the account's vanish lock. Overlapping requests for one
 /// account could otherwise clear the marker while another still erases, or let the vanish
 /// list's stale-generation fallback put back an older list after a terminal response
-/// (issue #427). A request that finds the lock held changes nothing and reports pending,
-/// so the caller retries.
+/// (issue #427). A request that finds the lock held changes nothing, not even the
+/// authorization audit, and reports pending, so the caller retries.
 fn run_vanish_request_with_ops(
     pubkey: &str,
     initiator: VanishAuditInitiator,
-    audit_state: &mut VanishAuditState,
     ops: &impl VanishRequestOps,
 ) -> Result<VanishExecution> {
     if !ops.acquire_lock(pubkey)? {
@@ -6385,7 +6397,11 @@ fn run_vanish_request_with_ops(
             finalized: false,
         });
     }
-    let result = run_locked_vanish_request(pubkey, initiator, audit_state, ops);
+    let result = ops
+        .prepare_audit(pubkey, initiator)
+        .and_then(|mut audit_state| {
+            run_locked_vanish_request(pubkey, initiator, &mut audit_state, ops)
+        });
     if let Err(error) = ops.release_lock(pubkey) {
         // The lock expires on its own after VANISH_LOCK_TTL.
         eprintln!("[VANISH] pubkey={pubkey} failed to release the vanish lock: {error}");
@@ -6427,13 +6443,7 @@ fn handle_vanish(req: Request) -> Result<Response> {
     // Validate Blossom delete auth.
     let auth = validate_auth(&req, AuthAction::Delete)?;
     let initiator = VanishAuditInitiator::Account;
-    let mut audit_state = ensure_vanish_authorization_audit(&auth.pubkey, initiator)?;
-    let execution = run_vanish_request_with_ops(
-        &auth.pubkey,
-        initiator,
-        &mut audit_state,
-        &DefaultVanishRequestOps,
-    )?;
+    let execution = run_vanish_request_with_ops(&auth.pubkey, initiator, &DefaultVanishRequestOps)?;
 
     let result = serde_json::json!({
         "vanished": execution.vanished(),
@@ -6481,13 +6491,7 @@ fn handle_admin_vanish(req: Request) -> Result<Response> {
     }
 
     let initiator = VanishAuditInitiator::Admin;
-    let mut audit_state = ensure_vanish_authorization_audit(&pubkey, initiator)?;
-    let execution = run_vanish_request_with_ops(
-        &pubkey,
-        initiator,
-        &mut audit_state,
-        &DefaultVanishRequestOps,
-    )?;
+    let execution = run_vanish_request_with_ops(&pubkey, initiator, &DefaultVanishRequestOps)?;
 
     let result = serde_json::json!({
         "vanished": execution.vanished(),
@@ -8531,6 +8535,7 @@ mod tests {
         audit_fails: bool,
         clear_fails: bool,
         lock: RefCell<LockState>,
+        audit_prepare_fails: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -8549,6 +8554,7 @@ mod tests {
                 audit_fails: false,
                 clear_fails: false,
                 lock: RefCell::new(LockState::Free),
+                audit_prepare_fails: false,
             }
         }
     }
@@ -8612,6 +8618,21 @@ mod tests {
             *self.lock.borrow_mut() = LockState::Free;
             Ok(())
         }
+
+        fn prepare_audit(
+            &self,
+            _pubkey: &str,
+            _initiator: crate::storage::VanishAuditInitiator,
+        ) -> BlossomResult<crate::metadata::VanishAuditState> {
+            self.calls.borrow_mut().push("audit");
+            if self.audit_prepare_fails {
+                return Err(BlossomError::MetadataError("audit unavailable".into()));
+            }
+            Ok(crate::metadata::VanishAuditState::new(
+                "operation".into(),
+                "authorized-at".into(),
+            ))
+        }
     }
 
     fn vanish_execution(errors: u32, pending: u32, finalized: bool) -> VanishExecution {
@@ -8668,26 +8689,22 @@ mod tests {
             vanish_execution(1, 0, false),
             vanish_execution(0, 0, true),
         ]);
-        let mut audit_state =
-            crate::metadata::VanishAuditState::new("operation".into(), "authorized-at".into());
 
         let interrupted = run_vanish_request_with_ops(
             &"a".repeat(64),
             crate::storage::VanishAuditInitiator::Account,
-            &mut audit_state,
             &ops,
         )
         .expect("interrupted execution is a retryable response");
         assert!(!interrupted.vanished());
         assert_eq!(
             *ops.calls.borrow(),
-            vec!["lock", "mark", "execute", "unlock"]
+            vec!["lock", "audit", "mark", "execute", "unlock"]
         );
 
         let completed = run_vanish_request_with_ops(
             &"a".repeat(64),
             crate::storage::VanishAuditInitiator::Account,
-            &mut audit_state,
             &ops,
         )
         .expect("retry should complete");
@@ -8696,10 +8713,12 @@ mod tests {
             *ops.calls.borrow(),
             vec![
                 "lock",
+                "audit",
                 "mark",
                 "execute",
                 "unlock",
                 "lock",
+                "audit",
                 "mark",
                 "execute",
                 "complete_audits",
@@ -8713,18 +8732,29 @@ mod tests {
     fn vanish_marker_write_failure_prevents_blob_mutation() {
         let mut ops = TestVanishRequestOps::new(vec![vanish_execution(0, 0, true)]);
         ops.mark_fails = true;
-        let mut audit_state =
-            crate::metadata::VanishAuditState::new("operation".into(), "authorized-at".into());
 
         assert!(run_vanish_request_with_ops(
             &"b".repeat(64),
             crate::storage::VanishAuditInitiator::Admin,
-            &mut audit_state,
             &ops,
         )
         .is_err());
         // The lock is released even when the marker cannot be written.
-        assert_eq!(*ops.calls.borrow(), vec!["lock", "mark", "unlock"]);
+        assert_eq!(*ops.calls.borrow(), vec!["lock", "audit", "mark", "unlock"]);
+        assert_eq!(*ops.lock.borrow(), LockState::Free);
+    }
+
+    #[test]
+    fn vanish_audit_failure_inside_the_lock_still_releases_it() {
+        let mut ops = TestVanishRequestOps::new(vec![vanish_execution(0, 0, true)]);
+        ops.audit_prepare_fails = true;
+        assert!(run_vanish_request_with_ops(
+            &"e".repeat(64),
+            crate::storage::VanishAuditInitiator::Account,
+            &ops,
+        )
+        .is_err());
+        assert_eq!(*ops.calls.borrow(), vec!["lock", "audit", "unlock"]);
         assert_eq!(*ops.lock.borrow(), LockState::Free);
     }
 
@@ -8732,13 +8762,10 @@ mod tests {
     fn overlapping_vanish_request_changes_nothing_and_stays_pending() {
         let ops = TestVanishRequestOps::new(vec![vanish_execution(0, 0, true)]);
         *ops.lock.borrow_mut() = LockState::Held;
-        let mut audit_state =
-            crate::metadata::VanishAuditState::new("operation".into(), "authorized-at".into());
 
         let overlapped = run_vanish_request_with_ops(
             &"d".repeat(64),
             crate::storage::VanishAuditInitiator::Account,
-            &mut audit_state,
             &ops,
         )
         .expect("a held lock is a retryable response");
@@ -8757,7 +8784,6 @@ mod tests {
         assert!(run_vanish_request_with_ops(
             &"d".repeat(64),
             crate::storage::VanishAuditInitiator::Account,
-            &mut audit_state,
             &ops,
         )
         .is_err());
@@ -8770,13 +8796,10 @@ mod tests {
             let mut ops = TestVanishRequestOps::new(vec![vanish_execution(0, 0, true)]);
             ops.audit_fails = failure == "audit";
             ops.clear_fails = failure == "clear";
-            let mut audit_state =
-                crate::metadata::VanishAuditState::new("operation".into(), "authorized-at".into());
 
             let execution = run_vanish_request_with_ops(
                 &"c".repeat(64),
                 crate::storage::VanishAuditInitiator::Account,
-                &mut audit_state,
                 &ops,
             )
             .expect("completion failures become retryable responses");
@@ -8785,13 +8808,21 @@ mod tests {
             if failure == "audit" {
                 assert_eq!(
                     *ops.calls.borrow(),
-                    vec!["lock", "mark", "execute", "complete_audits", "unlock"]
+                    vec![
+                        "lock",
+                        "audit",
+                        "mark",
+                        "execute",
+                        "complete_audits",
+                        "unlock"
+                    ]
                 );
             } else {
                 assert_eq!(
                     *ops.calls.borrow(),
                     vec![
                         "lock",
+                        "audit",
                         "mark",
                         "execute",
                         "complete_audits",
