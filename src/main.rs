@@ -6532,7 +6532,14 @@ fn handle_list(req: Request, path: &str) -> Result<Response> {
     let blobs = if crate::metadata::is_vanish_in_progress(pubkey)? {
         Vec::new()
     } else {
-        list_blobs_with_metadata(pubkey, is_owner)?
+        let mut blobs = list_blobs_with_metadata(pubkey, is_owner)?;
+        // That fallback can also leave such an entry in a list a lagging POP still serves
+        // after the vanish has finished. For an account that has been through a vanish,
+        // list another owner's blob only while the account still holds a ref to it.
+        if crate::archive_import::account_fenced(pubkey)? {
+            blobs = still_referenced_blobs(pubkey, blobs)?;
+        }
+        blobs
     };
 
     // Convert to descriptors
@@ -6544,6 +6551,20 @@ fn handle_list(req: Request, path: &str) -> Result<Response> {
     add_cors_headers(&mut resp);
 
     Ok(resp)
+}
+
+fn still_referenced_blobs(pubkey: &str, blobs: Vec<BlobMetadata>) -> Result<Vec<BlobMetadata>> {
+    let mut kept = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        if blob.owner.eq_ignore_ascii_case(pubkey)
+            || get_blob_refs(&blob.sha256)?
+                .iter()
+                .any(|reference| reference.eq_ignore_ascii_case(pubkey))
+        {
+            kept.push(blob);
+        }
+    }
+    Ok(kept)
 }
 
 /// PUT /report - BUD-09 blob reporting

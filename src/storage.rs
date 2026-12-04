@@ -6523,6 +6523,28 @@ mod tests {
         crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
         // Afterwards the listing is the account's ordinary one again.
         assert_eq!(public_listing(&uploader)[0]["sha256"], listed.as_str());
+
+        // Another owner's blob left in the list after the account unlinked it (as the
+        // vanish list fallback can) is not listed once the account has been through a
+        // vanish; one the account still references is.
+        let other_owner = "a".repeat(64);
+        let unlinked = "3".repeat(64);
+        let shared = "2".repeat(64);
+        for hash in [&unlinked, &shared] {
+            seed_origin_metadata(hash, &other_owner, "active");
+            crate::metadata::add_to_user_list(&uploader, hash).unwrap();
+        }
+        crate::metadata::add_to_blob_refs(&shared, &uploader).unwrap();
+        let mut shown: Vec<String> = public_listing(&uploader)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|blob| blob["sha256"].as_str().unwrap().to_string())
+            .collect();
+        shown.sort();
+        let mut expected = vec![listed.clone(), shared.clone()];
+        expected.sort();
+        assert_eq!(shown, expected);
         assert_resumable_session(resumable_init(&fresh).unwrap());
     }
 
