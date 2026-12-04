@@ -3888,7 +3888,7 @@ fn trigger_moderation_scan(sha256: &str, pubkey: &str) {
 fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     // Validate auth
     let auth = validate_auth(&req, AuthAction::Upload)?;
-    refuse_upload_during_vanish(&auth.pubkey)?;
+    refuse_write_during_vanish(&auth.pubkey, "upload")?;
     let encoding_requested = upload_encoding_requested(&req)?;
 
     // Serialize auth event for provenance (before consuming request)
@@ -4553,17 +4553,15 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Refuse an upload whose bytes match media we hide, before any session, ref,
-/// user-list entry, or derivative work exists. Banned, held, legal-hold, and
-/// non-owner restricted media share one refusal so the reason never leaks.
-/// Every refusal is logged so repeat re-uploads of hidden media are visible.
-/// An account under erasure takes no new uploads, so the vanish stays the only writer to
-/// its blob list (issue #427). Checked before any bytes are accepted. An upload admitted
-/// before the marker still lists its blob when it finishes, and the vanish erases it.
-fn refuse_upload_during_vanish(uploader: &str) -> Result<()> {
-    if crate::metadata::is_vanish_in_progress(uploader)? {
+/// An account under erasure takes no new uploads, mirrors, or deletes, so the vanish stays
+/// the only writer to its blob list and refs (issue #427). Checked after auth and before
+/// any write. An upload admitted before the marker still lists its blob when it finishes,
+/// and the vanish erases it.
+fn refuse_write_during_vanish(account: &str, action: &str) -> Result<()> {
+    if crate::metadata::is_vanish_in_progress(account)? {
         eprintln!(
-            "[UPLOAD-REFUSED] reason=vanish_in_progress at={}",
+            "[VANISH-REFUSED] action={} reason=vanish_in_progress at={}",
+            action,
             current_timestamp()
         );
         return Err(BlossomError::Forbidden(
@@ -4595,6 +4593,10 @@ fn refuse_completion_after_vanish_drain(uploader: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an upload whose bytes match media we hide, before any session, ref,
+/// user-list entry, or derivative work exists. Banned, held, legal-hold, and
+/// non-owner restricted media share one refusal so the reason never leaks.
+/// Every refusal is logged so repeat re-uploads of hidden media are visible.
 fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
     use blossom_core::upload_eligibility::{
         existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
@@ -4688,7 +4690,7 @@ fn resumable_duplicate(
 
 fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     let auth = validate_auth(&req, AuthAction::Upload)?;
-    refuse_upload_during_vanish(&auth.pubkey)?;
+    refuse_write_during_vanish(&auth.pubkey, "upload_init")?;
     if !upload_encoding_requested(&req)? {
         return Err(BlossomError::BadRequest(
             "Copy-only uploads must use PUT /upload or PUT /mirror".into(),
@@ -5254,6 +5256,8 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     // Validate auth with hash check
     let auth = validate_auth(&req, AuthAction::Delete)?;
     validate_hash_match(&auth, &hash)?;
+    // The vanish is the only writer of an erasing account's list and refs.
+    refuse_write_during_vanish(&auth.pubkey, "delete")?;
 
     // Serialize auth event for provenance
     let auth_event_json = serde_json::to_string(&auth).unwrap_or_default();
@@ -6639,7 +6643,7 @@ fn handle_report(mut req: Request) -> Result<Response> {
 fn handle_mirror(mut req: Request) -> Result<Response> {
     // Validate auth (upload permission required)
     let auth = validate_auth(&req, AuthAction::Upload)?;
-    refuse_upload_during_vanish(&auth.pubkey)?;
+    refuse_write_during_vanish(&auth.pubkey, "mirror")?;
     let encoding_requested = upload_encoding_requested(&req)?;
 
     // Parse request body as JSON

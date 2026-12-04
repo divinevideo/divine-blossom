@@ -1310,7 +1310,14 @@ pub(crate) fn add_archive_user_hashes(owner:&str, hashes:&[String])->Result<()> 
 }
 
 /// Remove a blob hash from user's list with retry for concurrent writes
+///
+/// While the account's vanish runs, its list is left to the vanish pass: that pass may
+/// overwrite the list from a confirmed snapshot, which would bring back a hash removed here.
+/// A removal skipped this way stays in the list and is erased by the vanish.
 pub fn remove_from_user_list(pubkey: &str, hash: &str) -> Result<()> {
+    if is_vanish_in_progress(pubkey)? {
+        return Ok(());
+    }
     let hash_lower = hash.to_lowercase();
     let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
     update_json_conditionally(&key, 5, "user list removal", |current| {
