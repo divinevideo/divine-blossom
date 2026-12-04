@@ -6069,21 +6069,24 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         }
         let mut finalize_blobs = Vec::new();
         for blob in erase {
-            // A source with any held storage hash is already counted as
-            // pending above, so a refusal of its other hash must not count it
-            // a second time as refused.
             let source_held = held_hashes.contains(&blob.hash.to_lowercase())
                 || derived_cleanup.iter().any(|plan| {
                     plan.source_hash.eq_ignore_ascii_case(&blob.hash)
                         && held_hashes.contains(&plan.audio_hash.to_lowercase())
                 });
-            if !source_held
-                && (budget_refused_hashes.contains(&blob.hash.to_lowercase())
-                    || budget_refused_sources.contains(&blob.hash))
-            {
-                execution.budget_refused = execution.budget_refused.saturating_add(1);
-                retry_hashes.push(blob.hash);
-                continue;
+            let refused = budget_refused_hashes.contains(&blob.hash.to_lowercase())
+                || budget_refused_sources.contains(&blob.hash);
+            match vanish_refusal_outcome(refused, source_held) {
+                VanishRefusalOutcome::Proceed => {}
+                VanishRefusalOutcome::Refused => {
+                    execution.budget_refused = execution.budget_refused.saturating_add(1);
+                    retry_hashes.push(blob.hash);
+                    continue;
+                }
+                VanishRefusalOutcome::AlreadyPending => {
+                    retry_hashes.push(blob.hash);
+                    continue;
+                }
             }
             match vanish_blob_disposition(
                 &blob.hash,
@@ -6283,6 +6286,28 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         execution.vanished()
     );
     execution
+}
+
+/// What a listed source's budget refusal means for this pass.
+#[derive(Debug, PartialEq, Eq)]
+enum VanishRefusalOutcome {
+    /// No storage hash of the source was refused: use the normal disposition.
+    Proceed,
+    /// Refused and not otherwise pending: count it once as `budget_refused`.
+    Refused,
+    /// Refused, but a held storage hash already counted the source as
+    /// pending. Count nothing more.
+    AlreadyPending,
+}
+
+/// A refused source never reaches finalization in this pass, held or not: a
+/// required hash (the source or its derived audio) was not erased.
+fn vanish_refusal_outcome(refused: bool, source_held: bool) -> VanishRefusalOutcome {
+    match (refused, source_held) {
+        (false, _) => VanishRefusalOutcome::Proceed,
+        (true, false) => VanishRefusalOutcome::Refused,
+        (true, true) => VanishRefusalOutcome::AlreadyPending,
+    }
 }
 
 /// Status for a vanish response. Remaining work wins, then a real failure.
@@ -8394,7 +8419,7 @@ mod tests {
         should_start_vanish_wave, surrogate_key_hash_from_path,
         trusted_upload_service_terminal_derivative_error, upload_capability_headers,
         upload_control_host, upload_exposed_headers, upload_from_resumable_completion,
-        vanish_blob_disposition, vanish_pending_count, vanish_response_status,
+        vanish_blob_disposition, vanish_pending_count, vanish_refusal_outcome, vanish_response_status, VanishRefusalOutcome,
         vanish_shared_update_error_count, vanish_storage_hashes, vanish_timing_record,
         AudioReuseAvailability, DerivativeObservation, PreparedDerivedAudioCleanup,
         TranscodeFetchAction, TranscriptFetchAction, TranscriptPendingState, VanishBlobDisposition,
@@ -8648,6 +8673,19 @@ mod tests {
             finalized,
             ..VanishExecution::default()
         }
+    }
+
+    #[test]
+    fn a_refused_source_gets_one_outcome_and_never_finalizes() {
+        assert_eq!(vanish_refusal_outcome(false, false), VanishRefusalOutcome::Proceed);
+        assert_eq!(vanish_refusal_outcome(false, true), VanishRefusalOutcome::Proceed);
+        assert_eq!(vanish_refusal_outcome(true, false), VanishRefusalOutcome::Refused);
+        // Held and refused: already pending from the held loop, so neither a
+        // second pending nor a refusal, and no fall-through to finalization.
+        assert_eq!(
+            vanish_refusal_outcome(true, true),
+            VanishRefusalOutcome::AlreadyPending
+        );
     }
 
     #[test]
