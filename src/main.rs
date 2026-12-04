@@ -6531,13 +6531,17 @@ fn handle_list(req: Request, path: &str) -> Result<Response> {
         .map(|viewer| viewer.eq_ignore_ascii_case(pubkey))
         .unwrap_or(false);
 
-    // Get blobs with metadata
-    let mut blobs = list_blobs_with_metadata(pubkey, is_owner)?;
     // While the account's vanish runs, its list may briefly hold an entry that a soft delete
     // already removed: the vanish fallback can overwrite the list from a snapshot taken just
     // before that removal (issue #427). The list then stays nonempty and the vanish erases the
-    // entry on its next pass; until then the owner's view leaves out deleted blobs.
-    if is_owner && crate::metadata::is_vanish_in_progress(pubkey)? {
+    // entry on its next pass; until then the owner's view leaves out deleted blobs. The marker
+    // is read before the list, so a list read during the vanish is never paired with a marker
+    // read after it cleared.
+    let hide_deleted = is_owner && crate::metadata::is_vanish_in_progress(pubkey)?;
+
+    // Get blobs with metadata
+    let mut blobs = list_blobs_with_metadata(pubkey, is_owner)?;
+    if hide_deleted {
         blobs.retain(|metadata| metadata.status != BlobStatus::Deleted);
     }
 
