@@ -3888,6 +3888,7 @@ fn trigger_moderation_scan(sha256: &str, pubkey: &str) {
 fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     // Validate auth
     let auth = validate_auth(&req, AuthAction::Upload)?;
+    refuse_upload_during_vanish(&auth.pubkey)?;
     let encoding_requested = upload_encoding_requested(&req)?;
 
     // Serialize auth event for provenance (before consuming request)
@@ -4556,6 +4557,22 @@ fn is_valid_sha256_hex(value: &str) -> bool {
 /// user-list entry, or derivative work exists. Banned, held, legal-hold, and
 /// non-owner restricted media share one refusal so the reason never leaks.
 /// Every refusal is logged so repeat re-uploads of hidden media are visible.
+/// An account under erasure takes no new uploads, so the vanish stays the only writer to
+/// its blob list (issue #427). Checked before any bytes are accepted. An upload admitted
+/// before the marker still lists its blob when it finishes, and the vanish erases it.
+fn refuse_upload_during_vanish(uploader: &str) -> Result<()> {
+    if crate::metadata::is_vanish_in_progress(uploader)? {
+        eprintln!(
+            "[UPLOAD-REFUSED] reason=vanish_in_progress at={}",
+            current_timestamp()
+        );
+        return Err(BlossomError::Forbidden(
+            "Account deletion is in progress".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
     use blossom_core::upload_eligibility::{
         existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
@@ -4649,6 +4666,7 @@ fn resumable_duplicate(
 
 fn handle_upload_init(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     let auth = validate_auth(&req, AuthAction::Upload)?;
+    refuse_upload_during_vanish(&auth.pubkey)?;
     if !upload_encoding_requested(&req)? {
         return Err(BlossomError::BadRequest(
             "Copy-only uploads must use PUT /upload or PUT /mirror".into(),
@@ -6554,6 +6572,7 @@ fn handle_report(mut req: Request) -> Result<Response> {
 fn handle_mirror(mut req: Request) -> Result<Response> {
     // Validate auth (upload permission required)
     let auth = validate_auth(&req, AuthAction::Upload)?;
+    refuse_upload_during_vanish(&auth.pubkey)?;
     let encoding_requested = upload_encoding_requested(&req)?;
 
     // Parse request body as JSON

@@ -6404,6 +6404,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn upload_vanishing_uploader_refused_contract() {
+        let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let in_flight = "6".repeat(64);
+        let fresh = "4".repeat(64);
+        // A session admitted before the account's erasure started.
+        assert_resumable_session(resumable_init(&in_flight).unwrap());
+        crate::metadata::mark_vanish_in_progress(&uploader).unwrap();
+
+        // New uploads stop before any bytes are accepted (issue #427), so the vanish
+        // stays the only writer to the account's list.
+        let deleting = "Account deletion is in progress";
+        assert_upload_refused(resumable_init(&fresh), deleting);
+        assert_upload_refused(
+            crate::handle_request(crate::upload_routing_tests::upload_request(true)),
+            deleting,
+        );
+        assert_no_association(&fresh);
+
+        // The upload already in flight still lists its blob, so the vanish erases it.
+        assert_eq!(
+            resumable_complete(&in_flight).unwrap().get_status().as_u16(),
+            200
+        );
+        assert!(crate::metadata::get_user_blobs(&uploader)
+            .unwrap()
+            .contains(&in_flight));
+
+        crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
+        assert_resumable_session(resumable_init(&fresh).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
     fn upload_hidden_media_refused_contract() {
         let store = crate::metadata::open_store().unwrap();
         let owner = "a".repeat(64);

@@ -188,6 +188,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     ("creator_storage_cleanup_remains_mandatory_contract", "b2", "false"),
                     ("upload_dedup_b2_transport_contract", "b2", "true"),
                     ("upload_dedup_b2_visibility_contract", "b2", "false"),
+                    ("upload_vanishing_uploader_refused_contract", "b2", "false"),
                     ("upload_hidden_media_refused_contract", "b2", "false"),
                     ("mirror_hidden_media_refused_contract", "b2", "false"),
                     ("audio_route_single_origin_miss_contract", "b2", "false"),
@@ -310,6 +311,13 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "3" * 64), ("POST", "upload", "3" * 64),
                             ("HEAD", "b2", "ab" * 32), ("POST", "upload", "ab" * 32),
                             ("HEAD", "b2", "ac" * 32),
+                        ], reads
+                    elif test == "upload_vanishing_uploader_refused_contract":
+                        # Refused uploads never reach the upload service. The session
+                        # opened before the vanish completes, and uploads resume after it.
+                        assert reads == [
+                            ("POST", "upload", "6" * 64), ("POST", "complete", "6" * 64),
+                            ("POST", "upload", "4" * 64),
                         ], reads
                     elif test == "upload_hidden_media_refused_contract":
                         # Refused media never reaches the upload service, at init or

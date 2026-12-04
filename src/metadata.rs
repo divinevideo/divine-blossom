@@ -72,7 +72,7 @@ fn update_json_conditionally_with_stale_generation_fallback<T, R, F>(
     key: &str,
     max_attempts: usize,
     operation: &str,
-    route: StaleFallbackRoute,
+    policy: StaleFallbackPolicy<'_>,
     mutate: F,
 ) -> Result<R>
 where
@@ -83,7 +83,7 @@ where
         key,
         operation,
         false,
-        Some(route),
+        Some(policy),
         |lookup, write, fallback| {
             update_json_conditionally_with_stale_fallback(
                 max_attempts,
@@ -97,50 +97,13 @@ where
     )
 }
 
-/// Write paths opted into the stale-generation fallback (issue #427).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StaleFallbackRoute {
-    /// The vanish sweep's own per-account list update.
-    VanishList,
-    /// The transcoder's status webhook, and no other transcode-status writer.
-    TranscodeStatus,
-}
-
-impl StaleFallbackRoute {
-    fn name(self) -> &'static str {
-        match self {
-            Self::VanishList => "vanish_list",
-            Self::TranscodeStatus => "transcode_status",
-        }
-    }
-
-    /// Last check before the unconditional overwrite. The overwrite cannot keep the
-    /// erasure `null` fence, so a status write never runs for an owner whose account
-    /// erasure has started (that marker is stored before any blob metadata is erased).
-    fn permits_overwrite(self, value: &str) -> bool {
-        match self {
-            Self::VanishList => true,
-            Self::TranscodeStatus => transcode_fallback_permitted(value, |owner| {
-                match crate::kv_origin::lookup(&vanish_in_progress_key(owner)) {
-                    Ok(Some(marker)) => Some(marker.is_some()),
-                    Ok(None) | Err(_) => None,
-                }
-            }),
-        }
-    }
-}
-
-/// Allow a fallback status overwrite only for a live record whose owner the KV origin
-/// confirms has no account erasure in progress. `vanish_marker` returns `None` when the
-/// origin cannot answer.
-fn transcode_fallback_permitted(
-    value: &str,
-    vanish_marker: impl FnOnce(&str) -> Option<bool>,
-) -> bool {
-    match serde_json::from_str::<Option<BlobMetadata>>(value) {
-        Ok(Some(metadata)) => vanish_marker(&metadata.owner) == Some(false),
-        _ => false,
-    }
+/// The one write path allowed the stale-generation fallback, and the check that must
+/// pass immediately before its unconditional overwrite.
+#[derive(Clone, Copy)]
+struct StaleFallbackPolicy<'p> {
+    /// Route name in the `kv_stale_generation_fallback.v1` record.
+    route: &'static str,
+    permits_overwrite: &'p dyn Fn() -> bool,
 }
 
 type JsonLookup<'a> = dyn FnMut() -> std::result::Result<Option<(String, u64)>, String> + 'a;
@@ -158,7 +121,7 @@ fn with_json_store_io<R>(
     key: &str,
     operation: &str,
     diagnose_status_failure: bool,
-    fallback_route: Option<StaleFallbackRoute>,
+    fallback_policy: Option<StaleFallbackPolicy<'_>>,
     run: impl FnOnce(
         &mut JsonLookup<'_>,
         &mut JsonWrite<'_>,
@@ -174,7 +137,7 @@ fn with_json_store_io<R>(
     let conflicts = std::cell::Cell::new(0u32);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
     // Paths that did not opt in never confirm, so they can never overwrite.
-    let mut confirm = || match fallback_route.map(|_| crate::kv_origin::lookup(key)) {
+    let mut confirm = || match fallback_policy.map(|_| crate::kv_origin::lookup(key)) {
         Some(Ok(Some(origin))) => Some(origin.map(|entry| {
             (
                 String::from_utf8_lossy(&entry.body).into_owned(),
@@ -184,7 +147,7 @@ fn with_json_store_io<R>(
         _ => None,
     };
     let mut overwrite = |value: String, time_to_live: Option<Duration>| {
-        if !fallback_route.is_some_and(|route| route.permits_overwrite(&value)) {
+        if !fallback_policy.is_some_and(|policy| (policy.permits_overwrite)()) {
             return Ok(false);
         }
         let insert = store.build_insert();
@@ -266,9 +229,9 @@ fn with_json_store_io<R>(
         },
         &mut fallback,
     );
-    if let (Some(route), Some(outcome)) = (fallback_route, fallback.outcome) {
+    if let (Some(policy), Some(outcome)) = (fallback_policy, fallback.outcome) {
         crate::request_log::emit_kv_stale_generation_fallback(
-            route.name(),
+            policy.route,
             outcome,
             conflicts.get(),
         );
@@ -313,7 +276,14 @@ const VANISH_AUDIT_COMPLETED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Key prefix for durable account-erasure in-progress state.
 const VANISH_IN_PROGRESS_PREFIX: &str = "vanish_in_progress:v1:";
-const VANISH_IN_PROGRESS_VALUE: &str = r#"{"version":1,"state":"in_progress"}"#;
+
+/// How long an account's vanish marker must have existed before its list update may use
+/// the stale-generation fallback (issue #427). Uploads refuse once the marker exists, but
+/// one admitted just before it still adds to the list when it finishes, and a resumable
+/// upload session lives up to 24 hours (`DEFAULT_RESUMABLE_SESSION_TTL_SECS` in
+/// `cloud-run-upload`). After this age the vanish is the only writer to the list, so its
+/// overwrite cannot drop a concurrent upload.
+const VANISH_FALLBACK_MIN_MARKER_AGE: Duration = Duration::from_secs(25 * 60 * 60);
 
 /// Key prefix for blob references (all uploaders of same content)
 const REFS_PREFIX: &str = "refs:";
@@ -841,11 +811,63 @@ fn vanish_in_progress_key(pubkey: &str) -> String {
     format!("{}{}", VANISH_IN_PROGRESS_PREFIX, pubkey.to_lowercase())
 }
 
-/// Persist account-erasure state before any blob metadata is mutated.
+fn vanish_marker_value(since: u64) -> String {
+    serde_json::json!({"version": 1, "state": "in_progress", "since": since}).to_string()
+}
+
+/// When the marker was first stored, or `None` for a marker written before `since`
+/// existed or one that does not parse.
+fn vanish_marker_since(body: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("since")?
+        .as_u64()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// The marker's start time comes from the KV origin, so a stale edge copy left by an
+/// earlier, completed vanish cannot make a new one look old.
+fn vanish_marker_since_at_origin(pubkey: &str) -> Option<u64> {
+    match crate::kv_origin::lookup(&vanish_in_progress_key(pubkey)) {
+        Ok(Some(Some(entry))) => vanish_marker_since(&entry.body),
+        _ => None,
+    }
+}
+
+/// The vanish list fallback may overwrite only once uploads admitted before the marker
+/// can no longer be adding to the list.
+fn vanish_list_fallback_permitted(since: Option<u64>, now: u64) -> bool {
+    since.is_some_and(|since| now.saturating_sub(since) >= VANISH_FALLBACK_MIN_MARKER_AGE.as_secs())
+}
+
+/// Whether account erasure is in progress for `pubkey`. New uploads and restores refuse
+/// while it is, so the vanish stays the only writer to the account's list.
+pub fn is_vanish_in_progress(pubkey: &str) -> Result<bool> {
+    match observe_kv(
+        KvOperation::Lookup,
+        open_store()?.lookup(&vanish_in_progress_key(pubkey)),
+    ) {
+        Ok(_) => Ok(true),
+        Err(KVStoreError::ItemNotFound) => Ok(false),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to read vanish in-progress state: {error}"
+        ))),
+    }
+}
+
+/// Persist account-erasure state before any blob metadata is mutated. A repeated vanish
+/// request keeps the original start time.
 pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
     let store = open_store()?;
+    let since = vanish_marker_since_at_origin(pubkey).unwrap_or_else(unix_now);
     store
-        .insert(&vanish_in_progress_key(pubkey), VANISH_IN_PROGRESS_VALUE)
+        .insert(&vanish_in_progress_key(pubkey), vanish_marker_value(since))
         .map_err(|error| {
             BlossomError::MetadataError(format!(
                 "Failed to store vanish in-progress state: {error}"
@@ -1197,11 +1219,16 @@ pub fn update_user_list_for_vanish(
     const MAX_ATTEMPTS: usize = 5;
 
     let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
+    let permits_overwrite =
+        || vanish_list_fallback_permitted(vanish_marker_since_at_origin(pubkey), unix_now());
     update_json_conditionally_with_stale_generation_fallback(
         &key,
         MAX_ATTEMPTS,
         "list for vanish update",
-        StaleFallbackRoute::VanishList,
+        StaleFallbackPolicy {
+            route: "vanish_list",
+            permits_overwrite: &permits_overwrite,
+        },
         vanish_user_list_mutation(removals, retry_hashes),
     )
 }
@@ -1246,7 +1273,7 @@ pub fn update_blob_status(hash: &str, status: BlobStatus) -> Result<()> {
 /// Update transcode status for a video blob
 pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStatus) -> Result<()> {
     let generation = edge_transcode_status_generation(status);
-    update_transcode_status_record(
+    update_transcode_status_with_metadata(
         hash,
         status,
         None,
@@ -1255,7 +1282,6 @@ pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStat
             generation,
             ..TranscodeMetadataUpdate::default()
         },
-        None,
     )?;
     Ok(())
 }
@@ -1423,9 +1449,6 @@ fn generation_rejection(
 }
 
 /// Update transcode status and associated failure metadata for a video blob.
-///
-/// Only the transcoder status webhook calls this, so only it gets the stale-generation
-/// fallback; other writers go through [`update_transcode_status`].
 pub fn update_transcode_status_with_metadata(
     hash: &str,
     status: crate::blossom::TranscodeStatus,
@@ -1433,34 +1456,10 @@ pub fn update_transcode_status_with_metadata(
     dim: Option<String>,
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
-    update_transcode_status_record(
-        hash,
-        status,
-        new_size,
-        dim,
-        update,
-        Some(StaleFallbackRoute::TranscodeStatus),
-    )
-}
-
-fn update_transcode_status_record(
-    hash: &str,
-    status: crate::blossom::TranscodeStatus,
-    new_size: Option<u64>,
-    dim: Option<String>,
-    update: TranscodeMetadataUpdate,
-    fallback_route: Option<StaleFallbackRoute>,
-) -> Result<StatusUpdateOutcome> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = with_json_store_io(
-        &key,
-        "blob metadata",
-        true,
-        fallback_route,
-        |lookup, write, fallback| {
-            update_transcode_status_with_io(status, new_size, dim, update, lookup, write, fallback)
-        },
-    )?
+    let result = with_json_store_io(&key, "blob metadata", true, None, |lookup, write, _| {
+        update_transcode_status_with_io(status, new_size, dim, update, lookup, write)
+    })?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
@@ -1473,9 +1472,8 @@ fn update_transcode_status_with_io(
     update: TranscodeMetadataUpdate,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
-    fallback: &mut JsonFallback<'_, '_>,
 ) -> std::result::Result<Option<StatusUpdateOutcome>, String> {
-    update_json_conditionally_with_stale_fallback(
+    update_json_conditionally_with_io(
         8,
         "blob metadata",
         |current: Option<Option<BlobMetadata>>| {
@@ -1545,7 +1543,6 @@ fn update_transcode_status_with_io(
         },
         lookup,
         write,
-        fallback,
     )
 }
 
@@ -2490,103 +2487,33 @@ mod tests {
         }
     }
 
-    // Issue #427: the store rejects every write conditioned on generation 100 although
-    // each re-read, including the origin, still returns generation 100.
-    type StaleStatusRun = (
-        std::result::Result<Option<StatusUpdateOutcome>, String>,
-        Option<blossom_core::conditional_update::StaleFallbackOutcome>,
-        Vec<(String, Option<std::time::Duration>)>,
-        usize,
-    );
-
-    fn stale_status_update(origin_generation: u64) -> StaleStatusRun {
-        use std::cell::{Cell, RefCell};
-        let stored = serde_json::to_string(&status_fixture()).unwrap();
-        let writes = Cell::new(0);
-        let overwrites = RefCell::new(Vec::new());
-        let mut confirm = || Some(Some((stored.clone(), origin_generation)));
-        let mut overwrite = |value: String, ttl| {
-            overwrites.borrow_mut().push((value, ttl));
-            Ok(true)
+    #[test]
+    fn vanish_list_fallback_waits_out_uploads_admitted_before_the_marker() {
+        use super::{
+            vanish_list_fallback_permitted, vanish_marker_since, vanish_marker_value,
+            VANISH_FALLBACK_MIN_MARKER_AGE,
         };
-        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
-        let result = super::update_transcode_status_with_io(
-            crate::blossom::TranscodeStatus::Complete,
-            None,
-            None,
-            super::TranscodeMetadataUpdate {
-                generation: Some(20),
-                ..Default::default()
-            },
-            &mut || Ok(Some((stored.clone(), 100))),
-            &mut |_, expected, _| {
-                assert_eq!(expected, Some(100));
-                writes.set(writes.get() + 1);
-                Ok(false)
-            },
-            &mut fallback,
-        );
-        let outcome = fallback.outcome;
-        (result, outcome, overwrites.into_inner(), writes.get())
-    }
-
-    #[test]
-    fn status_cas_overwrites_once_when_origin_confirms_unchanged_generation() {
-        use blossom_core::conditional_update::StaleFallbackOutcome;
-        let (result, outcome, overwrites, writes) = stale_status_update(100);
-        assert_eq!(result.unwrap(), Some(StatusUpdateOutcome::Applied));
-        assert_eq!(writes, 8);
-        assert_eq!(outcome, Some(StaleFallbackOutcome::Written));
-        assert_eq!(overwrites.len(), 1);
-        let (value, ttl) = &overwrites[0];
-        assert_eq!(*ttl, None);
-        let record: crate::blossom::BlobMetadata = serde_json::from_str(value).unwrap();
+        let min_age = VANISH_FALLBACK_MIN_MARKER_AGE.as_secs();
+        // A resumable session opened just before the marker can complete for 24 hours.
+        assert!(min_age > 24 * 60 * 60);
+        let since = 1_000_000;
         assert_eq!(
-            record.transcode_status,
-            Some(crate::blossom::TranscodeStatus::Complete)
+            vanish_marker_since(vanish_marker_value(since).as_bytes()),
+            Some(since)
         );
-        assert_eq!(record.transcode_generation, Some(20));
-        assert_eq!(record.owner, "b2".repeat(32));
-    }
-
-    #[test]
-    fn transcode_fallback_requires_origin_to_rule_out_owner_erasure() {
-        use super::transcode_fallback_permitted;
-        let live = serde_json::to_string(&Some(status_fixture())).unwrap();
-        let owner = "b2".repeat(32);
-        let no_vanish = |seen: &str| {
-            assert_eq!(seen, owner);
-            Some(false)
-        };
-        assert!(transcode_fallback_permitted(&live, no_vanish));
-        // Erasure has started for the owner: its null fence may land at any moment.
-        assert!(!transcode_fallback_permitted(&live, |_| Some(true)));
-        // The origin could not answer, so erasure cannot be ruled out.
-        assert!(!transcode_fallback_permitted(&live, |_| None));
-        // Never write over an erased record or anything unparseable.
-        assert!(!transcode_fallback_permitted("null", |_| Some(false)));
-        assert!(!transcode_fallback_permitted("{", |_| Some(false)));
-    }
-
-    #[test]
-    fn fallback_routes_keep_stable_names_and_vanish_list_needs_no_owner_check() {
-        use super::StaleFallbackRoute;
-        assert!(StaleFallbackRoute::VanishList.permits_overwrite("[]"));
-        assert_eq!(StaleFallbackRoute::VanishList.name(), "vanish_list");
-        assert_eq!(
-            StaleFallbackRoute::TranscodeStatus.name(),
-            "transcode_status"
-        );
-    }
-
-    #[test]
-    fn status_cas_does_not_overwrite_when_origin_generation_moved() {
-        use blossom_core::conditional_update::StaleFallbackOutcome;
-        let (result, outcome, overwrites, writes) = stale_status_update(101);
-        assert!(result.unwrap_err().contains("changed too many times"));
-        assert_eq!(writes, 8);
-        assert_eq!(outcome, Some(StaleFallbackOutcome::GenerationChanged));
-        assert!(overwrites.is_empty());
+        assert!(!vanish_list_fallback_permitted(
+            Some(since),
+            since + min_age - 1
+        ));
+        assert!(vanish_list_fallback_permitted(Some(since), since + min_age));
+        // Markers from before this change carry no start time, and unreadable ones
+        // cannot prove their age.
+        let legacy = br#"{"version":1,"state":"in_progress"}"#;
+        assert_eq!(vanish_marker_since(legacy), None);
+        assert_eq!(vanish_marker_since(b"null"), None);
+        assert!(!vanish_list_fallback_permitted(None, u64::MAX));
+        // A clock behind the marker never counts as old.
+        assert!(!vanish_list_fallback_permitted(Some(since), since - 1));
     }
 
     #[test]
@@ -2683,7 +2610,6 @@ mod tests {
                 *current = (json, current.1 + 1);
                 Ok(true)
             },
-            &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
         )
         .unwrap()
         .expect("fixture exists");
@@ -2772,7 +2698,6 @@ mod tests {
                     writes.set(writes.get() + 1);
                     Ok(true)
                 },
-                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             )
             .unwrap();
             assert_eq!(outcome, None);
@@ -2804,7 +2729,6 @@ mod tests {
                 writes.set(writes.get() + 1);
                 Ok(false)
             },
-            &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
         )
         .unwrap();
         assert_eq!(result, None);
@@ -2838,7 +2762,6 @@ mod tests {
                         Ok(false)
                     }
                 },
-                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             );
             assert!(result.is_err());
             assert_eq!(writes.get(), if explicit_error { 1 } else { 8 });
@@ -2877,7 +2800,6 @@ mod tests {
                     )))
                 },
                 &mut |_, _, _| panic!("rejected callback must not write"),
-                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             )
             .unwrap();
             assert_eq!(result, Some(expected));
