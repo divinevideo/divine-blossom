@@ -56,7 +56,7 @@ where
     T: DeserializeOwned + Serialize,
     F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
 {
-    with_json_store_io(key, operation, false, |lookup, write| {
+    with_json_store_io(key, operation, None, |lookup, write| {
         update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
     })
 }
@@ -70,7 +70,7 @@ type JsonWrite<'a> =
 fn with_json_store_io<R>(
     key: &str,
     operation: &str,
-    diagnose_status_failure: bool,
+    diagnostic_route: Option<&str>,
     run: impl FnOnce(&mut JsonLookup<'_>, &mut JsonWrite<'_>) -> std::result::Result<R, String>,
 ) -> Result<R> {
     let store = open_store()?;
@@ -145,8 +145,9 @@ fn with_json_store_io<R>(
         },
     );
     if result.is_err() {
-        if diagnose_status_failure {
+        if let Some(route) = diagnostic_route {
             crate::request_log::emit_transcode_cas_failure(
+                route,
                 tracker.borrow().pattern(),
                 conflicts.get(),
                 origin_reads.get(),
@@ -1118,14 +1119,34 @@ pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStat
     Ok(())
 }
 
+const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
+
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
 pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
     let key = format!("{}{}", BLOB_PREFIX, before.sha256.to_lowercase());
-    update_json_conditionally(
+    with_json_store_io(
         &key,
+        TRANSCODE_ADMISSION_OPERATION,
+        Some("transcode_admission"),
+        |lookup, write| mark_transcode_admitted_with_io(before, lookup, write),
+    )?;
+    invalidate_metadata_cache(&before.sha256);
+    Ok(())
+}
+
+pub(crate) fn mark_transcode_admitted_with_io<L, W>(
+    before: &BlobMetadata,
+    lookup: L,
+    write: W,
+) -> std::result::Result<(), String>
+where
+    L: FnMut() -> std::result::Result<Option<(String, u64)>, String>,
+    W: FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String>,
+{
+    update_json_conditionally_with_io(
         5,
-        "transcode admission",
+        TRANSCODE_ADMISSION_OPERATION,
         |current: Option<BlobMetadata>| {
             let Some(mut current) = current else {
                 return Ok(ConditionalJsonMutation::Complete(()));
@@ -1146,9 +1167,22 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
                 time_to_live: None,
             })
         },
-    )?;
-    invalidate_metadata_cache(&before.sha256);
-    Ok(())
+        lookup,
+        write,
+    )
+}
+
+/// Returns true when `mark_transcode_admitted` failed solely due to CAS retry
+/// exhaustion (five consecutive precondition failures while transcode fields
+/// stayed unchanged, such as stale edge KV generations or concurrent writes to
+/// other metadata fields).
+pub(crate) fn is_transcode_admission_cas_conflict(error: &BlossomError) -> bool {
+    matches!(
+        error,
+        BlossomError::MetadataError(message)
+            if message.strip_suffix(" changed too many times")
+                == Some(TRANSCODE_ADMISSION_OPERATION)
+    )
 }
 
 /// Additional metadata recorded alongside transcode status updates.
@@ -1289,9 +1323,12 @@ pub fn update_transcode_status_with_metadata(
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = with_json_store_io(&key, "blob metadata", true, |lookup, write| {
-        update_transcode_status_with_io(status, new_size, dim, update, lookup, write)
-    })?
+    let result = with_json_store_io(
+        &key,
+        "blob metadata",
+        Some("transcode_status"),
+        |lookup, write| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),
+    )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
@@ -2914,5 +2951,68 @@ mod kv_write_rate_tests {
             Err(KVStoreError::ItemPreconditionFailed)
         ));
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn transcode_admission_cas_conflict_matches_only_retry_exhaustion() {
+        let before: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": "a1".repeat(32),
+            "size": 100,
+            "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z",
+            "owner": "b2".repeat(32),
+            "status": "active",
+            "transcode_status": "pending"
+        }))
+        .unwrap();
+        let json = serde_json::to_string(&before).unwrap();
+
+        let mut attempts = 0usize;
+        let exhaustion = mark_transcode_admitted_with_io(
+            &before,
+            || Ok(Some((json.clone(), 1))),
+            |_, _, _| {
+                attempts += 1;
+                Ok(false)
+            },
+        )
+        .expect_err("rejected conditional writes must exhaust retries");
+        assert_eq!(attempts, 5);
+        assert!(is_transcode_admission_cas_conflict(
+            &BlossomError::MetadataError(exhaustion)
+        ));
+
+        let io_err = mark_transcode_admitted_with_io(
+            &before,
+            || Ok(Some((json.clone(), 1))),
+            |_, _, _| Err("Failed to store transcode admission: timeout".into()),
+        )
+        .expect_err("store error must propagate");
+        assert!(!is_transcode_admission_cas_conflict(
+            &BlossomError::MetadataError(io_err)
+        ));
+
+        assert!(!is_transcode_admission_cas_conflict(
+            &BlossomError::StorageError("transcode admission changed too many times".into())
+        ));
+
+        let mut progressed = before.clone();
+        progressed.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        let progressed_json = serde_json::to_string(&progressed).unwrap();
+        let mut lookups = 0usize;
+        mark_transcode_admitted_with_io(
+            &before,
+            || {
+                lookups += 1;
+                if lookups == 1 {
+                    Ok(Some((json.clone(), 1)))
+                } else {
+                    Ok(Some((progressed_json.clone(), 2)))
+                }
+            },
+            |_, _, _| Ok(false),
+        )
+        .expect("worker callback advancing transcode fields completes cleanly");
+        assert_eq!(lookups, 2);
     }
 }
