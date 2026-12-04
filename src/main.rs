@@ -5466,6 +5466,13 @@ enum VanishErrorStage {
     Other,
 }
 
+fn vanish_finish_error_stage(stage: crate::storage::VanishFinishStage) -> VanishErrorStage {
+    match stage {
+        crate::storage::VanishFinishStage::PhaseRecord => VanishErrorStage::PhaseRecord,
+        crate::storage::VanishFinishStage::FinalIntent => VanishErrorStage::FinalIntent,
+    }
+}
+
 impl VanishErrorStages {
     fn record(&mut self, stage: VanishErrorStage, count: u32) {
         let slot = match stage {
@@ -5776,6 +5783,25 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 pubkey, error
             );
             execution.add_error(VanishErrorStage::Other);
+            // Still emit the timing record: it is the only retained trace of
+            // a counted failure.
+            let timing = vanish_timing_record(
+                &VanishTimingCounters {
+                    errors: execution.errors,
+                    error_stages: execution.error_stages,
+                    total_ms: started.elapsed().as_millis(),
+                    ..VanishTimingCounters::default()
+                },
+                &VanishStorageTimings::default(),
+                DeliveryProbeCounts::default(),
+                0,
+            );
+            if let Err(error) = dispatch_vanish_timing_log(&timing) {
+                eprintln!(
+                    "[VANISH] pubkey={} failed to dispatch timing: {}",
+                    pubkey, error
+                );
+            }
             return execution;
         }
     };
@@ -5919,6 +5945,11 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         // the list for a caller with a cheaper credential, and are neither an
         // error nor pending work for this caller.
         let mut budget_refused_hashes: HashSet<String> = HashSet::new();
+        let held_hashes: HashSet<String> = physical_plan
+            .held
+            .iter()
+            .map(|hash| hash.to_lowercase())
+            .collect();
         let (physical_hashes, storage_result) = if physical_plan.run.is_empty() {
             (Vec::new(), crate::storage::VanishStorageResult::default())
         } else {
@@ -5971,14 +6002,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 &storage_result.failed_hashes,
                 &storage_result.remaining_hashes,
             ) {
-                let stage = match stage {
-                    crate::storage::VanishFinishStage::PhaseRecord => {
-                        VanishErrorStage::PhaseRecord
-                    }
-                    crate::storage::VanishFinishStage::FinalIntent => {
-                        VanishErrorStage::FinalIntent
-                    }
-                };
+                let stage = vanish_finish_error_stage(stage);
                 eprintln!(
                     "[VANISH] pubkey={} hash={} failed to record purge phase stage={:?}: {}",
                     pubkey, hash, stage, error
@@ -5991,12 +6015,13 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         // they never stay pending with no final intent. Idempotent.
         for hash in &erase_hashes {
             if wave_epochs.contains_key(&hash.to_lowercase()) || phase_blocked.contains(&hash.to_lowercase()) {
-                if let Err(error) = crate::b2_cdn_phase::ensure_final_intent(hash) {
+                if let Err((stage, error)) = crate::b2_cdn_phase::ensure_final_intent_by_stage(hash) {
+                    let stage = vanish_finish_error_stage(stage);
                     eprintln!(
-                        "[VANISH] pubkey={} hash={} failed to ensure final purge intent: {}",
-                        pubkey, hash, error
+                        "[VANISH] pubkey={} hash={} failed to ensure final purge intent stage={:?}: {}",
+                        pubkey, hash, stage, error
                     );
-                    execution.add_error(VanishErrorStage::FinalIntent);
+                    execution.add_error(stage);
                 }
             }
         }
@@ -6044,8 +6069,17 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         }
         let mut finalize_blobs = Vec::new();
         for blob in erase {
-            if budget_refused_hashes.contains(&blob.hash.to_lowercase())
-                || budget_refused_sources.contains(&blob.hash)
+            // A source with any held storage hash is already counted as
+            // pending above, so a refusal of its other hash must not count it
+            // a second time as refused.
+            let source_held = held_hashes.contains(&blob.hash.to_lowercase())
+                || derived_cleanup.iter().any(|plan| {
+                    plan.source_hash.eq_ignore_ascii_case(&blob.hash)
+                        && held_hashes.contains(&plan.audio_hash.to_lowercase())
+                });
+            if !source_held
+                && (budget_refused_hashes.contains(&blob.hash.to_lowercase())
+                    || budget_refused_sources.contains(&blob.hash))
             {
                 execution.budget_refused = execution.budget_refused.saturating_add(1);
                 retry_hashes.push(blob.hash);
