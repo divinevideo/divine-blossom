@@ -426,8 +426,11 @@ fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
             }
         }
         "index" => {
-            metadata::add_to_recent_index(&i.sha256)?;
-            metadata::add_to_user_index(&i.owner)?;
+            // Archive imports already record each creator's per-user list (`list:<owner>`) during
+            // `admit` and `register`. Do not mutate the global `index:recent` (200-entry admin
+            // recent-uploads list, which suffers 5-retry CAS contention across concurrent followup
+            // workers and crowds out live user uploads) or the monolithic `index:users` key (which
+            // is near Fastly KV's 25 MB value ceiling).
         }
         _ => return Err(invalid()),
     }
@@ -924,6 +927,71 @@ mod tests {
         let denied=call(&first,"admit");
         assert_eq!(denied["items"][0]["error"],"policy_denied");
         assert_eq!(denied["items"][0]["diagnostic"],serde_json::json!({"stage":"policy"}));
+    }
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_process_index_preserves_policy_without_touching_global_indexes() {
+        let mut i = sample("7", "8", "9");
+        let store = metadata::open_store().unwrap();
+
+        // Unknown items are rejected before registration.
+        let unregistered = call(&i, "process-index");
+        assert_eq!(unregistered["items"][0]["ok"], false);
+        assert_eq!(unregistered["items"][0]["error"], "policy_denied");
+
+        // Admitted-but-unregistered items (with list:<owner> already written) are still rejected.
+        let admitted = call(&i, "admit");
+        assert_eq!(admitted["items"][0]["ok"], true);
+        let admitted_only = call(&i, "process-index");
+        assert_eq!(admitted_only["items"][0]["ok"], false);
+        assert_eq!(admitted_only["items"][0]["error"], "policy_denied");
+
+        // Register through the archive control plane.
+        i.generation = Some(admitted["items"][0]["result"]["generation"].as_str().unwrap().into());
+        i.file_id = Some("fixture-version".into());
+        i.bucket = Some("b2".into());
+        let registered = call(&i, "register");
+        assert_eq!(registered["items"][0]["ok"], true);
+        assert!(metadata::get_user_blobs(&i.owner).unwrap().contains(&i.sha256));
+
+        // Absent global monolith keys remain absent (not initialized) after process-index.
+        let first_index = call(&i, "process-index");
+        assert_eq!(first_index["items"][0]["ok"], true);
+        assert_eq!(first_index["items"][0]["result"], serde_json::json!({"accepted": true}));
+        assert!(matches!(store.lookup("index:recent"), Err(KVStoreError::ItemNotFound)));
+        assert!(matches!(store.lookup("index:users"), Err(KVStoreError::ItemNotFound)));
+
+        // Existing global monolith keys are never read or overwritten (invalid JSON sentinels stay intact).
+        store.insert("index:recent", "sentinel-untouched-recent").unwrap();
+        store.insert("index:users", "sentinel-untouched-users").unwrap();
+        let indexed = call(&i, "process-index");
+        assert_eq!(indexed["items"][0]["ok"], true);
+        assert_eq!(indexed["items"][0]["result"], serde_json::json!({"accepted": true}));
+        assert_eq!(
+            store.lookup("index:recent").unwrap().take_body().into_string(),
+            "sentinel-untouched-recent"
+        );
+        assert_eq!(
+            store.lookup("index:users").unwrap().take_body().into_string(),
+            "sentinel-untouched-users"
+        );
+
+        // Policy enforcement still rejects fenced owners and unlinked receipts.
+        fence_account(&i.owner).unwrap();
+        let fenced = call(&i, "process-index");
+        assert_eq!(fenced["items"][0]["ok"], false);
+        assert_eq!(fenced["items"][0]["error"], "policy_denied");
+
+        let mut second = sample("7", "a", "b");
+        let admitted_second = call(&second, "admit");
+        second.generation = Some(admitted_second["items"][0]["result"]["generation"].as_str().unwrap().into());
+        second.file_id = i.file_id.clone();
+        second.bucket = i.bucket.clone();
+        assert_eq!(call(&second, "register")["items"][0]["ok"], true);
+        unlink_owner(&second.sha256, &second.owner).unwrap();
+        let unlinked = call(&second, "process-index");
+        assert_eq!(unlinked["items"][0]["ok"], false);
+        assert_eq!(unlinked["items"][0]["error"], "policy_denied");
     }
 
 }
