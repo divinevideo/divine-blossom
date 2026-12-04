@@ -18,6 +18,11 @@ pub(crate) enum Stage {
     ParentRelease,
     ArchiveAdmissionCas,
     BlobRead,
+    ProcessThumbnail,
+    ProcessTranscode,
+    ProcessTranscript,
+    ProcessModeration,
+    ProcessIndex,
 }
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]

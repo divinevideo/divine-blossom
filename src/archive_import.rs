@@ -374,36 +374,56 @@ fn register(i: &Item) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"receipt":receipt}))
 }
 fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
-    policy(i)?;
-    if !read(&i.sha256)?.receipts.contains_key(&i.owner) {
+    with_stage(Stage::Policy, || policy(i))?;
+    if !with_stage(Stage::ArchiveRead, || read(&i.sha256))?
+        .receipts
+        .contains_key(&i.owner)
+    {
         return Err(denied());
     }
     match phase {
-        "thumbnail" => {
+        "thumbnail" => with_stage(Stage::ProcessThumbnail, || {
             let response = crate::generate_thumbnail_on_demand(&i.sha256, None)?;
             if response.get_status() != StatusCode::OK {
                 return Err(unavailable());
             }
-        }
+            Ok(serde_json::json!({"accepted":true}))
+        }),
         "transcode" | "transcript" => {
-            let path = if phase == "transcode" {
-                "transcode"
+            let stage = if phase == "transcode" {
+                Stage::ProcessTranscode
             } else {
-                "transcribe"
+                Stage::ProcessTranscript
             };
-            let host = crate::CLOUD_RUN_TRANSCODER_HOST;
-            let mut req = Request::post(format!("https://{host}/{path}"));
-            req.set_header("Host", host);
-            req.set_header("Content-Type", "application/json");
-            req.set_body(serde_json::json!({"hash":i.sha256,"owner":i.owner}).to_string());
-            let response = req
-                .send(crate::TRANSCODER_BACKEND)
-                .map_err(|_| unavailable())?;
-            if !response.get_status().is_success() {
-                return Err(unavailable());
-            }
+            with_stage(stage, || {
+                let path = if phase == "transcode" {
+                    "transcode"
+                } else {
+                    "transcribe"
+                };
+                let host = crate::CLOUD_RUN_TRANSCODER_HOST;
+                let mut req = Request::post(format!("https://{host}/{path}"));
+                req.set_header("Host", host);
+                req.set_header("Content-Type", "application/json");
+                req.set_body(serde_json::json!({"hash":i.sha256,"owner":i.owner}).to_string());
+                let response = req
+                    .send(crate::TRANSCODER_BACKEND)
+                    .map_err(|_| unavailable())?;
+                if !response.get_status().is_success() {
+                    return Err(unavailable());
+                }
+                Ok(serde_json::json!({"accepted":true}))
+            })
         }
-        "moderation" => {
+        "moderation" => with_stage(Stage::ProcessModeration, || {
+            // Moderation runs reactively on user reports; pre-screening archive imports is
+            // opt-in via `archive_import_moderation_enabled=true` in blossom_config.
+            if crate::storage::optional_config("archive_import_moderation_enabled")?
+                .as_deref()
+                != Some("true")
+            {
+                return Ok(serde_json::json!({"accepted":true,"skipped":"reactive_moderation"}));
+            }
             let secret = fastly::secret_store::SecretStore::open("blossom_secrets")
                 .map_err(|_| unavailable())?
                 .get("moderation_api_token")
@@ -424,14 +444,18 @@ fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
             if !response.get_status().is_success() {
                 return Err(unavailable());
             }
-        }
-        "index" => {
-            metadata::add_to_recent_index(&i.sha256)?;
-            metadata::add_to_user_index(&i.owner)?;
-        }
-        _ => return Err(invalid()),
+            Ok(serde_json::json!({"accepted":true}))
+        }),
+        "index" => with_stage(Stage::ProcessIndex, || {
+            // Per-owner `list:{owner}`, `blob:{sha256}`, `refs:{sha256}`, and `stats:global`
+            // are already updated by `admit`, `register`, and `aggregate`. Skip the global
+            // admin dashboard keys (`index:recent` and monolithic `index:users`) so bulk
+            // archive imports do not CAS-contend on `index:recent` or breach Fastly KV's
+            // 25 MiB value limit on `index:users`.
+            Ok(serde_json::json!({"accepted":true,"skipped":"global_index_disabled"}))
+        }),
+        _ => Err(invalid()),
     }
-    Ok(serde_json::json!({"accepted":true}))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -924,6 +948,47 @@ mod tests {
         let denied=call(&first,"admit");
         assert_eq!(denied["items"][0]["error"],"policy_denied");
         assert_eq!(denied["items"][0]["diagnostic"],serde_json::json!({"stage":"policy"}));
+    }
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_followup_index_and_reactive_moderation_enforce_policy_and_skip_global_hotspots() {
+        let mut i = sample("7", "8", "9");
+        // Unregistered items are denied before skipping index or moderation.
+        let denied_index = call(&i, "process-index");
+        assert_eq!(denied_index["items"][0]["ok"], false);
+        assert_eq!(denied_index["items"][0]["error"], "policy_denied");
+        let denied_mod = call(&i, "process-moderation");
+        assert_eq!(denied_mod["items"][0]["ok"], false);
+        assert_eq!(denied_mod["items"][0]["error"], "policy_denied");
+
+        let admitted = admit(&i).unwrap();
+        i.generation = Some(admitted["generation"].as_str().unwrap().into());
+        i.file_id = Some("fixture-version".into());
+        i.bucket = Some("b2".into());
+        register(&i).unwrap();
+
+        let index_res = call(&i, "process-index");
+        assert_eq!(index_res["items"][0]["ok"], true);
+        assert_eq!(index_res["items"][0]["result"]["accepted"], true);
+        assert_eq!(index_res["items"][0]["result"]["skipped"], "global_index_disabled");
+        // Global dashboard keys remain untouched by archive imports.
+        let store = metadata::open_store().unwrap();
+        assert!(matches!(store.lookup("index:recent"), Err(KVStoreError::ItemNotFound)));
+        assert!(matches!(store.lookup("index:users"), Err(KVStoreError::ItemNotFound)));
+
+        let mod_res = call(&i, "process-moderation");
+        assert_eq!(mod_res["items"][0]["ok"], true);
+        assert_eq!(mod_res["items"][0]["result"]["accepted"], true);
+        assert_eq!(mod_res["items"][0]["result"]["skipped"], "reactive_moderation");
+
+        // Policy revocation still denies both phases after registration.
+        fence_account(&i.owner).unwrap();
+        let revoked_index = call(&i, "process-index");
+        assert_eq!(revoked_index["items"][0]["error"], "policy_denied");
+        assert_eq!(revoked_index["items"][0]["diagnostic"], serde_json::json!({"stage":"policy"}));
+        let revoked_mod = call(&i, "process-moderation");
+        assert_eq!(revoked_mod["items"][0]["error"], "policy_denied");
+        assert_eq!(revoked_mod["items"][0]["diagnostic"], serde_json::json!({"stage":"policy"}));
     }
 
 }
