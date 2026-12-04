@@ -72,7 +72,7 @@ fn update_json_conditionally_with_stale_generation_fallback<T, R, F>(
     key: &str,
     max_attempts: usize,
     operation: &str,
-    route: &'static str,
+    route: StaleFallbackRoute,
     mutate: F,
 ) -> Result<R>
 where
@@ -97,12 +97,58 @@ where
     )
 }
 
+/// Write paths opted into the stale-generation fallback (issue #427).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleFallbackRoute {
+    /// The vanish sweep's own per-account list update.
+    VanishList,
+    /// The transcoder's status webhook, and no other transcode-status writer.
+    TranscodeStatus,
+}
+
+impl StaleFallbackRoute {
+    fn name(self) -> &'static str {
+        match self {
+            Self::VanishList => "vanish_list",
+            Self::TranscodeStatus => "transcode_status",
+        }
+    }
+
+    /// Last check before the unconditional overwrite. The overwrite cannot keep the
+    /// erasure `null` fence, so a status write never runs for an owner whose account
+    /// erasure has started (that marker is stored before any blob metadata is erased).
+    fn permits_overwrite(self, value: &str) -> bool {
+        match self {
+            Self::VanishList => true,
+            Self::TranscodeStatus => transcode_fallback_permitted(value, |owner| {
+                match crate::kv_origin::lookup(&vanish_in_progress_key(owner)) {
+                    Ok(Some(marker)) => Some(marker.is_some()),
+                    Ok(None) | Err(_) => None,
+                }
+            }),
+        }
+    }
+}
+
+/// Allow a fallback status overwrite only for a live record whose owner the KV origin
+/// confirms has no account erasure in progress. `vanish_marker` returns `None` when the
+/// origin cannot answer.
+fn transcode_fallback_permitted(
+    value: &str,
+    vanish_marker: impl FnOnce(&str) -> Option<bool>,
+) -> bool {
+    match serde_json::from_str::<Option<BlobMetadata>>(value) {
+        Ok(Some(metadata)) => vanish_marker(&metadata.owner) == Some(false),
+        _ => false,
+    }
+}
+
 type JsonLookup<'a> = dyn FnMut() -> std::result::Result<Option<(String, u64)>, String> + 'a;
 type JsonWrite<'a> =
     dyn FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String> + 'a;
 type JsonConfirm<'a> = dyn FnMut() -> Option<Option<(String, u64)>> + 'a;
 type JsonOverwrite<'a> =
-    dyn FnMut(String, Option<Duration>) -> std::result::Result<(), String> + 'a;
+    dyn FnMut(String, Option<Duration>) -> std::result::Result<bool, String> + 'a;
 type JsonFallback<'a, 'b> =
     StaleGenerationFallback<&'b mut JsonConfirm<'a>, &'b mut JsonOverwrite<'a>>;
 
@@ -112,7 +158,7 @@ fn with_json_store_io<R>(
     key: &str,
     operation: &str,
     diagnose_status_failure: bool,
-    fallback_route: Option<&'static str>,
+    fallback_route: Option<StaleFallbackRoute>,
     run: impl FnOnce(
         &mut JsonLookup<'_>,
         &mut JsonWrite<'_>,
@@ -127,22 +173,27 @@ fn with_json_store_io<R>(
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
-    let mut confirm = || match crate::kv_origin::lookup(key) {
-        Ok(Some(origin)) => Some(origin.map(|entry| {
+    // Paths that did not opt in never confirm, so they can never overwrite.
+    let mut confirm = || match fallback_route.map(|_| crate::kv_origin::lookup(key)) {
+        Some(Ok(Some(origin))) => Some(origin.map(|entry| {
             (
                 String::from_utf8_lossy(&entry.body).into_owned(),
                 entry.generation,
             )
         })),
-        Ok(None) | Err(_) => None,
+        _ => None,
     };
     let mut overwrite = |value: String, time_to_live: Option<Duration>| {
+        if !fallback_route.is_some_and(|route| route.permits_overwrite(&value)) {
+            return Ok(false);
+        }
         let insert = store.build_insert();
         let insert = match time_to_live {
             Some(ttl) => insert.time_to_live(ttl),
             None => insert,
         };
         observe_kv(KvOperation::InsertOverwrite, insert.execute(key, value))
+            .map(|()| true)
             .map_err(|error| format!("Failed to store {operation}: {error}"))
     };
     let mut fallback: JsonFallback<'_, '_> = StaleGenerationFallback {
@@ -216,7 +267,11 @@ fn with_json_store_io<R>(
         &mut fallback,
     );
     if let (Some(route), Some(outcome)) = (fallback_route, fallback.outcome) {
-        crate::request_log::emit_kv_stale_generation_fallback(route, outcome, conflicts.get());
+        crate::request_log::emit_kv_stale_generation_fallback(
+            route.name(),
+            outcome,
+            conflicts.get(),
+        );
     }
     if result.is_err() {
         if diagnose_status_failure {
@@ -1146,7 +1201,7 @@ pub fn update_user_list_for_vanish(
         &key,
         MAX_ATTEMPTS,
         "list for vanish update",
-        "vanish_list",
+        StaleFallbackRoute::VanishList,
         vanish_user_list_mutation(removals, retry_hashes),
     )
 }
@@ -1191,7 +1246,7 @@ pub fn update_blob_status(hash: &str, status: BlobStatus) -> Result<()> {
 /// Update transcode status for a video blob
 pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStatus) -> Result<()> {
     let generation = edge_transcode_status_generation(status);
-    update_transcode_status_with_metadata(
+    update_transcode_status_record(
         hash,
         status,
         None,
@@ -1200,6 +1255,7 @@ pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStat
             generation,
             ..TranscodeMetadataUpdate::default()
         },
+        None,
     )?;
     Ok(())
 }
@@ -1367,6 +1423,9 @@ fn generation_rejection(
 }
 
 /// Update transcode status and associated failure metadata for a video blob.
+///
+/// Only the transcoder status webhook calls this, so only it gets the stale-generation
+/// fallback; other writers go through [`update_transcode_status`].
 pub fn update_transcode_status_with_metadata(
     hash: &str,
     status: crate::blossom::TranscodeStatus,
@@ -1374,12 +1433,30 @@ pub fn update_transcode_status_with_metadata(
     dim: Option<String>,
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
+    update_transcode_status_record(
+        hash,
+        status,
+        new_size,
+        dim,
+        update,
+        Some(StaleFallbackRoute::TranscodeStatus),
+    )
+}
+
+fn update_transcode_status_record(
+    hash: &str,
+    status: crate::blossom::TranscodeStatus,
+    new_size: Option<u64>,
+    dim: Option<String>,
+    update: TranscodeMetadataUpdate,
+    fallback_route: Option<StaleFallbackRoute>,
+) -> Result<StatusUpdateOutcome> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
     let result = with_json_store_io(
         &key,
         "blob metadata",
         true,
-        Some("transcode_status"),
+        fallback_route,
         |lookup, write, fallback| {
             update_transcode_status_with_io(status, new_size, dim, update, lookup, write, fallback)
         },
@@ -2430,7 +2507,7 @@ mod tests {
         let mut confirm = || Some(Some((stored.clone(), origin_generation)));
         let mut overwrite = |value: String, ttl| {
             overwrites.borrow_mut().push((value, ttl));
-            Ok(())
+            Ok(true)
         };
         let mut fallback = fallback_io(&mut confirm, &mut overwrite);
         let result = super::update_transcode_status_with_io(
@@ -2473,6 +2550,36 @@ mod tests {
     }
 
     #[test]
+    fn transcode_fallback_requires_origin_to_rule_out_owner_erasure() {
+        use super::transcode_fallback_permitted;
+        let live = serde_json::to_string(&Some(status_fixture())).unwrap();
+        let owner = "b2".repeat(32);
+        let no_vanish = |seen: &str| {
+            assert_eq!(seen, owner);
+            Some(false)
+        };
+        assert!(transcode_fallback_permitted(&live, no_vanish));
+        // Erasure has started for the owner: its null fence may land at any moment.
+        assert!(!transcode_fallback_permitted(&live, |_| Some(true)));
+        // The origin could not answer, so erasure cannot be ruled out.
+        assert!(!transcode_fallback_permitted(&live, |_| None));
+        // Never write over an erased record or anything unparseable.
+        assert!(!transcode_fallback_permitted("null", |_| Some(false)));
+        assert!(!transcode_fallback_permitted("{", |_| Some(false)));
+    }
+
+    #[test]
+    fn fallback_routes_keep_stable_names_and_vanish_list_needs_no_owner_check() {
+        use super::StaleFallbackRoute;
+        assert!(StaleFallbackRoute::VanishList.permits_overwrite("[]"));
+        assert_eq!(StaleFallbackRoute::VanishList.name(), "vanish_list");
+        assert_eq!(
+            StaleFallbackRoute::TranscodeStatus.name(),
+            "transcode_status"
+        );
+    }
+
+    #[test]
     fn status_cas_does_not_overwrite_when_origin_generation_moved() {
         use blossom_core::conditional_update::StaleFallbackOutcome;
         let (result, outcome, overwrites, writes) = stale_status_update(101);
@@ -2502,7 +2609,7 @@ mod tests {
             let mut confirm = || origin.clone();
             let mut overwrite = |value: String, ttl| {
                 overwrites.borrow_mut().push((value, ttl));
-                Ok(())
+                Ok(true)
             };
             let mut fallback = fallback_io(&mut confirm, &mut overwrite);
             let result = update_json_conditionally_with_stale_fallback(

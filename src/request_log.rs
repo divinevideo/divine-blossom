@@ -293,6 +293,8 @@ fn kv_stale_generation_fallback_record(
             StaleFallbackOutcome::AlreadyApplied => "already_applied",
             StaleFallbackOutcome::GenerationChanged => "generation_changed",
             StaleFallbackOutcome::Unconfirmed => "unconfirmed",
+            StaleFallbackOutcome::Refused => "refused",
+            StaleFallbackOutcome::OverwriteFailed => "overwrite_failed",
         },
         "conflicts": conflicts,
     })
@@ -369,6 +371,14 @@ mod tests {
                 8
             )["outcome"],
             "generation_changed"
+        );
+        assert_eq!(
+            kv_stale_generation_fallback_record(
+                "transcode_status",
+                StaleFallbackOutcome::OverwriteFailed,
+                8
+            )["outcome"],
+            "overwrite_failed"
         );
     }
 

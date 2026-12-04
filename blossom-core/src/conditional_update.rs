@@ -96,6 +96,10 @@ pub enum StaleFallbackOutcome {
     GenerationChanged,
     /// No confirming read was available, so nothing was written.
     Unconfirmed,
+    /// The caller's last check before the overwrite declined it, so nothing was written.
+    Refused,
+    /// The overwrite itself failed.
+    OverwriteFailed,
 }
 
 /// Escape hatch for generation-conditional writes the store keeps rejecting even though
@@ -106,7 +110,8 @@ pub enum StaleFallbackOutcome {
 pub struct StaleGenerationFallback<C, O> {
     /// Fresh authoritative read (the KV origin); `None` when it cannot confirm.
     pub confirm: C,
-    /// Unconditional write of the serialized value with its time-to-live.
+    /// Unconditional write of the serialized value with its time-to-live. Returns
+    /// `Ok(false)` when a caller-specific check declines the write instead.
     pub overwrite: O,
     /// Set when the fallback ran, so the caller can count each outcome.
     pub outcome: Option<StaleFallbackOutcome>,
@@ -130,7 +135,7 @@ where
     L: FnMut() -> Result<Option<(String, u64)>, String>,
     W: FnMut(String, Option<u64>, Option<Duration>) -> Result<bool, String>,
     C: FnMut() -> Option<Option<(String, u64)>>,
-    O: FnMut(String, Option<Duration>) -> Result<(), String>,
+    O: FnMut(String, Option<Duration>) -> Result<bool, String>,
 {
     let rejected = match run_conditional_attempts(
         max_attempts,
@@ -171,9 +176,20 @@ where
         } => {
             let value = serde_json::to_string(&value)
                 .map_err(|error| format!("Failed to serialize {operation}: {error}"))?;
-            (fallback.overwrite)(value, time_to_live)?;
-            fallback.outcome = Some(StaleFallbackOutcome::Written);
-            Ok(result)
+            match (fallback.overwrite)(value, time_to_live) {
+                Ok(true) => {
+                    fallback.outcome = Some(StaleFallbackOutcome::Written);
+                    Ok(result)
+                }
+                Ok(false) => {
+                    fallback.outcome = Some(StaleFallbackOutcome::Refused);
+                    Err(exhausted(operation))
+                }
+                Err(error) => {
+                    fallback.outcome = Some(StaleFallbackOutcome::OverwriteFailed);
+                    Err(error)
+                }
+            }
         }
     }
 }
@@ -350,7 +366,7 @@ mod tests {
             || Some(Some((r#"["old"]"#.to_string(), 7))),
             |value: String, ttl| {
                 overwrites.borrow_mut().push((value, ttl));
-                Ok(())
+                Ok(true)
             },
         );
 
@@ -386,7 +402,7 @@ mod tests {
                 confirms.set(confirms.get() + 1);
                 Some(Some((r#"["old"]"#.to_string(), generation.get())))
             },
-            |_: String, _| -> Result<(), String> { panic!("contention must not overwrite") },
+            |_: String, _| -> Result<bool, String> { panic!("contention must not overwrite") },
         );
         // Another writer advances the generation between attempts.
         let error = update_json_conditionally_with_stale_fallback(
@@ -432,7 +448,7 @@ mod tests {
         for (confirmation, expected) in cases {
             let mut fallback = stale_fallback(
                 || confirmation.clone(),
-                |_: String, _| -> Result<(), String> {
+                |_: String, _| -> Result<bool, String> {
                     panic!("unconfirmed fallback must not write")
                 },
             );
@@ -451,11 +467,38 @@ mod tests {
     }
 
     #[test]
+    fn stale_fallback_counts_refused_and_failed_overwrites() {
+        use super::{update_json_conditionally_with_stale_fallback, StaleFallbackOutcome};
+        for (overwrite_result, expected) in [
+            (Ok(false), StaleFallbackOutcome::Refused),
+            (
+                Err("store down".to_string()),
+                StaleFallbackOutcome::OverwriteFailed,
+            ),
+        ] {
+            let mut fallback = stale_fallback(
+                || Some(Some((r#"["old"]"#.to_string(), 7))),
+                |_: String, _| overwrite_result.clone(),
+            );
+            let result = update_json_conditionally_with_stale_fallback(
+                2,
+                "test list",
+                append_hash,
+                || Ok(Some((r#"["old"]"#.to_string(), 7))),
+                |_, _, _| Ok(false),
+                &mut fallback,
+            );
+            assert!(result.is_err());
+            assert_eq!(fallback.outcome, Some(expected));
+        }
+    }
+
+    #[test]
     fn stale_fallback_skips_write_when_confirmed_value_already_has_the_change() {
         use super::{update_json_conditionally_with_stale_fallback, StaleFallbackOutcome};
         let mut fallback = stale_fallback(
             || Some(Some((r#"["old","new"]"#.to_string(), 7))),
-            |_: String, _| -> Result<(), String> { panic!("nothing left to write") },
+            |_: String, _| -> Result<bool, String> { panic!("nothing left to write") },
         );
         let result = update_json_conditionally_with_stale_fallback(
             2,
