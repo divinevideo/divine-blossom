@@ -6405,12 +6405,25 @@ mod tests {
     #[test]
     #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
     fn upload_vanishing_uploader_refused_contract() {
+        let store = crate::metadata::open_store().unwrap();
         let uploader = crate::upload_routing_tests::upload_request_pubkey();
+        let marker_key = format!("vanish_in_progress:v1:{uploader}");
         let in_flight = "6".repeat(64);
+        let late = "8".repeat(64);
         let fresh = "4".repeat(64);
         // A session admitted before the account's erasure started.
         assert_resumable_session(resumable_init(&in_flight).unwrap());
         crate::metadata::mark_vanish_in_progress(&uploader).unwrap();
+        let since = crate::metadata::vanish_marker(&uploader)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // A repeated vanish request keeps the original start time.
+        crate::metadata::mark_vanish_in_progress(&uploader).unwrap();
+        assert_eq!(
+            crate::metadata::vanish_marker(&uploader).unwrap(),
+            Some(Some(since))
+        );
 
         // New uploads stop before any bytes are accepted (issue #427), so the vanish
         // stays the only writer to the account's list.
@@ -6424,12 +6437,44 @@ mod tests {
 
         // The upload already in flight still lists its blob, so the vanish erases it.
         assert_eq!(
-            resumable_complete(&in_flight).unwrap().get_status().as_u16(),
+            resumable_complete(&in_flight)
+                .unwrap()
+                .get_status()
+                .as_u16(),
             200
         );
         assert!(crate::metadata::get_user_blobs(&uploader)
             .unwrap()
             .contains(&in_flight));
+
+        // After the drain no completion reaches the upload service, including one for a
+        // session the upload service opened without asking the edge.
+        let drained = since - crate::metadata::VANISH_UPLOAD_DRAIN.as_secs();
+        store
+            .insert(
+                &marker_key,
+                serde_json::json!({"version": 1, "state": "in_progress", "since": drained})
+                    .to_string(),
+            )
+            .unwrap();
+        assert_upload_refused(resumable_complete(&late), deleting);
+        assert!(!crate::metadata::get_user_blobs(&uploader)
+            .unwrap()
+            .contains(&late));
+
+        // A marker from before start times existed gets one on the next vanish request.
+        store
+            .insert(&marker_key, r#"{"version":1,"state":"in_progress"}"#)
+            .unwrap();
+        assert_eq!(
+            crate::metadata::vanish_marker(&uploader).unwrap(),
+            Some(None)
+        );
+        crate::metadata::mark_vanish_in_progress(&uploader).unwrap();
+        assert!(crate::metadata::vanish_marker(&uploader)
+            .unwrap()
+            .unwrap()
+            .is_some_and(|upgraded| upgraded >= since));
 
         crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
         assert_resumable_session(resumable_init(&fresh).unwrap());

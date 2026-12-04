@@ -4573,6 +4573,28 @@ fn refuse_upload_during_vanish(uploader: &str) -> Result<()> {
     Ok(())
 }
 
+/// A session opened before the uploader's erasure started may still complete, so its blob
+/// is listed and erased. Once the drain has elapsed, any session must be newer than the
+/// erasure (for example one opened directly at the upload service), so the completion is
+/// refused before it reaches the upload service and the vanish stays the only list writer.
+fn refuse_completion_after_vanish_drain(uploader: &str) -> Result<()> {
+    let marker = crate::metadata::vanish_marker(uploader)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    if crate::metadata::vanish_upload_drain_elapsed(marker, now) {
+        eprintln!(
+            "[UPLOAD-REFUSED] reason=vanish_upload_drain_elapsed at={}",
+            current_timestamp()
+        );
+        return Err(BlossomError::Forbidden(
+            "Account deletion is in progress".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
     use blossom_core::upload_eligibility::{
         existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
@@ -4791,6 +4813,7 @@ fn handle_upload_complete(
     record: &mut UploadLogRecord,
 ) -> Result<Response> {
     let auth = validate_auth(&req, AuthAction::Upload)?;
+    refuse_completion_after_vanish_drain(&auth.pubkey)?;
     let encoding_requested = upload_encoding_requested(&req)?;
     let auth_header = extract_authorization_header(&req)?;
     let base_url = get_base_url(&req);

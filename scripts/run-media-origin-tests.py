@@ -313,8 +313,9 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "ac" * 32),
                         ], reads
                     elif test == "upload_vanishing_uploader_refused_contract":
-                        # Refused uploads never reach the upload service. The session
-                        # opened before the vanish completes, and uploads resume after it.
+                        # Refused uploads never reach the upload service. A session
+                        # opened before the vanish completes within the drain, a later
+                        # completion is refused, and uploads resume after the vanish.
                         assert reads == [
                             ("POST", "upload", "6" * 64), ("POST", "complete", "6" * 64),
                             ("POST", "upload", "4" * 64),

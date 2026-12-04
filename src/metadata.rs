@@ -277,12 +277,15 @@ const VANISH_AUDIT_COMPLETED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Key prefix for durable account-erasure in-progress state.
 const VANISH_IN_PROGRESS_PREFIX: &str = "vanish_in_progress:v1:";
 
-/// How long an account's vanish marker must have existed before its list update may use
-/// the stale-generation fallback (issue #427). Uploads refuse once the marker exists, but
-/// one admitted just before it still adds to the list when it finishes, and a resumable
-/// upload session lives up to 24 hours (`DEFAULT_RESUMABLE_SESSION_TTL_SECS` in
-/// `cloud-run-upload`). After this age the vanish is the only writer to the list, so its
-/// overwrite cannot drop a concurrent upload.
+/// How long uploads admitted before an account's vanish marker may still finish (issue
+/// #427). New uploads refuse once the marker exists; completions refuse once it is this
+/// old, whatever lifetime the upload service gives its resumable sessions.
+pub(crate) const VANISH_UPLOAD_DRAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the marker must have existed before the vanish list update may use the
+/// stale-generation fallback: the upload drain plus an hour for a completion admitted at
+/// its end to write the list. After this the vanish is the only writer to the list, so
+/// its overwrite cannot drop a concurrent upload.
 const VANISH_FALLBACK_MIN_MARKER_AGE: Duration = Duration::from_secs(25 * 60 * 60);
 
 /// Key prefix for blob references (all uploaders of same content)
@@ -831,8 +834,8 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
-/// The marker's start time comes from the KV origin, so a stale edge copy left by an
-/// earlier, completed vanish cannot make a new one look old.
+/// The fallback reads the marker's start time from the KV origin, so a stale edge copy
+/// left by an earlier, completed vanish cannot make a new one look old.
 fn vanish_marker_since_at_origin(pubkey: &str) -> Option<u64> {
     match crate::kv_origin::lookup(&vanish_in_progress_key(pubkey)) {
         Ok(Some(Some(entry))) => vanish_marker_since(&entry.body),
@@ -846,33 +849,85 @@ fn vanish_list_fallback_permitted(since: Option<u64>, now: u64) -> bool {
     since.is_some_and(|since| now.saturating_sub(since) >= VANISH_FALLBACK_MIN_MARKER_AGE.as_secs())
 }
 
-/// Whether account erasure is in progress for `pubkey`. New uploads and restores refuse
-/// while it is, so the vanish stays the only writer to the account's list.
-pub fn is_vanish_in_progress(pubkey: &str) -> Result<bool> {
+/// The account's vanish marker as this POP sees it: `None` when erasure is not in
+/// progress, otherwise its start time (`None` for a marker without one).
+pub(crate) fn vanish_marker(pubkey: &str) -> Result<Option<Option<u64>>> {
     match observe_kv(
         KvOperation::Lookup,
         open_store()?.lookup(&vanish_in_progress_key(pubkey)),
     ) {
-        Ok(_) => Ok(true),
-        Err(KVStoreError::ItemNotFound) => Ok(false),
+        Ok(mut entry) => Ok(Some(vanish_marker_since(&entry.take_body().into_bytes()))),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
         Err(error) => Err(BlossomError::MetadataError(format!(
             "Failed to read vanish in-progress state: {error}"
         ))),
     }
 }
 
-/// Persist account-erasure state before any blob metadata is mutated. A repeated vanish
-/// request keeps the original start time.
+/// Whether account erasure is in progress for `pubkey`. New uploads and restores refuse
+/// while it is, so the vanish stays the only writer to the account's list.
+pub fn is_vanish_in_progress(pubkey: &str) -> Result<bool> {
+    Ok(vanish_marker(pubkey)?.is_some())
+}
+
+/// Whether an upload completion must refuse: its session can only have been opened after
+/// the account's erasure started, because sessions admitted earlier had the drain to finish.
+pub(crate) fn vanish_upload_drain_elapsed(since: Option<Option<u64>>, now: u64) -> bool {
+    matches!(since, Some(Some(since)) if now.saturating_sub(since) >= VANISH_UPLOAD_DRAIN.as_secs())
+}
+
+/// Persist account-erasure state before any blob metadata is mutated.
+///
+/// The marker is created add-only, so a repeated or overlapping vanish request keeps the
+/// original start time and can never restore an old one after a completed vanish cleared
+/// it. A marker written before start times existed gets one now, conditioned on the
+/// generation read, so a concurrent clear is not undone either. Neither step reads the KV
+/// origin, which would spend a secret slot that B2 erasure needs.
 pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
     let store = open_store()?;
-    let since = vanish_marker_since_at_origin(pubkey).unwrap_or_else(unix_now);
-    store
-        .insert(&vanish_in_progress_key(pubkey), vanish_marker_value(since))
-        .map_err(|error| {
-            BlossomError::MetadataError(format!(
-                "Failed to store vanish in-progress state: {error}"
-            ))
-        })?;
+    let key = vanish_in_progress_key(pubkey);
+    let marker = vanish_marker_value(unix_now());
+    let stored = |error: KVStoreError| {
+        BlossomError::MetadataError(format!("Failed to store vanish in-progress state: {error}"))
+    };
+    match store
+        .build_insert()
+        .mode(InsertMode::Add)
+        .execute(&key, marker.clone())
+    {
+        Ok(()) => {}
+        Err(KVStoreError::ItemPreconditionFailed) => match store.lookup(&key) {
+            Ok(mut existing) => {
+                let generation = existing.current_generation();
+                if vanish_marker_since(&existing.take_body().into_bytes()).is_none() {
+                    // Losing this race only leaves the marker without a start time,
+                    // which keeps the fallback refused.
+                    match store
+                        .build_insert()
+                        .if_generation_match(generation)
+                        .execute(&key, marker)
+                    {
+                        Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => {}
+                        Err(error) => return Err(stored(error)),
+                    }
+                }
+            }
+            // Cleared since the add lost: a new add would start a fresh clock.
+            Err(KVStoreError::ItemNotFound) => {
+                store
+                    .build_insert()
+                    .mode(InsertMode::Add)
+                    .execute(&key, vanish_marker_value(unix_now()))
+                    .or_else(|error| match error {
+                        KVStoreError::ItemPreconditionFailed => Ok(()),
+                        error => Err(error),
+                    })
+                    .map_err(stored)?;
+            }
+            Err(error) => return Err(stored(error)),
+        },
+        Err(error) => return Err(stored(error)),
+    }
     crate::archive_import::fence_account(pubkey)
 }
 
@@ -2514,6 +2569,28 @@ mod tests {
         assert!(!vanish_list_fallback_permitted(None, u64::MAX));
         // A clock behind the marker never counts as old.
         assert!(!vanish_list_fallback_permitted(Some(since), since - 1));
+    }
+
+    #[test]
+    fn upload_completions_refuse_once_the_drain_has_elapsed() {
+        use super::{
+            vanish_upload_drain_elapsed, VANISH_FALLBACK_MIN_MARKER_AGE, VANISH_UPLOAD_DRAIN,
+        };
+        let drain = VANISH_UPLOAD_DRAIN.as_secs();
+        // Completions stop at least an hour before the fallback may overwrite the list.
+        assert!(VANISH_FALLBACK_MIN_MARKER_AGE.as_secs() >= drain + 60 * 60);
+        let since = 1_000_000;
+        assert!(!vanish_upload_drain_elapsed(None, since + drain));
+        assert!(!vanish_upload_drain_elapsed(
+            Some(Some(since)),
+            since + drain - 1
+        ));
+        assert!(vanish_upload_drain_elapsed(
+            Some(Some(since)),
+            since + drain
+        ));
+        // A marker without a start time lets sessions admitted before it finish.
+        assert!(!vanish_upload_drain_elapsed(Some(None), u64::MAX));
     }
 
     #[test]
