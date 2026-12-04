@@ -7,7 +7,8 @@ use crate::blossom::{
 use crate::error::{BlossomError, Result};
 use crate::archive_diagnostics::{note, observe_kv, KvOperation, Reason};
 use blossom_core::conditional_update::{
-    update_json_conditionally_with_io, CasConflictTracker, CasRetryPattern, ConditionalJsonMutation,
+    update_json_conditionally_with_io, update_json_conditionally_with_stale_fallback,
+    CasConflictTracker, CasRetryPattern, ConditionalJsonMutation, StaleGenerationFallback,
 };
 use blossom_core::quarantine::{
     mutate_holds, QuarantineAction, QuarantineHolds, HOLD_CAPACITY_EXCEEDED, HOLD_VERSION_CONFLICT,
@@ -56,14 +57,54 @@ where
     T: DeserializeOwned + Serialize,
     F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
 {
-    with_json_store_io(key, operation, false, |lookup, write| {
+    with_json_store_io(key, operation, false, None, |lookup, write, _| {
         update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
     })
+}
+
+/// [`update_json_conditionally`] plus the bounded stale-generation fallback: one
+/// unconditional write, only after retries are exhausted, every re-read returned the
+/// rejected generation, and a fresh KV origin read still returns it.
+///
+/// TODO(#427): remove once the Fastly support case on generation-conditional write
+/// failures for existing KV items (opened 2026-11-23) is resolved.
+fn update_json_conditionally_with_stale_generation_fallback<T, R, F>(
+    key: &str,
+    max_attempts: usize,
+    operation: &str,
+    route: &'static str,
+    mutate: F,
+) -> Result<R>
+where
+    T: DeserializeOwned + Serialize,
+    F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
+{
+    with_json_store_io(
+        key,
+        operation,
+        false,
+        Some(route),
+        |lookup, write, fallback| {
+            update_json_conditionally_with_stale_fallback(
+                max_attempts,
+                operation,
+                mutate,
+                lookup,
+                write,
+                fallback,
+            )
+        },
+    )
 }
 
 type JsonLookup<'a> = dyn FnMut() -> std::result::Result<Option<(String, u64)>, String> + 'a;
 type JsonWrite<'a> =
     dyn FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String> + 'a;
+type JsonConfirm<'a> = dyn FnMut() -> Option<Option<(String, u64)>> + 'a;
+type JsonOverwrite<'a> =
+    dyn FnMut(String, Option<Duration>) -> std::result::Result<(), String> + 'a;
+type JsonFallback<'a, 'b> =
+    StaleGenerationFallback<&'b mut JsonConfirm<'a>, &'b mut JsonOverwrite<'a>>;
 
 /// Keep provider I/O separate from the read-modify-write transaction so tests can
 /// deterministically interleave a concurrent writer at the storage boundary.
@@ -71,7 +112,12 @@ fn with_json_store_io<R>(
     key: &str,
     operation: &str,
     diagnose_status_failure: bool,
-    run: impl FnOnce(&mut JsonLookup<'_>, &mut JsonWrite<'_>) -> std::result::Result<R, String>,
+    fallback_route: Option<&'static str>,
+    run: impl FnOnce(
+        &mut JsonLookup<'_>,
+        &mut JsonWrite<'_>,
+        &mut JsonFallback<'_, '_>,
+    ) -> std::result::Result<R, String>,
 ) -> Result<R> {
     let store = open_store()?;
     let tracker = std::cell::RefCell::new(CasConflictTracker::default());
@@ -80,6 +126,30 @@ fn with_json_store_io<R>(
     let origin_errors = std::cell::Cell::new(0u32);
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
+    // Only an origin read can confirm the generation: the edge copy is what may be stale.
+    let mut confirm = || match crate::kv_origin::lookup(key) {
+        Ok(Some(origin)) => Some(origin.map(|entry| {
+            (
+                String::from_utf8_lossy(&entry.body).into_owned(),
+                entry.generation,
+            )
+        })),
+        Ok(None) | Err(_) => None,
+    };
+    let mut overwrite = |value: String, time_to_live: Option<Duration>| {
+        let insert = store.build_insert();
+        let insert = match time_to_live {
+            Some(ttl) => insert.time_to_live(ttl),
+            None => insert,
+        };
+        observe_kv(KvOperation::InsertOverwrite, insert.execute(key, value))
+            .map_err(|error| format!("Failed to store {operation}: {error}"))
+    };
+    let mut fallback: JsonFallback<'_, '_> = StaleGenerationFallback {
+        confirm: &mut confirm,
+        overwrite: &mut overwrite,
+        outcome: None,
+    };
     let result = run(
         &mut || {
             // After a lost write the edge copy may be stale, so re-read from the origin when it is
@@ -143,7 +213,11 @@ fn with_json_store_io<R>(
                 Err(error) => Err(format!("Failed to store {operation}: {error}")),
             }
         },
+        &mut fallback,
     );
+    if let (Some(route), Some(outcome)) = (fallback_route, fallback.outcome) {
+        crate::request_log::emit_kv_stale_generation_fallback(route, outcome, conflicts.get());
+    }
     if result.is_err() {
         if diagnose_status_failure {
             crate::request_log::emit_transcode_cas_failure(
@@ -1068,27 +1142,39 @@ pub fn update_user_list_for_vanish(
     const MAX_ATTEMPTS: usize = 5;
 
     let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
-    update_json_conditionally(
+    update_json_conditionally_with_stale_generation_fallback(
         &key,
         MAX_ATTEMPTS,
         "list for vanish update",
-        |current: Option<Vec<String>>| {
-            let mut hashes = current.unwrap_or_default();
-            let original = hashes.clone();
-            apply_vanish_user_list_update(&mut hashes, removals, retry_hashes);
-            if hashes == original && !hashes.is_empty() {
-                return Ok(ConditionalJsonMutation::Complete(false));
-            }
-            let list_empty = hashes.is_empty();
-            Ok(ConditionalJsonMutation::Write {
-                value: hashes,
-                result: list_empty,
-                // Retain an empty generation fence; deleting/expiring the key would
-                // let a delayed add-only import recreate an erased creator's list.
-                time_to_live: None,
-            })
-        },
+        "vanish_list",
+        vanish_user_list_mutation(removals, retry_hashes),
     )
+}
+
+fn vanish_user_list_mutation<'a>(
+    removals: &'a [String],
+    retry_hashes: &'a [String],
+) -> impl FnMut(
+    Option<Vec<String>>,
+) -> std::result::Result<ConditionalJsonMutation<Vec<String>, bool>, String>
+       + 'a {
+    move |current| {
+        let mut hashes = current.unwrap_or_default();
+        let original = hashes.clone();
+        apply_vanish_user_list_update(&mut hashes, removals, retry_hashes);
+        if hashes == original && !hashes.is_empty() {
+            return Ok(ConditionalJsonMutation::Complete(false));
+        }
+        let list_empty = hashes.is_empty();
+        Ok(ConditionalJsonMutation::Write {
+            value: hashes,
+            result: list_empty,
+            // Retain an empty generation fence; deleting/expiring the key would
+            // let a delayed add-only import recreate an erased creator's list.
+            // The stale-generation fallback overwrites in place, so the key stays.
+            time_to_live: None,
+        })
+    }
 }
 
 /// Update blob status (for moderation)
@@ -1289,9 +1375,15 @@ pub fn update_transcode_status_with_metadata(
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = with_json_store_io(&key, "blob metadata", true, |lookup, write| {
-        update_transcode_status_with_io(status, new_size, dim, update, lookup, write)
-    })?
+    let result = with_json_store_io(
+        &key,
+        "blob metadata",
+        true,
+        Some("transcode_status"),
+        |lookup, write, fallback| {
+            update_transcode_status_with_io(status, new_size, dim, update, lookup, write, fallback)
+        },
+    )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
@@ -1304,8 +1396,9 @@ fn update_transcode_status_with_io(
     update: TranscodeMetadataUpdate,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
+    fallback: &mut JsonFallback<'_, '_>,
 ) -> std::result::Result<Option<StatusUpdateOutcome>, String> {
-    update_json_conditionally_with_io(
+    update_json_conditionally_with_stale_fallback(
         8,
         "blob metadata",
         |current: Option<Option<BlobMetadata>>| {
@@ -1375,6 +1468,7 @@ fn update_transcode_status_with_io(
         },
         lookup,
         write,
+        fallback,
     )
 }
 
@@ -2308,6 +2402,135 @@ mod tests {
     };
     use std::collections::HashSet;
 
+    fn fallback_io<'a, 'b>(
+        confirm: &'b mut super::JsonConfirm<'a>,
+        overwrite: &'b mut super::JsonOverwrite<'a>,
+    ) -> super::JsonFallback<'a, 'b> {
+        blossom_core::conditional_update::StaleGenerationFallback {
+            confirm,
+            overwrite,
+            outcome: None,
+        }
+    }
+
+    // Issue #427: the store rejects every write conditioned on generation 100 although
+    // each re-read, including the origin, still returns generation 100.
+    type StaleStatusRun = (
+        std::result::Result<Option<StatusUpdateOutcome>, String>,
+        Option<blossom_core::conditional_update::StaleFallbackOutcome>,
+        Vec<(String, Option<std::time::Duration>)>,
+        usize,
+    );
+
+    fn stale_status_update(origin_generation: u64) -> StaleStatusRun {
+        use std::cell::{Cell, RefCell};
+        let stored = serde_json::to_string(&status_fixture()).unwrap();
+        let writes = Cell::new(0);
+        let overwrites = RefCell::new(Vec::new());
+        let mut confirm = || Some(Some((stored.clone(), origin_generation)));
+        let mut overwrite = |value: String, ttl| {
+            overwrites.borrow_mut().push((value, ttl));
+            Ok(())
+        };
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let result = super::update_transcode_status_with_io(
+            crate::blossom::TranscodeStatus::Complete,
+            None,
+            None,
+            super::TranscodeMetadataUpdate {
+                generation: Some(20),
+                ..Default::default()
+            },
+            &mut || Ok(Some((stored.clone(), 100))),
+            &mut |_, expected, _| {
+                assert_eq!(expected, Some(100));
+                writes.set(writes.get() + 1);
+                Ok(false)
+            },
+            &mut fallback,
+        );
+        let outcome = fallback.outcome;
+        (result, outcome, overwrites.into_inner(), writes.get())
+    }
+
+    #[test]
+    fn status_cas_overwrites_once_when_origin_confirms_unchanged_generation() {
+        use blossom_core::conditional_update::StaleFallbackOutcome;
+        let (result, outcome, overwrites, writes) = stale_status_update(100);
+        assert_eq!(result.unwrap(), Some(StatusUpdateOutcome::Applied));
+        assert_eq!(writes, 8);
+        assert_eq!(outcome, Some(StaleFallbackOutcome::Written));
+        assert_eq!(overwrites.len(), 1);
+        let (value, ttl) = &overwrites[0];
+        assert_eq!(*ttl, None);
+        let record: crate::blossom::BlobMetadata = serde_json::from_str(value).unwrap();
+        assert_eq!(
+            record.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+        assert_eq!(record.transcode_generation, Some(20));
+        assert_eq!(record.owner, "b2".repeat(32));
+    }
+
+    #[test]
+    fn status_cas_does_not_overwrite_when_origin_generation_moved() {
+        use blossom_core::conditional_update::StaleFallbackOutcome;
+        let (result, outcome, overwrites, writes) = stale_status_update(101);
+        assert!(result.unwrap_err().contains("changed too many times"));
+        assert_eq!(writes, 8);
+        assert_eq!(outcome, Some(StaleFallbackOutcome::GenerationChanged));
+        assert!(overwrites.is_empty());
+    }
+
+    #[test]
+    fn vanish_list_overwrites_on_unchanged_generation_and_keeps_empty_fence() {
+        use blossom_core::conditional_update::{
+            update_json_conditionally_with_stale_fallback, StaleFallbackOutcome,
+        };
+        use std::cell::{Cell, RefCell};
+        let removals = vec!["aa".repeat(32)];
+        let stored = serde_json::to_string(&removals).unwrap();
+        for (origin, expected) in [
+            (
+                Some(Some((stored.clone(), 5))),
+                Some(StaleFallbackOutcome::Written),
+            ),
+            (None, Some(StaleFallbackOutcome::Unconfirmed)),
+        ] {
+            let writes = Cell::new(0);
+            let overwrites = RefCell::new(Vec::new());
+            let mut confirm = || origin.clone();
+            let mut overwrite = |value: String, ttl| {
+                overwrites.borrow_mut().push((value, ttl));
+                Ok(())
+            };
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+            let result = update_json_conditionally_with_stale_fallback(
+                5,
+                "list for vanish update",
+                super::vanish_user_list_mutation(&removals, &[]),
+                || Ok(Some((stored.clone(), 5))),
+                |_, expected, _| {
+                    assert_eq!(expected, Some(5));
+                    writes.set(writes.get() + 1);
+                    Ok(false)
+                },
+                &mut fallback,
+            );
+            assert_eq!(fallback.outcome, expected);
+            assert_eq!(writes.get(), 5);
+            if expected == Some(StaleFallbackOutcome::Written) {
+                // The emptied list is written in place without a TTL, so the key stays as
+                // the generation fence against delayed add-only imports.
+                assert_eq!(result, Ok(true));
+                assert_eq!(*overwrites.borrow(), vec![("[]".to_string(), None)]);
+            } else {
+                assert!(result.unwrap_err().contains("changed too many times"));
+                assert!(overwrites.borrow().is_empty());
+            }
+        }
+    }
+
     fn status_fixture() -> crate::blossom::BlobMetadata {
         serde_json::from_value(serde_json::json!({
             "sha256": "a1".repeat(32), "size": 100, "type": "video/mp4",
@@ -2353,6 +2576,7 @@ mod tests {
                 *current = (json, current.1 + 1);
                 Ok(true)
             },
+            &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
         )
         .unwrap()
         .expect("fixture exists");
@@ -2441,6 +2665,7 @@ mod tests {
                     writes.set(writes.get() + 1);
                     Ok(true)
                 },
+                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             )
             .unwrap();
             assert_eq!(outcome, None);
@@ -2472,6 +2697,7 @@ mod tests {
                 writes.set(writes.get() + 1);
                 Ok(false)
             },
+            &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
         )
         .unwrap();
         assert_eq!(result, None);
@@ -2505,6 +2731,7 @@ mod tests {
                         Ok(false)
                     }
                 },
+                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             );
             assert!(result.is_err());
             assert_eq!(writes.get(), if explicit_error { 1 } else { 8 });
@@ -2543,6 +2770,7 @@ mod tests {
                     )))
                 },
                 &mut |_, _, _| panic!("rejected callback must not write"),
+                &mut fallback_io(&mut || None, &mut |_, _| panic!("no origin configured")),
             )
             .unwrap();
             assert_eq!(result, Some(expected));

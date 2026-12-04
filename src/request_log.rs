@@ -259,6 +259,45 @@ pub(crate) fn emit_transcode_cas_failure(
     eprintln!("[TRANSCODE_CAS_DIAGNOSTIC] {line}");
 }
 
+/// Counts each run of the stale-generation fallback (issue #427). Like the CAS failure
+/// record it accepts no key, generation, or payload.
+///
+/// TODO(#427): remove with the fallback once the Fastly support case on
+/// generation-conditional write failures for existing KV items is resolved.
+pub(crate) fn emit_kv_stale_generation_fallback(
+    route: &'static str,
+    outcome: blossom_core::conditional_update::StaleFallbackOutcome,
+    conflicts: u32,
+) {
+    let record = kv_stale_generation_fallback_record(route, outcome, conflicts);
+    let Ok(line) = serde_json::to_string(&record) else {
+        return;
+    };
+    if let Ok(mut endpoint) = Endpoint::try_from_name(ENDPOINT_NAME) {
+        let _ = endpoint.write_all(line.as_bytes());
+    }
+    eprintln!("[KV_STALE_GENERATION_FALLBACK] {line}");
+}
+
+fn kv_stale_generation_fallback_record(
+    route: &'static str,
+    outcome: blossom_core::conditional_update::StaleFallbackOutcome,
+    conflicts: u32,
+) -> serde_json::Value {
+    use blossom_core::conditional_update::StaleFallbackOutcome;
+    serde_json::json!({
+        "schema": "divine.blossom.kv_stale_generation_fallback.v1",
+        "route": route,
+        "outcome": match outcome {
+            StaleFallbackOutcome::Written => "written",
+            StaleFallbackOutcome::AlreadyApplied => "already_applied",
+            StaleFallbackOutcome::GenerationChanged => "generation_changed",
+            StaleFallbackOutcome::Unconfirmed => "unconfirmed",
+        },
+        "conflicts": conflicts,
+    })
+}
+
 fn transcode_cas_failure_record(
     pattern: Option<blossom_core::conditional_update::CasRetryPattern>,
     conflicts: u32,
@@ -310,6 +349,26 @@ mod tests {
         assert_eq!(
             transcode_cas_failure_record(None, 1, 0, 0, 1)["read_pattern"],
             "unobserved"
+        );
+    }
+
+    #[test]
+    fn stale_generation_fallback_record_counts_outcomes_without_identifiers() {
+        use blossom_core::conditional_update::StaleFallbackOutcome;
+        assert_eq!(
+            kv_stale_generation_fallback_record("vanish_list", StaleFallbackOutcome::Written, 5),
+            serde_json::json!({
+                "schema": "divine.blossom.kv_stale_generation_fallback.v1",
+                "route": "vanish_list", "outcome": "written", "conflicts": 5,
+            })
+        );
+        assert_eq!(
+            kv_stale_generation_fallback_record(
+                "transcode_status",
+                StaleFallbackOutcome::GenerationChanged,
+                8
+            )["outcome"],
+            "generation_changed"
         );
     }
 
