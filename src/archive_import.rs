@@ -148,19 +148,6 @@ fn removed_account_key(owner: &str) -> String {
     )
 }
 
-/// Whether the account has ever started a vanish. `fence_account` stores this marker when
-/// erasure starts and nothing clears it.
-pub(crate) fn account_fenced(owner: &str) -> Result<bool> {
-    match observe_kv(
-        KvOperation::Lookup,
-        metadata::open_store()?.lookup(&removed_account_key(owner)),
-    ) {
-        Ok(_) => Ok(true),
-        Err(KVStoreError::ItemNotFound) => Ok(false),
-        Err(_) => Err(unavailable()),
-    }
-}
-
 /// Retire archive authority before the eraser enumerates the creator's list.
 /// The same-key generation advance rejects additions prepared before this fence.
 pub(crate) fn fence_account(owner: &str) -> Result<()> {
