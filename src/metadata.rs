@@ -278,12 +278,25 @@ fn parse_blob_refs_lookup(
     }
 }
 
-/// Get blob metadata directly from KV store (bypasses cache)
-pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+/// Get blob metadata directly from KV store (bypasses cache), alongside whether
+/// the hash carries any active quarantine hold even when metadata is absent.
+pub fn get_blob_metadata_uncached_with_hold_state(hash: &str) -> Result<(Option<BlobMetadata>, bool)> {
     let store = open_store()?;
     let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
     let metadata = parse_blob_metadata_lookup(store.lookup(&key))?;
-    overlay_quarantine_holds(hash, metadata)
+    let holds = get_quarantine_holds(hash)?;
+    let active_ids = holds.active_ids();
+    let quarantined = !active_ids.is_empty();
+    let metadata = metadata.map(|mut meta| {
+        meta.quarantine_hold_ids = active_ids;
+        meta
+    });
+    Ok((metadata, quarantined))
+}
+
+/// Get blob metadata directly from KV store (bypasses cache)
+pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+    Ok(get_blob_metadata_uncached_with_hold_state(hash)?.0)
 }
 
 /// Replica publication cannot use a POP's stale view of a new age gate or
@@ -1900,6 +1913,53 @@ pub fn get_tombstone(hash: &str) -> Result<Option<String>> {
     }
 }
 
+const RESUMABLE_SESSION_HASH_PREFIX: &str = "resumable_session:v1:";
+const RESUMABLE_SESSION_HASH_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+pub fn is_valid_resumable_session_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 128
+        && upload_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Record the declared sha256 for a newly opened resumable upload session so
+/// hashless completion requests can enforce upload eligibility before proxying.
+pub fn put_resumable_session_hash(upload_id: &str, sha256: &str) -> Result<()> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Err(BlossomError::Internal(
+            "Invalid upload_id returned by upload service".into(),
+        ));
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    store
+        .build_insert()
+        .mode(InsertMode::Overwrite)
+        .time_to_live(RESUMABLE_SESSION_HASH_TTL)
+        .execute(&key, sha256.to_ascii_lowercase())
+        .map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to store resumable session hash: {error}"))
+        })
+}
+
+/// Look up the declared sha256 recorded for a resumable upload session.
+pub fn get_resumable_session_hash(upload_id: &str) -> Result<Option<String>> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Ok(None);
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    match observe_kv(KvOperation::Lookup, store.lookup(&key)) {
+        Ok(mut lookup_result) => Ok(Some(lookup_result.take_body().into_string())),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to lookup resumable session hash: {error}"
+        ))),
+    }
+}
+
 // ============================================================================
 // Blob References: Track all uploaders of same content-addressed blob
 // ============================================================================
@@ -1909,6 +1969,37 @@ pub fn get_blob_refs(hash: &str) -> Result<Vec<String>> {
     let store = open_store()?;
     let key = format!("{}{}", REFS_PREFIX, hash.to_lowercase());
     parse_blob_refs_lookup(store.lookup(&key))
+}
+
+/// A duplicate response needs a bounded check for in-progress account erasure.
+pub(crate) fn blob_uploaders_allow_dedup(metadata: &BlobMetadata) -> Result<bool> {
+    let mut uploaders = get_blob_refs(&metadata.sha256)?;
+    if uploaders.len() >= blossom_core::canary::MAX_DEMAND_REFERENCES {
+        return Ok(false);
+    }
+    uploaders.push(metadata.owner.clone());
+    for uploader in &mut uploaders {
+        uploader.make_ascii_lowercase();
+    }
+    uploaders.sort_unstable();
+    uploaders.dedup();
+
+    let store = open_store()?;
+    for uploader in uploaders {
+        if uploader.len() != 64 || !uploader.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        match store.lookup(&vanish_in_progress_key(&uploader)) {
+            Ok(_) => return Ok(false),
+            Err(KVStoreError::ItemNotFound) => {}
+            Err(error) => {
+                return Err(BlossomError::MetadataError(format!(
+                    "Account erasure state unavailable: {error}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Remove a pubkey from the blob's references list. Returns the remaining refs.

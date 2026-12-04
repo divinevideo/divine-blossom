@@ -1089,6 +1089,8 @@ async fn archive_copy_only_rejection_is_terminal_without_encoding() {
         rotation: 0,
         has_audio: false,
         preserve_source_timing: false,
+        video_bitrate_bps: None,
+        audio_bitrate_bps: None,
     };
     for allow_reuse in [true, false] {
         let error = crate::run_ffmpeg_hls(
