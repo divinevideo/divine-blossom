@@ -6404,6 +6404,24 @@ mod tests {
 
     #[test]
     #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
+    fn vanish_lock_contract() {
+        let account = "e".repeat(64);
+        let other = "f".repeat(64);
+        assert!(crate::metadata::acquire_vanish_lock(&account).unwrap());
+        // An overlapping request for the same account cannot take it.
+        assert!(!crate::metadata::acquire_vanish_lock(&account).unwrap());
+        // Another account's vanish is unaffected.
+        assert!(crate::metadata::acquire_vanish_lock(&other).unwrap());
+        crate::metadata::release_vanish_lock(&account).unwrap();
+        assert!(crate::metadata::acquire_vanish_lock(&account).unwrap());
+        crate::metadata::release_vanish_lock(&account).unwrap();
+        crate::metadata::release_vanish_lock(&other).unwrap();
+        // Releasing a lock that is already gone is not an error.
+        crate::metadata::release_vanish_lock(&other).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires synthetic storage backends; run-media-origin-tests.py"]
     fn upload_vanishing_uploader_refused_contract() {
         let store = crate::metadata::open_store().unwrap();
         let uploader = crate::upload_routing_tests::upload_request_pubkey();

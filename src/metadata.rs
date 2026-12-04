@@ -931,6 +931,48 @@ pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
     crate::archive_import::fence_account(pubkey)
 }
 
+const VANISH_LOCK_PREFIX: &str = "vanish_lock:v1:";
+
+/// Lifetime of the per-account vanish lock. It must outlive any request that holds it,
+/// and Fastly ends a request after 120 seconds (docs/service-levels/media-pipeline.md),
+/// so a lock can expire only once its holder can no longer be running.
+pub(crate) const VANISH_LOCK_TTL: Duration = Duration::from_secs(180);
+
+fn vanish_lock_key(pubkey: &str) -> String {
+    format!("{}{}", VANISH_LOCK_PREFIX, pubkey.to_lowercase())
+}
+
+/// Take the account's vanish lock, so two vanish requests for one account never overlap
+/// (issue #427). The lock is created add-only on its own key; `false` means another
+/// request holds it.
+pub fn acquire_vanish_lock(pubkey: &str) -> Result<bool> {
+    match observe_kv(
+        KvOperation::InsertAdd,
+        open_store()?
+            .build_insert()
+            .mode(InsertMode::Add)
+            .time_to_live(VANISH_LOCK_TTL)
+            .execute(&vanish_lock_key(pubkey), r#"{"version":1}"#),
+    ) {
+        Ok(()) => Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to take vanish lock: {error}"
+        ))),
+    }
+}
+
+/// Release the account's vanish lock. Only its holder calls this, before the lock's TTL
+/// can have run out, so it never removes a lock another request took.
+pub fn release_vanish_lock(pubkey: &str) -> Result<()> {
+    match open_store()?.delete(&vanish_lock_key(pubkey)) {
+        Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to release vanish lock: {error}"
+        ))),
+    }
+}
+
 /// Clear account-erasure state after the complete operation has succeeded.
 pub fn clear_vanish_in_progress(pubkey: &str) -> Result<()> {
     let store = open_store()?;

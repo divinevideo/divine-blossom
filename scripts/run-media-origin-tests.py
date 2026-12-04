@@ -188,6 +188,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     ("creator_storage_cleanup_remains_mandatory_contract", "b2", "false"),
                     ("upload_dedup_b2_transport_contract", "b2", "true"),
                     ("upload_dedup_b2_visibility_contract", "b2", "false"),
+                    ("vanish_lock_contract", "b2", "false"),
                     ("upload_vanishing_uploader_refused_contract", "b2", "false"),
                     ("upload_hidden_media_refused_contract", "b2", "false"),
                     ("mirror_hidden_media_refused_contract", "b2", "false"),
@@ -312,6 +313,8 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             ("HEAD", "b2", "ab" * 32), ("POST", "upload", "ab" * 32),
                             ("HEAD", "b2", "ac" * 32),
                         ], reads
+                    elif test == "vanish_lock_contract":
+                        assert reads == [], reads
                     elif test == "upload_vanishing_uploader_refused_contract":
                         # Refused uploads never reach the upload service. A session
                         # opened before the vanish completes within the drain, a later

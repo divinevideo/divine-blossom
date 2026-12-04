@@ -6326,6 +6326,8 @@ trait VanishRequestOps {
         state: &mut VanishAuditState,
     ) -> Result<()>;
     fn clear_in_progress(&self, pubkey: &str) -> Result<()>;
+    fn acquire_lock(&self, pubkey: &str) -> Result<bool>;
+    fn release_lock(&self, pubkey: &str) -> Result<()>;
 }
 
 struct DefaultVanishRequestOps;
@@ -6351,9 +6353,47 @@ impl VanishRequestOps for DefaultVanishRequestOps {
     fn clear_in_progress(&self, pubkey: &str) -> Result<()> {
         clear_vanish_in_progress(pubkey)
     }
+
+    fn acquire_lock(&self, pubkey: &str) -> Result<bool> {
+        crate::metadata::acquire_vanish_lock(pubkey)
+    }
+
+    fn release_lock(&self, pubkey: &str) -> Result<()> {
+        crate::metadata::release_vanish_lock(pubkey)
+    }
 }
 
+/// Run one vanish request under the account's vanish lock. Overlapping requests for one
+/// account could otherwise clear the marker while another still erases, or let the vanish
+/// list's stale-generation fallback put back an older list after a terminal response
+/// (issue #427). A request that finds the lock held changes nothing and reports pending,
+/// so the caller retries.
 fn run_vanish_request_with_ops(
+    pubkey: &str,
+    initiator: VanishAuditInitiator,
+    audit_state: &mut VanishAuditState,
+    ops: &impl VanishRequestOps,
+) -> Result<VanishExecution> {
+    if !ops.acquire_lock(pubkey)? {
+        eprintln!("[VANISH] pubkey={pubkey} another request holds the vanish lock");
+        return Ok(VanishExecution {
+            fully_deleted: 0,
+            unlinked: 0,
+            errors: 0,
+            malformed_hash_exceptions: 0,
+            pending: 1,
+            finalized: false,
+        });
+    }
+    let result = run_locked_vanish_request(pubkey, initiator, audit_state, ops);
+    if let Err(error) = ops.release_lock(pubkey) {
+        // The lock expires on its own after VANISH_LOCK_TTL.
+        eprintln!("[VANISH] pubkey={pubkey} failed to release the vanish lock: {error}");
+    }
+    result
+}
+
+fn run_locked_vanish_request(
     pubkey: &str,
     initiator: VanishAuditInitiator,
     audit_state: &mut VanishAuditState,
@@ -8490,6 +8530,14 @@ mod tests {
         mark_fails: bool,
         audit_fails: bool,
         clear_fails: bool,
+        lock: RefCell<LockState>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum LockState {
+        Free,
+        Held,
+        Unavailable,
     }
 
     impl TestVanishRequestOps {
@@ -8500,6 +8548,7 @@ mod tests {
                 mark_fails: false,
                 audit_fails: false,
                 clear_fails: false,
+                lock: RefCell::new(LockState::Free),
             }
         }
     }
@@ -8543,6 +8592,25 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn acquire_lock(&self, _pubkey: &str) -> BlossomResult<bool> {
+            self.calls.borrow_mut().push("lock");
+            let mut lock = self.lock.borrow_mut();
+            match *lock {
+                LockState::Free => {
+                    *lock = LockState::Held;
+                    Ok(true)
+                }
+                LockState::Held => Ok(false),
+                LockState::Unavailable => Err(BlossomError::MetadataError("kv down".into())),
+            }
+        }
+
+        fn release_lock(&self, _pubkey: &str) -> BlossomResult<()> {
+            self.calls.borrow_mut().push("unlock");
+            *self.lock.borrow_mut() = LockState::Free;
+            Ok(())
         }
     }
 
@@ -8611,7 +8679,10 @@ mod tests {
         )
         .expect("interrupted execution is a retryable response");
         assert!(!interrupted.vanished());
-        assert_eq!(*ops.calls.borrow(), vec!["mark", "execute"]);
+        assert_eq!(
+            *ops.calls.borrow(),
+            vec!["lock", "mark", "execute", "unlock"]
+        );
 
         let completed = run_vanish_request_with_ops(
             &"a".repeat(64),
@@ -8624,12 +8695,16 @@ mod tests {
         assert_eq!(
             *ops.calls.borrow(),
             vec![
+                "lock",
                 "mark",
                 "execute",
+                "unlock",
+                "lock",
                 "mark",
                 "execute",
                 "complete_audits",
-                "clear"
+                "clear",
+                "unlock"
             ]
         );
     }
@@ -8648,7 +8723,45 @@ mod tests {
             &ops,
         )
         .is_err());
-        assert_eq!(*ops.calls.borrow(), vec!["mark"]);
+        // The lock is released even when the marker cannot be written.
+        assert_eq!(*ops.calls.borrow(), vec!["lock", "mark", "unlock"]);
+        assert_eq!(*ops.lock.borrow(), LockState::Free);
+    }
+
+    #[test]
+    fn overlapping_vanish_request_changes_nothing_and_stays_pending() {
+        let ops = TestVanishRequestOps::new(vec![vanish_execution(0, 0, true)]);
+        *ops.lock.borrow_mut() = LockState::Held;
+        let mut audit_state =
+            crate::metadata::VanishAuditState::new("operation".into(), "authorized-at".into());
+
+        let overlapped = run_vanish_request_with_ops(
+            &"d".repeat(64),
+            crate::storage::VanishAuditInitiator::Account,
+            &mut audit_state,
+            &ops,
+        )
+        .expect("a held lock is a retryable response");
+        // No marker write, erasure, audit or clear: the holder owns all of them.
+        assert_eq!(*ops.calls.borrow(), vec!["lock"]);
+        assert!(!overlapped.vanished());
+        assert_eq!(overlapped.errors, 0);
+        assert_eq!(
+            vanish_response_status(overlapped.errors, overlapped.pending),
+            StatusCode::ACCEPTED
+        );
+        // It also leaves the holder's lock in place.
+        assert_eq!(*ops.lock.borrow(), LockState::Held);
+
+        *ops.lock.borrow_mut() = LockState::Unavailable;
+        assert!(run_vanish_request_with_ops(
+            &"d".repeat(64),
+            crate::storage::VanishAuditInitiator::Account,
+            &mut audit_state,
+            &ops,
+        )
+        .is_err());
+        assert_eq!(*ops.calls.borrow(), vec!["lock", "lock"]);
     }
 
     #[test]
@@ -8672,12 +8785,19 @@ mod tests {
             if failure == "audit" {
                 assert_eq!(
                     *ops.calls.borrow(),
-                    vec!["mark", "execute", "complete_audits"]
+                    vec!["lock", "mark", "execute", "complete_audits", "unlock"]
                 );
             } else {
                 assert_eq!(
                     *ops.calls.borrow(),
-                    vec!["mark", "execute", "complete_audits", "clear"]
+                    vec![
+                        "lock",
+                        "mark",
+                        "execute",
+                        "complete_audits",
+                        "clear",
+                        "unlock"
+                    ]
                 );
             }
         }
