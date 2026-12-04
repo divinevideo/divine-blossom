@@ -6526,8 +6526,14 @@ fn handle_list(req: Request, path: &str) -> Result<Response> {
         .map(|viewer| viewer.eq_ignore_ascii_case(pubkey))
         .unwrap_or(false);
 
-    // Get blobs with metadata
-    let blobs = list_blobs_with_metadata(pubkey, is_owner)?;
+    // An account under erasure lists nothing. While its vanish runs, the vanish list's
+    // stale-generation fallback can briefly put back an entry that a per-blob unlink had
+    // removed (issue #427); the vanish removes it again before it can finish.
+    let blobs = if crate::metadata::is_vanish_in_progress(pubkey)? {
+        Vec::new()
+    } else {
+        list_blobs_with_metadata(pubkey, is_owner)?
+    };
 
     // Convert to descriptors
     let base_url = get_base_url(&req);

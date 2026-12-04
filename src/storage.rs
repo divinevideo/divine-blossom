@@ -6447,7 +6447,12 @@ mod tests {
         let in_flight = "6".repeat(64);
         let late = "8".repeat(64);
         let fresh = "4".repeat(64);
-        // A session admitted before the account's erasure started.
+        // A public blob the account already lists, and a session admitted before the
+        // account's erasure started.
+        let listed = "5".repeat(64);
+        seed_origin_metadata(&listed, &uploader, "active");
+        crate::metadata::add_to_user_list(&uploader, &listed).unwrap();
+        assert_eq!(public_listing(&uploader).as_array().unwrap().len(), 1);
         assert_resumable_session(resumable_init(&in_flight).unwrap());
         crate::metadata::mark_vanish_in_progress(&uploader).unwrap();
         let since = crate::metadata::vanish_marker(&uploader)
@@ -6482,6 +6487,9 @@ mod tests {
         assert!(crate::metadata::get_user_blobs(&uploader)
             .unwrap()
             .contains(&in_flight));
+        // While the vanish runs, the account's public listing is empty even though its
+        // list holds a public blob.
+        assert_eq!(public_listing(&uploader), serde_json::json!([]));
 
         // After the drain no completion reaches the upload service, including one for a
         // session the upload service opened without asking the edge.
@@ -6513,7 +6521,18 @@ mod tests {
             .is_some_and(|upgraded| upgraded >= since));
 
         crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
+        // Afterwards the listing is the account's ordinary one again.
+        assert_eq!(public_listing(&uploader)[0]["sha256"], listed.as_str());
         assert_resumable_session(resumable_init(&fresh).unwrap());
+    }
+
+    fn public_listing(pubkey: &str) -> serde_json::Value {
+        let mut response = crate::handle_request(Request::get(format!(
+            "https://media.example.com/list/{pubkey}"
+        )))
+        .unwrap();
+        assert_eq!(response.get_status().as_u16(), 200);
+        serde_json::from_str(&response.take_body().into_string()).unwrap()
     }
 
     #[test]
