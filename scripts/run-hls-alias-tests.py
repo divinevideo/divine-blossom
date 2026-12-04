@@ -18,6 +18,12 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == "/backfill-fmp4":
+            self.server.backfills += 1
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         assert self.path == "/transcode/queue"
         body = self.rfile.read(int(self.headers["Content-Length"]))
         payload = json.loads(body)
@@ -52,10 +58,16 @@ class Origin(BaseHTTPRequestHandler):
             prefix + "stream_480p.m3u8": variant,
             prefix + "segment_0.ts": b"segment-bytes",
             prefix + "stream_480p.mp4": b"segment-bytes",
+            f"/hls-test/{'9' * 64}": b"original-video",
+            f"/hls-test/{'7' * 64}": b"original-video",
+            f"/hls-test/{'6' * 64}/hls/stream_480p.ts": b"segment-bytes",
             PROVENANCE_PREFIX + "master.m3u8": master,
             PROVENANCE_PREFIX + "stream_480p.m3u8": variant,
         }
         status, body = (200, bodies[self.path]) if self.path in bodies else (404, b"missing")
+        if self.path == f"/hls-test/{'4' * 64}":
+            status, body = 503, b"unavailable"
+        total_len = len(body)
         if status == 200 and self.headers.get("Range") == "bytes=0-3":
             status, body = 206, body[:4]
         self.send_response(status)
@@ -65,7 +77,7 @@ class Origin(BaseHTTPRequestHandler):
             self.send_header("x-goog-meta-c2pa-manifest-id", "synthetic-manifest")
             self.send_header("x-goog-meta-source-sha256", "e" * 64)
         if status == 206:
-            self.send_header("Content-Range", "bytes 0-3/13")
+            self.send_header("Content-Range", f"bytes 0-3/{total_len}")
         self.end_headers()
         self.wfile.write(body)
 
@@ -76,6 +88,7 @@ def main(use_hetzner=False):
         origin.reads = []
         origin.admissions = 0
         origin.fallback_admissions = 0
+        origin.backfills = 0
         origin.use_hetzner = use_hetzner
         thread = threading.Thread(target=origin.serve_forever, daemon=True)
         thread.start()
@@ -132,10 +145,22 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     (f"/hls-test/{'c' * 64}/hls/master.m3u8", None),
                     (f"/hls-test/{'f' * 64}/hls/master.m3u8", None),
                     (f"/hls-test/{'9' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'9' * 64}/hls/stream_480p.mp4", "bytes=0-3"),
+                    (f"/hls-test/{'9' * 64}", None),
+                    (f"/hls-test/{'9' * 64}", "bytes=0-3"),
+                    (f"/hls-test/{'7' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'7' * 64}/hls/stream_480p.ts", "bytes=0-0"),
+                    (f"/hls-test/{'7' * 64}", None),
+                    (f"/hls-test/{'8' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'6' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'6' * 64}/hls/stream_480p.ts", "bytes=0-0"),
+                    (f"/hls-test/{'5' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'4' * 64}/hls/stream_480p.mp4", None),
+                    (f"/hls-test/{'4' * 64}", None),
                     *provenance,
                 }
                 # Alias, canonical, admin and signed requests may share the cached origin master.
-                assert set(origin.reads) == required and len(origin.reads) <= 16, origin.reads
+                assert set(origin.reads) == required and len(origin.reads) <= 40, origin.reads
                 # One storage read per playlist proves the provenance repeats were cache hits,
                 # and that the refill replaced the seeded unreadable variant entry.
                 for read in provenance:
