@@ -5256,7 +5256,8 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     // Validate auth with hash check
     let auth = validate_auth(&req, AuthAction::Delete)?;
     validate_hash_match(&auth, &hash)?;
-    // The vanish is the only writer of an erasing account's list and refs.
+    // An erasing account's own delete or unlink would race the vanish's list overwrite
+    // and leave an active blob it no longer references back in its list.
     refuse_write_during_vanish(&auth.pubkey, "delete")?;
 
     // Serialize auth event for provenance

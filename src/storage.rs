@@ -6483,16 +6483,15 @@ mod tests {
             .unwrap()
             .contains(&in_flight));
 
-        // Deletes stay with the vanish too: the account's own delete is refused, and a
-        // removal fanned out from another account's delete leaves the list to the vanish,
-        // whose snapshot overwrite would otherwise bring the entry back.
+        // The account's own delete or unlink is refused too. Other removals from its list
+        // come from soft deletes; if the vanish fallback's snapshot overwrite brings one
+        // back, the entry is a deleted blob, the list is not empty, and the vanish erases it.
         let mut delete = fastly::Request::delete(format!("https://media.divine.video/{in_flight}"));
         delete.set_header(
             "Authorization",
             crate::upload_routing_tests::signed_authorization("delete", Some(&in_flight)),
         );
         assert_upload_refused(crate::handle_request(delete), deleting);
-        crate::metadata::remove_from_user_list(&uploader, &in_flight).unwrap();
         assert!(crate::metadata::get_user_blobs(&uploader)
             .unwrap()
             .contains(&in_flight));
@@ -6527,10 +6526,6 @@ mod tests {
             .is_some_and(|upgraded| upgraded >= since));
 
         crate::metadata::clear_vanish_in_progress(&uploader).unwrap();
-        crate::metadata::remove_from_user_list(&uploader, &in_flight).unwrap();
-        assert!(!crate::metadata::get_user_blobs(&uploader)
-            .unwrap()
-            .contains(&in_flight));
         assert_resumable_session(resumable_init(&fresh).unwrap());
     }
 
