@@ -375,12 +375,12 @@ fn register(i: &Item) -> Result<serde_json::Value> {
 }
 fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
     with_stage(Stage::Policy, || policy(i))?;
-    if !with_stage(Stage::ArchiveRead, || read(&i.sha256))?
-        .receipts
-        .contains_key(&i.owner)
-    {
-        return Err(denied());
-    }
+    with_stage(Stage::ArchiveRead, || {
+        if !read(&i.sha256)?.receipts.contains_key(&i.owner) {
+            return Err(denied());
+        }
+        Ok(())
+    })?;
     match phase {
         "thumbnail" => with_stage(Stage::ProcessThumbnail, || {
             let response = crate::generate_thumbnail_on_demand(&i.sha256, None)?;

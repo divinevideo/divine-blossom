@@ -395,35 +395,53 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
     }
 }
 
-/// Decide whether `observed` already satisfies `attempt` or yields a CAS precondition.
-enum ClaimAction {
+/// Pure decision for `archive_claim`: never mutates `archive_diagnostics` so a stale
+/// edge read cannot taint diagnostics if a subsequent origin lookup fails.
+enum ClaimDecision {
     AlreadyOwned(String),
     Insert(Option<u64>),
+    InvalidReleasedGeneration,
+    Rejected(Option<Reason>),
 }
 
-fn decide_archive_claim(observed: Option<Observed>, attempt: &str) -> Result<ClaimAction> {
+fn decide_archive_claim(observed: Option<Observed>, attempt: &str) -> ClaimDecision {
     match observed {
         Some(Observed {
             gate: Gate::Copying { attempt_id },
             generation,
-        }) if attempt_id == attempt => Ok(ClaimAction::AlreadyOwned(generation)),
+        }) if attempt_id == attempt => ClaimDecision::AlreadyOwned(generation),
         Some(Observed {
-            gate: Gate::Released { .. },
+            gate: Gate::Released { settled_attempt_id, .. },
             generation: ref g,
-        }) => Ok(ClaimAction::Insert(Some(generation(g).ok_or_else(
-            || {
-                note(Reason::ReleasedGenerationInvalid);
-                unavailable()
-            },
-        )?))),
-        None => Ok(ClaimAction::Insert(None)),
-        ref other => {
-            if let Some(reason) = hold_reason(other.as_ref(), attempt, None) {
+        }) if settled_attempt_id != attempt => match generation(g) {
+            Some(parsed) => ClaimDecision::Insert(Some(parsed)),
+            None => ClaimDecision::InvalidReleasedGeneration,
+        },
+        None => ClaimDecision::Insert(None),
+        ref other => ClaimDecision::Rejected(hold_reason(other.as_ref(), attempt, None)),
+    }
+}
+
+fn reject_claim(decision: ClaimDecision) -> Result<ClaimAction> {
+    match decision {
+        ClaimDecision::AlreadyOwned(generation) => Ok(ClaimAction::AlreadyOwned(generation)),
+        ClaimDecision::Insert(expected) => Ok(ClaimAction::Insert(expected)),
+        ClaimDecision::InvalidReleasedGeneration => {
+            note(Reason::ReleasedGenerationInvalid);
+            Err(unavailable())
+        }
+        ClaimDecision::Rejected(reason) => {
+            if let Some(reason) = reason {
                 note(reason);
             }
             Err(stale())
         }
     }
+}
+
+enum ClaimAction {
+    AlreadyOwned(String),
+    Insert(Option<u64>),
 }
 
 fn archive_claim_with_io(
@@ -435,19 +453,23 @@ fn archive_claim_with_io(
     mut check_claim: impl FnMut(&str) -> Result<()>,
 ) -> Result<String> {
     let mut consulted_origin = false;
-    let expected = match decide_archive_claim(edge_lookup()?, attempt) {
-        Ok(ClaimAction::AlreadyOwned(generation)) => return Ok(generation),
-        Ok(ClaimAction::Insert(expected)) => expected,
-        Err(BlossomError::StorageError(_)) if origin_enabled => {
+    let edge_decision = decide_archive_claim(edge_lookup()?, attempt);
+    let expected = match edge_decision {
+        ClaimDecision::AlreadyOwned(generation) => return Ok(generation),
+        ClaimDecision::Insert(expected) => expected,
+        ClaimDecision::Rejected(_) if origin_enabled => {
             // A stale edge POP can still show an older Copying attempt after release;
-            // consult the KV origin before rejecting with HeldByOtherAttempt.
+            // consult the KV origin before rejecting (and before noting any reason).
             consulted_origin = true;
-            match decide_archive_claim(origin_lookup()?, attempt)? {
+            match reject_claim(decide_archive_claim(origin_lookup()?, attempt))? {
                 ClaimAction::AlreadyOwned(generation) => return Ok(generation),
                 ClaimAction::Insert(expected) => expected,
             }
         }
-        Err(error) => return Err(error),
+        other => match reject_claim(other)? {
+            ClaimAction::AlreadyOwned(generation) => return Ok(generation),
+            ClaimAction::Insert(expected) => expected,
+        },
     };
     match write_claim(expected) {
         Ok(()) => {}
@@ -456,7 +478,7 @@ fn archive_claim_with_io(
             // InsertMode::Add or a stale CAS generation to fail with precondition failed.
             // Consult the KV origin before asking the caller to retry.
             let origin = origin_lookup()?;
-            match decide_archive_claim(origin, attempt)? {
+            match reject_claim(decide_archive_claim(origin, attempt))? {
                 ClaimAction::AlreadyOwned(generation) => return Ok(generation),
                 ClaimAction::Insert(origin_expected) if origin_expected != expected => {
                     write_claim(origin_expected)?;
@@ -542,39 +564,82 @@ fn hold_reason(observed: Option<&Observed>, attempt: &str, expected: Option<&str
         Some(Observed {gate: Gate::Released {..}, ..}) => Some(Reason::Released),
     }
 }
-pub(crate) fn archive_release(hash: &str, attempt: &str, expected: &str) -> Result<()> {
-    let store = crate::metadata::open_store()?;
-    let already_released = |observed: Option<Observed>| {
-        matches!(
-            observed,
-            Some(Observed {
-                gate: Gate::Released {
-                    settled_attempt_id,
-                    released_from_generation,
-                    ..
-                },
+fn is_already_released(observed: Option<&Observed>, attempt: &str, expected: &str) -> bool {
+    matches!(
+        observed,
+        Some(Observed {
+            gate: Gate::Released {
+                settled_attempt_id,
+                released_from_generation,
                 ..
-            }) if settled_attempt_id == attempt && released_from_generation == expected
-        )
-    };
-    if already_released(lookup(&store, hash)?) {
+            },
+            ..
+        }) if settled_attempt_id == attempt && released_from_generation == expected
+    )
+}
+
+fn archive_release_with_io(
+    attempt: &str,
+    expected: &str,
+    mut edge_lookup: impl FnMut() -> Result<Option<Observed>>,
+    origin_enabled: bool,
+    mut origin_lookup: impl FnMut() -> Result<Option<Observed>>,
+    mut write_release: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let edge = edge_lookup()?;
+    if is_already_released(edge.as_ref(), attempt, expected) {
         return Ok(());
     }
-    if let Err(error) = archive_check(hash, attempt, expected) {
-        if crate::kv_origin::enabled() && already_released(lookup_origin(hash)?) {
-            return Ok(());
+    let mut consulted_origin = false;
+    if let Some(edge_reason) = hold_reason(edge.as_ref(), attempt, Some(expected)) {
+        if origin_enabled {
+            consulted_origin = true;
+            let origin = origin_lookup()?;
+            if is_already_released(origin.as_ref(), attempt, expected) {
+                return Ok(());
+            }
+            if let Some(reason) = hold_reason(origin.as_ref(), attempt, Some(expected)) {
+                note(reason);
+                return Err(stale());
+            }
+        } else {
+            note(edge_reason);
+            return Err(stale());
         }
-        return Err(error);
     }
-    insert(
-        &store,
-        hash,
-        &Gate::Released {
-            version: 1,
-            settled_attempt_id: attempt.to_owned(),
-            released_from_generation: expected.to_owned(),
-        },
-        generation(expected),
+    let parsed_expected = generation(expected).ok_or_else(stale)?;
+    match write_release(parsed_expected) {
+        Ok(()) => Ok(()),
+        Err(BlossomError::StorageError(_)) if origin_enabled && !consulted_origin => {
+            // A stale edge POP can still show Copying(attempt, expected) after another
+            // request already released it; verify idempotent release at origin.
+            let origin = origin_lookup()?;
+            if is_already_released(origin.as_ref(), attempt, expected) {
+                return Ok(());
+            }
+            if let Some(reason) = hold_reason(origin.as_ref(), attempt, Some(expected)) {
+                note(reason);
+            }
+            Err(stale())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn archive_release(hash: &str, attempt: &str, expected: &str) -> Result<()> {
+    let store = crate::metadata::open_store()?;
+    let gate = Gate::Released {
+        version: 1,
+        settled_attempt_id: attempt.to_owned(),
+        released_from_generation: expected.to_owned(),
+    };
+    archive_release_with_io(
+        attempt,
+        expected,
+        || lookup(&store, hash),
+        crate::kv_origin::enabled(),
+        || lookup_origin(hash),
+        |expected_gen| insert(&store, hash, &gate, Some(expected_gen)),
     )
 }
 
@@ -983,6 +1048,153 @@ mod tests {
         );
         assert!(matches!(result, Err(BlossomError::StorageError(_))));
         assert!(!origin_called);
+
+        // 8. Same-attempt Released gate at origin MUST NOT be re-opened (prevents wedging no-TTL gate).
+        let mut writes = Vec::new();
+        let (result, diagnostic) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(crate::archive_diagnostics::Stage::ParentClaim, || {
+                archive_claim_with_io(
+                    A,
+                    || Ok(None),
+                    true,
+                    || Ok(Some(observed(released(A, "10"), "11"))),
+                    |expected| {
+                        writes.push(expected);
+                        Err(stale())
+                    },
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(writes, vec![None]);
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            serde_json::json!({"stage":"parent_claim","reason":"released"})
+        );
+
+        // 9. Stale edge Copying(B) followed by origin lookup error must NOT emit stale reason.
+        let (result, diagnostic) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(crate::archive_diagnostics::Stage::ParentClaim, || {
+                archive_claim_with_io(
+                    A,
+                    || Ok(Some(observed(copying(B), "70"))),
+                    true,
+                    || Err(unavailable()),
+                    |_| panic!("must not write after failed origin lookup"),
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert!(matches!(result, Err(BlossomError::MetadataError(_))));
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            serde_json::json!({"stage":"parent_claim"})
+        );
+
+        // 10. If origin was already consulted on edge rejection, a subsequent write conflict does not re-query origin.
+        let mut origin_calls = 0;
+        let result = archive_claim_with_io(
+            A,
+            || Ok(Some(observed(copying(B), "80"))),
+            true,
+            || {
+                origin_calls += 1;
+                Ok(Some(observed(released(B, "80"), "81")))
+            },
+            |_| Err(stale()),
+            |_| Ok(()),
+        );
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(origin_calls, 1);
+
+        // 11. If origin returns the exact same expected precondition that already failed, do not duplicate the write.
+        let mut writes = Vec::new();
+        let result = archive_claim_with_io(
+            A,
+            || Ok(Some(observed(released(B, "90"), "91"))),
+            true,
+            || Ok(Some(observed(released(B, "90"), "91"))),
+            |expected| {
+                writes.push(expected);
+                Err(stale())
+            },
+            |_| Ok(()),
+        );
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(writes, vec![Some(91)]);
+    }
+
+    #[test]
+    fn archive_release_recovers_idempotent_release_across_cold_and_stale_edges() {
+        let observed = |gate: Gate, generation: &str| Observed {
+            gate,
+            generation: generation.into(),
+        };
+        let copying = |attempt: &str| Gate::Copying {
+            attempt_id: attempt.into(),
+        };
+        let released = |attempt: &str, from: &str| Gate::Released {
+            version: 1,
+            settled_attempt_id: attempt.into(),
+            released_from_generation: from.into(),
+        };
+
+        // 1. Stale edge still shows Copying(A, 10), write hits ItemPreconditionFailed, origin confirms Released(A, 10).
+        let mut writes = Vec::new();
+        archive_release_with_io(
+            A,
+            "10",
+            || Ok(Some(observed(copying(A), "10"))),
+            true,
+            || Ok(Some(observed(released(A, "10"), "11"))),
+            |expected| {
+                writes.push(expected);
+                Err(stale())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, vec![10]);
+
+        // 2. Cold edge misses gate completely, single origin read confirms Released(A, 10) without writing.
+        let mut origin_calls = 0;
+        archive_release_with_io(
+            A,
+            "10",
+            || Ok(None),
+            true,
+            || {
+                origin_calls += 1;
+                Ok(Some(observed(released(A, "10"), "11")))
+            },
+            |_| panic!("must not write when origin already shows released"),
+        )
+        .unwrap();
+        assert_eq!(origin_calls, 1);
+
+        // 3. Cold edge misses gate, origin shows Erasing -> rejects with Reason::Erasing without a second origin call.
+        let mut origin_calls = 0;
+        let (result, diagnostic) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(crate::archive_diagnostics::Stage::ParentRelease, || {
+                archive_release_with_io(
+                    A,
+                    "10",
+                    || Ok(None),
+                    true,
+                    || {
+                        origin_calls += 1;
+                        Ok(Some(observed(Gate::Erasing {}, "12")))
+                    },
+                    |_| panic!("must not write against Erasing"),
+                )
+            })
+        });
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(origin_calls, 1);
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            serde_json::json!({"stage":"parent_release","reason":"erasing"})
+        );
     }
     #[test]
     #[ignore = "requires local KV fixture; scripts/run-parent-gate-tests.py"]
