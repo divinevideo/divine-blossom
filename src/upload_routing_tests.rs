@@ -27,13 +27,18 @@ pub(super) fn upload_request(authenticated: bool) -> Request {
 
 /// Signed `Nostr` upload authorization, optionally carrying an `x` hash tag.
 pub(super) fn upload_authorization(hash: Option<&str>) -> String {
+    signed_authorization("upload", hash)
+}
+
+/// Signed `Nostr` authorization for `action` by `upload_request_pubkey()`.
+pub(super) fn signed_authorization(action: &str, hash: Option<&str>) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
     let mut tags: Vec<Vec<String>> = vec![
-        vec!["t".into(), "upload".into()],
+        vec!["t".into(), action.into()],
         vec!["expiration".into(), (now + 300).to_string()],
     ];
     if let Some(hash) = hash {
