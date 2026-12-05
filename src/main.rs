@@ -6558,6 +6558,8 @@ fn run_vanish_request_with_ops(
             errors: 0,
             malformed_hash_exceptions: 0,
             pending: 1,
+            budget_refused: 0,
+            error_stages: VanishErrorStages::default(),
             finalized: false,
         });
     }
@@ -9010,7 +9012,11 @@ mod tests {
         assert!(!overlapped.vanished());
         assert_eq!(overlapped.errors, 0);
         assert_eq!(
-            vanish_response_status(overlapped.errors, overlapped.pending),
+            vanish_response_status(
+                overlapped.errors,
+                overlapped.pending,
+                overlapped.budget_refused,
+            ),
             StatusCode::ACCEPTED
         );
         // It also leaves the holder's lock in place.
