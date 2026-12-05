@@ -50,6 +50,7 @@ mod media_reuse;
 use media_policy::MediaPolicy;
 mod mp4;
 mod object_storage;
+mod priming;
 mod sound_classification;
 mod transcription_google_stt_v2;
 mod translation_google_v3;
@@ -7313,6 +7314,65 @@ mod tests {
     }
 
     #[test]
+    fn skipping_priming_still_copies_and_restarts_each_stream_at_its_first_packet() {
+        let skip = crate::priming::PrimingSkip {
+            samples: 1984,
+            sample_rate: 44100,
+        };
+        let args = AudioRemux::CopySkippingPriming(skip).ffmpeg_args();
+        assert_eq!(
+            args,
+            [
+                "-bsf:v",
+                "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS",
+                "-c:a",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS",
+            ]
+        );
+        // setts' `ts=` would give pts and dts one value and break B-frames,
+        // and a skip in its ticks means different samples on different
+        // ffmpeg versions. The skip goes into the edit list afterwards.
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("ts=TS") || arg.contains("TB") || arg.contains("1984")));
+    }
+
+    #[test]
+    fn every_remux_copies_the_picture_and_writes_a_faststart_mp4() {
+        let ts = std::path::Path::new("/work/stream_720p.ts");
+        let mp4 = std::path::Path::new("/work/stream_720p.mp4");
+        let skip = crate::priming::PrimingSkip {
+            samples: 3008,
+            sample_rate: 44100,
+        };
+        for audio in [
+            AudioRemux::Copy,
+            AudioRemux::CopySkippingPriming(skip),
+            AudioRemux::Reencode,
+        ] {
+            let args = crate::remux_ffmpeg_args(ts, mp4, audio);
+            let (head, rest) = args.split_at(7);
+            let (middle, tail) = rest.split_at(rest.len() - 3);
+            assert_eq!(
+                head,
+                [
+                    "-y",
+                    "-v",
+                    "warning",
+                    "-i",
+                    "/work/stream_720p.ts",
+                    "-c:v",
+                    "copy"
+                ]
+            );
+            assert_eq!(middle, audio.ffmpeg_args(), "{audio:?}");
+            assert_eq!(tail, ["-movflags", "+faststart", "/work/stream_720p.mp4"]);
+        }
+    }
+
+    #[test]
     fn explicit_gcp_credentials_detection_ignores_blank_values() {
         assert!(!crate::has_explicit_gcp_credentials_in_lookup(|_| None));
         assert!(!crate::has_explicit_gcp_credentials_in_lookup(|_| {
@@ -9181,24 +9241,67 @@ fn hls_variants() -> Vec<HlsVariant> {
 }
 
 /// How the sound track crosses from the .ts into the MP4.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioRemux {
     /// Copy the AAC frames and let `aac_adtstoasc` build the decoder config
     /// from the ADTS headers. This is the path we want: it costs no quality,
     /// no encode time, and it yields the 2-byte AudioSpecificConfig.
     Copy,
+    /// Copy as above, and start the sound after priming that its source never
+    /// signalled (#430). Both streams restart at their own first packet, then
+    /// [`mp4::skip_audio_priming`] points the sound's edit past the priming.
+    CopySkippingPriming(priming::PrimingSkip),
     /// Re-encode to AAC-LC. Only used when the copy path cannot produce a
     /// usable file, so a variant never disappears over an audio defect.
     Reencode,
 }
 
+/// Restart a stream's timestamps at its own first packet. `pts` and `dts` get
+/// separate expressions: setts' `ts` option would give both the same value
+/// and lose B-frame order.
+///
+/// The skip itself is not done with setts. It counts in a time base that
+/// changed between ffmpeg versions — the muxer's 1/sample_rate on the 4.4 we
+/// deploy, the demuxer's 1/90000 later — while its `TB` constant reports
+/// 1/90000 on both, so no one expression skips the same samples everywhere.
+const RESTART_VIDEO_BSF: &str = "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS";
+const RESTART_AUDIO_BSF: &str = "aac_adtstoasc,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS";
+
 impl AudioRemux {
     fn ffmpeg_args(self) -> &'static [&'static str] {
         match self {
             Self::Copy => &["-c:a", "copy", "-bsf:a", "aac_adtstoasc"],
+            Self::CopySkippingPriming(_) => &[
+                "-bsf:v",
+                RESTART_VIDEO_BSF,
+                "-c:a",
+                "copy",
+                "-bsf:a",
+                RESTART_AUDIO_BSF,
+            ],
             Self::Reencode => &["-c:a", "aac", "-b:a", "128k"],
         }
     }
+}
+
+/// The full ffmpeg command line for one TS-to-MP4 remux.
+fn remux_ffmpeg_args(ts_path: &Path, mp4_path: &Path, audio: AudioRemux) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_owned(),
+        "-v".to_owned(),
+        "warning".to_owned(),
+        "-i".to_owned(),
+        ts_path.to_string_lossy().into_owned(),
+        "-c:v".to_owned(),
+        "copy".to_owned(),
+    ];
+    args.extend(audio.ffmpeg_args().iter().map(|arg| (*arg).to_owned()));
+    args.extend([
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
+        mp4_path.to_string_lossy().into_owned(),
+    ]);
+    args
 }
 
 /// Require both progressive variants before replacing repaired derivatives.
@@ -9343,6 +9446,26 @@ async fn remux_variant(
     variant: &str,
     policy: MediaPolicy,
 ) -> Result<()> {
+    // Unsignalled priming comes from classic Vines and legacy records, but
+    // copy-only is an encoding permission, not provenance: it also covers
+    // uploads sent with `X-Divine-Video-Processing: copy-only`. Detection
+    // cannot tell 10–80 ms of deliberate digital silence from priming, so such
+    // an upload that opens with one has it skipped and its sound moved earlier
+    // against the picture by as much. That retiming is accepted. Allow-encode
+    // uploads are never checked and keep their sound timing as it is.
+    if policy == MediaPolicy::CopyOnly {
+        if let Some(skip) = find_unsignalled_priming(ts_path, variant).await {
+            let audio = AudioRemux::CopySkippingPriming(skip);
+            match remux_with_audio(ts_path, mp4_path, variant, audio).await {
+                Ok(()) => return Ok(()),
+                // The plain copy below is today's output: never worse.
+                Err(e) => warn!(
+                    "{}: keeping the leading silence, priming edit failed: {}",
+                    variant, e
+                ),
+            }
+        }
+    }
     match remux_with_audio(ts_path, mp4_path, variant, AudioRemux::Copy).await {
         Ok(()) => Ok(()),
         Err(e) if policy == MediaPolicy::CopyOnly => Err(e),
@@ -9359,6 +9482,28 @@ async fn remux_variant(
     }
 }
 
+/// Find priming in `ts_path` that should be skipped. A failed check only
+/// means the sound keeps its leading silence, as before #430.
+async fn find_unsignalled_priming(ts_path: &Path, variant: &str) -> Option<priming::PrimingSkip> {
+    match priming::detect(ts_path).await {
+        Ok(Some(skip)) => {
+            info!(
+                "{}: sound opens with {} samples of unsignalled priming at {} Hz",
+                variant, skip.samples, skip.sample_rate
+            );
+            Some(skip)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            warn!(
+                "{}: could not check for unsignalled priming: {}",
+                variant, e
+            );
+            None
+        }
+    }
+}
+
 /// Produce one MP4 variant, then check and correct what a looping player reads.
 async fn remux_with_audio(
     ts_path: &Path,
@@ -9367,10 +9512,7 @@ async fn remux_with_audio(
     audio: AudioRemux,
 ) -> Result<()> {
     let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args(["-y", "-v", "warning", "-i", &ts_path.to_string_lossy()]);
-    cmd.args(["-c:v", "copy"]);
-    cmd.args(audio.ffmpeg_args());
-    cmd.args(["-movflags", "+faststart", &mp4_path.to_string_lossy()]);
+    cmd.args(remux_ffmpeg_args(ts_path, mp4_path, audio));
 
     let output = cmd.kill_on_drop(true).output().await?;
     if !output.status.success() {
@@ -9386,6 +9528,19 @@ async fn remux_with_audio(
     if !facts.has_usable_audio_config() {
         return Err(anyhow!("sound track carries no usable AAC decoder config"));
     }
+
+    if let AudioRemux::CopySkippingPriming(skip) = audio {
+        // Both streams were restarted for this edit, so without it the sound
+        // would be out of step: a failure rejects the remux, and the caller
+        // falls back to the plain copy.
+        mp4::skip_audio_priming(&mut data, skip.samples, skip.sample_rate)?;
+        replace_mp4(mp4_path, &data).await?;
+        info!(
+            "{}: sound starts {} samples into its media, past the priming",
+            variant, skip.samples
+        );
+    }
+    let facts = mp4::read_movie_facts(&data)?;
 
     // A looping player restarts at mvhd.duration, and ffmpeg writes that as
     // the longest track's presentation end — for these clips the sound track,
@@ -9422,11 +9577,16 @@ async fn remux_with_audio(
 /// Patch `mvhd.duration` and atomically replace the original file.
 async fn clamp_movie_duration(mp4_path: &Path, data: &mut [u8], duration: u64) -> Result<()> {
     mp4::write_movie_duration(data, duration)?;
+    replace_mp4(mp4_path, data).await
+}
+
+/// Atomically replace `mp4_path` with `data`.
+async fn replace_mp4(mp4_path: &Path, data: &[u8]) -> Result<()> {
     let parent = mp4_path
         .parent()
         .ok_or_else(|| anyhow!("MP4 path has no parent: {}", mp4_path.display()))?;
     let replacement = NamedTempFile::new_in(parent)?;
-    tokio::fs::write(replacement.path(), &*data).await?;
+    tokio::fs::write(replacement.path(), data).await?;
     replacement
         .persist(mp4_path)
         .map_err(|e| anyhow!("Failed to replace {}: {}", mp4_path.display(), e.error))?;
