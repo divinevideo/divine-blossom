@@ -237,6 +237,7 @@ pub(crate) fn emit(
 /// Failure-only counts: deliberately accepts no key, generation, payload, or
 /// provider error text. This works outside archive-control diagnostic scopes.
 pub(crate) fn emit_transcode_cas_failure(
+    route: &str,
     pattern: Option<blossom_core::conditional_update::CasRetryPattern>,
     conflicts: u32,
     origin_reads: u32,
@@ -244,6 +245,7 @@ pub(crate) fn emit_transcode_cas_failure(
     origin_unconfigured: u32,
 ) {
     let record = transcode_cas_failure_record(
+        route,
         pattern,
         conflicts,
         origin_reads,
@@ -301,6 +303,7 @@ fn kv_stale_generation_fallback_record(
 }
 
 fn transcode_cas_failure_record(
+    route: &str,
     pattern: Option<blossom_core::conditional_update::CasRetryPattern>,
     conflicts: u32,
     origin_reads: u32,
@@ -310,7 +313,7 @@ fn transcode_cas_failure_record(
     use blossom_core::conditional_update::CasRetryPattern;
     serde_json::json!({
         "schema": "divine.blossom.transcode_cas_failure.v1",
-        "route": "transcode_status",
+        "route": route,
         "read_pattern": match pattern {
             Some(CasRetryPattern::StaleRead) => "unchanged_generation",
             Some(CasRetryPattern::Contended) => "changed_generation",
@@ -330,7 +333,14 @@ mod tests {
     #[test]
     fn transcode_cas_diagnostic_distinguishes_rereads_from_origin_failures() {
         use blossom_core::conditional_update::CasRetryPattern;
-        let stale = transcode_cas_failure_record(Some(CasRetryPattern::StaleRead), 8, 7, 0, 0);
+        let stale = transcode_cas_failure_record(
+            "transcode_status",
+            Some(CasRetryPattern::StaleRead),
+            8,
+            7,
+            0,
+            0,
+        );
         assert_eq!(
             stale,
             serde_json::json!({
@@ -339,19 +349,30 @@ mod tests {
                 "origin_reads": 7, "origin_errors": 0, "origin_unconfigured": 0,
             })
         );
-        let unavailable =
-            transcode_cas_failure_record(Some(CasRetryPattern::StaleRead), 8, 0, 7, 0);
+        let unavailable = transcode_cas_failure_record(
+            "transcode_status",
+            Some(CasRetryPattern::StaleRead),
+            8,
+            0,
+            7,
+            0,
+        );
         assert_eq!(unavailable["origin_reads"], 0);
         assert_eq!(unavailable["origin_errors"], 7);
         assert_eq!(
-            transcode_cas_failure_record(Some(CasRetryPattern::Contended), 2, 1, 0, 0)
-                ["read_pattern"],
+            transcode_cas_failure_record(
+                "transcode_status",
+                Some(CasRetryPattern::Contended),
+                2,
+                1,
+                0,
+                0,
+            )["read_pattern"],
             "changed_generation"
         );
-        assert_eq!(
-            transcode_cas_failure_record(None, 1, 0, 0, 1)["read_pattern"],
-            "unobserved"
-        );
+        let admission = transcode_cas_failure_record("transcode_admission", None, 1, 0, 0, 1);
+        assert_eq!(admission["read_pattern"], "unobserved");
+        assert_eq!(admission["route"], "transcode_admission");
     }
 
     #[test]

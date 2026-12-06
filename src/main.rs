@@ -3803,14 +3803,34 @@ fn trigger_on_demand_transcoding(hash: &str, owner: &str) -> Result<()> {
     if before.transcode_status == Some(TranscodeStatus::Processing) {
         return Ok(());
     }
-    if !queue_transcode(hash, owner)? {
+    let durably_admitted = queue_transcode(hash, owner)?;
+    if !durably_admitted {
         // Support edge-first rollout and rollback when the admission route is absent.
         transcode_dispatch_request(CLOUD_RUN_TRANSCODER_HOST, "/transcode", hash, owner)
             .send_async(TRANSCODER_BACKEND)
             .map_err(|_| transcode_admission_unavailable())?;
     }
-    crate::metadata::mark_transcode_admitted(&before)?;
-    let _ = simple_cache::get_or_set(key, "submitted", Duration::from_secs(10));
+    complete_transcode_admission_metadata(
+        key,
+        durably_admitted,
+        crate::metadata::mark_transcode_admitted(&before),
+    )
+}
+
+fn complete_transcode_admission_metadata(
+    cache_key: String,
+    durably_admitted: bool,
+    mark_result: Result<()>,
+) -> Result<()> {
+    if let Err(error) = mark_result {
+        // Only a queue-acknowledged admission makes CAS retry exhaustion advisory.
+        // `mark_transcode_admitted` already emits `divine.blossom.transcode_cas_failure.v1`
+        // when conditional writes fail.
+        if !durably_admitted || !crate::metadata::is_transcode_admission_cas_conflict(&error) {
+            return Err(error);
+        }
+    }
+    let _ = simple_cache::get_or_set(cache_key, "submitted", Duration::from_secs(10));
     Ok(())
 }
 
@@ -8698,7 +8718,8 @@ fn infer_mime_from_path(path: &str) -> Option<&'static str> {
 mod tests {
     use super::{
         add_audio_response_headers, add_blob_response_cache_headers, backfill_batch_cursor,
-        classify_audio_reuse_availability, classify_vanish_hashes, decide_transcode_fetch_action,
+        classify_audio_reuse_availability, classify_vanish_hashes,
+        complete_transcode_admission_metadata, decide_transcode_fetch_action,
         decide_transcript_fetch_action, derivative_reconciliation_response, error_response,
         ignored_generation_response, is_alias_only_audio_blob, local_derivative_cleanup_result,
         next_vanish_wave_range, parse_transcode_status_webhook_payload,
@@ -8709,7 +8730,7 @@ mod tests {
         should_record_upload_service_transcript_failure,
         should_reset_transcode_failure_on_clean_upload,
         should_reset_transcript_failure_on_clean_upload, should_set_audio_content_length,
-        should_start_vanish_wave, surrogate_key_hash_from_path,
+        should_start_vanish_wave, simple_cache, surrogate_key_hash_from_path,
         trusted_upload_service_terminal_derivative_error, upload_capability_headers,
         upload_control_host, upload_exposed_headers, upload_from_resumable_completion,
         vanish_blob_disposition, vanish_pending_count, vanish_refusal_outcome, vanish_response_status, VanishRefusalOutcome,
@@ -10179,6 +10200,64 @@ mod tests {
                 should_repair: true,
             }
         );
+    }
+
+    #[test]
+    fn transcode_admission_cas_conflict_is_advisory_only_after_durable_queue_ack() {
+        let before: crate::blossom::BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": "c4".repeat(32),
+            "size": 100,
+            "type": "video/mp4",
+            "uploaded": "2026-01-01T00:00:00Z",
+            "owner": "b2".repeat(32),
+            "status": "active",
+            "transcode_status": "pending"
+        }))
+        .unwrap();
+        let json = serde_json::to_string(&before).unwrap();
+        let exhaustion = crate::metadata::mark_transcode_admitted_with_io(
+            &before,
+            || Ok(Some((json.clone(), 1))),
+            |_, _, _| Ok(false),
+        )
+        .expect_err("rejected conditional writes must exhaust retries");
+
+        let durable_key = "hls-admitted:test:durable".to_string();
+        assert!(complete_transcode_admission_metadata(
+            durable_key.clone(),
+            true,
+            Err(BlossomError::MetadataError(exhaustion.clone())),
+        )
+        .is_ok());
+        assert!(matches!(simple_cache::get(durable_key), Ok(Some(_))));
+
+        let legacy_key = "hls-admitted:test:legacy".to_string();
+        let legacy_err = complete_transcode_admission_metadata(
+            legacy_key.clone(),
+            false,
+            Err(BlossomError::MetadataError(exhaustion)),
+        )
+        .expect_err("legacy async dispatch must not mask CAS exhaustion");
+        assert_eq!(
+            error_response(&legacy_err).get_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(simple_cache::get(legacy_key), Ok(None)));
+
+        let io_key = "hls-admitted:test:io-err".to_string();
+        let io_err = complete_transcode_admission_metadata(
+            io_key.clone(),
+            true,
+            Err(BlossomError::MetadataError(
+                "Failed to store transcode admission: timeout".into(),
+            )),
+        )
+        .expect_err("non-CAS metadata I/O error must still fail with 500");
+        assert_eq!(
+            error_response(&io_err).get_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(simple_cache::get(io_key), Ok(None)));
     }
 
     #[test]
