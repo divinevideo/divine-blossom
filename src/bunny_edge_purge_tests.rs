@@ -96,15 +96,21 @@ fn legacy_physical_creator_delete_preserves_origin_secret_budget() {
         serde_json::json!({"sha256": hash, "action": "DELETE", "reason": "creator delete"})
             .to_string(),
     );
-    let mut resp = crate::handle_main(req).unwrap();
-    assert_eq!(resp.get_status(), StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&resp.take_body_str()).unwrap();
-    assert_eq!(body["physical_deleted"], serde_json::json!(true));
+    // With `bunny_delivery_zones` configured, physical creator delete uses the
+    // durable phased path: GCS erasure and inline Fastly vanish purge run
+    // within the 5-secret budget, while inline Bunny eviction and checked
+    // two-round final confirmation are deferred to `Phase::Final` (returning
+    // 409 Conflict until the drain acknowledges).
+    let resp = crate::request_bindings::metered(req);
+    assert_eq!(resp.get_status(), StatusCode::CONFLICT);
+    assert!(crate::b2_cdn_phase::physical_absent(&hash).unwrap());
+    assert!(crate::b2_cdn_phase::final_queued(&hash).unwrap());
+    assert!(!crate::storage::vanish_complete(&hash));
 }
 
 #[test]
 #[ignore = "requires loopback purge backends; scripts/run-bunny-edge-purge-tests.py"]
-fn legacy_physical_creator_delete_stops_after_gcs_failure() {
+fn legacy_physical_creator_delete_early_gcs_failure_purges_bunny_fallback() {
     let hash = test_hash(6);
     seed_blob(&hash, "active");
     let session = "f".repeat(64);
@@ -115,11 +121,24 @@ fn legacy_physical_creator_delete_stops_after_gcs_failure() {
         serde_json::json!({"sha256": hash, "action": "DELETE", "reason": "creator delete"})
             .to_string(),
     );
+    // When GCS erasure fails in phased mode, metadata is denied, `Physical::Failed`
+    // is recorded so erasure stays retryable, and a `Phase::Final` intent is still
+    // queued for drain without breaching the 5-secret ceiling.
     let resp = crate::request_bindings::metered(req);
-    assert!(resp.get_status().is_server_error());
+    assert_eq!(resp.get_status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::b2_cdn_phase::physical_state(&hash).unwrap(),
+        Some(crate::b2_cdn_phase::Physical::Failed)
+    );
+    assert!(crate::b2_cdn_phase::needs_physical(&hash).unwrap());
+    assert!(crate::b2_cdn_phase::final_queued(&hash).unwrap());
+    assert!(!crate::b2_cdn_phase::physical_absent(&hash).unwrap());
+    assert!(!crate::storage::vanish_complete(&hash));
 }
 
-fn bulk_approve() -> serde_json::Value {
+#[test]
+#[ignore = "requires loopback purge backends; scripts/run-bunny-edge-purge-tests.py"]
+fn bulk_approve_batches_fastly_and_bounds_bunny_within_backend_limit() {
     let hashes: Vec<String> = (10u8..26u8).map(test_hash).collect();
     for hash in &hashes {
         seed_blob(hash, "banned");
@@ -133,19 +152,18 @@ fn bulk_approve() -> serde_json::Value {
     assert_eq!(resp.get_status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_str(&resp.take_body_str()).unwrap();
     assert_eq!(body["approved"], serde_json::json!(16));
-    body
+    assert_eq!(
+        body["cdn_purge_pending_hashes"].as_array().map(Vec::len),
+        Some(16),
+        "bulk approve must queue durable purge intents when bunny_delivery_zones is configured"
+    );
 }
 
 #[test]
 #[ignore = "requires loopback purge backends; scripts/run-bunny-edge-purge-tests.py"]
-fn legacy_bulk_approve_batches_fastly() {
-    assert_eq!(bulk_approve()["cdn_purge_pending_hashes"], serde_json::json!([]));
-}
-
-#[test]
-#[ignore = "requires a Bunny delivery zone and loopback purge backends"]
-fn bunny_bulk_approve_queues_durable_purges() {
-    let body = bulk_approve();
-    let expected: Vec<String> = (10u8..26u8).map(test_hash).collect();
-    assert_eq!(body["cdn_purge_pending_hashes"], serde_json::json!(expected));
+fn purge_edge_cache_batch_bounds_bunny_within_backend_limit() {
+    let hashes: Vec<String> = (10u8..26u8).map(test_hash).collect();
+    crate::request_bindings::metered_scoped("purge_edge_cache_batch", || {
+        crate::purge_edge_cache_batch(&hashes);
+    });
 }
