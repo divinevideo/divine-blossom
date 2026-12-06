@@ -431,6 +431,18 @@ pub(crate) fn begin_phase(hash: &str, phase: Phase) -> Result<Token> {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_ENQUEUE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every [`enqueue`] on this thread fail until reset, so fixtures can
+/// exercise the final-intent failure path without a real KV outage.
+#[cfg(test)]
+pub(crate) fn fail_enqueue_for_test(fail: bool) {
+    FAIL_ENQUEUE_FOR_TEST.with(|flag| flag.set(fail));
+}
+
 /// Begin and commit an intent in one step for a caller that already persisted
 /// its policy or gate mutation. Returns the token so the caller can read the
 /// phase receipt later.
@@ -438,6 +450,12 @@ pub(crate) fn begin_phase(hash: &str, phase: Phase) -> Result<Token> {
 /// Fails closed when the commit does not land, matching [`execute`]: a lost
 /// intent is missing durability, not a benign supersede.
 pub(crate) fn enqueue(hash: &str, phase: Phase) -> Result<Token> {
+    #[cfg(test)]
+    if FAIL_ENQUEUE_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(BlossomError::MetadataError(
+            "B2 CDN purge intent unavailable".into(),
+        ));
+    }
     let token = begin_phase(hash, phase)?;
     let store = open_store()?;
     match commit(&store, &token)? {

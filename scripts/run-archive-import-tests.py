@@ -56,6 +56,7 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                     'archive_ownership_cas_rejects_writes_prepared_before_unlink',
                     'archive_paused_routes_drain_existing_admissions',
                     'archive_diagnostics_are_private_static_and_isolated_between_batch_items',
+                    'archive_followup_index_and_reactive_moderation_enforce_policy_and_skip_global_hotspots',
                     'archive_copy_settlement_requires_exact_release_proof',
                     'archive_copy_settlement_uses_origin_during_edge_lag',
                     'archive_copy_settlement_requires_copy_admission',
