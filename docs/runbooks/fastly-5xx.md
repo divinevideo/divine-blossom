@@ -253,9 +253,10 @@ routing changes as an unreviewed diagnostic response.
 ### Transcode status conditional-write failures
 
 `divine.blossom.transcode_cas_failure.v1` is a failure-only record on
-`compute-diagnostics` for the transcode-status metadata transaction. It carries
-no key, media identifier, body, raw provider error, or generation value:
+`compute-diagnostics` for transcode metadata transactions. It carries no key,
+media identifier, body, raw provider error, or generation value:
 
+- `route`: `transcode_status` for status updates or `transcode_admission` for the advisory edge write.
 - `conflicts`: rejected conditional writes in this transaction.
 - `read_pattern`: `unchanged_generation`, `changed_generation`, or `unobserved`,
   comparing each read after a conflict with that conflict's generation.
