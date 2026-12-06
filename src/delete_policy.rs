@@ -419,12 +419,22 @@ pub fn restore_soft_deleted_blob(
         ));
     }
 
+    // Restoring into an account under erasure would add to a list the vanish must be
+    // the only writer of, and would revive content that is being erased.
+    if crate::metadata::is_vanish_in_progress(&metadata.owner)? {
+        return Err(crate::error::BlossomError::Forbidden(
+            "Account deletion is in progress".into(),
+        ));
+    }
     update_blob_status(hash, new_status)?;
     let _ = update_stats_on_status_change(metadata.status, new_status);
 
     let _ = add_to_user_list(&metadata.owner, hash);
     if let Ok(refs) = get_blob_refs(hash) {
         for pubkey in &refs {
+            if crate::metadata::is_vanish_in_progress(pubkey).unwrap_or(true) {
+                continue;
+            }
             let _ = add_to_user_list(pubkey, hash);
         }
     }

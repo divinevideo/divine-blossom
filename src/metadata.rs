@@ -7,7 +7,8 @@ use crate::blossom::{
 use crate::error::{BlossomError, Result};
 use crate::archive_diagnostics::{note, observe_kv, KvOperation, Reason};
 use blossom_core::conditional_update::{
-    update_json_conditionally_with_io, CasConflictTracker, CasRetryPattern, ConditionalJsonMutation,
+    update_json_conditionally_with_io, update_json_conditionally_with_stale_fallback,
+    CasConflictTracker, CasRetryPattern, ConditionalJsonMutation, StaleGenerationFallback,
 };
 use blossom_core::quarantine::{
     mutate_holds, QuarantineAction, QuarantineHolds, HOLD_CAPACITY_EXCEEDED, HOLD_VERSION_CONFLICT,
@@ -56,14 +57,63 @@ where
     T: DeserializeOwned + Serialize,
     F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
 {
-    with_json_store_io(key, operation, None, |lookup, write| {
+    with_json_store_io(key, operation, None, None, |lookup, write, _| {
         update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
     })
+}
+
+/// [`update_json_conditionally`] plus the bounded stale-generation fallback: one
+/// unconditional write, only after retries are exhausted, every re-read returned the
+/// rejected generation, and a fresh KV origin read still returns it.
+///
+/// TODO(#427): remove once the Fastly support case on generation-conditional write
+/// failures for existing KV items (opened 2026-11-23) is resolved.
+fn update_json_conditionally_with_stale_generation_fallback<T, R, F>(
+    key: &str,
+    max_attempts: usize,
+    operation: &str,
+    policy: StaleFallbackPolicy<'_>,
+    mutate: F,
+) -> Result<R>
+where
+    T: DeserializeOwned + Serialize,
+    F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
+{
+    with_json_store_io(
+        key,
+        operation,
+        None,
+        Some(policy),
+        |lookup, write, fallback| {
+            update_json_conditionally_with_stale_fallback(
+                max_attempts,
+                operation,
+                mutate,
+                lookup,
+                write,
+                fallback,
+            )
+        },
+    )
+}
+
+/// The one write path allowed the stale-generation fallback, and the check that must
+/// pass immediately before its unconditional overwrite.
+#[derive(Clone, Copy)]
+struct StaleFallbackPolicy<'p> {
+    /// Route name in the `kv_stale_generation_fallback.v1` record.
+    route: &'static str,
+    permits_overwrite: &'p dyn Fn() -> bool,
 }
 
 type JsonLookup<'a> = dyn FnMut() -> std::result::Result<Option<(String, u64)>, String> + 'a;
 type JsonWrite<'a> =
     dyn FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String> + 'a;
+type JsonConfirm<'a> = dyn FnMut() -> Option<Option<(String, u64)>> + 'a;
+type JsonOverwrite<'a> =
+    dyn FnMut(String, Option<Duration>) -> std::result::Result<bool, String> + 'a;
+type JsonFallback<'a, 'b> =
+    StaleGenerationFallback<&'b mut JsonConfirm<'a>, &'b mut JsonOverwrite<'a>>;
 
 /// Keep provider I/O separate from the read-modify-write transaction so tests can
 /// deterministically interleave a concurrent writer at the storage boundary.
@@ -71,7 +121,12 @@ fn with_json_store_io<R>(
     key: &str,
     operation: &str,
     diagnostic_route: Option<&str>,
-    run: impl FnOnce(&mut JsonLookup<'_>, &mut JsonWrite<'_>) -> std::result::Result<R, String>,
+    fallback_policy: Option<StaleFallbackPolicy<'_>>,
+    run: impl FnOnce(
+        &mut JsonLookup<'_>,
+        &mut JsonWrite<'_>,
+        &mut JsonFallback<'_, '_>,
+    ) -> std::result::Result<R, String>,
 ) -> Result<R> {
     let store = open_store()?;
     let tracker = std::cell::RefCell::new(CasConflictTracker::default());
@@ -80,6 +135,35 @@ fn with_json_store_io<R>(
     let origin_errors = std::cell::Cell::new(0u32);
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
+    // Only an origin read can confirm the generation: the edge copy is what may be stale.
+    // Paths that did not opt in never confirm, so they can never overwrite.
+    let mut confirm = || match fallback_policy.map(|_| crate::kv_origin::lookup(key)) {
+        Some(Ok(Some(origin))) => Some(origin.map(|entry| {
+            (
+                String::from_utf8_lossy(&entry.body).into_owned(),
+                entry.generation,
+            )
+        })),
+        _ => None,
+    };
+    let mut overwrite = |value: String, time_to_live: Option<Duration>| {
+        if !fallback_policy.is_some_and(|policy| (policy.permits_overwrite)()) {
+            return Ok(false);
+        }
+        let insert = store.build_insert();
+        let insert = match time_to_live {
+            Some(ttl) => insert.time_to_live(ttl),
+            None => insert,
+        };
+        observe_kv(KvOperation::InsertOverwrite, insert.execute(key, value))
+            .map(|()| true)
+            .map_err(|error| format!("Failed to store {operation}: {error}"))
+    };
+    let mut fallback: JsonFallback<'_, '_> = StaleGenerationFallback {
+        confirm: &mut confirm,
+        overwrite: &mut overwrite,
+        outcome: None,
+    };
     let result = run(
         &mut || {
             // After a lost write the edge copy may be stale, so re-read from the origin when it is
@@ -143,7 +227,15 @@ fn with_json_store_io<R>(
                 Err(error) => Err(format!("Failed to store {operation}: {error}")),
             }
         },
+        &mut fallback,
     );
+    if let (Some(policy), Some(outcome)) = (fallback_policy, fallback.outcome) {
+        crate::request_log::emit_kv_stale_generation_fallback(
+            policy.route,
+            outcome,
+            conflicts.get(),
+        );
+    }
     if result.is_err() {
         if let Some(route) = diagnostic_route {
             crate::request_log::emit_transcode_cas_failure(
@@ -185,7 +277,17 @@ const VANISH_AUDIT_COMPLETED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Key prefix for durable account-erasure in-progress state.
 const VANISH_IN_PROGRESS_PREFIX: &str = "vanish_in_progress:v1:";
-const VANISH_IN_PROGRESS_VALUE: &str = r#"{"version":1,"state":"in_progress"}"#;
+
+/// How long uploads admitted before an account's vanish marker may still finish (issue
+/// #427). New uploads refuse once the marker exists; completions refuse once it is this
+/// old, whatever lifetime the upload service gives its resumable sessions.
+pub(crate) const VANISH_UPLOAD_DRAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the marker must have existed before the vanish list update may use the
+/// stale-generation fallback: the upload drain plus an hour for a completion admitted at
+/// its end to write the list. After this the vanish is the only writer to the list, so
+/// its overwrite cannot drop a concurrent upload.
+const VANISH_FALLBACK_MIN_MARKER_AGE: Duration = Duration::from_secs(25 * 60 * 60);
 
 /// Key prefix for blob references (all uploaders of same content)
 const REFS_PREFIX: &str = "refs:";
@@ -279,12 +381,25 @@ fn parse_blob_refs_lookup(
     }
 }
 
-/// Get blob metadata directly from KV store (bypasses cache)
-pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+/// Get blob metadata directly from KV store (bypasses cache), alongside whether
+/// the hash carries any active quarantine hold even when metadata is absent.
+pub fn get_blob_metadata_uncached_with_hold_state(hash: &str) -> Result<(Option<BlobMetadata>, bool)> {
     let store = open_store()?;
     let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
     let metadata = parse_blob_metadata_lookup(store.lookup(&key))?;
-    overlay_quarantine_holds(hash, metadata)
+    let holds = get_quarantine_holds(hash)?;
+    let active_ids = holds.active_ids();
+    let quarantined = !active_ids.is_empty();
+    let metadata = metadata.map(|mut meta| {
+        meta.quarantine_hold_ids = active_ids;
+        meta
+    });
+    Ok((metadata, quarantined))
+}
+
+/// Get blob metadata directly from KV store (bypasses cache)
+pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+    Ok(get_blob_metadata_uncached_with_hold_state(hash)?.0)
 }
 
 /// Replica publication cannot use a POP's stale view of a new age gate or
@@ -700,17 +815,204 @@ fn vanish_in_progress_key(pubkey: &str) -> String {
     format!("{}{}", VANISH_IN_PROGRESS_PREFIX, pubkey.to_lowercase())
 }
 
+fn vanish_marker_value(since: u64) -> String {
+    serde_json::json!({"version": 1, "state": "in_progress", "since": since}).to_string()
+}
+
+/// When the marker was first stored, or `None` for a marker written before `since`
+/// existed or one that does not parse.
+fn vanish_marker_since(body: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("since")?
+        .as_u64()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// The fallback reads the marker's start time from the KV origin, so a stale edge copy
+/// left by an earlier, completed vanish cannot make a new one look old.
+fn vanish_marker_since_at_origin(pubkey: &str) -> Option<u64> {
+    match crate::kv_origin::lookup(&vanish_in_progress_key(pubkey)) {
+        Ok(Some(Some(entry))) => vanish_marker_since(&entry.body),
+        _ => None,
+    }
+}
+
+/// The vanish list fallback may overwrite only once uploads admitted before the marker
+/// can no longer be adding to the list.
+fn vanish_list_fallback_permitted(since: Option<u64>, now: u64) -> bool {
+    since.is_some_and(|since| now.saturating_sub(since) >= VANISH_FALLBACK_MIN_MARKER_AGE.as_secs())
+}
+
+/// The account's vanish marker as this POP sees it: `None` when erasure is not in
+/// progress, otherwise its start time (`None` for a marker without one).
+pub(crate) fn vanish_marker(pubkey: &str) -> Result<Option<Option<u64>>> {
+    match observe_kv(
+        KvOperation::Lookup,
+        open_store()?.lookup(&vanish_in_progress_key(pubkey)),
+    ) {
+        Ok(mut entry) => Ok(Some(vanish_marker_since(&entry.take_body().into_bytes()))),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to read vanish in-progress state: {error}"
+        ))),
+    }
+}
+
+/// Whether account erasure is in progress for `pubkey`. New uploads and restores refuse
+/// while it is, so the vanish stays the only writer to the account's list.
+pub fn is_vanish_in_progress(pubkey: &str) -> Result<bool> {
+    Ok(vanish_marker(pubkey)?.is_some())
+}
+
+/// Whether an upload completion must refuse: its session can only have been opened after
+/// the account's erasure started, because sessions admitted earlier had the drain to finish.
+pub(crate) fn vanish_upload_drain_elapsed(since: Option<Option<u64>>, now: u64) -> bool {
+    matches!(since, Some(Some(since)) if now.saturating_sub(since) >= VANISH_UPLOAD_DRAIN.as_secs())
+}
+
 /// Persist account-erasure state before any blob metadata is mutated.
+///
+/// The marker is created add-only, so a repeated or overlapping vanish request keeps the
+/// original start time and can never restore an old one after a completed vanish cleared
+/// it. A marker written before start times existed gets one now, conditioned on the
+/// generation read, so a concurrent clear is not undone either. Neither step reads the KV
+/// origin, which would spend a secret slot that B2 erasure needs.
 pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
     let store = open_store()?;
-    store
-        .insert(&vanish_in_progress_key(pubkey), VANISH_IN_PROGRESS_VALUE)
-        .map_err(|error| {
-            BlossomError::MetadataError(format!(
-                "Failed to store vanish in-progress state: {error}"
-            ))
-        })?;
+    let key = vanish_in_progress_key(pubkey);
+    let marker = vanish_marker_value(unix_now());
+    let stored = |error: KVStoreError| {
+        BlossomError::MetadataError(format!("Failed to store vanish in-progress state: {error}"))
+    };
+    match store
+        .build_insert()
+        .mode(InsertMode::Add)
+        .execute(&key, marker.clone())
+    {
+        Ok(()) => {}
+        Err(KVStoreError::ItemPreconditionFailed) => match store.lookup(&key) {
+            Ok(mut existing) => {
+                let generation = existing.current_generation();
+                if vanish_marker_since(&existing.take_body().into_bytes()).is_none() {
+                    // Losing this race only leaves the marker without a start time,
+                    // which keeps the fallback refused.
+                    match store
+                        .build_insert()
+                        .if_generation_match(generation)
+                        .execute(&key, marker)
+                    {
+                        Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => {}
+                        Err(error) => return Err(stored(error)),
+                    }
+                }
+            }
+            // Cleared since the add lost: a new add would start a fresh clock.
+            Err(KVStoreError::ItemNotFound) => {
+                store
+                    .build_insert()
+                    .mode(InsertMode::Add)
+                    .execute(&key, vanish_marker_value(unix_now()))
+                    .or_else(|error| match error {
+                        KVStoreError::ItemPreconditionFailed => Ok(()),
+                        error => Err(error),
+                    })
+                    .map_err(stored)?;
+            }
+            Err(error) => return Err(stored(error)),
+        },
+        Err(error) => return Err(stored(error)),
+    }
     crate::archive_import::fence_account(pubkey)
+}
+
+const VANISH_LOCK_PREFIX: &str = "vanish_lock:v1:";
+
+/// Lifetime of the per-account vanish lock. It must outlive any request that holds it,
+/// and Fastly ends a request after 120 seconds (docs/service-levels/media-pipeline.md),
+/// so a lock can expire only once its holder can no longer be running.
+pub(crate) const VANISH_LOCK_TTL: Duration = Duration::from_secs(180);
+
+fn vanish_lock_key(pubkey: &str) -> String {
+    format!("{}{}", VANISH_LOCK_PREFIX, pubkey.to_lowercase())
+}
+
+fn vanish_lock_value(acquired_at: u64) -> String {
+    serde_json::json!({"version": 1, "acquired_at": acquired_at}).to_string()
+}
+
+/// A lock whose holder can no longer be running. Fastly may keep an expired item for
+/// up to a day before deleting it, so the lease time in the value, not the item TTL,
+/// decides when a crashed holder's lock can be taken over.
+fn vanish_lock_lapsed(body: &[u8], now: u64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|lock| lock.get("acquired_at")?.as_u64())
+        .is_some_and(|acquired_at| now.saturating_sub(acquired_at) >= VANISH_LOCK_TTL.as_secs())
+}
+
+/// Take the account's vanish lock, so two vanish requests for one account never overlap
+/// (issue #427). The lock is created add-only on its own key; `false` means another
+/// request holds it. A lapsed lock is replaced only by a write conditioned on the
+/// generation read, so two requests cannot both take it over.
+pub fn acquire_vanish_lock(pubkey: &str) -> Result<bool> {
+    let store = open_store()?;
+    let key = vanish_lock_key(pubkey);
+    let now = unix_now();
+    let failed = |error: KVStoreError| {
+        BlossomError::MetadataError(format!("Failed to take vanish lock: {error}"))
+    };
+    match observe_kv(
+        KvOperation::InsertAdd,
+        store
+            .build_insert()
+            .mode(InsertMode::Add)
+            .time_to_live(VANISH_LOCK_TTL)
+            .execute(&key, vanish_lock_value(now)),
+    ) {
+        Ok(()) => return Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => {}
+        Err(error) => return Err(failed(error)),
+    }
+    let mut held = match store.lookup(&key) {
+        Ok(held) => held,
+        // Released or expired since the add lost: the next request takes it.
+        Err(KVStoreError::ItemNotFound) => return Ok(false),
+        Err(error) => return Err(failed(error)),
+    };
+    let generation = held.current_generation();
+    if !vanish_lock_lapsed(&held.take_body().into_bytes(), now) {
+        return Ok(false);
+    }
+    match observe_kv(
+        KvOperation::InsertCas,
+        store
+            .build_insert()
+            .if_generation_match(generation)
+            .time_to_live(VANISH_LOCK_TTL)
+            .execute(&key, vanish_lock_value(now)),
+    ) {
+        Ok(()) => Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// Release the account's vanish lock. Only its holder calls this, before the lock's TTL
+/// can have run out, so it never removes a lock another request took.
+pub fn release_vanish_lock(pubkey: &str) -> Result<()> {
+    match open_store()?.delete(&vanish_lock_key(pubkey)) {
+        Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to release vanish lock: {error}"
+        ))),
+    }
 }
 
 /// Clear account-erasure state after the complete operation has succeeded.
@@ -1056,27 +1358,44 @@ pub fn update_user_list_for_vanish(
     const MAX_ATTEMPTS: usize = 5;
 
     let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
-    update_json_conditionally(
+    let permits_overwrite =
+        || vanish_list_fallback_permitted(vanish_marker_since_at_origin(pubkey), unix_now());
+    update_json_conditionally_with_stale_generation_fallback(
         &key,
         MAX_ATTEMPTS,
         "list for vanish update",
-        |current: Option<Vec<String>>| {
-            let mut hashes = current.unwrap_or_default();
-            let original = hashes.clone();
-            apply_vanish_user_list_update(&mut hashes, removals, retry_hashes);
-            if hashes == original && !hashes.is_empty() {
-                return Ok(ConditionalJsonMutation::Complete(false));
-            }
-            let list_empty = hashes.is_empty();
-            Ok(ConditionalJsonMutation::Write {
-                value: hashes,
-                result: list_empty,
-                // Retain an empty generation fence; deleting/expiring the key would
-                // let a delayed add-only import recreate an erased creator's list.
-                time_to_live: None,
-            })
+        StaleFallbackPolicy {
+            route: "vanish_list",
+            permits_overwrite: &permits_overwrite,
         },
+        vanish_user_list_mutation(removals, retry_hashes),
     )
+}
+
+fn vanish_user_list_mutation<'a>(
+    removals: &'a [String],
+    retry_hashes: &'a [String],
+) -> impl FnMut(
+    Option<Vec<String>>,
+) -> std::result::Result<ConditionalJsonMutation<Vec<String>, bool>, String>
+       + 'a {
+    move |current| {
+        let mut hashes = current.unwrap_or_default();
+        let original = hashes.clone();
+        apply_vanish_user_list_update(&mut hashes, removals, retry_hashes);
+        if hashes == original && !hashes.is_empty() {
+            return Ok(ConditionalJsonMutation::Complete(false));
+        }
+        let list_empty = hashes.is_empty();
+        Ok(ConditionalJsonMutation::Write {
+            value: hashes,
+            result: list_empty,
+            // Retain an empty generation fence; deleting/expiring the key would
+            // let a delayed add-only import recreate an erased creator's list.
+            // The stale-generation fallback overwrites in place, so the key stays.
+            time_to_live: None,
+        })
+    }
 }
 
 /// Update blob status (for moderation)
@@ -1116,7 +1435,8 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
         &key,
         TRANSCODE_ADMISSION_OPERATION,
         Some("transcode_admission"),
-        |lookup, write| mark_transcode_admitted_with_io(before, lookup, write),
+        None,
+        |lookup, write, _| mark_transcode_admitted_with_io(before, lookup, write),
     )?;
     invalidate_metadata_cache(&before.sha256);
     Ok(())
@@ -1314,7 +1634,8 @@ pub fn update_transcode_status_with_metadata(
         &key,
         "blob metadata",
         Some("transcode_status"),
-        |lookup, write| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),
+        None,
+        |lookup, write, _| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),
     )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
@@ -1937,6 +2258,53 @@ pub fn get_tombstone(hash: &str) -> Result<Option<String>> {
     }
 }
 
+const RESUMABLE_SESSION_HASH_PREFIX: &str = "resumable_session:v1:";
+const RESUMABLE_SESSION_HASH_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+pub fn is_valid_resumable_session_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 128
+        && upload_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Record the declared sha256 for a newly opened resumable upload session so
+/// hashless completion requests can enforce upload eligibility before proxying.
+pub fn put_resumable_session_hash(upload_id: &str, sha256: &str) -> Result<()> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Err(BlossomError::Internal(
+            "Invalid upload_id returned by upload service".into(),
+        ));
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    store
+        .build_insert()
+        .mode(InsertMode::Overwrite)
+        .time_to_live(RESUMABLE_SESSION_HASH_TTL)
+        .execute(&key, sha256.to_ascii_lowercase())
+        .map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to store resumable session hash: {error}"))
+        })
+}
+
+/// Look up the declared sha256 recorded for a resumable upload session.
+pub fn get_resumable_session_hash(upload_id: &str) -> Result<Option<String>> {
+    if !is_valid_resumable_session_id(upload_id) {
+        return Ok(None);
+    }
+    let store = open_store()?;
+    let key = format!("{RESUMABLE_SESSION_HASH_PREFIX}{upload_id}");
+    match observe_kv(KvOperation::Lookup, store.lookup(&key)) {
+        Ok(mut lookup_result) => Ok(Some(lookup_result.take_body().into_string())),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to lookup resumable session hash: {error}"
+        ))),
+    }
+}
+
 // ============================================================================
 // Blob References: Track all uploaders of same content-addressed blob
 // ============================================================================
@@ -1946,6 +2314,37 @@ pub fn get_blob_refs(hash: &str) -> Result<Vec<String>> {
     let store = open_store()?;
     let key = format!("{}{}", REFS_PREFIX, hash.to_lowercase());
     parse_blob_refs_lookup(store.lookup(&key))
+}
+
+/// A duplicate response needs a bounded check for in-progress account erasure.
+pub(crate) fn blob_uploaders_allow_dedup(metadata: &BlobMetadata) -> Result<bool> {
+    let mut uploaders = get_blob_refs(&metadata.sha256)?;
+    if uploaders.len() >= blossom_core::canary::MAX_DEMAND_REFERENCES {
+        return Ok(false);
+    }
+    uploaders.push(metadata.owner.clone());
+    for uploader in &mut uploaders {
+        uploader.make_ascii_lowercase();
+    }
+    uploaders.sort_unstable();
+    uploaders.dedup();
+
+    let store = open_store()?;
+    for uploader in uploaders {
+        if uploader.len() != 64 || !uploader.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        match store.lookup(&vanish_in_progress_key(&uploader)) {
+            Ok(_) => return Ok(false),
+            Err(KVStoreError::ItemNotFound) => {}
+            Err(error) => {
+                return Err(BlossomError::MetadataError(format!(
+                    "Account erasure state unavailable: {error}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Remove a pubkey from the blob's references list. Returns the remaining refs.
@@ -2253,6 +2652,132 @@ mod tests {
         vanish_in_progress_key, StatusUpdateOutcome, VanishAuditState,
     };
     use std::collections::HashSet;
+
+    fn fallback_io<'a, 'b>(
+        confirm: &'b mut super::JsonConfirm<'a>,
+        overwrite: &'b mut super::JsonOverwrite<'a>,
+    ) -> super::JsonFallback<'a, 'b> {
+        blossom_core::conditional_update::StaleGenerationFallback {
+            confirm,
+            overwrite,
+            outcome: None,
+        }
+    }
+
+    #[test]
+    fn vanish_list_fallback_waits_out_uploads_admitted_before_the_marker() {
+        use super::{
+            vanish_list_fallback_permitted, vanish_marker_since, vanish_marker_value,
+            VANISH_FALLBACK_MIN_MARKER_AGE,
+        };
+        let min_age = VANISH_FALLBACK_MIN_MARKER_AGE.as_secs();
+        // A resumable session opened just before the marker can complete for 24 hours.
+        assert!(min_age > 24 * 60 * 60);
+        let since = 1_000_000;
+        assert_eq!(
+            vanish_marker_since(vanish_marker_value(since).as_bytes()),
+            Some(since)
+        );
+        assert!(!vanish_list_fallback_permitted(
+            Some(since),
+            since + min_age - 1
+        ));
+        assert!(vanish_list_fallback_permitted(Some(since), since + min_age));
+        // Markers from before this change carry no start time, and unreadable ones
+        // cannot prove their age.
+        let legacy = br#"{"version":1,"state":"in_progress"}"#;
+        assert_eq!(vanish_marker_since(legacy), None);
+        assert_eq!(vanish_marker_since(b"null"), None);
+        assert!(!vanish_list_fallback_permitted(None, u64::MAX));
+        // A clock behind the marker never counts as old.
+        assert!(!vanish_list_fallback_permitted(Some(since), since - 1));
+    }
+
+    #[test]
+    fn vanish_lock_lapses_only_after_its_holder_can_no_longer_run() {
+        use super::{vanish_lock_lapsed, vanish_lock_value, VANISH_LOCK_TTL};
+        let ttl = VANISH_LOCK_TTL.as_secs();
+        // Fastly ends a request after 120 seconds.
+        assert!(ttl > 120);
+        let acquired = 1_000_000;
+        let lock = vanish_lock_value(acquired);
+        assert!(!vanish_lock_lapsed(lock.as_bytes(), acquired + ttl - 1));
+        assert!(vanish_lock_lapsed(lock.as_bytes(), acquired + ttl));
+        // A lock without a lease time is never taken over early.
+        assert!(!vanish_lock_lapsed(br#"{"version":1}"#, u64::MAX));
+        assert!(!vanish_lock_lapsed(b"{", u64::MAX));
+    }
+
+    #[test]
+    fn upload_completions_refuse_once_the_drain_has_elapsed() {
+        use super::{
+            vanish_upload_drain_elapsed, VANISH_FALLBACK_MIN_MARKER_AGE, VANISH_UPLOAD_DRAIN,
+        };
+        let drain = VANISH_UPLOAD_DRAIN.as_secs();
+        // Completions stop at least an hour before the fallback may overwrite the list.
+        assert!(VANISH_FALLBACK_MIN_MARKER_AGE.as_secs() >= drain + 60 * 60);
+        let since = 1_000_000;
+        assert!(!vanish_upload_drain_elapsed(None, since + drain));
+        assert!(!vanish_upload_drain_elapsed(
+            Some(Some(since)),
+            since + drain - 1
+        ));
+        assert!(vanish_upload_drain_elapsed(
+            Some(Some(since)),
+            since + drain
+        ));
+        // A marker without a start time lets sessions admitted before it finish.
+        assert!(!vanish_upload_drain_elapsed(Some(None), u64::MAX));
+    }
+
+    #[test]
+    fn vanish_list_overwrites_on_unchanged_generation_and_keeps_empty_fence() {
+        use blossom_core::conditional_update::{
+            update_json_conditionally_with_stale_fallback, StaleFallbackOutcome,
+        };
+        use std::cell::{Cell, RefCell};
+        let removals = vec!["aa".repeat(32)];
+        let stored = serde_json::to_string(&removals).unwrap();
+        for (origin, expected) in [
+            (
+                Some(Some((stored.clone(), 5))),
+                Some(StaleFallbackOutcome::Written),
+            ),
+            (None, Some(StaleFallbackOutcome::Unconfirmed)),
+        ] {
+            let writes = Cell::new(0);
+            let overwrites = RefCell::new(Vec::new());
+            let mut confirm = || origin.clone();
+            let mut overwrite = |value: String, ttl| {
+                overwrites.borrow_mut().push((value, ttl));
+                Ok(true)
+            };
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+            let result = update_json_conditionally_with_stale_fallback(
+                5,
+                "list for vanish update",
+                super::vanish_user_list_mutation(&removals, &[]),
+                || Ok(Some((stored.clone(), 5))),
+                |_, expected, _| {
+                    assert_eq!(expected, Some(5));
+                    writes.set(writes.get() + 1);
+                    Ok(false)
+                },
+                &mut fallback,
+            );
+            assert_eq!(fallback.outcome, expected);
+            assert_eq!(writes.get(), 5);
+            if expected == Some(StaleFallbackOutcome::Written) {
+                // The emptied list is written in place without a TTL, so the key stays as
+                // the generation fence against delayed add-only imports.
+                assert_eq!(result, Ok(true));
+                assert_eq!(*overwrites.borrow(), vec![("[]".to_string(), None)]);
+            } else {
+                assert!(result.unwrap_err().contains("changed too many times"));
+                assert!(overwrites.borrow().is_empty());
+            }
+        }
+    }
 
     fn status_fixture() -> crate::blossom::BlobMetadata {
         serde_json::from_value(serde_json::json!({

@@ -491,12 +491,22 @@ fn mark_final_queued_observed(
 /// `needs_physical` is now false. Idempotent through the durable `final_queued`
 /// flag. Returns `true` when an intent is durably queued.
 pub(crate) fn ensure_final_intent(hash: &str) -> Result<bool> {
+    ensure_final_intent_by_stage(hash).map_err(|(_, error)| error)
+}
+
+/// [`ensure_final_intent`], reporting whether a failure came from the phase
+/// record (open, read, or mark queued) or from enqueueing the intent itself.
+pub(crate) fn ensure_final_intent_by_stage(
+    hash: &str,
+) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
+    use crate::storage::VanishFinishStage;
+    let record = |error| (VanishFinishStage::PhaseRecord, error);
     let hash = hash.to_ascii_lowercase();
     let Some(key) = phase_key(&hash) else {
         return Ok(false);
     };
-    let store = open_store()?;
-    let Some(observed) = lookup(&store, &key)? else {
+    let store = open_store().map_err(record)?;
+    let Some(observed) = lookup(&store, &key).map_err(record)? else {
         return Ok(false);
     };
     if observed.record.final_queued {
@@ -511,8 +521,9 @@ pub(crate) fn ensure_final_intent(hash: &str) -> Result<bool> {
     // rather than marking the new state covered by an older intent.
     let epoch = observed.record.epoch.clone();
     let generation = observed.generation;
-    crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final)?;
-    mark_final_queued_observed(&store, &hash, &epoch, generation)
+    crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final)
+        .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
+    mark_final_queued_observed(&store, &hash, &epoch, generation).map_err(record)
 }
 
 /// Whether the final purge for this hash is acknowledged. Used by the drain to

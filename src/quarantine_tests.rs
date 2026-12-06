@@ -1127,8 +1127,9 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         assert!(!b2_cdn_phase::physical_absent(&admin_delete_hash).unwrap());
 
         // 3. POST /admin/api/vanish with admin_token cannot fit 5 physical wave
-        // secrets alongside admin_token; report error (500, errors=1, pending=0)
-        // instead of silent indefinite pending.
+        // secrets alongside admin_token. Report it as its own outcome (409,
+        // budget_refused=1) instead of a generic error or silent pending, and
+        // keep the hash on the list for a caller with a cheaper credential.
         let owner_admin = "d".repeat(64);
         let admin_vanish_hash = "d".repeat(64);
         let admin_vanish_meta = serde_json::from_value(serde_json::json!({
@@ -1145,16 +1146,53 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         let mut admin_vanish_req = request(Method::POST, "/admin/api/vanish", true);
         admin_vanish_req.set_body(serde_json::json!({"pubkey": owner_admin}).to_string());
         let mut admin_vanish_resp = crate::request_bindings::metered(admin_vanish_req);
-        assert_eq!(
-            admin_vanish_resp.get_status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        assert_eq!(admin_vanish_resp.get_status(), StatusCode::CONFLICT);
         let admin_vanish_body: serde_json::Value =
             serde_json::from_str(&admin_vanish_resp.take_body_str()).unwrap();
-        assert_eq!(admin_vanish_body["errors"], 1);
+        assert_eq!(admin_vanish_body["errors"], 0);
+        assert_eq!(admin_vanish_body["budget_refused"], 1);
         assert_eq!(admin_vanish_body["pending"], 0);
         assert_eq!(admin_vanish_body["vanished"], false);
         assert!(!b2_cdn_phase::physical_absent(&admin_vanish_hash).unwrap());
+        assert_eq!(
+            crate::metadata::get_user_blobs(&owner_admin).unwrap(),
+            vec![admin_vanish_hash.clone()]
+        );
+        return;
+    }
+
+    if mode == "vanish-b2-replica-final-intent-failure" {
+        // A webhook-priced vanish whose storage wave succeeds but whose final
+        // purge intent cannot be queued must count that error under
+        // final_intent, not storage_failed, so vanish_timing names the step.
+        // The phase is already open, as after an earlier deferred call, so
+        // this call spends no kv_origin_read_token and runs the wave.
+        let owner = "f".repeat(64);
+        let blob = hash();
+        crate::metadata::add_to_user_list(&owner, &blob).unwrap();
+        b2_cdn_phase::begin_erase(&blob).unwrap();
+
+        b2_cdn_purge::fail_enqueue_for_test(true);
+        let mut execution = None;
+        crate::request_bindings::metered_scoped("vanish-final-intent-failure", || {
+            execution = Some(crate::execute_vanish(&owner));
+        });
+        b2_cdn_purge::fail_enqueue_for_test(false);
+        let execution = execution.unwrap();
+
+        assert!(b2_cdn_phase::physical_absent(&blob).unwrap());
+        assert!(!b2_cdn_phase::final_queued(&blob).unwrap());
+        assert_eq!(execution.budget_refused, 0);
+        assert_eq!(execution.pending, 1);
+        assert_eq!(
+            execution.error_stages,
+            crate::VanishErrorStages {
+                // finish_vanish_phase and ensure_final_intent each try once.
+                final_intent: 2,
+                ..crate::VanishErrorStages::default()
+            }
+        );
+        assert_eq!(execution.errors, 2);
         return;
     }
 

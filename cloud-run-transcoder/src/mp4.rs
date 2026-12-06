@@ -1,4 +1,4 @@
-// ABOUTME: Minimal ISO-BMFF `moov` reader plus an in-place `mvhd.duration` patch
+// ABOUTME: Minimal ISO-BMFF `moov` reader plus in-place duration and sound-edit patches
 // ABOUTME: Used to keep the transcoded MP4 derivatives loopable without a seam
 
 //! What this exists for
@@ -10,10 +10,14 @@
 //! gap. Clamping the movie header to the video track's presentation end costs
 //! no samples and removes the stall (issue #235).
 //!
+//! The sound track can also open with encoder priming that the source never
+//! signalled, which plays as silence at every seam. [`skip_audio_priming`]
+//! signals it after the fact with the sound track's edit list (issue #430).
+//!
 //! Everything here walks box headers only, so it never touches sample data and
 //! runs in microseconds regardless of file size.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 
 /// Header layout per ISO/IEC 14496-12: a 32-bit size, then a 4-byte type.
 const BOX_HEADER_LEN: usize = 8;
@@ -156,6 +160,145 @@ pub fn write_movie_duration(data: &mut [u8], duration: u64) -> Result<u64> {
     Ok(previous)
 }
 
+/// One entry of an `elst` edit list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edit {
+    /// How long the edit plays, in the movie timescale.
+    pub segment_duration: u64,
+    /// Where in the track's media the edit starts, in the media timescale.
+    /// [`EMPTY_EDIT`] marks an edit that presents nothing.
+    pub media_time: i64,
+    /// `media_rate_integer` and `media_rate_fraction` as one 16.16 value.
+    pub media_rate: u32,
+}
+
+/// `elst.media_time` of an empty edit: time in which the track shows nothing.
+pub const EMPTY_EDIT: i64 = -1;
+/// An edit's media rate of 1.0, in 16.16 fixed point.
+const NORMAL_MEDIA_RATE: u32 = 0x0001_0000;
+
+/// Start the sound track `samples` into its media, so players skip those
+/// samples the way they skip an ordinary AAC encoder's priming (issue #430).
+///
+/// An edit whose `media_time` points past the priming is how MP4 signals it:
+/// ffmpeg writes exactly that for its own encoder's priming, and AVFoundation
+/// and ffmpeg drop the samples it skips. The sound then starts at movie time
+/// zero with the first sample after them.
+///
+/// The caller must have restarted both streams at their own first packet, so
+/// the file has the shape ffmpeg writes for that: one sound track whose only
+/// edit starts at media time 0, and no video track that opens with an empty
+/// edit. Anything else is an error, and then nothing is written.
+///
+/// Only fixed-width fields change: the sound track's edit and `tkhd.duration`,
+/// and `mvhd.duration`. The file length and every chunk offset stay put, so a
+/// `+faststart` layout stays faststart.
+pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Result<()> {
+    let moov = find_box(data, 0, data.len(), b"moov")
+        .ok_or_else(|| anyhow!("no moov box: not a readable MP4"))?;
+    let mvhd = find_box(data, moov.start, moov.end, b"mvhd")
+        .ok_or_else(|| anyhow!("moov has no mvhd box"))?;
+    let (movie_timescale, _, movie_duration_at) = read_mvhd(data, &mvhd)?;
+    let movie_header_is_wide = version_of(data, &mvhd)? == 1;
+    ensure!(movie_timescale > 0, "movie timescale is zero");
+
+    let mut sound = None;
+    let mut has_video = false;
+    let mut longest_other_track = 0u64;
+    let traks: Vec<BoxSpan> = boxes_of_type(data, moov.start, moov.end, b"trak").collect();
+    for trak in traks {
+        let handler = track_handler(data, &trak);
+        if handler == Some(*b"soun") {
+            ensure!(sound.replace(trak).is_none(), "more than one sound track");
+            continue;
+        }
+        if handler == Some(*b"vide") {
+            has_video = true;
+            let opens_empty = track_edits(data, &trak)?
+                .first()
+                .is_some_and(|edit| edit.media_time == EMPTY_EDIT);
+            // Skipping samples moves the sound earlier against a picture that
+            // starts at zero. A picture that still starts late would add its
+            // delay to that shift.
+            ensure!(
+                !opens_empty,
+                "the video track still opens with an empty edit"
+            );
+        }
+        longest_other_track = longest_other_track.max(track_duration(data, &trak)?);
+    }
+    let sound = sound.ok_or_else(|| anyhow!("no sound track"))?;
+    ensure!(has_video, "no video track to start the sound with");
+
+    let (media_timescale, media_duration) = media_timescale_and_duration(data, &sound)?;
+    ensure!(
+        media_timescale == sample_rate,
+        "sound media timescale {media_timescale} is not the sample rate {sample_rate}"
+    );
+    ensure!(
+        samples > 0 && samples < media_duration,
+        "cannot skip {samples} of {media_duration} samples"
+    );
+
+    let elst = edit_list(data, &sound).ok_or_else(|| anyhow!("sound track has no edit list"))?;
+    let edits = read_edits(data, &elst)?;
+    let [edit] = edits.as_slice() else {
+        return Err(anyhow!(
+            "sound track has {} edits, expected one",
+            edits.len()
+        ));
+    };
+    ensure!(
+        edit.media_time == 0 && edit.media_rate == NORMAL_MEDIA_RATE,
+        "sound track edit does not start at media time 0: {edit:?}"
+    );
+
+    // ffmpeg rounds the skipped part of a track that starts before zero up, in
+    // the movie timescale. Doing the same writes what ffmpeg itself would.
+    let skipped =
+        (u128::from(samples) * u128::from(movie_timescale)).div_ceil(u128::from(media_timescale));
+    let duration = u128::from(edit.segment_duration)
+        .checked_sub(skipped)
+        .filter(|duration| *duration > 0)
+        .ok_or_else(|| anyhow!("skipping {samples} samples leaves no sound to play"))?;
+    let duration = u64::try_from(duration)?;
+    let movie_duration = longest_other_track.max(duration);
+
+    // Encode every field before writing any, so a value that does not fit
+    // its box version leaves the file untouched.
+    let elst_is_wide = version_of(data, &elst)? == 1;
+    let media_time = i64::try_from(samples)?;
+    let mut entry = field_bytes(duration, elst_is_wide)?;
+    if elst_is_wide {
+        entry.extend_from_slice(&media_time.to_be_bytes());
+    } else {
+        let narrowed = i32::try_from(media_time)
+            .map_err(|_| anyhow!("media time {media_time} does not fit a version 0 elst"))?;
+        entry.extend_from_slice(&narrowed.to_be_bytes());
+    }
+    let (track_duration_at, track_header_is_wide) = track_duration_field(data, &sound)?;
+    let track = field_bytes(duration, track_header_is_wide)?;
+    let movie = field_bytes(movie_duration, movie_header_is_wide)?;
+
+    // version(1) + flags(3) + entry_count(4), then the first entry.
+    let entry_at = elst.start + 8;
+    data[entry_at..entry_at + entry.len()].copy_from_slice(&entry);
+    data[track_duration_at..track_duration_at + track.len()].copy_from_slice(&track);
+    data[movie_duration_at..movie_duration_at + movie.len()].copy_from_slice(&movie);
+    Ok(())
+}
+
+/// The edits of the first track with `handler`, for checking a finished file.
+#[cfg(test)]
+pub fn track_edits_of(data: &[u8], handler: &[u8; 4]) -> Result<Vec<Edit>> {
+    let moov = find_box(data, 0, data.len(), b"moov")
+        .ok_or_else(|| anyhow!("no moov box: not a readable MP4"))?;
+    let trak = boxes_of_type(data, moov.start, moov.end, b"trak")
+        .find(|trak| track_handler(data, trak).as_ref() == Some(handler))
+        .ok_or_else(|| anyhow!("no {} track", String::from_utf8_lossy(handler)))?;
+    track_edits(data, &trak)
+}
+
 /// A box's payload span — the bytes after its header, exclusive of nothing.
 #[derive(Debug, Clone, Copy)]
 struct BoxSpan {
@@ -279,15 +422,86 @@ fn read_mvhd(data: &[u8], mvhd: &BoxSpan) -> Result<(u32, u64, usize)> {
 /// `tkhd.duration` — the sum of the track's edits, in the movie timescale, so
 /// it already accounts for any empty edit at the head of the track.
 fn track_duration(data: &[u8], trak: &BoxSpan) -> Result<u64> {
+    match track_duration_field(data, trak)? {
+        (at, true) => read_u64(data, at),
+        (at, false) => Ok(u64::from(read_u32(data, at)?)),
+    }
+}
+
+/// Where `tkhd.duration` sits, and whether it is 64 bits wide.
+fn track_duration_field(data: &[u8], trak: &BoxSpan) -> Result<(usize, bool)> {
     let tkhd = find_box(data, trak.start, trak.end, b"tkhd")
         .ok_or_else(|| anyhow!("trak has no tkhd box"))?;
     // version(1) + flags(3), creation and modification times, track_id(4),
     // reserved(4), then duration.
     let after_flags = tkhd.start + 4;
-    match version_of(data, &tkhd)? {
-        1 => read_u64(data, after_flags + 16 + 8),
-        _ => Ok(u64::from(read_u32(data, after_flags + 8 + 8)?)),
+    Ok(match version_of(data, &tkhd)? {
+        1 => (after_flags + 16 + 8, true),
+        _ => (after_flags + 8 + 8, false),
+    })
+}
+
+/// `mdhd.timescale` and `mdhd.duration`: the unit and length of the media.
+fn media_timescale_and_duration(data: &[u8], trak: &BoxSpan) -> Result<(u32, u64)> {
+    let mdia = find_box(data, trak.start, trak.end, b"mdia")
+        .ok_or_else(|| anyhow!("trak has no mdia box"))?;
+    let mdhd = find_box(data, mdia.start, mdia.end, b"mdhd")
+        .ok_or_else(|| anyhow!("mdia has no mdhd box"))?;
+    // mdhd opens with the same version, times, timescale and duration as mvhd.
+    let (timescale, duration, _) = read_mvhd(data, &mdhd)?;
+    Ok((timescale, duration))
+}
+
+/// The track's `edts/elst` box, if it has one.
+fn edit_list(data: &[u8], trak: &BoxSpan) -> Option<BoxSpan> {
+    let edts = find_box(data, trak.start, trak.end, b"edts")?;
+    find_box(data, edts.start, edts.end, b"elst")
+}
+
+/// The track's edits; empty when it has no edit list.
+fn track_edits(data: &[u8], trak: &BoxSpan) -> Result<Vec<Edit>> {
+    edit_list(data, trak).map_or(Ok(Vec::new()), |elst| read_edits(data, &elst))
+}
+
+fn read_edits(data: &[u8], elst: &BoxSpan) -> Result<Vec<Edit>> {
+    let wide = version_of(data, elst)? == 1;
+    // version(1) + flags(3), entry_count(4), then fixed-size entries.
+    let count = read_u32(data, elst.start + 4)? as usize;
+    let entry_len = if wide { 20 } else { 12 };
+    let first = elst.start + 8;
+    let fits = count
+        .checked_mul(entry_len)
+        .and_then(|len| first.checked_add(len))
+        .is_some_and(|end| end <= elst.end);
+    ensure!(fits, "elst declares more entries than it holds");
+    (0..count)
+        .map(|i| {
+            let at = first + i * entry_len;
+            Ok(if wide {
+                Edit {
+                    segment_duration: read_u64(data, at)?,
+                    media_time: read_u64(data, at + 8)? as i64,
+                    media_rate: read_u32(data, at + 16)?,
+                }
+            } else {
+                Edit {
+                    segment_duration: u64::from(read_u32(data, at)?),
+                    media_time: i64::from(read_u32(data, at + 4)? as i32),
+                    media_rate: read_u32(data, at + 8)?,
+                }
+            })
+        })
+        .collect()
+}
+
+/// `value` as a big-endian field that version 1 boxes make 64 bits wide.
+fn field_bytes(value: u64, wide: bool) -> Result<Vec<u8>> {
+    if wide {
+        return Ok(value.to_be_bytes().to_vec());
     }
+    let narrowed =
+        u32::try_from(value).map_err(|_| anyhow!("{value} does not fit a version 0 field"))?;
+    Ok(narrowed.to_be_bytes().to_vec())
 }
 
 /// The `hdlr.handler_type` that says what kind of media a track carries.
@@ -807,6 +1021,297 @@ mod tests {
         let data = boxed(b"moov", &moov);
 
         assert!(read_movie_facts(&data).is_err());
+    }
+
+    fn mdhd_v0(timescale: u32, duration: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        payload.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+        payload.extend_from_slice(&timescale.to_be_bytes());
+        payload.extend_from_slice(&duration.to_be_bytes());
+        payload.extend_from_slice(&[0u8; 4]); // language, pre_defined
+        boxed(b"mdhd", &payload)
+    }
+
+    fn mdhd_v1(timescale: u32, duration: u64) -> Vec<u8> {
+        let mut payload = vec![1u8, 0, 0, 0];
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        payload.extend_from_slice(&timescale.to_be_bytes());
+        payload.extend_from_slice(&duration.to_be_bytes());
+        payload.extend_from_slice(&[0u8; 4]);
+        boxed(b"mdhd", &payload)
+    }
+
+    fn edts_v0(edits: &[(u32, i32)]) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&(edits.len() as u32).to_be_bytes());
+        for (duration, media_time) in edits {
+            payload.extend_from_slice(&duration.to_be_bytes());
+            payload.extend_from_slice(&media_time.to_be_bytes());
+            payload.extend_from_slice(&NORMAL_MEDIA_RATE.to_be_bytes());
+        }
+        boxed(b"edts", &boxed(b"elst", &payload))
+    }
+
+    fn edts_v1(edits: &[(u64, i64)]) -> Vec<u8> {
+        let mut payload = vec![1u8, 0, 0, 0];
+        payload.extend_from_slice(&(edits.len() as u32).to_be_bytes());
+        for (duration, media_time) in edits {
+            payload.extend_from_slice(&duration.to_be_bytes());
+            payload.extend_from_slice(&media_time.to_be_bytes());
+            payload.extend_from_slice(&NORMAL_MEDIA_RATE.to_be_bytes());
+        }
+        boxed(b"edts", &boxed(b"elst", &payload))
+    }
+
+    /// A track laid out the way ffmpeg writes one: `tkhd`, `edts`, `mdia`.
+    fn edited_trak(
+        handler: &[u8; 4],
+        tkhd: Vec<u8>,
+        edts: Option<Vec<u8>>,
+        mdhd: Vec<u8>,
+        stsd: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let stbl = boxed(b"stbl", &stsd.unwrap_or_default());
+        let minf = boxed(b"minf", &stbl);
+        let mut mdia = mdhd;
+        mdia.extend_from_slice(&hdlr(handler));
+        mdia.extend_from_slice(&minf);
+        let mut payload = tkhd;
+        payload.extend_from_slice(&edts.unwrap_or_default());
+        payload.extend_from_slice(&boxed(b"mdia", &mdia));
+        boxed(b"trak", &payload)
+    }
+
+    fn movie(moov: Vec<u8>) -> Vec<u8> {
+        let mut file = boxed(b"ftyp", b"isom\0\0\x02\0isom");
+        file.extend_from_slice(&boxed(b"moov", &moov));
+        file.extend_from_slice(&boxed(b"mdat", &[0xAA; 32]));
+        file
+    }
+
+    /// The remux of a classic derivative after both streams restarted at
+    /// their first packet, with ffmpeg 4.4's numbers: a 1 ms movie timescale,
+    /// B-frames behind a 2-frame video edit, and 44.1 kHz sound that starts
+    /// with 3008 silent samples and runs 25 ms past the picture.
+    fn restarted_remux(video_edits: &[(u32, i32)], sound_edits: Option<&[(u32, i32)]>) -> Vec<u8> {
+        let mut moov = mvhd_v0(1000, 6525);
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v0(6500),
+            Some(edts_v0(video_edits)),
+            mdhd_v0(90_000, 585_000),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v0(6525),
+            sound_edits.map(edts_v0),
+            mdhd_v0(44_100, 287_744),
+            Some(mp4a_stsd(Some(esds(&[0x12, 0x10])))),
+        ));
+        movie(moov)
+    }
+
+    fn sound_track_duration(data: &[u8]) -> u64 {
+        let moov = find_box(data, 0, data.len(), b"moov").unwrap();
+        let trak = boxes_of_type(data, moov.start, moov.end, b"trak")
+            .find(|trak| track_handler(data, trak) == Some(*b"soun"))
+            .unwrap();
+        track_duration(data, &trak).unwrap()
+    }
+
+    fn edit(segment_duration: u64, media_time: i64) -> Edit {
+        Edit {
+            segment_duration,
+            media_time,
+            media_rate: NORMAL_MEDIA_RATE,
+        }
+    }
+
+    #[test]
+    fn skipping_priming_points_the_sound_edit_past_it() {
+        let mut data = restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)]));
+        let before = data.clone();
+
+        skip_audio_priming(&mut data, 3008, 44_100).unwrap();
+
+        // 3008 samples is 68.2 ms, rounded up to 69 movie ticks: the edit
+        // plays the rest of the media, from the first audible sample.
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6456, 3008)]);
+        assert_eq!(sound_track_duration(&data), 6456);
+        // The picture is untouched and now the longest track, so the movie
+        // ends with it and there is no overhang left to clamp.
+        assert_eq!(track_edits_of(&data, b"vide").unwrap(), [edit(6500, 6000)]);
+        let facts = read_movie_facts(&data).unwrap();
+        assert_eq!(facts.duration, 6500);
+        assert_eq!(facts.video_duration, Some(6500));
+        assert_eq!(facts.clamped_movie_duration(), None);
+        assert!(facts.has_usable_audio_config());
+        // Fixed-width fields only: the length and the media bytes stay put.
+        assert_eq!(data.len(), before.len());
+        assert_eq!(data[data.len() - 32..], before[before.len() - 32..]);
+    }
+
+    #[test]
+    fn a_64_bit_layout_gets_the_edit_ffmpeg_writes_for_the_same_skip() {
+        // ffmpeg 9 with a 90 kHz movie timescale: when it was made to start
+        // the same sound 3008 samples early, it wrote 581094 here itself.
+        let mut moov = mvhd_v1(90_000, 587_233);
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v1(585_000),
+            Some(edts_v1(&[(585_000, 6000)])),
+            mdhd_v1(90_000, 585_000),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v1(587_233),
+            Some(edts_v1(&[(587_233, 0)])),
+            mdhd_v1(44_100, 287_744),
+            Some(mp4a_stsd(Some(esds(&[0x12, 0x10])))),
+        ));
+        let mut data = movie(moov);
+
+        skip_audio_priming(&mut data, 3008, 44_100).unwrap();
+
+        assert_eq!(
+            track_edits_of(&data, b"soun").unwrap(),
+            [edit(581_094, 3008)]
+        );
+        assert_eq!(sound_track_duration(&data), 581_094);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 585_000);
+    }
+
+    #[test]
+    fn a_sound_track_that_outlives_the_picture_still_sets_the_movie_length() {
+        let mut data = restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)]));
+        // 441 samples is 10 ms: the sound still ends 15 ms after the picture.
+        skip_audio_priming(&mut data, 441, 44_100).unwrap();
+        assert_eq!(sound_track_duration(&data), 6515);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 6515);
+    }
+
+    #[test]
+    fn writes_nothing_unless_both_streams_were_restarted() {
+        let cases: [(&str, Vec<u8>, u64, u32); 9] = [
+            (
+                "picture still delayed by an empty edit",
+                restarted_remux(&[(23, -1), (6500, 6000)], Some(&[(6525, 0)])),
+                3008,
+                44_100,
+            ),
+            (
+                "sound already skips priming",
+                restarted_remux(&[(6500, 6000)], Some(&[(6525, 1024)])),
+                3008,
+                44_100,
+            ),
+            (
+                "sound has more than one edit",
+                restarted_remux(&[(6500, 6000)], Some(&[(10, -1), (6515, 0)])),
+                3008,
+                44_100,
+            ),
+            (
+                "sound has no edit list",
+                restarted_remux(&[(6500, 6000)], None),
+                3008,
+                44_100,
+            ),
+            (
+                "media timescale is not the sample rate",
+                restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)])),
+                3008,
+                48_000,
+            ),
+            (
+                "nothing to skip",
+                restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)])),
+                0,
+                44_100,
+            ),
+            (
+                "skip covers the whole sound",
+                restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)])),
+                287_744,
+                44_100,
+            ),
+            (
+                "no picture",
+                {
+                    let mut moov = mvhd_v0(1000, 6525);
+                    moov.extend_from_slice(&edited_trak(
+                        b"soun",
+                        tkhd_v0(6525),
+                        Some(edts_v0(&[(6525, 0)])),
+                        mdhd_v0(44_100, 287_744),
+                        None,
+                    ));
+                    movie(moov)
+                },
+                3008,
+                44_100,
+            ),
+            ("not an mp4", b"not an mp4 at all".to_vec(), 3008, 44_100),
+        ];
+        for (case, mut data, samples, rate) in cases {
+            let before = data.clone();
+            assert!(
+                skip_audio_priming(&mut data, samples, rate).is_err(),
+                "{case}"
+            );
+            assert_eq!(data, before, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_skip_that_does_not_fit_a_version_0_edit_writes_nothing() {
+        // One tick per second everywhere, so the only problem is that the
+        // skip itself is wider than a version 0 `media_time` can hold.
+        let mut moov = mvhd_v0(1, 6525);
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v0(6500),
+            None,
+            mdhd_v0(90_000, 585_000),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v0(4_000_000_000),
+            Some(edts_v0(&[(4_000_000_000, 0)])),
+            mdhd_v1(1, 5_000_000_000),
+            None,
+        ));
+        let mut data = movie(moov);
+        let before = data.clone();
+        let error = skip_audio_priming(&mut data, 3_000_000_000, 1).unwrap_err();
+        assert!(error.to_string().contains("version 0 elst"), "{error}");
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn reads_edit_lists_of_either_width_and_rejects_overrunning_counts() {
+        let data = restarted_remux(&[(23, -1), (6500, 6000)], Some(&[(6525, 0)]));
+        assert_eq!(
+            track_edits_of(&data, b"vide").unwrap(),
+            [edit(23, EMPTY_EDIT), edit(6500, 6000)]
+        );
+        // An entry count larger than the box holds must not read past it.
+        let mut elst = vec![0u8; 4];
+        elst.extend_from_slice(&1000u32.to_be_bytes());
+        let mut moov = mvhd_v0(1000, 10);
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v0(10),
+            Some(boxed(b"edts", &boxed(b"elst", &elst))),
+            mdhd_v0(44_100, 441),
+            None,
+        ));
+        assert!(track_edits_of(&movie(moov), b"soun").is_err());
     }
 
     #[test]
