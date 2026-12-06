@@ -329,6 +329,16 @@ fn download_media_object(
     download_object_with_policy(media_read_policy()?, key, range, immutable, uncached)
 }
 
+pub(super) fn derived_media_read_policy() -> Result<MediaReadPolicy> {
+    // Originals and derived artifacts are migrated independently. Never inherit
+    // an original-only rollout flag before the artifact family is available.
+    MediaReadPolicy::parse(
+        optional_config("derived_media_read_primary")?.as_deref(),
+        optional_config("derived_media_gcs_fallback_enabled")?.as_deref(),
+    )
+    .map_err(|_| BlossomError::StorageError("Invalid derived media origin policy".into()))
+}
+
 fn download_derived_media_object(
     key: &str,
     range: Option<&str>,
@@ -343,15 +353,8 @@ fn download_derived_media_object_reserving_fallback_secrets(
     uncached: bool,
     reserve_on_b2_miss: &[&str],
 ) -> Result<Response> {
-    // Originals and derived artifacts are migrated independently. Never inherit
-    // an original-only rollout flag before the artifact family is available.
-    let policy = MediaReadPolicy::parse(
-        get_config("derived_media_read_primary").ok().as_deref(),
-        get_config("derived_media_gcs_fallback_enabled").ok().as_deref(),
-    )
-    .map_err(|_| BlossomError::StorageError("Invalid derived media origin policy".into()))?;
     let (mut response, source) = download_object_with_policy_reserving_fallback_secrets(
-        policy,
+        derived_media_read_policy()?,
         key,
         range,
         false,
@@ -444,22 +447,20 @@ fn download_object_with_policy_details_reserving(
         Err(MediaFetchError::Configuration(_)) => false,
     };
     if should_fallback {
-        if b2_missing && !reserve_on_b2_miss.is_empty() {
-            let mut required = Vec::with_capacity(2 + reserve_on_b2_miss.len());
-            required.extend_from_slice(&["gcs_access_key", "gcs_secret_key"]);
+        let mut required = Vec::with_capacity(2 + reserve_on_b2_miss.len());
+        required.extend_from_slice(&["gcs_access_key", "gcs_secret_key"]);
+        if b2_missing {
             required.extend_from_slice(reserve_on_b2_miss);
-            if !crate::request_bindings::has_secret_budget(&required) {
-                eprintln!(
-                    "[MEDIA_ORIGIN] primary=b2 fallback=gcs skipped=secret_budget_reserved"
-                );
-                return response
-                    .map(|response| MediaDownload {
-                        response,
-                        source: policy.primary.name(),
-                        b2_missing,
-                    })
-                    .map_err(MediaFetchError::into_storage_error);
-            }
+        }
+        if !crate::request_bindings::has_secret_budget(&required) {
+            eprintln!("[MEDIA_ORIGIN] primary=b2 fallback=gcs skipped=secret_budget_reserved");
+            return response
+                .map(|response| MediaDownload {
+                    response,
+                    source: policy.primary.name(),
+                    b2_missing,
+                })
+                .map_err(MediaFetchError::into_storage_error);
         }
         let cause = match &response {
             Ok(response) => format!("http_{}", response.get_status().as_u16()),

@@ -243,11 +243,10 @@ where
             && response.get_header_str("Surrogate-Control") == Some("no-store");
         let private_review = private_headers
             && bearer.as_deref().is_some_and(|token| {
-                admin::validate_bearer_token_against_secret_keys(
-                    token,
-                    &["admin_token", "webhook_secret"],
-                )
-                .is_ok()
+                ["admin_token", "webhook_secret"].iter().any(|key| {
+                    crate::request_bindings::can_read_secret(key)
+                        && admin::validate_bearer_token_against_secret_keys(token, &[key]).is_ok()
+                })
             });
         if !private_review && !get_quarantine_holds(&hash)?.active_ids().is_empty() {
             return Err(BlossomError::NotFound("Content not found".into()));
@@ -2018,11 +2017,6 @@ fn serve_transcript_by_hash(
     let metadata = get_blob_metadata(hash)?
         .ok_or_else(|| BlossomError::NotFound("Content not found".into()))?;
 
-    // Admin Bearer token bypasses moderation checks
-    let is_admin = req
-        .map(|r| admin::validate_bearer_token(r).is_ok())
-        .unwrap_or(false);
-
     let (requester_pk, auth_diagnostics) = match req {
         Some(request) => {
             let (requester_pk, diagnostics) = media_viewer_context(request, route)?;
@@ -2030,7 +2024,22 @@ fn serve_transcript_by_hash(
         }
         None => (None, None),
     };
-    match metadata.access_for(requester_pk.as_deref(), is_admin) {
+    // Admin Bearer token bypasses moderation checks, but only load admin secrets
+    // when bypass is needed so public requests keep Compute's 5-secret budget.
+    let (access, is_admin) = match metadata.access_for(requester_pk.as_deref(), false) {
+        BlobAccess::Allowed => (BlobAccess::Allowed, false),
+        denied => {
+            let is_admin = req
+                .map(|r| admin::validate_bearer_token(r).is_ok())
+                .unwrap_or(false);
+            if is_admin {
+                (metadata.access_for(requester_pk.as_deref(), true), true)
+            } else {
+                (denied, false)
+            }
+        }
+    };
+    match access {
         BlobAccess::Allowed => {
             if let Some(ref diagnostics) = auth_diagnostics {
                 log_media_outcome(route, diagnostics, "allowed");
@@ -2087,7 +2096,7 @@ fn serve_transcript_by_hash(
                 if translated.get_status() == StatusCode::OK {
                     if is_admin || status_requires_private_response(metadata.status) {
                         add_private_cache_headers(&mut translated, hash);
-                    } else {
+                    } else if translated.get_header_str("Surrogate-Control") != Some("no-store") {
                         add_derivative_cache_headers(&mut translated, hash);
                     }
                 }

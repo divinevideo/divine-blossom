@@ -275,6 +275,11 @@ pub(crate) fn invalidate_cached_origin_kv(key: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn last_reads() -> [usize; 3] {
+    LAST_READS.get()
+}
+
+#[cfg(test)]
 pub(crate) fn metered(req: fastly::Request) -> fastly::Response {
     let path = req.get_path().to_owned();
     let phase = if path.starts_with("/api/bunny-playback/") {
