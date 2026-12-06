@@ -15,8 +15,11 @@ registration, reconciliation and settlement remain available when admissions pau
 
 Maximum 16 items and 64 KiB per request. Submit exactly one item per `settle-copy`
 request. A larger typed batch returns HTTP 400 before making any changes. One
-item uses at most 30 Fastly KV origin requests, including up to four attempts to
+typed item uses at most 30 Fastly KV origin requests, including up to four attempts to
 retire the admission, within the 32-backend-request limit.
+This bound does not cover legacy `settle` batches. Under contention, retry failed
+legacy cleanup items individually or in smaller batches rather than replaying
+acknowledged successes.
 Results preserve input order and identify the
 hash and owner; each contains `ok` and `result`, or `error` (`policy_denied`, `invalid`,
 `retry`). Retrying one item does not replay successful items. The importer is trusted
@@ -94,10 +97,9 @@ All three are canonical, nonzero decimal `u64` strings used as equality fences.
 The proof describes the gate when read, followed by a fresh policy check.
 These reads use separate KV keys and do not form a transaction. A later attempt
 can claim the released gate, making this attempt's proof unobtainable.
-A delayed admission for the same attempt can also pass its initial retirement
-check before settlement, then reclaim and release the gate at a new generation
-after settlement. That changes the release fence even without another attempt,
-so the original proof can become unobtainable and require reconciliation.
+A delayed admission for the same attempt cannot reclaim its unchanged exact
+release. Intervening gate transitions can change the release fence, so the
+original proof can become unobtainable and require reconciliation.
 Missing or changed admission/binding, or a gate that no longer matches the attempt
 and generation, returns `invalid`. These permanent refusals require reconciliation,
 not retrying the same proof request. `retry` remains for unavailable KV state and
