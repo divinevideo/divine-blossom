@@ -1578,4 +1578,50 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_legacy_settlement_drains_origin_owner_on_cold_edge() {
+        let mut copy = sample("1", "2", "3");
+        copy.generation = Some(
+            admit_for(&copy, true).unwrap()["generation"]
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+        let gate_key = format!("b2-sync:v1:{}", copy.sha256);
+        let origin_gate = fixture_origin(&gate_key).unwrap().unwrap();
+        // The edge view misses an origin-owned gate. Cleanup must still issue
+        // the exact-generation release before acknowledging.
+        metadata::open_store().unwrap().delete(&gate_key).unwrap();
+        assert!(fixture_origin(&gate_key).unwrap().is_none());
+        let origin_gate_key = gate_key.clone();
+        let result = with_lookup(
+            Box::new(move |key| {
+                if key == origin_gate_key {
+                    Ok(Some(origin_gate.clone()))
+                } else {
+                    fixture_origin(key)
+                }
+            }),
+            || call(&copy, "settle"),
+        );
+        let after = fixture_origin(&gate_key).unwrap();
+        let released_exact = after.as_ref().is_some_and(|entry| {
+            matches!(
+                parent_gate::parse(&entry.body),
+                Some(parent_gate::Gate::Released {
+                    settled_attempt_id,
+                    released_from_generation,
+                    ..
+                }) if settled_attempt_id == copy.attempt
+                    && Some(released_from_generation.as_str()) == copy.generation.as_deref()
+            )
+        });
+        assert_eq!(result["items"][0]["ok"], true);
+        assert!(
+            released_exact,
+            "origin-owned gate must be released before cleanup acknowledges"
+        );
+    }
+
 }

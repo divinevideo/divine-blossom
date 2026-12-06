@@ -44,6 +44,10 @@ for legacy settlement to drain if policy denies before release. Policy can also
 deny after release, leaving no copying gate to drain; legacy settlement is then
 an idempotent no-op. Neither denial authorizes processing. A generic response
 does not confirm current gate state.
+When origin reads are configured, generic settlement observes its gate at the
+origin before draining it; origin failures return `retry` rather than treating
+an edge miss as completed cleanup. Services without that configuration retain
+the legacy edge-only cleanup behavior.
 
 For `settle-copy`, add the `generation` returned by `admit-copy` to the original
 admitted item. Every item field must match the admission, or the exact item retained

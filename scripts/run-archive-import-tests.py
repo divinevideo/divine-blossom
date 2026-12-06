@@ -62,6 +62,7 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                     'archive_copy_settlement_requires_copy_admission',
                     'archive_copy_settlement_rechecks_origin_policy_and_bounds_batches',
                     'archive_metadata_less_erasure_finalizes_private_records',
+                    'archive_legacy_settlement_drains_origin_owner_on_cold_edge',
                 ]:
                     kv.write_text('{}')
                     values=json.loads(settings.read_text()); values['archive_import_enabled']='false' if name=='archive_paused_routes_drain_existing_admissions' else 'true'; settings.write_text(json.dumps(values))
