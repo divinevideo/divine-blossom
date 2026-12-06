@@ -241,6 +241,7 @@ def run_case(mode):
             "vanish-already-deleted-5-secret-budget",
             "vanish-b2-replica-cold-pop-rollback",
             "vanish-b2-replica-admin-auth-budget",
+            "vanish-b2-replica-final-intent-failure",
             "webhook-admin-moderate",
         ):
             server.origin_retained_zones = f"{PRIMARY_HOST},{ALIAS_HOST}"
@@ -381,6 +382,7 @@ def run_case(mode):
                 elif mode in (
                     "vanish-b2-replica-cold-pop-rollback",
                     "vanish-b2-replica-admin-auth-budget",
+                    "vanish-b2-replica-final-intent-failure",
                 ):
                     configuration = {
                         "fixture_delivery_mode": mode,
@@ -557,6 +559,7 @@ if __name__ == "__main__":
         "vanish-already-deleted-5-secret-budget",
         "vanish-b2-replica-cold-pop-rollback",
         "vanish-b2-replica-admin-auth-budget",
+        "vanish-b2-replica-final-intent-failure",
         "vanish-cold-pop-pilot-rollback-blocks-completion",
         "bunny-retry-clears-on-target-error",
         "webhook-admin-moderate",

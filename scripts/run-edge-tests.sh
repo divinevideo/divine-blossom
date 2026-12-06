@@ -64,6 +64,9 @@ fi
 # These exercise actual asynchronous host I/O against a delayed loopback backend.
 VICEROY="$VICEROY" python3 scripts/run-probe-deadline-tests.py
 
+# The upload service's thumbnail token is sent only when configured, and never relayed from a viewer.
+VICEROY="$VICEROY" python3 scripts/run-thumbnail-token-tests.py
+
 # Exercise translated VTT routing against synthetic storage and worker backends.
 VICEROY="$VICEROY" python3 scripts/run-subtitle-translation-tests.py
 
@@ -71,6 +74,9 @@ VICEROY="$VICEROY" python3 scripts/run-subtitle-translation-tests.py
 VICEROY="$VICEROY" python3 scripts/run-media-origin-tests.py
 VICEROY="$VICEROY" python3 scripts/run-hls-alias-tests.py
 VICEROY="$VICEROY" python3 scripts/run-media-processing-policy-tests.py
+
+# The internal status read reveals exact moderation state only to its own token.
+VICEROY="$VICEROY" python3 scripts/run-media-status-tests.py
 
 # Canary policy/readiness runs before every uncached pinned-version read.
 VICEROY="$VICEROY" python3 scripts/run-b2-canary-tests.py
