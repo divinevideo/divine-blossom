@@ -54,6 +54,46 @@ nonzero; discovery errors do not discard pending worker results. Dry-run lists
 eligible hashes, skips done entries, and does not read the repair credential,
 submit requests, or modify state files.
 
+## Edge cache after a backfill run (required)
+
+`/backfill-fmp4` publishes MP4 variants without a status callback or an edge
+purge, but the public alias (`/<sha256>/720p.mp4`, `/<sha256>/480p.mp4`) may
+already be cached. Copy-only media and media whose transcode failed terminally
+serve the original MP4 there while the variant is missing, marked
+`X-Blossom-Fallback: original`. Forced repairs replace existing variants at the
+same URL. Either way the edge keeps the old response for its 365-day TTL until
+it is purged.
+
+Treat every hash a run submitted as possibly written. That is everything the
+run added to the done file and everything it added to the failed file: a 500 can
+leave sibling MP4s published, and a timeout or lost response can follow a
+successful write. After the run has stopped writing (for a timeout, after the
+worker and its storage writes have settled, not just the script), purge each of those hashes
+by surrogate key on both services that cache media:
+
+```sh
+fastly purge --key <sha256> --service-id pOvEEWykEbpnylqst1KTrR
+fastly purge --key <sha256> --service-id ML7R82HKfmTaqTpHExIDVN
+```
+
+Confirm both purges succeed, purge by key only, and never use `--all`. If a
+Bunny delivery zone also serves media, purge the hash there too. A later
+`already_exists` response does not clear a purge still owed from an earlier
+attempt; purge that hash anyway.
+
+Then verify playback for each hash the run recorded as done. Check the aliases
+whose TS rendition exists in storage, since the endpoint skips a variant without
+one and can still report `ok`. An anonymous `GET` of each such alias (a
+`Range: bytes=0-0` request is enough) must return `200` or `206` with
+`Content-Type: video/mp4` and no `X-Blossom-Fallback` header. A `404` or a `202`
+means the variant is still missing: remove the hash from the done file and add it
+to the failed file, because the script skips any hash still listed as done. For a forced replacement, also compare the `ETag` or bytes with the newly
+written object so a stale copy of the old variant does not pass.
+
+Browsers may still reuse a fallback or replaced variant they already fetched for
+up to one day (`Cache-Control: public, max-age=86400`); an edge purge does not
+reach them.
+
 ## Tagged revision validation (operator step)
 
 This change does not deploy. For later validation, follow the deployment runbook
