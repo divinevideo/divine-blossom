@@ -868,6 +868,166 @@ async fn edited_aac_does_not_restore_trimmed_audio_or_delay_video() {
     }
 }
 
+/// A classic derivative encoded before #400, in miniature: the encoder's own
+/// priming sits ahead of the picture, B-frames reorder the picture, and the
+/// sound opens with `silence_ms` of exact zeros that nothing signals.
+async fn make_hls_with_leading_silence(dir: &Path, silence_ms: u32) -> std::path::PathBuf {
+    let hls = dir.join(format!("silence-{silence_ms}"));
+    tokio::fs::create_dir(&hls).await.unwrap();
+    let ts = hls.join("stream_720p.ts");
+    let delay = format!("adelay={silence_ms}:all=1,atrim=end=2");
+    media_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x160:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2",
+            "-af",
+            &delay,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-bf",
+            "2",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-f",
+            "mpegts",
+            ts.to_str().unwrap(),
+        ],
+    )
+    .await;
+    tokio::fs::copy(&ts, hls.join("stream_480p.ts"))
+        .await
+        .unwrap();
+    hls
+}
+
+/// Decoded sound as ffmpeg plays it, edit lists honoured.
+async fn pcm(path: &Path) -> Vec<f32> {
+    let out = media_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            path.to_str().unwrap(),
+            "-map",
+            "0:a:0",
+            "-f",
+            "f32le",
+            "-",
+        ],
+    )
+    .await;
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+fn sound_media_starts(mp4: &[u8]) -> Vec<i64> {
+    crate::mp4::track_edits_of(mp4, b"soun")
+        .unwrap()
+        .iter()
+        .map(|edit| edit.media_time)
+        .collect()
+}
+
+fn picture_opens_empty(mp4: &[u8]) -> bool {
+    crate::mp4::track_edits_of(mp4, b"vide")
+        .unwrap()
+        .first()
+        .is_some_and(|edit| edit.media_time == crate::mp4::EMPTY_EDIT)
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn copy_only_remux_skips_unsignalled_priming_without_re_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hls = make_hls_with_leading_silence(dir.path(), 50).await;
+    let ts = hls.join("stream_720p.ts");
+    let source = pcm(&ts).await;
+    let silent = source.iter().take_while(|s| **s == 0.0).count();
+    assert!(
+        silent > 1024 + 441,
+        "fixture must open with priming and silence: {silent}"
+    );
+
+    // Today's output, which new uploads keep: the sound plays its zeros and
+    // the picture waits 23 ms behind an empty edit for the encoder priming.
+    let plain = dir.path().join("plain.mp4");
+    crate::remux_variant(&ts, &plain, "stream_720p", crate::MediaPolicy::AllowEncode)
+        .await
+        .unwrap();
+    let plain_mp4 = tokio::fs::read(&plain).await.unwrap();
+    assert_eq!(sound_media_starts(&plain_mp4), [0]);
+    assert!(picture_opens_empty(&plain_mp4));
+    assert_eq!(pcm(&plain).await[..silent], source[..silent]);
+
+    crate::remux_ts_to_fmp4(&hls, crate::MediaPolicy::CopyOnly)
+        .await
+        .unwrap();
+    let expected_frames = frames(&ts).await;
+    let expected_packets = audio_packets(&plain).await;
+    for name in ["stream_720p.mp4", "stream_480p.mp4"] {
+        let mp4 = hls.join(name);
+        let data = tokio::fs::read(&mp4).await.unwrap();
+        // The sound's edit starts at its first audible sample, and the
+        // picture starts at zero with it.
+        assert_eq!(sound_media_starts(&data), [silent as i64], "{name}");
+        assert!(!picture_opens_empty(&data), "{name}");
+        // Players drop exactly the zeros: the first sample is sound, and no
+        // later sample is lost or changed.
+        let played = pcm(&mp4).await;
+        assert_ne!(played[0], 0.0, "{name}");
+        assert_eq!(played[..], source[silent..silent + played.len()], "{name}");
+        assert!(source.len() - silent - played.len() < 64, "{name}");
+        // Copied, not encoded: the same AAC frames and every picture in order.
+        assert_eq!(audio_packets(&mp4).await, expected_packets, "{name}");
+        assert_eq!(frames(&mp4).await, expected_frames, "{name}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn copy_only_remux_keeps_a_silent_intro() {
+    let dir = tempfile::tempdir().unwrap();
+    let hls = make_hls_with_leading_silence(dir.path(), 200).await;
+    let source = pcm(&hls.join("stream_720p.ts")).await;
+    let silent = source.iter().take_while(|s| **s == 0.0).count();
+    assert!(
+        silent > 8000,
+        "fixture must open with 200 ms of zeros: {silent}"
+    );
+
+    crate::remux_ts_to_fmp4(&hls, crate::MediaPolicy::CopyOnly)
+        .await
+        .unwrap();
+    let mp4 = hls.join("stream_720p.mp4");
+    assert_eq!(
+        sound_media_starts(&tokio::fs::read(&mp4).await.unwrap()),
+        [0]
+    );
+    let played = pcm(&mp4).await;
+    assert_eq!(played.iter().take_while(|s| **s == 0.0).count(), silent);
+}
+
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe"]
 async fn changing_h264_configuration_is_not_copied() {
@@ -1116,6 +1276,8 @@ async fn archive_copy_only_rejection_is_terminal_without_encoding() {
             rotation: 0,
             has_audio: false,
             preserve_source_timing: false,
+            video_bitrate_bps: None,
+            audio_bitrate_bps: None,
         };
         for allow_reuse in [true, false] {
             let error = crate::run_ffmpeg_hls(

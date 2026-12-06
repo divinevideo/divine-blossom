@@ -50,6 +50,7 @@ mod media_reuse;
 use media_policy::MediaPolicy;
 mod mp4;
 mod object_storage;
+mod priming;
 mod sound_classification;
 mod transcription_google_stt_v2;
 mod translation_google_v3;
@@ -738,6 +739,10 @@ struct VideoInfo {
     /// resample to the container's guessed rate. Set only when that guess runs
     /// ahead of the measured average.
     preserve_source_timing: bool,
+    /// Measured source video bitrate in bits/sec, if reported or derivable.
+    video_bitrate_bps: Option<u64>,
+    /// Measured source audio bitrate in bits/sec, if an audio stream is present and reported.
+    audio_bitrate_bps: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1723,6 +1728,8 @@ async fn process_transcode_inner(
                     rotation: 0,
                     has_audio: false,
                     preserve_source_timing: false,
+                    video_bitrate_bps: None,
+                    audio_bitrate_bps: None,
                 })
             });
         claim.confirm().await?;
@@ -1868,6 +1875,8 @@ async fn process_transcode_inner(
                 display_height: 1080,
                 has_audio: true,
                 preserve_source_timing: false,
+                video_bitrate_bps: None,
+                audio_bitrate_bps: None,
             }
         }
     };
@@ -5892,6 +5901,8 @@ mod tests {
             display_height: 1920,
             has_audio: true,
             preserve_source_timing: false,
+            video_bitrate_bps: None,
+            audio_bitrate_bps: None,
         };
 
         let payload = build_transcode_status_webhook_payload(
@@ -7329,6 +7340,65 @@ mod tests {
     }
 
     #[test]
+    fn skipping_priming_still_copies_and_restarts_each_stream_at_its_first_packet() {
+        let skip = crate::priming::PrimingSkip {
+            samples: 1984,
+            sample_rate: 44100,
+        };
+        let args = AudioRemux::CopySkippingPriming(skip).ffmpeg_args();
+        assert_eq!(
+            args,
+            [
+                "-bsf:v",
+                "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS",
+                "-c:a",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS",
+            ]
+        );
+        // setts' `ts=` would give pts and dts one value and break B-frames,
+        // and a skip in its ticks means different samples on different
+        // ffmpeg versions. The skip goes into the edit list afterwards.
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("ts=TS") || arg.contains("TB") || arg.contains("1984")));
+    }
+
+    #[test]
+    fn every_remux_copies_the_picture_and_writes_a_faststart_mp4() {
+        let ts = std::path::Path::new("/work/stream_720p.ts");
+        let mp4 = std::path::Path::new("/work/stream_720p.mp4");
+        let skip = crate::priming::PrimingSkip {
+            samples: 3008,
+            sample_rate: 44100,
+        };
+        for audio in [
+            AudioRemux::Copy,
+            AudioRemux::CopySkippingPriming(skip),
+            AudioRemux::Reencode,
+        ] {
+            let args = crate::remux_ffmpeg_args(ts, mp4, audio);
+            let (head, rest) = args.split_at(7);
+            let (middle, tail) = rest.split_at(rest.len() - 3);
+            assert_eq!(
+                head,
+                [
+                    "-y",
+                    "-v",
+                    "warning",
+                    "-i",
+                    "/work/stream_720p.ts",
+                    "-c:v",
+                    "copy"
+                ]
+            );
+            assert_eq!(middle, audio.ffmpeg_args(), "{audio:?}");
+            assert_eq!(tail, ["-movflags", "+faststart", "/work/stream_720p.mp4"]);
+        }
+    }
+
+    #[test]
     fn explicit_gcp_credentials_detection_ignores_blank_values() {
         assert!(!crate::has_explicit_gcp_credentials_in_lookup(|_| None));
         assert!(!crate::has_explicit_gcp_credentials_in_lookup(|_| {
@@ -7664,6 +7734,8 @@ stream_480p.m3u8
                 "sine=frequency=440:sample_rate=44100:duration=2",
                 "-c:v",
                 "libx264",
+                "-crf",
+                "16",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -7703,6 +7775,496 @@ stream_480p.m3u8
             .unwrap();
         assert_eq!((p720.display_width, p720.display_height), (720, 720));
         assert_eq!((p480.display_width, p480.display_height), (480, 480));
+    }
+
+    #[test]
+    fn extract_source_bitrates_reads_stream_tags_and_container_fallbacks() {
+        // Direct stream bit_rate strings.
+        let video = serde_json::json!({
+            "codec_type": "video",
+            "bit_rate": "650000",
+            "duration": "6.0"
+        });
+        let audio = serde_json::json!({
+            "codec_type": "audio",
+            "bit_rate": "64000"
+        });
+        let format = serde_json::json!({
+            "bit_rate": "800000",
+            "duration": "6.0",
+            "size": "600000"
+        });
+        assert_eq!(
+            crate::extract_source_bitrates(&video, Some(&audio), &format, None),
+            (Some(650_000), Some(64_000))
+        );
+
+        // Numeric stream bit_rate values.
+        let video_num = serde_json::json!({ "codec_type": "video", "bit_rate": 420_000 });
+        let audio_num = serde_json::json!({ "codec_type": "audio", "bit_rate": 48_000 });
+        assert_eq!(
+            crate::extract_source_bitrates(
+                &video_num,
+                Some(&audio_num),
+                &serde_json::json!({}),
+                None
+            ),
+            (Some(420_000), Some(48_000))
+        );
+
+        // MKV/WebM BPS tags when bit_rate is omitted or N/A.
+        let video_bps_tag = serde_json::json!({
+            "codec_type": "video",
+            "bit_rate": "N/A",
+            "tags": { "BPS-eng": "512000" }
+        });
+        let audio_bps_tag = serde_json::json!({
+            "codec_type": "audio",
+            "tags": { "BPS": "96000" }
+        });
+        assert_eq!(
+            crate::extract_source_bitrates(
+                &video_bps_tag,
+                Some(&audio_bps_tag),
+                &serde_json::json!({}),
+                None
+            ),
+            (Some(512_000), Some(96_000))
+        );
+
+        // Container format.bit_rate fallback subtracts known audio bitrate.
+        let video_no_rate = serde_json::json!({ "codec_type": "video", "duration": "6.0" });
+        assert_eq!(
+            crate::extract_source_bitrates(&video_no_rate, Some(&audio), &format, None),
+            (Some(736_000), Some(64_000))
+        );
+
+        // File size / duration fallback when format.bit_rate is missing.
+        let format_no_rate = serde_json::json!({ "duration": "6.0" });
+        assert_eq!(
+            crate::extract_source_bitrates(
+                &video_no_rate,
+                Some(&audio),
+                &format_no_rate,
+                Some(450_000)
+            ),
+            (Some(536_000), Some(64_000))
+        );
+
+        // Bogus / zero / container <= audio metadata returns None cleanly.
+        let format_smaller_than_audio =
+            serde_json::json!({ "bit_rate": "32000", "duration": "6.0" });
+        assert_eq!(
+            crate::extract_source_bitrates(
+                &video_no_rate,
+                Some(&audio),
+                &format_smaller_than_audio,
+                None
+            ),
+            (None, Some(64_000))
+        );
+        let video_zero = serde_json::json!({ "codec_type": "video", "bit_rate": "0" });
+        assert_eq!(
+            crate::extract_source_bitrates(&video_zero, None, &serde_json::json!({}), None),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn hls_encode_plan_caps_bitrates_and_single_encodes_low_bitrate_hd() {
+        let info =
+            |w: u32, h: u32, video_bps: Option<u64>, audio_bps: Option<u64>| crate::VideoInfo {
+                width: w,
+                height: h,
+                rotation: 0,
+                display_width: w,
+                display_height: h,
+                has_audio: audio_bps.is_some(),
+                preserve_source_timing: false,
+                video_bitrate_bps: video_bps,
+                audio_bitrate_bps: audio_bps,
+            };
+
+        // High-bitrate 1080p stays on the standard dual ladder.
+        let high_hd =
+            crate::HlsEncodePlan::for_video(&info(1920, 1080, Some(6_000_000), Some(192_000)));
+        assert_eq!(
+            high_hd,
+            crate::HlsEncodePlan::Dual {
+                high: crate::RenditionPlan {
+                    width: 1280,
+                    height: 720,
+                    video_maxrate_bps: 2_500_000,
+                    video_bufsize_bps: 5_000_000,
+                    audio_bitrate_bps: 128_000,
+                },
+                low: crate::RenditionPlan {
+                    width: 854,
+                    height: 480,
+                    video_maxrate_bps: 1_000_000,
+                    video_bufsize_bps: 2_000_000,
+                    audio_bitrate_bps: 96_000,
+                },
+            }
+        );
+
+        // Mid-bitrate 720p (1.6 Mbps video, 64k audio) caps both 720p video and both audio tracks.
+        let mid_hd =
+            crate::HlsEncodePlan::for_video(&info(1280, 720, Some(1_600_000), Some(64_000)));
+        assert_eq!(
+            mid_hd,
+            crate::HlsEncodePlan::Dual {
+                high: crate::RenditionPlan {
+                    width: 1280,
+                    height: 720,
+                    video_maxrate_bps: 1_600_000,
+                    video_bufsize_bps: 3_200_000,
+                    audio_bitrate_bps: 64_000,
+                },
+                low: crate::RenditionPlan {
+                    width: 854,
+                    height: 480,
+                    video_maxrate_bps: 1_000_000,
+                    video_bufsize_bps: 2_000_000,
+                    audio_bitrate_bps: 64_000,
+                },
+            }
+        );
+
+        // Low-bitrate 720p (600 kbps video, 48k audio) single-encodes at 720p dimensions (no redundant 480p pass).
+        let low_hd = crate::HlsEncodePlan::for_video(&info(720, 1280, Some(600_000), Some(48_000)));
+        assert_eq!(
+            low_hd,
+            crate::HlsEncodePlan::Single(crate::RenditionPlan {
+                width: 720,
+                height: 1280,
+                video_maxrate_bps: 600_000,
+                video_bufsize_bps: 1_200_000,
+                audio_bitrate_bps: 48_000,
+            })
+        );
+
+        // Boundary: 1,000,000 bps is <= 480p cap -> single; 1,001,000 bps -> dual.
+        assert!(matches!(
+            crate::HlsEncodePlan::for_video(&info(1280, 720, Some(1_000_000), Some(128_000))),
+            crate::HlsEncodePlan::Single(_)
+        ));
+        assert!(matches!(
+            crate::HlsEncodePlan::for_video(&info(1280, 720, Some(1_001_000), Some(128_000))),
+            crate::HlsEncodePlan::Dual { .. }
+        ));
+
+        // Low-bitrate <=480p caps video and audio below defaults and truncates down to whole kbps.
+        let low_sd = crate::HlsEncodePlan::for_video(&info(480, 480, Some(350_999), Some(48_500)));
+        assert_eq!(
+            low_sd,
+            crate::HlsEncodePlan::Single(crate::RenditionPlan {
+                width: 480,
+                height: 480,
+                video_maxrate_bps: 350_000,
+                video_bufsize_bps: 700_000,
+                audio_bitrate_bps: 48_000,
+            })
+        );
+
+        // Safety floor protects VBV and AAC encoder on extreme/tiny metadata.
+        let tiny = crate::HlsEncodePlan::for_video(&info(480, 480, Some(20_000), Some(8_000)));
+        assert_eq!(
+            tiny,
+            crate::HlsEncodePlan::Single(crate::RenditionPlan {
+                width: 480,
+                height: 480,
+                video_maxrate_bps: 100_000,
+                video_bufsize_bps: 200_000,
+                audio_bitrate_bps: 32_000,
+            })
+        );
+
+        // Unknown source bitrates fall back to the existing defaults.
+        let unknown_hd = crate::HlsEncodePlan::for_video(&info(1920, 1080, None, None));
+        assert_eq!(
+            unknown_hd,
+            crate::HlsEncodePlan::Dual {
+                high: crate::RenditionPlan {
+                    width: 1280,
+                    height: 720,
+                    video_maxrate_bps: 2_500_000,
+                    video_bufsize_bps: 5_000_000,
+                    audio_bitrate_bps: 128_000,
+                },
+                low: crate::RenditionPlan {
+                    width: 854,
+                    height: 480,
+                    video_maxrate_bps: 1_000_000,
+                    video_bufsize_bps: 2_000_000,
+                    audio_bitrate_bps: 96_000,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn build_hls_ffmpeg_args_applies_capped_bitrates_for_cpu_and_gpu() {
+        // Portrait 720x1280 low-bitrate single-variant uses 720x1280 scale (not 480x854) and capped rates.
+        let portrait_low = crate::VideoInfo {
+            width: 720,
+            height: 1280,
+            rotation: 0,
+            display_width: 720,
+            display_height: 1280,
+            has_audio: true,
+            preserve_source_timing: false,
+            video_bitrate_bps: Some(600_000),
+            audio_bitrate_bps: Some(64_000),
+        };
+        let plan = crate::HlsEncodePlan::for_video(&portrait_low);
+
+        let cpu_args = crate::build_hls_ffmpeg_args(
+            "in.mp4",
+            "out/stream_%v.m3u8",
+            false,
+            &portrait_low,
+            &plan,
+        );
+        assert!(cpu_args
+            .windows(2)
+            .any(|w| w == ["-filter:v:0", "scale=-2:1280"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-maxrate:v:0", "600k"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-bufsize:v:0", "1200k"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-b:a:0", "64k"]));
+        assert!(cpu_args
+            .windows(2)
+            .any(|w| w == ["-var_stream_map", "v:0,a:0,name:480p"]));
+        assert!(!cpu_args.iter().any(|a| a == "-c:v:1"));
+
+        let gpu_args = crate::build_hls_ffmpeg_args(
+            "in.mp4",
+            "out/stream_%v.m3u8",
+            true,
+            &portrait_low,
+            &plan,
+        );
+        assert!(gpu_args
+            .windows(2)
+            .any(|w| w == ["-filter:v:0", "scale_cuda=720:1280:interp_algo=lanczos"]));
+        assert!(gpu_args.windows(2).any(|w| w == ["-c:v:0", "h264_nvenc"]));
+        assert!(gpu_args.windows(2).any(|w| w == ["-maxrate:v:0", "600k"]));
+        assert!(gpu_args.windows(2).any(|w| w == ["-bufsize:v:0", "1200k"]));
+        assert!(gpu_args.windows(2).any(|w| w == ["-b:a:0", "64k"]));
+
+        // Dual-variant mid-bitrate 720p caps 720p video to 1500k and both audio streams to 64k.
+        let landscape_mid = crate::VideoInfo {
+            width: 1280,
+            height: 720,
+            rotation: 0,
+            display_width: 1280,
+            display_height: 720,
+            has_audio: true,
+            preserve_source_timing: false,
+            video_bitrate_bps: Some(1_500_000),
+            audio_bitrate_bps: Some(64_000),
+        };
+        let dual_plan = crate::HlsEncodePlan::for_video(&landscape_mid);
+        let dual_args = crate::build_hls_ffmpeg_args(
+            "in.mp4",
+            "out/stream_%v.m3u8",
+            false,
+            &landscape_mid,
+            &dual_plan,
+        );
+        assert!(dual_args.windows(2).any(|w| w == ["-maxrate:v:0", "1500k"]));
+        assert!(dual_args.windows(2).any(|w| w == ["-bufsize:v:0", "3000k"]));
+        assert!(dual_args.windows(2).any(|w| w == ["-maxrate:v:1", "1000k"]));
+        assert!(dual_args.windows(2).any(|w| w == ["-bufsize:v:1", "2000k"]));
+        assert!(dual_args.windows(2).any(|w| w == ["-b:a:0", "64k"]));
+        assert!(dual_args.windows(2).any(|w| w == ["-b:a:1", "64k"]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn encode_hls_low_bitrate_720p_single_encodes_and_caps_bitrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source_720_low.mp4");
+        let output = dir.path().join("hls");
+        tokio::fs::create_dir(&output).await.unwrap();
+
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=720x720:rate=25:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                "350k",
+                "-maxrate",
+                "350k",
+                "-bufsize",
+                "700k",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "48k",
+            ])
+            .arg(&input)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let info = crate::probe_video(&input).await.unwrap();
+        let src_video_bps = info.video_bitrate_bps.expect("source video bitrate probed");
+        let src_audio_bps = info.audio_bitrate_bps.expect("source audio bitrate probed");
+        assert!(
+            src_video_bps <= 600_000,
+            "expected low-bitrate source, got {src_video_bps} bps"
+        );
+        assert!(
+            src_audio_bps <= 72_000,
+            "expected ~48k source audio, got {src_audio_bps} bps"
+        );
+
+        let variants = crate::encode_hls(&input, &output, false, &info)
+            .await
+            .unwrap();
+        assert_eq!(variants.len(), 2);
+        assert!(variants[0].bandwidth as u64 <= src_video_bps);
+        assert_eq!(variants[0].bandwidth, variants[1].bandwidth);
+
+        // Low-bitrate 720p should single-encode and mirror rather than run a second 480p encode.
+        assert_eq!(
+            tokio::fs::read(output.join("stream_720p.ts"))
+                .await
+                .unwrap(),
+            tokio::fs::read(output.join("stream_480p.ts"))
+                .await
+                .unwrap(),
+            "low-bitrate >480p clip should single-encode and mirror"
+        );
+
+        crate::remux_ts_to_fmp4(&output, crate::MediaPolicy::AllowEncode)
+            .await
+            .unwrap();
+        crate::require_progressive_outputs(&output).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(output.join("stream_720p.mp4"))
+                .await
+                .unwrap(),
+            tokio::fs::read(output.join("stream_480p.mp4"))
+                .await
+                .unwrap()
+        );
+
+        let out_info = crate::probe_video(&output.join("stream_720p.mp4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (out_info.display_width, out_info.display_height),
+            (720, 720)
+        );
+        let out_video_bps = out_info
+            .video_bitrate_bps
+            .expect("output video bitrate probed");
+        let out_audio_bps = out_info
+            .audio_bitrate_bps
+            .expect("output audio bitrate probed");
+        // VBV keeps output tightly bounded near source bitrate (never inflating toward 2.5 Mbps).
+        assert!(
+            out_video_bps <= src_video_bps + 200_000,
+            "output video bitrate {out_video_bps} inflated well above source {src_video_bps}"
+        );
+        assert!(
+            out_audio_bps <= 80_000,
+            "output audio bitrate {out_audio_bps} inflated toward 128k (source {src_audio_bps})"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn encode_hls_low_bitrate_480p_caps_video_and_audio_bitrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source_480_low.mp4");
+        let output = dir.path().join("hls");
+        tokio::fs::create_dir(&output).await.unwrap();
+
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=480x480:rate=25:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=4",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "main",
+                "-bf",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                "250k",
+                "-maxrate",
+                "250k",
+                "-bufsize",
+                "500k",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "48k",
+            ])
+            .arg(&input)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let info = crate::probe_video(&input).await.unwrap();
+        let src_video_bps = info.video_bitrate_bps.expect("source video bitrate probed");
+        assert!(
+            src_video_bps <= 450_000,
+            "unexpected source bitrate {src_video_bps}"
+        );
+
+        crate::encode_hls(&input, &output, false, &info)
+            .await
+            .unwrap();
+        crate::remux_ts_to_fmp4(&output, crate::MediaPolicy::AllowEncode)
+            .await
+            .unwrap();
+        let out_info = crate::probe_video(&output.join("stream_720p.mp4"))
+            .await
+            .unwrap();
+        let out_video_bps = out_info
+            .video_bitrate_bps
+            .expect("output video bitrate probed");
+        let out_audio_bps = out_info
+            .audio_bitrate_bps
+            .expect("output audio bitrate probed");
+        assert!(
+            out_video_bps <= src_video_bps + 150_000,
+            "480p output video bitrate {out_video_bps} inflated above source {src_video_bps}"
+        );
+        assert!(
+            out_audio_bps <= 80_000,
+            "480p output audio bitrate {out_audio_bps} inflated toward 128k"
+        );
     }
 }
 
@@ -7827,25 +8389,74 @@ fn should_preserve_source_timing(avg_frame_rate: &str, r_frame_rate: &str) -> bo
     guessed > avg * FRAME_RATE_INFLATION_FACTOR
 }
 
-/// Probe video file with ffprobe to get dimensions and rotation metadata
+fn parse_positive_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
+fn parse_positive_f64(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn stream_bitrate_bps(stream: &serde_json::Value) -> Option<u64> {
+    parse_positive_u64(&stream["bit_rate"])
+        .or_else(|| parse_positive_u64(&stream["tags"]["BPS"]))
+        .or_else(|| {
+            stream["tags"]
+                .as_object()?
+                .iter()
+                .find(|(k, _)| k.starts_with("BPS-"))
+                .and_then(|(_, v)| parse_positive_u64(v))
+        })
+}
+
+/// Extract `(video_bitrate_bps, audio_bitrate_bps)` from ffprobe stream and container metadata.
+/// Falls back to container bitrate (or file size / duration) minus audio bitrate when the video
+/// stream itself omits `bit_rate` (common in MKV/WebM/MOV).
+fn extract_source_bitrates(
+    video_stream: &serde_json::Value,
+    audio_stream: Option<&serde_json::Value>,
+    format: &serde_json::Value,
+    file_bytes: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let audio_bps = audio_stream.and_then(stream_bitrate_bps);
+    let video_bps = stream_bitrate_bps(video_stream).or_else(|| {
+        let container_bps = parse_positive_u64(&format["bit_rate"]).or_else(|| {
+            let size = parse_positive_u64(&format["size"]).or(file_bytes)?;
+            let duration = parse_positive_f64(&video_stream["duration"])
+                .or_else(|| parse_positive_f64(&format["duration"]))?;
+            let bps = (size as f64) * 8.0 / duration;
+            (bps.is_finite() && bps >= 1.0 && bps <= u64::MAX as f64).then_some(bps.floor() as u64)
+        })?;
+        let audio = audio_bps.unwrap_or(0);
+        container_bps.checked_sub(audio).filter(|&v| v > 0)
+    });
+    (video_bps, audio_bps)
+}
+
+/// Probe video file with ffprobe to get dimensions, rotation, audio presence, and source bitrates.
 async fn probe_video(input_path: &Path) -> Result<VideoInfo> {
     let input_str = input_path.to_string_lossy();
 
-    let output = Command::new("ffprobe")
-        .args([
+    let output = media_command::output(
+        Command::new("ffprobe").args([
             "-v",
             "quiet",
             "-print_format",
             "json",
             "-show_streams",
-            "-select_streams",
-            "v:0",
+            "-show_format",
             &input_str,
-        ])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| anyhow!("Failed to run ffprobe: {}", e))?;
+        ]),
+        media_command::PROBE_TIMEOUT,
+    )
+    .await
+    .map_err(|e| anyhow!("Failed to run ffprobe: {}", e))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -7855,10 +8466,14 @@ async fn probe_video(input_path: &Path) -> Result<VideoInfo> {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| anyhow!("Failed to parse ffprobe output: {}", e))?;
 
-    let stream = json["streams"]
+    let streams = json["streams"]
         .as_array()
-        .and_then(|s| s.first())
         .ok_or_else(|| anyhow!("No video stream found"))?;
+    let stream = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .ok_or_else(|| anyhow!("No video stream found"))?;
+    let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio");
 
     let width = stream["width"].as_u64().unwrap_or(0) as u32;
     let height = stream["height"].as_u64().unwrap_or(0) as u32;
@@ -7912,8 +8527,10 @@ async fn probe_video(input_path: &Path) -> Result<VideoInfo> {
         (width, height)
     };
 
-    // Check for audio streams with a second ffprobe call
-    let has_audio = check_has_audio(input_path).await;
+    let has_audio = audio_stream.is_some();
+    let file_bytes = tokio::fs::metadata(input_path).await.ok().map(|m| m.len());
+    let (video_bitrate_bps, audio_bitrate_bps) =
+        extract_source_bitrates(stream, audio_stream, &json["format"], file_bytes);
 
     let avg_frame_rate = stream["avg_frame_rate"].as_str().unwrap_or("");
     let r_frame_rate = stream["r_frame_rate"].as_str().unwrap_or("");
@@ -7927,13 +8544,15 @@ async fn probe_video(input_path: &Path) -> Result<VideoInfo> {
 
     info!(
         "Video probe: raw={}x{}, rotation={}, display={}x{}, has_audio={}, \
-         avg_frame_rate={}, r_frame_rate={}",
+         video_bitrate_bps={:?}, audio_bitrate_bps={:?}, avg_frame_rate={}, r_frame_rate={}",
         width,
         height,
         rotation_abs,
         display_width,
         display_height,
         has_audio,
+        video_bitrate_bps,
+        audio_bitrate_bps,
         avg_frame_rate,
         r_frame_rate
     );
@@ -7946,6 +8565,8 @@ async fn probe_video(input_path: &Path) -> Result<VideoInfo> {
         display_height,
         has_audio,
         preserve_source_timing,
+        video_bitrate_bps,
+        audio_bitrate_bps,
     })
 }
 
@@ -8050,225 +8671,361 @@ async fn run_ffmpeg_hls(
     })
 }
 
-async fn encode_hls(
-    input_path: &Path,
-    output_dir: &Path,
-    use_gpu: bool,
-    video_info: &VideoInfo,
-) -> Result<Vec<HlsVariant>> {
-    let input_str = input_path.to_string_lossy();
-    let output_pattern = output_dir.join("stream_%v.m3u8");
-    let master_playlist = output_dir.join("master.m3u8");
+const DEFAULT_720P_VIDEO_MAXRATE_BPS: u64 = 2_500_000;
+const DEFAULT_480P_VIDEO_MAXRATE_BPS: u64 = 1_000_000;
+const DEFAULT_SINGLE_480P_VIDEO_MAXRATE_BPS: u64 = 1_200_000;
+const MIN_VIDEO_MAXRATE_BPS: u64 = 100_000;
 
-    // Compute orientation-aware target dimensions
-    let (w_720, h_720) = compute_scale_dimensions(
-        video_info.display_width,
-        video_info.display_height,
-        1280,
-        720,
-    );
-    let (w_480, h_480) = compute_scale_dimensions(
-        video_info.display_width,
-        video_info.display_height,
-        854,
-        480,
-    );
-    let has_rotation = video_info.rotation == 90 || video_info.rotation == 270;
+const DEFAULT_720P_AUDIO_BITRATE_BPS: u64 = 128_000;
+const DEFAULT_480P_AUDIO_BITRATE_BPS: u64 = 96_000;
+const MIN_AUDIO_BITRATE_BPS: u64 = 32_000;
 
-    info!(
-        "Scale targets: 720p={}x{}, 480p={}x{}, has_rotation={}",
-        w_720, h_720, w_480, h_480, has_rotation
-    );
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenditionPlan {
+    width: u32,
+    height: u32,
+    video_maxrate_bps: u64,
+    video_bufsize_bps: u64,
+    audio_bitrate_bps: u64,
+}
 
-    // GPU path cannot handle rotation (scale_cuda doesn't auto-rotate),
-    // so fall back to CPU when rotation metadata is present
-    let effective_gpu = use_gpu && !has_rotation;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HlsEncodePlan {
+    Single(RenditionPlan),
+    Dual {
+        high: RenditionPlan,
+        low: RenditionPlan,
+    },
+}
 
-    if has_rotation && use_gpu {
-        warn!(
-            "Video has {}° rotation - falling back to CPU encoding for correct orientation",
-            video_info.rotation
+fn cap_bitrate_bps(default_bps: u64, source_bps: Option<u64>, floor_bps: u64) -> u64 {
+    let capped = match source_bps {
+        Some(source) if source > 0 => default_bps.min(source.max(floor_bps)),
+        _ => default_bps,
+    };
+    // Truncate to whole kbps so formatted FFmpeg flags never round above source bitrate.
+    (capped / 1_000).max(floor_bps / 1_000) * 1_000
+}
+
+fn format_kbps(bps: u64) -> String {
+    format!("{}k", bps / 1_000)
+}
+
+fn scale_filter(width: u32, height: u32, is_portrait: bool, effective_gpu: bool) -> String {
+    if effective_gpu {
+        format!("scale_cuda={width}:{height}:interp_algo=lanczos")
+    } else if is_portrait {
+        // Portrait: constrain height, auto-compute width (rounded to even)
+        format!("scale=-2:{height}")
+    } else {
+        // Landscape/square: constrain width, auto-compute height (rounded to even)
+        format!("scale={width}:-2")
+    }
+}
+
+impl HlsEncodePlan {
+    fn for_video(video_info: &VideoInfo) -> Self {
+        let (w_720, h_720) = compute_scale_dimensions(
+            video_info.display_width,
+            video_info.display_height,
+            1280,
+            720,
         );
+        let (w_480, h_480) = compute_scale_dimensions(
+            video_info.display_width,
+            video_info.display_height,
+            854,
+            480,
+        );
+        let same_dimensions = w_720 == w_480 && h_720 == h_480;
+
+        if same_dimensions {
+            let video_maxrate_bps = cap_bitrate_bps(
+                DEFAULT_SINGLE_480P_VIDEO_MAXRATE_BPS,
+                video_info.video_bitrate_bps,
+                MIN_VIDEO_MAXRATE_BPS,
+            );
+            let audio_bitrate_bps = cap_bitrate_bps(
+                DEFAULT_720P_AUDIO_BITRATE_BPS,
+                video_info.audio_bitrate_bps,
+                MIN_AUDIO_BITRATE_BPS,
+            );
+            return Self::Single(RenditionPlan {
+                width: w_480,
+                height: h_480,
+                video_maxrate_bps,
+                video_bufsize_bps: video_maxrate_bps * 2,
+                audio_bitrate_bps,
+            });
+        }
+
+        let maxrate_720 = cap_bitrate_bps(
+            DEFAULT_720P_VIDEO_MAXRATE_BPS,
+            video_info.video_bitrate_bps,
+            MIN_VIDEO_MAXRATE_BPS,
+        );
+        let audio_720 = cap_bitrate_bps(
+            DEFAULT_720P_AUDIO_BITRATE_BPS,
+            video_info.audio_bitrate_bps,
+            MIN_AUDIO_BITRATE_BPS,
+        );
+
+        // If the source's capped 720p bitrate is already at or below the 480p
+        // ceiling, encoding a second 480p stream burns CPU for no bitrate cap
+        // reduction; encode once at 720p dimensions and mirror across variants.
+        if maxrate_720 <= DEFAULT_480P_VIDEO_MAXRATE_BPS {
+            return Self::Single(RenditionPlan {
+                width: w_720,
+                height: h_720,
+                video_maxrate_bps: maxrate_720,
+                video_bufsize_bps: maxrate_720 * 2,
+                audio_bitrate_bps: audio_720,
+            });
+        }
+
+        let maxrate_480 = cap_bitrate_bps(
+            DEFAULT_480P_VIDEO_MAXRATE_BPS,
+            video_info.video_bitrate_bps,
+            MIN_VIDEO_MAXRATE_BPS,
+        );
+        let audio_480 = cap_bitrate_bps(
+            DEFAULT_480P_AUDIO_BITRATE_BPS,
+            video_info.audio_bitrate_bps,
+            MIN_AUDIO_BITRATE_BPS,
+        );
+
+        Self::Dual {
+            high: RenditionPlan {
+                width: w_720,
+                height: h_720,
+                video_maxrate_bps: maxrate_720,
+                video_bufsize_bps: maxrate_720 * 2,
+                audio_bitrate_bps: audio_720,
+            },
+            low: RenditionPlan {
+                width: w_480,
+                height: h_480,
+                video_maxrate_bps: maxrate_480,
+                video_bufsize_bps: maxrate_480 * 2,
+                audio_bitrate_bps: audio_480,
+            },
+        }
     }
 
-    // When both renditions resolve to identical dimensions (all <=480p sources,
-    // including 480x480 Vines), encode once and mirror the single HLS output
-    // to stream_720p so we preserve client contracts at half the encoder CPU.
-    let single_variant = w_720 == w_480 && h_720 == h_480;
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
 
-    // Build FFmpeg command
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y"); // Overwrite output
+    fn hls_variants(&self) -> Vec<HlsVariant> {
+        let (bw_720, bw_480) = match self {
+            Self::Single(r) => (r.video_maxrate_bps as u32, r.video_maxrate_bps as u32),
+            Self::Dual { high, low } => {
+                (high.video_maxrate_bps as u32, low.video_maxrate_bps as u32)
+            }
+        };
+        vec![
+            HlsVariant {
+                resolution: "720p".to_string(),
+                playlist: "stream_720p.m3u8".to_string(),
+                bandwidth: bw_720,
+            },
+            HlsVariant {
+                resolution: "480p".to_string(),
+                playlist: "stream_480p.m3u8".to_string(),
+                bandwidth: bw_480,
+            },
+        ]
+    }
+}
+
+fn build_hls_ffmpeg_args(
+    input_str: &str,
+    output_pattern: &str,
+    effective_gpu: bool,
+    video_info: &VideoInfo,
+    plan: &HlsEncodePlan,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-y".to_string()];
 
     if effective_gpu {
         // GPU-accelerated decoding with NVENC
         // -hwaccel cuda: Use CUDA for decoding
         // -hwaccel_output_format cuda: Keep frames in GPU memory
-        cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        args.extend([
+            "-hwaccel".to_string(),
+            "cuda".to_string(),
+            "-hwaccel_output_format".to_string(),
+            "cuda".to_string(),
+        ]);
     }
 
-    cmd.args(["-i", &input_str]);
+    args.extend(["-i".to_string(), input_str.to_string()]);
 
-    // Output mapping: single stream when 720p==480p, otherwise two streams (720p, 480p)
+    let single_variant = plan.is_single();
     if single_variant {
         if video_info.has_audio {
-            cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+            args.extend([
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a:0".to_string(),
+            ]);
         } else {
-            cmd.args(["-map", "0:v:0"]);
+            args.extend(["-map".to_string(), "0:v:0".to_string()]);
         }
     } else if video_info.has_audio {
-        cmd.args([
-            "-map", "0:v:0", "-map", "0:a:0", // 720p with audio
-            "-map", "0:v:0", "-map", "0:a:0", // 480p with audio
+        args.extend([
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "0:a:0".to_string(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "0:a:0".to_string(),
         ]);
     } else {
-        cmd.args([
-            "-map", "0:v:0", // 720p video only
-            "-map", "0:v:0", // 480p video only
+        args.extend([
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
         ]);
     }
 
-    // Build scale filter strings with computed dimensions.
-    // For CPU path, use -2 for the non-constraining dimension so FFmpeg auto-computes
-    // the exact value to preserve aspect ratio (rounded to even).
-    // For GPU path (scale_cuda), we must specify both dimensions explicitly since
-    // scale_cuda doesn't support -2.
     let is_portrait = video_info.display_height > video_info.display_width;
 
-    let scale_720 = if effective_gpu {
-        format!("scale_cuda={}:{}:interp_algo=lanczos", w_720, h_720)
-    } else if is_portrait {
-        // Portrait: constrain height to h_720, auto-compute width
-        format!("scale=-2:{}", h_720)
-    } else {
-        // Landscape: constrain width to w_720, auto-compute height
-        format!("scale={}:-2", w_720)
-    };
-    let scale_480 = if effective_gpu {
-        format!("scale_cuda={}:{}:interp_algo=lanczos", w_480, h_480)
-    } else if is_portrait {
-        format!("scale=-2:{}", h_480)
-    } else {
-        format!("scale={}:-2", w_480)
-    };
-
-    if single_variant {
-        if effective_gpu {
-            cmd.args([
-                "-filter:v:0",
-                &scale_480,
-                "-c:v:0",
-                "h264_nvenc",
-                "-profile:v:0",
-                "main",
-                "-level:v:0",
-                "3.1",
-                "-cq:v:0",
-                "23",
-                "-maxrate:v:0",
-                "1200k",
-                "-bufsize:v:0",
-                "2400k",
-                "-bf:v:0",
-                "0",
-            ]);
-        } else {
-            cmd.args([
-                "-filter:v:0",
-                &scale_480,
-                "-c:v:0",
-                "libx264",
-                "-profile:v:0",
-                "main",
-                "-level:v:0",
-                "3.1",
-                "-crf:v:0",
-                "23",
-                "-maxrate:v:0",
-                "1200k",
-                "-bufsize:v:0",
-                "2400k",
-                "-preset:v:0",
-                "fast",
-                "-bf:v:0",
-                "0",
-            ]);
+    match plan {
+        HlsEncodePlan::Single(r) => {
+            let scale = scale_filter(r.width, r.height, is_portrait, effective_gpu);
+            let maxrate = format_kbps(r.video_maxrate_bps);
+            let bufsize = format_kbps(r.video_bufsize_bps);
+            if effective_gpu {
+                args.extend([
+                    "-filter:v:0".to_string(),
+                    scale,
+                    "-c:v:0".to_string(),
+                    "h264_nvenc".to_string(),
+                    "-profile:v:0".to_string(),
+                    "main".to_string(),
+                    "-level:v:0".to_string(),
+                    "3.1".to_string(),
+                    "-cq:v:0".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:0".to_string(),
+                    maxrate,
+                    "-bufsize:v:0".to_string(),
+                    bufsize,
+                    "-bf:v:0".to_string(),
+                    "0".to_string(),
+                ]);
+            } else {
+                args.extend([
+                    "-filter:v:0".to_string(),
+                    scale,
+                    "-c:v:0".to_string(),
+                    "libx264".to_string(),
+                    "-profile:v:0".to_string(),
+                    "main".to_string(),
+                    "-level:v:0".to_string(),
+                    "3.1".to_string(),
+                    "-crf:v:0".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:0".to_string(),
+                    maxrate,
+                    "-bufsize:v:0".to_string(),
+                    bufsize,
+                    "-preset:v:0".to_string(),
+                    "fast".to_string(),
+                    "-bf:v:0".to_string(),
+                    "0".to_string(),
+                ]);
+            }
         }
-    } else if effective_gpu {
-        cmd.args([
-            // 720p variant
-            "-filter:v:0",
-            &scale_720,
-            "-c:v:0",
-            "h264_nvenc",
-            "-profile:v:0",
-            "main",
-            "-level:v:0",
-            "3.1",
-            "-cq:v:0",
-            "23",
-            "-maxrate:v:0",
-            "2500k",
-            "-bufsize:v:0",
-            "5000k",
-            // 480p variant
-            "-filter:v:1",
-            &scale_480,
-            "-c:v:1",
-            "h264_nvenc",
-            "-profile:v:1",
-            "main",
-            "-level:v:1",
-            "3.0",
-            "-cq:v:1",
-            "23",
-            "-maxrate:v:1",
-            "1000k",
-            "-bufsize:v:1",
-            "2000k",
-        ]);
-    } else {
-        // CPU encoding with libx264 (also used as fallback for rotated videos)
-        cmd.args([
-            // 720p variant
-            "-filter:v:0",
-            &scale_720,
-            "-c:v:0",
-            "libx264",
-            "-profile:v:0",
-            "main",
-            "-level:v:0",
-            "3.1",
-            "-crf:v:0",
-            "23",
-            "-maxrate:v:0",
-            "2500k",
-            "-bufsize:v:0",
-            "5000k",
-            "-preset:v:0",
-            "fast",
-            "-bf:v:0",
-            "0",
-            // 480p variant
-            "-filter:v:1",
-            &scale_480,
-            "-c:v:1",
-            "libx264",
-            "-profile:v:1",
-            "main",
-            "-level:v:1",
-            "3.0",
-            "-crf:v:1",
-            "23",
-            "-maxrate:v:1",
-            "1000k",
-            "-bufsize:v:1",
-            "2000k",
-            "-preset:v:1",
-            "fast",
-            "-bf:v:1",
-            "0",
-        ]);
+        HlsEncodePlan::Dual { high, low } => {
+            let scale_720 = scale_filter(high.width, high.height, is_portrait, effective_gpu);
+            let scale_480 = scale_filter(low.width, low.height, is_portrait, effective_gpu);
+            let maxrate_720 = format_kbps(high.video_maxrate_bps);
+            let bufsize_720 = format_kbps(high.video_bufsize_bps);
+            let maxrate_480 = format_kbps(low.video_maxrate_bps);
+            let bufsize_480 = format_kbps(low.video_bufsize_bps);
+            if effective_gpu {
+                args.extend([
+                    // 720p variant
+                    "-filter:v:0".to_string(),
+                    scale_720,
+                    "-c:v:0".to_string(),
+                    "h264_nvenc".to_string(),
+                    "-profile:v:0".to_string(),
+                    "main".to_string(),
+                    "-level:v:0".to_string(),
+                    "3.1".to_string(),
+                    "-cq:v:0".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:0".to_string(),
+                    maxrate_720,
+                    "-bufsize:v:0".to_string(),
+                    bufsize_720,
+                    // 480p variant
+                    "-filter:v:1".to_string(),
+                    scale_480,
+                    "-c:v:1".to_string(),
+                    "h264_nvenc".to_string(),
+                    "-profile:v:1".to_string(),
+                    "main".to_string(),
+                    "-level:v:1".to_string(),
+                    "3.0".to_string(),
+                    "-cq:v:1".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:1".to_string(),
+                    maxrate_480,
+                    "-bufsize:v:1".to_string(),
+                    bufsize_480,
+                ]);
+            } else {
+                // CPU encoding with libx264 (also used as fallback for rotated videos)
+                args.extend([
+                    // 720p variant
+                    "-filter:v:0".to_string(),
+                    scale_720,
+                    "-c:v:0".to_string(),
+                    "libx264".to_string(),
+                    "-profile:v:0".to_string(),
+                    "main".to_string(),
+                    "-level:v:0".to_string(),
+                    "3.1".to_string(),
+                    "-crf:v:0".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:0".to_string(),
+                    maxrate_720,
+                    "-bufsize:v:0".to_string(),
+                    bufsize_720,
+                    "-preset:v:0".to_string(),
+                    "fast".to_string(),
+                    "-bf:v:0".to_string(),
+                    "0".to_string(),
+                    // 480p variant
+                    "-filter:v:1".to_string(),
+                    scale_480,
+                    "-c:v:1".to_string(),
+                    "libx264".to_string(),
+                    "-profile:v:1".to_string(),
+                    "main".to_string(),
+                    "-level:v:1".to_string(),
+                    "3.0".to_string(),
+                    "-crf:v:1".to_string(),
+                    "23".to_string(),
+                    "-maxrate:v:1".to_string(),
+                    maxrate_480,
+                    "-bufsize:v:1".to_string(),
+                    bufsize_480,
+                    "-preset:v:1".to_string(),
+                    "fast".to_string(),
+                    "-bf:v:1".to_string(),
+                    "0".to_string(),
+                ]);
+            }
+        }
     }
 
     // Emit the source's own frames when the container's guessed rate is not
@@ -8276,15 +9033,30 @@ async fn encode_hls(
     // `-fps_mode vfr`) because the deployed base is FFmpeg 4.4, which predates
     // `-fps_mode`.
     if video_info.preserve_source_timing {
-        cmd.args(["-vsync", "2"]);
+        args.extend(["-vsync".to_string(), "2".to_string()]);
     }
 
-    // Audio encoding (only if audio stream exists)
+    // Audio encoding (only if audio stream exists), capped to source audio bitrate
     if video_info.has_audio {
-        if single_variant {
-            cmd.args(["-c:a", "aac", "-b:a:0", "128k"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a:0", "128k", "-b:a:1", "96k"]);
+        match plan {
+            HlsEncodePlan::Single(r) => {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a:0".to_string(),
+                    format_kbps(r.audio_bitrate_bps),
+                ]);
+            }
+            HlsEncodePlan::Dual { high, low } => {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a:0".to_string(),
+                    format_kbps(high.audio_bitrate_bps),
+                    "-b:a:1".to_string(),
+                    format_kbps(low.audio_bitrate_bps),
+                ]);
+            }
         }
     }
 
@@ -8301,21 +9073,85 @@ async fn encode_hls(
         (false, false) => "v:0,name:720p v:1,name:480p",
     };
 
-    cmd.args([
-        "-f",
-        "hls",
-        "-hls_time",
-        "10",
-        "-hls_playlist_type",
-        "vod",
-        "-hls_flags",
-        "single_file",
-        "-master_pl_name",
-        "master.m3u8",
-        "-var_stream_map",
-        var_stream_map,
-        &output_pattern.to_string_lossy(),
+    args.extend([
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_time".to_string(),
+        "10".to_string(),
+        "-hls_playlist_type".to_string(),
+        "vod".to_string(),
+        "-hls_flags".to_string(),
+        "single_file".to_string(),
+        "-master_pl_name".to_string(),
+        "master.m3u8".to_string(),
+        "-var_stream_map".to_string(),
+        var_stream_map.to_string(),
+        output_pattern.to_string(),
     ]);
+
+    args
+}
+
+async fn encode_hls(
+    input_path: &Path,
+    output_dir: &Path,
+    use_gpu: bool,
+    video_info: &VideoInfo,
+) -> Result<Vec<HlsVariant>> {
+    let input_str = input_path.to_string_lossy();
+    let output_pattern = output_dir.join("stream_%v.m3u8");
+    let master_playlist = output_dir.join("master.m3u8");
+
+    let plan = HlsEncodePlan::for_video(video_info);
+    let has_rotation = video_info.rotation == 90 || video_info.rotation == 270;
+
+    match &plan {
+        HlsEncodePlan::Single(r) => info!(
+            "Encode plan: single {}x{} video_maxrate={} audio={} (source video={:?} audio={:?}, has_rotation={})",
+            r.width,
+            r.height,
+            format_kbps(r.video_maxrate_bps),
+            format_kbps(r.audio_bitrate_bps),
+            video_info.video_bitrate_bps,
+            video_info.audio_bitrate_bps,
+            has_rotation
+        ),
+        HlsEncodePlan::Dual { high, low } => info!(
+            "Encode plan: dual 720p={}x{}@{} (a={}) 480p={}x{}@{} (a={}) (source video={:?} audio={:?}, has_rotation={})",
+            high.width,
+            high.height,
+            format_kbps(high.video_maxrate_bps),
+            format_kbps(high.audio_bitrate_bps),
+            low.width,
+            low.height,
+            format_kbps(low.video_maxrate_bps),
+            format_kbps(low.audio_bitrate_bps),
+            video_info.video_bitrate_bps,
+            video_info.audio_bitrate_bps,
+            has_rotation
+        ),
+    }
+
+    // GPU path cannot handle rotation (scale_cuda doesn't auto-rotate),
+    // so fall back to CPU when rotation metadata is present
+    let effective_gpu = use_gpu && !has_rotation;
+
+    if has_rotation && use_gpu {
+        warn!(
+            "Video has {}° rotation - falling back to CPU encoding for correct orientation",
+            video_info.rotation
+        );
+    }
+
+    let args = build_hls_ffmpeg_args(
+        &input_str,
+        &output_pattern.to_string_lossy(),
+        effective_gpu,
+        video_info,
+        &plan,
+    );
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(&args);
 
     info!("Running FFmpeg: {:?}", cmd);
 
@@ -8327,7 +9163,7 @@ async fn encode_hls(
         return Err(anyhow!("FFmpeg failed: {}", stderr));
     }
 
-    if single_variant {
+    if plan.is_single() {
         mirror_480p_as_720p(output_dir).await?;
     }
 
@@ -8336,7 +9172,7 @@ async fn encode_hls(
         return Err(anyhow!("Master playlist not created"));
     }
 
-    Ok(hls_variants())
+    Ok(plan.hls_variants())
 }
 
 /// Mirror a single-encoded 480p HLS output to the 720p variant paths so
@@ -8432,24 +9268,67 @@ fn hls_variants() -> Vec<HlsVariant> {
 }
 
 /// How the sound track crosses from the .ts into the MP4.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioRemux {
     /// Copy the AAC frames and let `aac_adtstoasc` build the decoder config
     /// from the ADTS headers. This is the path we want: it costs no quality,
     /// no encode time, and it yields the 2-byte AudioSpecificConfig.
     Copy,
+    /// Copy as above, and start the sound after priming that its source never
+    /// signalled (#430). Both streams restart at their own first packet, then
+    /// [`mp4::skip_audio_priming`] points the sound's edit past the priming.
+    CopySkippingPriming(priming::PrimingSkip),
     /// Re-encode to AAC-LC. Only used when the copy path cannot produce a
     /// usable file, so a variant never disappears over an audio defect.
     Reencode,
 }
 
+/// Restart a stream's timestamps at its own first packet. `pts` and `dts` get
+/// separate expressions: setts' `ts` option would give both the same value
+/// and lose B-frame order.
+///
+/// The skip itself is not done with setts. It counts in a time base that
+/// changed between ffmpeg versions — the muxer's 1/sample_rate on the 4.4 we
+/// deploy, the demuxer's 1/90000 later — while its `TB` constant reports
+/// 1/90000 on both, so no one expression skips the same samples everywhere.
+const RESTART_VIDEO_BSF: &str = "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS";
+const RESTART_AUDIO_BSF: &str = "aac_adtstoasc,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS";
+
 impl AudioRemux {
     fn ffmpeg_args(self) -> &'static [&'static str] {
         match self {
             Self::Copy => &["-c:a", "copy", "-bsf:a", "aac_adtstoasc"],
+            Self::CopySkippingPriming(_) => &[
+                "-bsf:v",
+                RESTART_VIDEO_BSF,
+                "-c:a",
+                "copy",
+                "-bsf:a",
+                RESTART_AUDIO_BSF,
+            ],
             Self::Reencode => &["-c:a", "aac", "-b:a", "128k"],
         }
     }
+}
+
+/// The full ffmpeg command line for one TS-to-MP4 remux.
+fn remux_ffmpeg_args(ts_path: &Path, mp4_path: &Path, audio: AudioRemux) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_owned(),
+        "-v".to_owned(),
+        "warning".to_owned(),
+        "-i".to_owned(),
+        ts_path.to_string_lossy().into_owned(),
+        "-c:v".to_owned(),
+        "copy".to_owned(),
+    ];
+    args.extend(audio.ffmpeg_args().iter().map(|arg| (*arg).to_owned()));
+    args.extend([
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
+        mp4_path.to_string_lossy().into_owned(),
+    ]);
+    args
 }
 
 /// Require both progressive variants before replacing repaired derivatives.
@@ -8594,6 +9473,26 @@ async fn remux_variant(
     variant: &str,
     policy: MediaPolicy,
 ) -> Result<()> {
+    // Unsignalled priming comes from classic Vines and legacy records, but
+    // copy-only is an encoding permission, not provenance: it also covers
+    // uploads sent with `X-Divine-Video-Processing: copy-only`. Detection
+    // cannot tell 10–80 ms of deliberate digital silence from priming, so such
+    // an upload that opens with one has it skipped and its sound moved earlier
+    // against the picture by as much. That retiming is accepted. Allow-encode
+    // uploads are never checked and keep their sound timing as it is.
+    if policy == MediaPolicy::CopyOnly {
+        if let Some(skip) = find_unsignalled_priming(ts_path, variant).await {
+            let audio = AudioRemux::CopySkippingPriming(skip);
+            match remux_with_audio(ts_path, mp4_path, variant, audio).await {
+                Ok(()) => return Ok(()),
+                // The plain copy below is today's output: never worse.
+                Err(e) => warn!(
+                    "{}: keeping the leading silence, priming edit failed: {}",
+                    variant, e
+                ),
+            }
+        }
+    }
     match remux_with_audio(ts_path, mp4_path, variant, AudioRemux::Copy).await {
         Ok(()) => Ok(()),
         Err(e) if policy == MediaPolicy::CopyOnly => Err(e),
@@ -8610,6 +9509,28 @@ async fn remux_variant(
     }
 }
 
+/// Find priming in `ts_path` that should be skipped. A failed check only
+/// means the sound keeps its leading silence, as before #430.
+async fn find_unsignalled_priming(ts_path: &Path, variant: &str) -> Option<priming::PrimingSkip> {
+    match priming::detect(ts_path).await {
+        Ok(Some(skip)) => {
+            info!(
+                "{}: sound opens with {} samples of unsignalled priming at {} Hz",
+                variant, skip.samples, skip.sample_rate
+            );
+            Some(skip)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            warn!(
+                "{}: could not check for unsignalled priming: {}",
+                variant, e
+            );
+            None
+        }
+    }
+}
+
 /// Produce one MP4 variant, then check and correct what a looping player reads.
 async fn remux_with_audio(
     ts_path: &Path,
@@ -8618,10 +9539,7 @@ async fn remux_with_audio(
     audio: AudioRemux,
 ) -> Result<()> {
     let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args(["-y", "-v", "warning", "-i", &ts_path.to_string_lossy()]);
-    cmd.args(["-c:v", "copy"]);
-    cmd.args(audio.ffmpeg_args());
-    cmd.args(["-movflags", "+faststart", &mp4_path.to_string_lossy()]);
+    cmd.args(remux_ffmpeg_args(ts_path, mp4_path, audio));
 
     let output = cmd.kill_on_drop(true).output().await?;
     if !output.status.success() {
@@ -8637,6 +9555,19 @@ async fn remux_with_audio(
     if !facts.has_usable_audio_config() {
         return Err(anyhow!("sound track carries no usable AAC decoder config"));
     }
+
+    if let AudioRemux::CopySkippingPriming(skip) = audio {
+        // Both streams were restarted for this edit, so without it the sound
+        // would be out of step: a failure rejects the remux, and the caller
+        // falls back to the plain copy.
+        mp4::skip_audio_priming(&mut data, skip.samples, skip.sample_rate)?;
+        replace_mp4(mp4_path, &data).await?;
+        info!(
+            "{}: sound starts {} samples into its media, past the priming",
+            variant, skip.samples
+        );
+    }
+    let facts = mp4::read_movie_facts(&data)?;
 
     // A looping player restarts at mvhd.duration, and ffmpeg writes that as
     // the longest track's presentation end — for these clips the sound track,
@@ -8673,11 +9604,16 @@ async fn remux_with_audio(
 /// Patch `mvhd.duration` and atomically replace the original file.
 async fn clamp_movie_duration(mp4_path: &Path, data: &mut [u8], duration: u64) -> Result<()> {
     mp4::write_movie_duration(data, duration)?;
+    replace_mp4(mp4_path, data).await
+}
+
+/// Atomically replace `mp4_path` with `data`.
+async fn replace_mp4(mp4_path: &Path, data: &[u8]) -> Result<()> {
     let parent = mp4_path
         .parent()
         .ok_or_else(|| anyhow!("MP4 path has no parent: {}", mp4_path.display()))?;
     let replacement = NamedTempFile::new_in(parent)?;
-    tokio::fs::write(replacement.path(), &*data).await?;
+    tokio::fs::write(replacement.path(), data).await?;
     replacement
         .persist(mp4_path)
         .map_err(|e| anyhow!("Failed to replace {}: {}", mp4_path.display(), e.error))?;
