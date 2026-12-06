@@ -26,6 +26,23 @@ fn seed(marker: char, status: &str, terminal: bool) -> String {
     hash
 }
 
+fn translated_request_with_bearer(
+    hash: &str,
+    alias: bool,
+    bearer: Option<&str>,
+) -> Result<Response> {
+    let path = if alias {
+        format!("/{hash}/VTT")
+    } else {
+        format!("/{hash}.vtt")
+    };
+    let mut request = client_request(&format!("https://media.divine.video{path}?lang=pt-BR"));
+    if let Some(token) = bearer {
+        request.set_header("Authorization", format!("Bearer {token}"));
+    }
+    handle_request(request)
+}
+
 fn translated_get(hash: &str, alias: bool) -> Result<Response> {
     translated_get_with_bearer(hash, alias, None)
 }
@@ -183,8 +200,8 @@ fn subtitle_translation_b2_visible_output_retries_failed_backup() {
     );
     assert!(repaired.take_body_str().contains("B2 translation"));
 
-    let hash = seed('9', "complete", false);
-    let mut control_unavailable = translated_get(&hash, false).unwrap();
+    let hash_outage = seed('9', "complete", false);
+    let mut control_unavailable = translated_get(&hash_outage, false).unwrap();
     assert_eq!(control_unavailable.get_status(), StatusCode::OK);
     assert_eq!(
         control_unavailable.get_header_str("Cache-Control"),
@@ -196,47 +213,73 @@ fn subtitle_translation_b2_visible_output_retries_failed_backup() {
     );
     assert!(control_unavailable.take_body_str().contains("B2 translation"));
 
-    // Public blobs ignore stray Bearer headers so Compute stays within its 5-secret limit.
-    let mut stray_bearer = {
+    // Public control-store outage (private, no-store) with a stray Bearer header
+    // must stay within Compute's 5-secret limit through with_quarantine_response_guard.
+    let mut stray_outage = {
         let _scope = crate::request_bindings::begin();
-        translated_get_with_bearer(&hash_repaired, false, Some("bogus-token")).unwrap()
+        translated_request_with_bearer(&hash_outage, false, Some("bogus-token")).unwrap()
     };
     let [_, secrets, plaintext] = crate::request_bindings::last_reads();
     assert!(
         secrets <= 5 && plaintext <= 5,
-        "stray bearer exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+        "stray bearer outage exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
     );
-    assert_eq!(stray_bearer.get_status(), StatusCode::OK);
-    assert!(stray_bearer.take_body_str().contains("B2 translation"));
+    assert_eq!(stray_outage.get_status(), StatusCode::OK);
+    assert_eq!(
+        stray_outage.get_header_str("Cache-Control"),
+        Some("private, no-store"),
+    );
+    assert!(stray_outage.take_body_str().contains("B2 translation"));
 
-    // Admin preview of a banned blob via admin_token stays within 5 secrets (admin + B2 + GCS).
+    // Admin bypass on a banned blob in B2-primary mode checks the rollback switch
+    // and fails closed rather than exceeding 5 secrets for GCS job verification.
     let mut banned = get_blob_metadata(&hash_repaired).unwrap().unwrap();
     banned.status = BlobStatus::Banned;
     put_blob_metadata(&banned).unwrap();
-    let mut admin_ok = {
+    let mut admin_budget_refused = {
         let _scope = crate::request_bindings::begin();
-        translated_get_with_bearer(&hash_repaired, false, Some("synthetic-admin-token")).unwrap()
+        translated_request_with_bearer(&hash_repaired, false, Some("synthetic-admin-token"))
+            .unwrap()
     };
     let [_, secrets, plaintext] = crate::request_bindings::last_reads();
     assert!(
         secrets <= 5 && plaintext <= 5,
         "admin preview exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
     );
-    assert_eq!(admin_ok.get_status(), StatusCode::OK);
     assert_eq!(
-        admin_ok.get_header_str("Cache-Control"),
-        Some("private, no-store"),
+        admin_budget_refused.get_status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
-    assert!(admin_ok.take_body_str().contains("B2 translation"));
+    assert!(admin_budget_refused
+        .take_body_str()
+        .contains("translation_unavailable"));
 
-    // When webhook_secret admin auth leaves <2 secret slots for GCS job verification,
-    // fail closed instead of overflowing 5 secrets or serving an unverified B2 output.
+    // Webhook-secret admin on a banned blob with a B2 miss must skip GCS fallback
+    // instead of exceeding 5 secrets.
+    let hash_missing = seed('b', "failed", true);
+    let mut banned_missing = get_blob_metadata(&hash_missing).unwrap().unwrap();
+    banned_missing.status = BlobStatus::Banned;
+    put_blob_metadata(&banned_missing).unwrap();
+    let mut missing_result = {
+        let _scope = crate::request_bindings::begin();
+        translated_request_with_bearer(&hash_missing, false, Some("synthetic-webhook-secret"))
+            .unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "webhook B2 miss exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(missing_result.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(missing_result.take_body_str().contains("no_speech"));
+
+    // Webhook-secret admin on an unverified B2 output fails closed within 5 secrets.
     let mut banned_verifying = get_blob_metadata(&hash_verifying).unwrap().unwrap();
     banned_verifying.status = BlobStatus::Banned;
     put_blob_metadata(&banned_verifying).unwrap();
     let mut webhook_budget_refused = {
         let _scope = crate::request_bindings::begin();
-        translated_get_with_bearer(&hash_verifying, false, Some("synthetic-webhook-secret"))
+        translated_request_with_bearer(&hash_verifying, false, Some("synthetic-webhook-secret"))
             .unwrap()
     };
     let [_, secrets, plaintext] = crate::request_bindings::last_reads();
@@ -263,4 +306,19 @@ fn subtitle_translation_disabled_returns_contract_without_storage() {
         assert_eq!(response.get_header_str("Cache-Control"), Some("no-store"));
         assert!(response.take_body_str().contains("translation_unavailable"));
     }
+
+    // Rollback disabled mode also applies to admin requests on moderated blobs.
+    let mut banned = get_blob_metadata(&hash).unwrap().unwrap();
+    banned.status = BlobStatus::Banned;
+    put_blob_metadata(&banned).unwrap();
+    let mut admin_disabled = {
+        let _scope = crate::request_bindings::begin();
+        translated_request_with_bearer(&hash, false, Some("synthetic-admin-token")).unwrap()
+    };
+    assert_eq!(admin_disabled.get_status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        admin_disabled.get_header_str("Cache-Control"),
+        Some("no-store")
+    );
+    assert!(admin_disabled.take_body_str().contains("translation_disabled"));
 }

@@ -243,11 +243,10 @@ where
             && response.get_header_str("Surrogate-Control") == Some("no-store");
         let private_review = private_headers
             && bearer.as_deref().is_some_and(|token| {
-                admin::validate_bearer_token_against_secret_keys(
-                    token,
-                    &["admin_token", "webhook_secret"],
-                )
-                .is_ok()
+                ["admin_token", "webhook_secret"].iter().any(|key| {
+                    crate::request_bindings::can_read_secret(key)
+                        && admin::validate_bearer_token_against_secret_keys(token, &[key]).is_ok()
+                })
             });
         if !private_review && !get_quarantine_holds(&hash)?.active_ids().is_empty() {
             return Err(BlossomError::NotFound("Content not found".into()));
@@ -2067,10 +2066,7 @@ fn serve_transcript_by_hash(
     }
 
     // Check the rollback switch before any source, translation, or job storage read.
-    // Admin bypass on a moderated blob already consumed a secret slot, so defer
-    // loading translate_shared_secret until dispatch to stay within Compute's
-    // 5-secret per-request ceiling across B2 and GCS reads.
-    let translation_secret = if lang.is_some() && !is_admin {
+    let translation_secret = if lang.is_some() {
         match subtitle_translation::translation_dispatch_secret() {
             Some(secret) => Some(secret),
             None => {
@@ -2093,15 +2089,10 @@ fn serve_transcript_by_hash(
     };
     match source {
         Ok(mut resp) => {
-            if let Some(target) = lang {
+            if let (Some(target), Some(secret)) = (lang, translation_secret.as_deref()) {
                 let source_bytes = resp.take_body().into_bytes();
-                let mut translated = serve_translated_transcript(
-                    req,
-                    hash,
-                    target,
-                    &source_bytes,
-                    translation_secret.as_deref(),
-                )?;
+                let mut translated =
+                    serve_translated_transcript(req, hash, target, &source_bytes, secret)?;
                 if translated.get_status() == StatusCode::OK {
                     if is_admin || status_requires_private_response(metadata.status) {
                         add_private_cache_headers(&mut translated, hash);

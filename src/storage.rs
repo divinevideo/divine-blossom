@@ -447,22 +447,20 @@ fn download_object_with_policy_details_reserving(
         Err(MediaFetchError::Configuration(_)) => false,
     };
     if should_fallback {
-        if b2_missing && !reserve_on_b2_miss.is_empty() {
-            let mut required = Vec::with_capacity(2 + reserve_on_b2_miss.len());
-            required.extend_from_slice(&["gcs_access_key", "gcs_secret_key"]);
+        let mut required = Vec::with_capacity(2 + reserve_on_b2_miss.len());
+        required.extend_from_slice(&["gcs_access_key", "gcs_secret_key"]);
+        if b2_missing {
             required.extend_from_slice(reserve_on_b2_miss);
-            if !crate::request_bindings::has_secret_budget(&required) {
-                eprintln!(
-                    "[MEDIA_ORIGIN] primary=b2 fallback=gcs skipped=secret_budget_reserved"
-                );
-                return response
-                    .map(|response| MediaDownload {
-                        response,
-                        source: policy.primary.name(),
-                        b2_missing,
-                    })
-                    .map_err(MediaFetchError::into_storage_error);
-            }
+        }
+        if !crate::request_bindings::has_secret_budget(&required) {
+            eprintln!("[MEDIA_ORIGIN] primary=b2 fallback=gcs skipped=secret_budget_reserved");
+            return response
+                .map(|response| MediaDownload {
+                    response,
+                    source: policy.primary.name(),
+                    b2_missing,
+                })
+                .map_err(MediaFetchError::into_storage_error);
         }
         let cause = match &response {
             Ok(response) => format!("http_{}", response.get_status().as_u16()),
