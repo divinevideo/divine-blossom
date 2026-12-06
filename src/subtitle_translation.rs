@@ -46,7 +46,7 @@ pub(super) fn serve_translated_transcript(
     hash: &str,
     lang: &str,
     source: &[u8],
-    secret_value: &str,
+    secret_value: Option<&str>,
 ) -> Result<Response> {
     let digest = hex::encode(Sha256::digest(source));
     let path = translated_vtt_path(hash, &digest, lang);
@@ -58,6 +58,9 @@ pub(super) fn serve_translated_transcript(
     let job = if existing.is_none()
         || crate::storage::derived_media_read_policy()?.primary == StorageProvider::B2
     {
+        if !crate::request_bindings::has_secret_budget(&["gcs_access_key", "gcs_secret_key"]) {
+            return Ok(translation_unavailable_response("translation_unavailable"));
+        }
         match load_translation_job(&path) {
             Ok(job) => job,
             Err(error) => {
@@ -125,7 +128,19 @@ pub(super) fn serve_translated_transcript(
             return Ok(response);
         }
     }
-    if trigger_subtitle_translation(hash, &digest, lang, secret_value).is_err() {
+    let dispatch_secret = match secret_value {
+        Some(secret) => secret.to_owned(),
+        None => {
+            if !crate::request_bindings::can_read_secret("translate_shared_secret") {
+                return Ok(translation_unavailable_response("dispatch_unavailable"));
+            }
+            match translation_dispatch_secret() {
+                Some(secret) => secret,
+                None => return Ok(translation_unavailable_response("translation_disabled")),
+            }
+        }
+    };
+    if trigger_subtitle_translation(hash, &digest, lang, &dispatch_secret).is_err() {
         return Ok(translation_unavailable_response("dispatch_unavailable"));
     }
     Ok(translation_pending_response())
@@ -157,11 +172,7 @@ fn translation_pending_response() -> Response {
 
 /// Absence, empty values, and inaccessible stores all disable translation.
 pub(super) fn translation_dispatch_secret() -> Option<String> {
-    let secret = fastly::secret_store::SecretStore::open("blossom_secrets")
-        .ok()?
-        .try_get("translate_shared_secret")
-        .ok()??;
-    let value = String::from_utf8(secret.try_plaintext().ok()?.to_vec()).ok()?;
+    let value = crate::request_bindings::secret("translate_shared_secret").ok()??;
     (!value.trim().is_empty()).then_some(value)
 }
 

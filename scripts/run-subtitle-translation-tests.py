@@ -108,7 +108,7 @@ format = "json"
 file = "{root / 'config.json'}"
 format = "json"
 [local_server.secret_stores]
-blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key = "gcs_secret_key", data = "synthetic-secret" }}, {{ key = "translate_shared_secret", data = "{SECRET}" }}, {{ key = "b2_media_access_key", data = "test-b2-key" }}, {{ key = "b2_media_secret_key", data = "test-b2-secret" }}]
+blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key = "gcs_secret_key", data = "synthetic-secret" }}, {{ key = "translate_shared_secret", data = "{SECRET}" }}, {{ key = "b2_media_access_key", data = "test-b2-key" }}, {{ key = "b2_media_secret_key", data = "test-b2-secret" }}, {{ key = "admin_token", data = "synthetic-admin-token" }}, {{ key = "webhook_secret", data = "synthetic-webhook-secret" }}]
 ''')
                 env = os.environ.copy()
                 env["CARGO_TARGET_WASM32_WASIP1_RUNNER"] = shlex.join([env.get("VICEROY", "viceroy"), "run", "-C", str(config), "--"])

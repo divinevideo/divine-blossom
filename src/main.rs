@@ -2018,11 +2018,6 @@ fn serve_transcript_by_hash(
     let metadata = get_blob_metadata(hash)?
         .ok_or_else(|| BlossomError::NotFound("Content not found".into()))?;
 
-    // Admin Bearer token bypasses moderation checks
-    let is_admin = req
-        .map(|r| admin::validate_bearer_token(r).is_ok())
-        .unwrap_or(false);
-
     let (requester_pk, auth_diagnostics) = match req {
         Some(request) => {
             let (requester_pk, diagnostics) = media_viewer_context(request, route)?;
@@ -2030,7 +2025,22 @@ fn serve_transcript_by_hash(
         }
         None => (None, None),
     };
-    match metadata.access_for(requester_pk.as_deref(), is_admin) {
+    // Admin Bearer token bypasses moderation checks, but only load admin secrets
+    // when bypass is needed so public requests keep Compute's 5-secret budget.
+    let (access, is_admin) = match metadata.access_for(requester_pk.as_deref(), false) {
+        BlobAccess::Allowed => (BlobAccess::Allowed, false),
+        denied => {
+            let is_admin = req
+                .map(|r| admin::validate_bearer_token(r).is_ok())
+                .unwrap_or(false);
+            if is_admin {
+                (metadata.access_for(requester_pk.as_deref(), true), true)
+            } else {
+                (denied, false)
+            }
+        }
+    };
+    match access {
         BlobAccess::Allowed => {
             if let Some(ref diagnostics) = auth_diagnostics {
                 log_media_outcome(route, diagnostics, "allowed");
@@ -2057,7 +2067,10 @@ fn serve_transcript_by_hash(
     }
 
     // Check the rollback switch before any source, translation, or job storage read.
-    let translation_secret = if lang.is_some() {
+    // Admin bypass on a moderated blob already consumed a secret slot, so defer
+    // loading translate_shared_secret until dispatch to stay within Compute's
+    // 5-secret per-request ceiling across B2 and GCS reads.
+    let translation_secret = if lang.is_some() && !is_admin {
         match subtitle_translation::translation_dispatch_secret() {
             Some(secret) => Some(secret),
             None => {
@@ -2080,10 +2093,15 @@ fn serve_transcript_by_hash(
     };
     match source {
         Ok(mut resp) => {
-            if let (Some(target), Some(secret)) = (lang, translation_secret.as_deref()) {
+            if let Some(target) = lang {
                 let source_bytes = resp.take_body().into_bytes();
-                let mut translated =
-                    serve_translated_transcript(req, hash, target, &source_bytes, secret)?;
+                let mut translated = serve_translated_transcript(
+                    req,
+                    hash,
+                    target,
+                    &source_bytes,
+                    translation_secret.as_deref(),
+                )?;
                 if translated.get_status() == StatusCode::OK {
                     if is_admin || status_requires_private_response(metadata.status) {
                         add_private_cache_headers(&mut translated, hash);

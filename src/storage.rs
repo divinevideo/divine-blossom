@@ -333,8 +333,8 @@ pub(super) fn derived_media_read_policy() -> Result<MediaReadPolicy> {
     // Originals and derived artifacts are migrated independently. Never inherit
     // an original-only rollout flag before the artifact family is available.
     MediaReadPolicy::parse(
-        get_config("derived_media_read_primary").ok().as_deref(),
-        get_config("derived_media_gcs_fallback_enabled").ok().as_deref(),
+        optional_config("derived_media_read_primary")?.as_deref(),
+        optional_config("derived_media_gcs_fallback_enabled")?.as_deref(),
     )
     .map_err(|_| BlossomError::StorageError("Invalid derived media origin policy".into()))
 }

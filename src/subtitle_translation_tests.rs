@@ -27,12 +27,19 @@ fn seed(marker: char, status: &str, terminal: bool) -> String {
 }
 
 fn translated_get(hash: &str, alias: bool) -> Result<Response> {
+    translated_get_with_bearer(hash, alias, None)
+}
+
+fn translated_get_with_bearer(hash: &str, alias: bool, bearer: Option<&str>) -> Result<Response> {
     let path = if alias {
         format!("/{hash}/VTT")
     } else {
         format!("/{hash}.vtt")
     };
-    let request = client_request(&format!("https://media.divine.video{path}?lang=pt-BR"));
+    let mut request = client_request(&format!("https://media.divine.video{path}?lang=pt-BR"));
+    if let Some(token) = bearer {
+        request.set_header("Authorization", format!("Bearer {token}"));
+    }
     if alias {
         handle_get_transcript(request, &path)
     } else {
@@ -148,8 +155,8 @@ fn subtitle_translation_routes_use_source_lifecycle_and_versioned_artifacts() {
 #[test]
 #[ignore = "requires loopback storage configured by run-subtitle-translation-tests.py"]
 fn subtitle_translation_b2_visible_output_retries_failed_backup() {
-    let hash = seed('8', "complete", false);
-    let mut verifying = translated_get(&hash, false).unwrap();
+    let hash_verifying = seed('8', "complete", false);
+    let mut verifying = translated_get(&hash_verifying, false).unwrap();
     assert_eq!(verifying.get_status(), StatusCode::ACCEPTED);
     assert_eq!(verifying.get_header_str("Cache-Control"), Some("no-store"));
     assert!(verifying.take_body_str().contains("translating"));
@@ -161,14 +168,14 @@ fn subtitle_translation_b2_visible_output_retries_failed_backup() {
     assert!(cooling_down.get_header_str("Retry-After").is_some());
     assert!(cooling_down.take_body_str().contains("translation_unavailable"));
 
-    let hash = seed('6', "complete", false);
-    let mut pending = translated_get(&hash, true).unwrap();
+    let hash_repaired = seed('6', "complete", false);
+    let mut pending = translated_get(&hash_repaired, true).unwrap();
     assert_eq!(pending.get_status(), StatusCode::ACCEPTED);
     assert_eq!(pending.get_header_str("Cache-Control"), Some("no-store"));
     assert!(pending.take_body_str().contains("translating"));
     finish_subtitle_translation();
 
-    let mut repaired = translated_get(&hash, false).unwrap();
+    let mut repaired = translated_get(&hash_repaired, false).unwrap();
     assert_eq!(repaired.get_status(), StatusCode::OK);
     assert_eq!(
         repaired.get_header_str("X-Divine-Machine-Translated"),
@@ -188,6 +195,62 @@ fn subtitle_translation_b2_visible_output_retries_failed_backup() {
         Some("no-store"),
     );
     assert!(control_unavailable.take_body_str().contains("B2 translation"));
+
+    // Public blobs ignore stray Bearer headers so Compute stays within its 5-secret limit.
+    let mut stray_bearer = {
+        let _scope = crate::request_bindings::begin();
+        translated_get_with_bearer(&hash_repaired, false, Some("bogus-token")).unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "stray bearer exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(stray_bearer.get_status(), StatusCode::OK);
+    assert!(stray_bearer.take_body_str().contains("B2 translation"));
+
+    // Admin preview of a banned blob via admin_token stays within 5 secrets (admin + B2 + GCS).
+    let mut banned = get_blob_metadata(&hash_repaired).unwrap().unwrap();
+    banned.status = BlobStatus::Banned;
+    put_blob_metadata(&banned).unwrap();
+    let mut admin_ok = {
+        let _scope = crate::request_bindings::begin();
+        translated_get_with_bearer(&hash_repaired, false, Some("synthetic-admin-token")).unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "admin preview exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(admin_ok.get_status(), StatusCode::OK);
+    assert_eq!(
+        admin_ok.get_header_str("Cache-Control"),
+        Some("private, no-store"),
+    );
+    assert!(admin_ok.take_body_str().contains("B2 translation"));
+
+    // When webhook_secret admin auth leaves <2 secret slots for GCS job verification,
+    // fail closed instead of overflowing 5 secrets or serving an unverified B2 output.
+    let mut banned_verifying = get_blob_metadata(&hash_verifying).unwrap().unwrap();
+    banned_verifying.status = BlobStatus::Banned;
+    put_blob_metadata(&banned_verifying).unwrap();
+    let mut webhook_budget_refused = {
+        let _scope = crate::request_bindings::begin();
+        translated_get_with_bearer(&hash_verifying, false, Some("synthetic-webhook-secret"))
+            .unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "webhook admin preview exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(
+        webhook_budget_refused.get_status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(webhook_budget_refused
+        .take_body_str()
+        .contains("translation_unavailable"));
 }
 
 #[test]
