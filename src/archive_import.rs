@@ -1521,4 +1521,61 @@ mod tests {
         assert_eq!(revoked_mod["items"][0]["diagnostic"], serde_json::json!({"stage":"policy"}));
     }
 
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_metadata_less_erasure_finalizes_private_records() {
+        with_lookup(Box::new(fixture_origin), || {
+            let mut first = sample("5", "6", "7");
+            let mut second = sample("5", "8", "9");
+            for item in [&mut first, &mut second] {
+                item.generation = Some(
+                    admit_for(item, true).unwrap()["generation"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                );
+                assert_eq!(call(item, "settle-copy")["items"][0]["ok"], true);
+            }
+            assert!(metadata::get_blob_metadata_uncached(&first.sha256).unwrap().is_none());
+            assert!(metadata::get_blob_refs(&first.sha256).unwrap().is_empty());
+            assert_eq!(read(&first.sha256).unwrap().settled_copies.len(), 2);
+
+            let prepared = crate::delete_policy::prepare_vanish_blob_with_ops(
+                &first.sha256,
+                &first.owner,
+                &crate::delete_policy::DefaultCreatorDeleteOps,
+            )
+            .unwrap();
+            let crate::delete_policy::PreparedVanishBlobOrOutcome::Erase(prepared) = prepared else {
+                panic!("metadata-less unreferenced media must enter erasure");
+            };
+            assert!(prepared.metadata.is_none());
+            assert_eq!(read(&first.sha256).unwrap().settled_copies.len(), 1);
+            let store = metadata::open_store().unwrap();
+            parent_gate::claim_erasure(&store, &first.sha256).unwrap();
+
+            // Exercise the actual post-storage-erasure finalizer with synthetic KV only.
+            let result = crate::delete_policy::finalize_erased_vanish_wave_with_ops(
+                vec![*prepared],
+                &crate::delete_policy::DefaultVanishWaveOps::new().unwrap(),
+            );
+            assert_eq!(result.errors, 0);
+            assert_eq!(result.completed.len(), 1);
+            let record = read(&first.sha256).unwrap();
+            assert!(record.settled_copies.is_empty());
+            assert!(record.receipts.is_empty());
+            assert!(record.provenance.is_empty());
+            assert!(record.admission.is_none());
+            assert!(record.copy_admission.is_none());
+            assert_eq!(
+                store.lookup(&format!("blob:{}", first.sha256))
+                    .unwrap()
+                    .take_body()
+                    .into_string(),
+                "null"
+            );
+            assert_eq!(call(&second, "settle-copy")["items"][0]["error"], "policy_denied");
+        });
+    }
+
 }
