@@ -57,9 +57,31 @@ where
     T: DeserializeOwned + Serialize,
     F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
 {
-    with_json_store_io(key, operation, None, None, |lookup, write, _| {
+    with_json_store_io(key, operation, JsonRead::EdgeFirst, None, None, |lookup, write, _| {
         update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
     })
+}
+
+/// Use the origin even when the mutation can finish without a write. An edge
+/// miss would have no CAS conflict to force a fresh read in that case.
+pub(crate) fn update_json_conditionally_from_origin<T, R, F>(
+    key: &str,
+    max_attempts: usize,
+    operation: &str,
+    mutate: F,
+) -> Result<R>
+where
+    T: DeserializeOwned + Serialize,
+    F: FnMut(Option<T>) -> std::result::Result<ConditionalJsonMutation<T, R>, String>,
+{
+    with_json_store_io(key, operation, JsonRead::Origin, None, None, |lookup, write, _| {
+        update_json_conditionally_with_io(max_attempts, operation, mutate, lookup, write)
+    })
+}
+
+enum JsonRead {
+    EdgeFirst,
+    Origin,
 }
 
 /// [`update_json_conditionally`] plus the bounded stale-generation fallback: one
@@ -82,6 +104,7 @@ where
     with_json_store_io(
         key,
         operation,
+        JsonRead::EdgeFirst,
         None,
         Some(policy),
         |lookup, write, fallback| {
@@ -120,6 +143,7 @@ type JsonFallback<'a, 'b> =
 fn with_json_store_io<R>(
     key: &str,
     operation: &str,
+    read: JsonRead,
     diagnostic_route: Option<&str>,
     fallback_policy: Option<StaleFallbackPolicy<'_>>,
     run: impl FnOnce(
@@ -166,6 +190,20 @@ fn with_json_store_io<R>(
     };
     let result = run(
         &mut || {
+            if matches!(read, JsonRead::Origin) {
+                let read = crate::kv_origin::required_lookup(key)
+                    .map_err(|error| format!("Failed to load {operation}: {error}"))?
+                    .map(|entry| {
+                        String::from_utf8(entry.body)
+                            .map(|body| (body, entry.generation))
+                            .map_err(|_| format!("Invalid UTF-8 for {operation}"))
+                    })
+                    .transpose()?;
+                tracker
+                    .borrow_mut()
+                    .read(read.as_ref().map(|(_, generation)| *generation));
+                return Ok(read);
+            }
             // After a lost write the edge copy may be stale, so re-read from the origin when it is
             // configured and reachable; otherwise keep reading the edge as before.
             if conflicted.get() {
@@ -400,6 +438,32 @@ pub fn get_blob_metadata_uncached_with_hold_state(hash: &str) -> Result<(Option<
 /// Get blob metadata directly from KV store (bypasses cache)
 pub fn get_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
     Ok(get_blob_metadata_uncached_with_hold_state(hash)?.0)
+}
+
+/// Read the archive copy's media policy directly from the origin. An absent
+/// entry allows a new admission, while JSON null is an erasure fence.
+pub(crate) fn archive_copy_policy_metadata(hash: &str) -> Result<Option<BlobMetadata>> {
+    use crate::kv_origin::required_lookup;
+
+    let denied = || BlossomError::Forbidden("Archive policy denied".into());
+    if required_lookup(&format!("{TOMBSTONE_PREFIX}{hash}"))?.is_some() {
+        return Err(denied());
+    }
+    if let Some(entry) = required_lookup(&format!("{QUARANTINE_PREFIX}{hash}"))? {
+        let holds: QuarantineHolds = serde_json::from_slice(&entry.body)
+            .map_err(|_| BlossomError::MetadataError("Invalid archive quarantine holds".into()))?;
+        holds.validate().map_err(BlossomError::MetadataError)?;
+        if !holds.active_ids().is_empty() {
+            return Err(denied());
+        }
+    }
+    match required_lookup(&format!("{BLOB_PREFIX}{hash}"))? {
+        Some(entry) => serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
+            .map_err(|_| BlossomError::MetadataError("Invalid archive blob metadata".into()))?
+            .map(Some)
+            .ok_or_else(denied),
+        None => Ok(None),
+    }
 }
 
 /// Replica publication cannot use a POP's stale view of a new age gate or
@@ -1434,6 +1498,7 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
     with_json_store_io(
         &key,
         TRANSCODE_ADMISSION_OPERATION,
+        JsonRead::EdgeFirst,
         Some("transcode_admission"),
         None,
         |lookup, write, _| mark_transcode_admitted_with_io(before, lookup, write),
@@ -1633,6 +1698,7 @@ pub fn update_transcode_status_with_metadata(
     let result = with_json_store_io(
         &key,
         "blob metadata",
+        JsonRead::EdgeFirst,
         Some("transcode_status"),
         None,
         |lookup, write, _| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),

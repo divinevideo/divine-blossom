@@ -1,6 +1,7 @@
 //! Shared no-TTL writer/erasure exclusion. Generations are equality fences.
-use crate::error::{BlossomError, Result};
 use crate::archive_diagnostics::{note, observe_kv, KvOperation, Reason};
+use crate::error::{BlossomError, Result};
+use blossom_core::kv_origin::OriginEntry;
 use fastly::http::{Method, StatusCode};
 use fastly::kv_store::{InsertMode, KVStore, KVStoreError};
 use fastly::{Request, Response};
@@ -545,11 +546,18 @@ fn lookup_origin(hash: &str) -> Result<Option<Observed>> {
     let Some(Some(entry)) = crate::kv_origin::lookup(&key(hash))? else {
         return Ok(None);
     };
+    parse_origin_entry(entry).map(Some)
+}
+
+fn parse_origin_entry(entry: OriginEntry) -> Result<Observed> {
     let gate = parse(&entry.body).ok_or_else(|| {
         note(Reason::GateRecordInvalid);
         unavailable()
     })?;
-    Ok(Some(Observed {gate, generation: entry.generation.to_string()}))
+    Ok(Observed {
+        gate,
+        generation: entry.generation.to_string(),
+    })
 }
 /// Why `attempt` does not hold the gate at `expected` (any generation when `None`).
 /// Returns `None` when it does.
@@ -807,11 +815,140 @@ pub(crate) fn handoff_bunny_cleanup(hash: &str, expected: &str) -> Result<()> {
 }
 
 /// The PG authority first retires the attempt so a late admission cannot authorize bytes.
-pub(crate) fn archive_settle_current(hash:&str,attempt:&str)->Result<()> {
-    if let Some(Observed{gate:Gate::Copying{attempt_id},generation})=lookup(&crate::metadata::open_store()?,hash)? {
-        if attempt_id==attempt {return archive_release(hash,attempt,&generation);}
+pub(crate) fn archive_settle_current(hash: &str, attempt: &str) -> Result<()> {
+    let store = crate::metadata::open_store()?;
+    archive_settle_current_with_io(
+        attempt,
+        || lookup(&store, hash),
+        || {
+            crate::kv_origin::lookup(&key(hash))?
+                .map(|entry| entry.map(parse_origin_entry).transpose())
+                .transpose()
+        },
+        |generation| write_archive_release(&store, hash, attempt, generation),
+    )
+}
+
+fn archive_settle_current_with_io(
+    attempt: &str,
+    mut edge_lookup: impl FnMut() -> Result<Option<Observed>>,
+    mut origin_lookup: impl FnMut() -> Result<Option<Option<Observed>>>,
+    write_release: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    // A POP miss cannot acknowledge cleanup while the origin still holds its gate.
+    // Preserve edge-only behavior for services without origin-read configuration.
+    let (mut observed, origin_enabled) = match origin_lookup()? {
+        Some(origin) => (origin, true),
+        None => (edge_lookup()?, false),
+    };
+    let expected = match observed.as_ref() {
+        Some(Observed {
+            gate: Gate::Copying { attempt_id },
+            generation,
+        }) if attempt_id == attempt => generation.clone(),
+        _ => return Ok(()),
+    };
+    archive_release_with_io(
+        attempt,
+        &expected,
+        || Ok(observed.take()),
+        origin_enabled,
+        || Ok(origin_lookup()?.flatten()),
+        write_release,
+    )
+}
+
+fn invalid_copy_settlement() -> BlossomError {
+    BlossomError::BadRequest("Invalid copy settlement".into())
+}
+
+fn lookup_archive_copy_gate(hash: &str) -> Result<Option<Observed>> {
+    crate::kv_origin::required_lookup(&key(hash))?
+        .map(parse_origin_entry)
+        .transpose()
+}
+
+/// Return the CAS generation for an owned copying gate, or None for an exact
+/// release already observed at the origin.
+pub(crate) fn archive_copy_settlement_precheck(
+    hash: &str,
+    attempt: &str,
+    expected: &str,
+) -> Result<Option<u64>> {
+    let release_generation = generation(expected).ok_or_else(invalid_copy_settlement)?;
+    match lookup_archive_copy_gate(hash)? {
+        Some(Observed {
+            gate: Gate::Copying { attempt_id },
+            generation,
+        }) if attempt_id == attempt && generation == expected => Ok(Some(release_generation)),
+        Some(Observed {
+            gate:
+                Gate::Released {
+                    settled_attempt_id,
+                    released_from_generation,
+                    ..
+                },
+            ..
+        }) if settled_attempt_id == attempt && released_from_generation == expected => Ok(None),
+        Some(Observed {
+            gate: Gate::Erasing {},
+            ..
+        }) => Err(BlossomError::Forbidden("Parent is erasing".into())),
+        _ => Err(invalid_copy_settlement()),
     }
-    Ok(())
+}
+
+pub(crate) fn archive_release_copy(hash: &str, attempt: &str, expected: u64) -> Result<()> {
+    // The origin supplied this exact generation. A new gate owner changes it,
+    // so the conditional write cannot release a later writer's gate.
+    write_archive_release(&crate::metadata::open_store()?, hash, attempt, expected)
+}
+
+fn write_archive_release(store: &KVStore, hash: &str, attempt: &str, expected: u64) -> Result<()> {
+    insert(
+        store,
+        hash,
+        &Gate::Released {
+            version: 1,
+            settled_attempt_id: attempt.to_owned(),
+            released_from_generation: expected.to_string(),
+        },
+        Some(expected),
+    )
+}
+
+pub(crate) fn archive_copy_release_proof(
+    hash: &str,
+    attempt: &str,
+    expected: &str,
+) -> Result<serde_json::Value> {
+    generation(expected).ok_or_else(invalid_copy_settlement)?;
+    match lookup_archive_copy_gate(hash)? {
+        Some(Observed {
+            gate:
+                Gate::Released {
+                    version: 1,
+                    settled_attempt_id,
+                    released_from_generation,
+                },
+            generation,
+        }) if settled_attempt_id == attempt && released_from_generation == expected => {
+            Ok(serde_json::json!({
+                "version": 1,
+                "sha256": hash,
+                "attempt": attempt,
+                "state": "released",
+                "admission_generation": expected,
+                "released_from_generation": released_from_generation,
+                "parent_generation": generation,
+            }))
+        }
+        Some(Observed {
+            gate: Gate::Erasing {},
+            ..
+        }) => Err(BlossomError::Forbidden("Parent is erasing".into())),
+        _ => Err(invalid_copy_settlement()),
+    }
 }
 
 #[cfg(test)]
@@ -1196,6 +1333,150 @@ mod tests {
             serde_json::json!({"stage":"parent_release","reason":"erasing"})
         );
     }
+
+    #[test]
+    fn archive_settlement_drains_origin_owner_on_cold_and_stale_edges() {
+        let observed = |gate: Gate, generation: &str| Observed {
+            gate,
+            generation: generation.into(),
+        };
+        for edge in [
+            None,
+            Some(observed(Gate::Copying { attempt_id: B.into() }, "20")),
+            Some(observed(
+                Gate::Released {
+                    version: 1,
+                    settled_attempt_id: B.into(),
+                    released_from_generation: "19".into(),
+                },
+                "20",
+            )),
+        ] {
+            let mut edge = edge;
+            let mut edge_calls = 0;
+            let mut origin_calls = 0;
+            let mut writes = Vec::new();
+            archive_settle_current_with_io(
+                A,
+                || {
+                    edge_calls += 1;
+                    Ok(edge.take())
+                },
+                || {
+                    origin_calls += 1;
+                    Ok(Some(Some(observed(
+                        Gate::Copying { attempt_id: A.into() },
+                        "10",
+                    ))))
+                },
+                |generation| {
+                    writes.push(generation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(writes, vec![10]);
+            assert_eq!(origin_calls, 1);
+            assert_eq!(edge_calls, 0);
+        }
+    }
+
+    #[test]
+    fn archive_settlement_preserves_unconfigured_and_unowned_gate_behavior() {
+        let mut writes = Vec::new();
+        archive_settle_current_with_io(
+            A,
+            || {
+                Ok(Some(Observed {
+                    gate: Gate::Copying { attempt_id: A.into() },
+                    generation: "10".into(),
+                }))
+            },
+            || Ok(None),
+            |generation| {
+                writes.push(generation);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, vec![10]);
+
+        archive_settle_current_with_io(
+            A,
+            || panic!("configured origin must not use the edge view"),
+            || {
+                Ok(Some(Some(Observed {
+                    gate: Gate::Copying { attempt_id: B.into() },
+                    generation: "20".into(),
+                })))
+            },
+            |_| panic!("cleanup must not release another attempt"),
+        )
+        .unwrap();
+        let result = archive_settle_current_with_io(
+            A,
+            || panic!("an unavailable configured origin must remain retryable"),
+            || Err(unavailable()),
+            |_| panic!("no release without an observed gate"),
+        );
+        assert!(matches!(result, Err(BlossomError::MetadataError(_))));
+    }
+
+    #[test]
+    fn archive_settlement_recovers_a_concurrent_release() {
+        let mut origin_calls = 0;
+        let mut writes = Vec::new();
+        archive_settle_current_with_io(
+            A,
+            || panic!("configured origin must not use the edge view"),
+            || {
+                origin_calls += 1;
+                let (gate, generation) = if origin_calls == 1 {
+                    (Gate::Copying { attempt_id: A.into() }, "10")
+                } else {
+                    (
+                        Gate::Released {
+                            version: 1,
+                            settled_attempt_id: A.into(),
+                            released_from_generation: "10".into(),
+                        },
+                        "11",
+                    )
+                };
+                Ok(Some(Some(Observed { gate, generation: generation.into() })))
+            },
+            |generation| {
+                writes.push(generation);
+                Err(stale())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, vec![10]);
+        assert_eq!(origin_calls, 2);
+    }
+
+    #[test]
+    fn archive_settlement_retries_when_its_origin_gate_is_still_owned() {
+        let mut writes = 0;
+        let result = archive_settle_current_with_io(
+            A,
+            || panic!("configured origin must not use the edge view"),
+            || {
+                Ok(Some(Some(Observed {
+                    gate: Gate::Copying { attempt_id: A.into() },
+                    generation: "10".into(),
+                })))
+            },
+            |generation| {
+                assert_eq!(generation, 10);
+                writes += 1;
+                Err(stale())
+            },
+        );
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(writes, 1);
+    }
+
     #[test]
     #[ignore = "requires local KV fixture; scripts/run-parent-gate-tests.py"]
     fn parent_gate_cas_fences_reacquisition_release_and_erase() {

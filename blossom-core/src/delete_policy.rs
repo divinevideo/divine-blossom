@@ -303,13 +303,11 @@ pub fn finalize_erased_vanish_wave_with_ops<O: VanishWaveOps>(
     let mut metadata_pending = Vec::new();
     let mut metadata_ok = Vec::new();
     for blob in evidence_ok {
-        if blob.metadata.is_none() {
-            metadata_ok.push(blob);
-        } else {
-            match ops.start_metadata_delete(&blob.hash) {
-                Ok(handle) => metadata_pending.push((blob, handle)),
-                Err(error) => record_vanish_finalize_failure(blob, error, &mut result),
-            }
+        // Private archive state and the null generation fence may still need
+        // finalization even when no public blob metadata was registered.
+        match ops.start_metadata_delete(&blob.hash) {
+            Ok(handle) => metadata_pending.push((blob, handle)),
+            Err(error) => record_vanish_finalize_failure(blob, error, &mut result),
         }
     }
     for (blob, handle) in metadata_pending {
@@ -756,30 +754,45 @@ mod tests {
     fn vanish_metadata_failure_stops_unique_finalization() {
         let failed = "c".repeat(64);
         let sibling = "d".repeat(64);
-        let ops = MockVanishWaveOps {
-            fail_metadata_hash: Some(failed.clone()),
-            ..Default::default()
-        };
-        let result = finalize_erased_vanish_wave_with_ops(
-            vec![prepared_blob(&failed, true), prepared_blob(&sibling, true)],
-            &ops,
-        );
-        assert_eq!(result.errors, 1);
-        assert_eq!(result.retry_hashes, vec![failed]);
-        assert_eq!(result.completed[0].hash, sibling);
+        for has_metadata in [true, false] {
+            let ops = MockVanishWaveOps {
+                fail_metadata_hash: Some(failed.clone()),
+                ..Default::default()
+            };
+            let result = finalize_erased_vanish_wave_with_ops(
+                vec![
+                    prepared_blob(&failed, has_metadata),
+                    prepared_blob(&sibling, true),
+                ],
+                &ops,
+            );
+            assert_eq!(result.errors, 1);
+            assert_eq!(result.retry_hashes, vec![failed.clone()]);
+            assert_eq!(result.completed[0].hash, sibling);
+            assert!(!ops
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call == &format!("start_artifacts:{failed}")));
+        }
     }
 
     #[test]
-    fn vanish_stale_list_entry_retries_as_metadata_less_erasure() {
+    fn vanish_metadata_less_erasure_keeps_required_kv_finalization() {
         let ops = MockVanishWaveOps::default();
         let result = finalize_erased_vanish_wave_with_ops(vec![prepared_blob(HASH, false)], &ops);
         assert_eq!(result.completed.len(), 1);
         assert_eq!(result.errors, 0);
-        assert!(!ops
+        assert!(ops
             .calls
             .borrow()
             .iter()
             .any(|call| call.starts_with("start_metadata")));
+        assert!(ops
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call.starts_with("finish_metadata")));
     }
 
     fn erased_blob(index: usize) -> PreparedVanishBlob {
