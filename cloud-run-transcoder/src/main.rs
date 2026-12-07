@@ -41,6 +41,9 @@ use tower::Service;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
+mod aspect_media;
+mod aspect_playlist;
+mod aspect_repair;
 mod hls_claim;
 mod hls_dispatch;
 use hls_claim::{Claim, ClaimStore, Dirty};
@@ -793,6 +796,7 @@ struct HealthResponse {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let command = aspect_repair::Command::parse(env::args_os().skip(1).collect())?;
     let _sentry_guard = init_sentry("divine-transcoder");
 
     // Initialize tracing
@@ -804,6 +808,9 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Config::from_env();
+    if command.is_some() {
+        aspect_repair::check_config(&config, env::var_os("TRANSCODE_WRITES_PAUSED").as_deref())?;
+    }
     let port = config.port;
     let use_gpu = config.use_gpu;
 
@@ -832,6 +839,10 @@ async fn main() -> Result<()> {
         config,
         provider_semaphore,
     });
+
+    if let Some(command) = command {
+        return command.run(&state).await;
+    }
 
     // CORS configuration
     let cors = CorsLayer::new()
@@ -2029,7 +2040,7 @@ async fn process_transcode_inner(
         &state.media_storage,
         hash,
         &output_dir,
-        &source_metadata,
+        HlsMetadata::Source(&source_metadata),
         extra_uploads,
         Some(claim),
     )
@@ -9606,6 +9617,11 @@ async fn replace_mp4(mp4_path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+enum HlsMetadata<'a> {
+    Source(&'a SourceObjectMetadata),
+    Repair(&'a aspect_repair::Prepared),
+}
+
 /// Upload immutable media bytes and return pinned verification receipts.
 /// Completion authority and any family manifest belong to the job coordinator.
 async fn upload_hls(
@@ -9615,14 +9631,22 @@ async fn upload_hls(
     source_metadata: &SourceObjectMetadata,
     claim: Option<&mut Claim>,
 ) -> Result<Vec<object_storage::VerifiedObject>> {
-    upload_hls_with_extra(storage, hash, hls_dir, source_metadata, Vec::new(), claim).await
+    upload_hls_with_extra(
+        storage,
+        hash,
+        hls_dir,
+        HlsMetadata::Source(source_metadata),
+        Vec::new(),
+        claim,
+    )
+    .await
 }
 
 async fn upload_hls_with_extra(
     storage: &object_storage::MediaStorage,
     hash: &str,
     hls_dir: &Path,
-    source_metadata: &SourceObjectMetadata,
+    headers: HlsMetadata<'_>,
     mut items: Vec<object_storage::HlsUploadItem>,
     claim: Option<&mut Claim>,
 ) -> Result<Vec<object_storage::VerifiedObject>> {
@@ -9664,28 +9688,40 @@ async fn upload_hls_with_extra(
         } else {
             0
         };
-        let mut metadata = source_metadata.custom.clone();
-        metadata.insert("source_sha256".to_string(), hash.to_string());
-        metadata.insert("derivative".to_string(), "hls".to_string());
-        metadata.insert("hls_filename".to_string(), filename.to_string());
-        if let Some(src_ct) = &source_metadata.content_type {
-            metadata
-                .entry("source_content_type".to_string())
-                .or_insert_with(|| src_ct.clone());
-        }
+        let (mime, custom, cache_control) = match headers {
+            HlsMetadata::Repair(prepared) => prepared.headers_for(&filename)?,
+            HlsMetadata::Source(source_metadata) => {
+                let mut metadata = source_metadata.custom.clone();
+                metadata.insert("source_sha256".to_string(), hash.to_string());
+                metadata.insert("derivative".to_string(), "hls".to_string());
+                metadata.insert("hls_filename".to_string(), filename.to_string());
+                if let Some(src_ct) = &source_metadata.content_type {
+                    metadata
+                        .entry("source_content_type".to_string())
+                        .or_insert_with(|| src_ct.clone());
+                }
+                (
+                    content_type.to_owned(),
+                    metadata,
+                    Some("public, max-age=31536000, immutable".to_owned()),
+                )
+            }
+        };
         let bytes = Bytes::from(tokio::fs::read(&path).await?);
         if bytes.is_empty() && filename.ends_with(".mp4") {
             continue;
         }
-        let cache = Some("public, max-age=31536000, immutable".to_string());
         items.push(object_storage::HlsUploadItem {
             tier,
             key,
             body: bytes,
-            mime: content_type.to_string(),
-            custom: metadata,
-            cache_control: cache,
+            mime,
+            custom,
+            cache_control,
         });
+    }
+    if let HlsMetadata::Repair(prepared) = headers {
+        prepared.verify_batch(hash, &items)?;
     }
     if let Some(claim) = claim {
         let verified = storage.put_hls_batch_verified(items, claim).await?;

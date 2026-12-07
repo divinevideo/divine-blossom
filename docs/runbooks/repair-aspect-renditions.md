@@ -30,7 +30,53 @@ for URLs embedded in playlists. Probe errors are recorded and produce exit 1;
 they are not evidence that a video is correct. Resolve/retry them before claiming
 inventory coverage. Non-right-angle rotations require manual investigation.
 
-## Operator-only regeneration
+## Square copy-only repairs
+
+Check the authoritative media processing policy before choosing a repair. For
+an audited square original with stretched 720p and 480p renditions and a
+`copy_only` decision, use the transcoder's `repair-display-aspect` command.
+A forced `/transcode` can mark an incompatible classic as terminally failed.
+`/backfill-fmp4` copies the geometry from the existing TS.
+
+The command corrects display metadata in existing H.264 streams. The encoded
+pixel dimensions stay 1280×720 and 854×480. Players should present both as
+square. The supported HLS layout has one full-file byte range per variant.
+Preview each hash first. An unsupported layout or media validation error needs
+individual investigation.
+
+On the active worker host, set `REPAIR_IMAGE` to the reviewed CPU image pinned
+by digest and `HASH` to one audited lowercase SHA-256. Run from the existing
+worker Compose directory with its operator configuration:
+
+```sh
+docker pull "$REPAIR_IMAGE"
+TRANSCODER_IMAGE="$REPAIR_IMAGE" docker compose run --rm --no-deps -T transcoder \
+  /app/divine-transcoder repair-display-aspect "$HASH"
+```
+
+The one-shot container inherits the worker's storage and policy bindings. The
+serving container keeps its current image. Preview reads and stages the family
+locally. After inspecting that result, use the same digest and hash to publish:
+
+```sh
+TRANSCODER_IMAGE="$REPAIR_IMAGE" docker compose run --rm --no-deps -T transcoder \
+  /app/divine-transcoder repair-display-aspect "$HASH" --apply
+```
+
+Apply takes the worker's per-hash HLS claim and validates the media again
+before publishing. Keep the input versions and verified output receipts in
+the private repair record. An interrupted publication retains a
+`DisplayAspect` marker. Current workers block automatic recovery of that
+hash. Older workers reject the unfamiliar journal value before taking over.
+Inspect the claim, all seven current versions, their contents, and required
+backups before a manual recovery. A normal transcode is unsuitable for this
+recovery. After success, verify the MP4s, TS files and
+playlists at the serving origin. Purge the hash on both Fastly services and
+its hash prefix on each configured Bunny delivery host. Fetch the regular MP4
+aliases and HLS URLs through the public edge and compare them to the verified
+origin outputs. Check the canary in a player before advancing to another hash.
+
+## Regeneration for sources that permit encoding
 
 Confirm that the deployed transcoder supports `force` before proceeding. Normal
 `POST /transcode` requests enter a durable queue and reuse verified outputs. A request with
