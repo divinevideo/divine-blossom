@@ -72,9 +72,9 @@ Inspect the claim, all seven current versions, their contents, and required
 backups before a manual recovery. A normal transcode is unsuitable for this
 recovery.
 
-After success, verify all seven objects at the serving origin. Purge the hash
-on both Fastly services using the [rollback runbook](rollback.md). The master
-playlist also has a separate Fastly Compute Simple Cache entry. For the
+After success, verify all seven objects at the serving origin. Invalidate the
+caches from storage outward. Start with the master playlist’s separate Fastly
+Compute Simple Cache entry. For the
 `hls-v2` namespace and Fastly Rust SDK 0.13.3, its global surrogate key is
 the uppercase SHA-256 of the exact cache key, with no trailing newline:
 
@@ -83,7 +83,9 @@ MASTER_KEY=$(printf '%s' "hls-v2:${HASH}/hls/master.m3u8" | shasum -a 256 | awk 
 envchain fastly-global fastly service purge --service-id pOvEEWykEbpnylqst1KTrR --key "$MASTER_KEY"
 ```
 
-Purge the repaired hash prefix on each configured Bunny delivery host. Fetch
+Next purge the ordinary media hash on the Compute service and then on the
+outer VCL service using the [rollback runbook](rollback.md). Finally purge
+the repaired hash prefix on each configured Bunny delivery host. Fetch
 the ordinary public MP4 aliases and all seven canonical HLS objects. Compare
 their bytes with the verified origin outputs. Also check the resolution lines
 on the public `/{hash}.hls` alias, which rewrites child playlist URLs.
@@ -92,8 +94,9 @@ If playback is square but the public master advertises the old resolution,
 record the affected URL and serving POP. Check the master at the CDN's
 configured origin and compare it with storage. A cached storage response can
 refill Simple Cache after eviction. Once the upstream serves the corrected
-master, repeat the playlist-key purge and purge the exact master and alias
-URLs on the configured Bunny hosts. Confirm square playback and matching
+master, purge the playlist key, then the ordinary hash on Compute and outer
+VCL, in that order. Purge the exact master and alias URLs on the configured
+Bunny hosts last. Confirm square playback and matching
 public bytes before advancing. This check requires no further media writes.
 
 ## Regeneration for sources that permit encoding
