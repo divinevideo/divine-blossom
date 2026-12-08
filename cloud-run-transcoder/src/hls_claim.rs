@@ -99,6 +99,7 @@ pub(crate) enum Dirty {
     Mp4,
     Hls,
     Repair,
+    DisplayAspect,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -189,6 +190,13 @@ impl ClaimStore {
         }
     }
 
+    pub(crate) async fn require_idle(&self, hash: &str) -> Result<()> {
+        if self.lookup(&lock_key(hash), None).await?.is_some() {
+            anyhow::bail!("Existing HLS claim; inspect its state before previewing the repair");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn claim(&self, hash: &str, storage: Option<&MediaStorage>) -> Result<Claim> {
         self.claim_key(lock_key(hash), storage).await
     }
@@ -223,6 +231,11 @@ impl ClaimStore {
                 return Err(Busy.into());
             };
             journal = serde_json::from_str(encoded).context("Invalid transcode lock journal")?;
+            // An interrupted operator repair can contain a mixture of original
+            // and corrected headers. Only the operator may reconcile that set.
+            if journal.dirty == Dirty::DisplayAspect {
+                return Err(Busy.into());
+            }
             let stale = object
                 .time_created
                 .is_some_and(|created| time::OffsetDateTime::now_utc() - created > LEASE);

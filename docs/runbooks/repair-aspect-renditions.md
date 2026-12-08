@@ -30,7 +30,76 @@ for URLs embedded in playlists. Probe errors are recorded and produce exit 1;
 they are not evidence that a video is correct. Resolve/retry them before claiming
 inventory coverage. Non-right-angle rotations require manual investigation.
 
-## Operator-only regeneration
+## Square copy-only repairs
+
+Check the authoritative media processing policy before choosing a repair. For
+an audited square original with stretched 720p and 480p renditions and a
+`copy_only` decision, use the transcoder's `repair-display-aspect` command.
+A forced `/transcode` can mark an incompatible classic as terminally failed.
+`/backfill-fmp4` copies the geometry from the existing TS.
+
+The command corrects display metadata in existing H.264 streams. The encoded
+pixel dimensions stay 1280×720 and 854×480. Players should present both as
+square. The supported HLS layout has one full-file byte range per variant.
+Preview each hash first. An unsupported layout or media validation error needs
+individual investigation.
+
+On the active worker host, set `REPAIR_IMAGE` to the reviewed CPU image pinned
+by digest and `HASH` to one audited lowercase SHA-256. Run from the existing
+worker Compose directory with its operator configuration:
+
+```sh
+docker pull "$REPAIR_IMAGE"
+TRANSCODER_IMAGE="$REPAIR_IMAGE" docker compose run --rm --no-deps -T transcoder \
+  /app/divine-transcoder repair-display-aspect "$HASH"
+```
+
+The one-shot container inherits the worker's storage and policy bindings. The
+serving container keeps its current image. Preview reads and stages the family
+locally. After inspecting that result, use the same digest and hash to publish:
+
+```sh
+TRANSCODER_IMAGE="$REPAIR_IMAGE" docker compose run --rm --no-deps -T transcoder \
+  /app/divine-transcoder repair-display-aspect "$HASH" --apply
+```
+
+Apply takes the worker's per-hash HLS claim and validates the media again
+before publishing. Keep the input versions and verified output receipts in
+the private repair record. An interrupted publication retains a
+`DisplayAspect` marker. Current workers block automatic recovery of that
+hash. Older workers reject the unfamiliar journal value before taking over.
+Inspect the claim, all seven current versions, their contents, and required
+backups before a manual recovery. A normal transcode is unsuitable for this
+recovery.
+
+After success, verify all seven objects at the serving origin. Invalidate the
+caches from storage outward. Start with the master playlist’s separate Fastly
+Compute Simple Cache entry. For the
+`hls-v2` namespace and Fastly Rust SDK 0.13.3, its global surrogate key is
+the uppercase SHA-256 of the exact cache key, with no trailing newline:
+
+```sh
+MASTER_KEY=$(printf '%s' "hls-v2:${HASH}/hls/master.m3u8" | shasum -a 256 | awk '{print toupper($1)}')
+envchain fastly-global fastly service purge --service-id pOvEEWykEbpnylqst1KTrR --key "$MASTER_KEY"
+```
+
+Next purge the ordinary media hash on the Compute service and then on the
+outer VCL service using the [rollback runbook](rollback.md). Finally purge
+the repaired hash prefix on each configured Bunny delivery host. Fetch
+the ordinary public MP4 aliases and all seven canonical HLS objects. Compare
+their bytes with the verified origin outputs. Also check the resolution lines
+on the public `/{hash}.hls` alias, which rewrites child playlist URLs.
+
+If playback is square but the public master advertises the old resolution,
+record the affected URL and serving POP. Check the master at the CDN's
+configured origin and compare it with storage. A cached storage response can
+refill Simple Cache after eviction. Once the upstream serves the corrected
+master, purge the playlist key, then the ordinary hash on Compute and outer
+VCL, in that order. Purge the exact master and alias URLs on the configured
+Bunny hosts last. Confirm square playback and matching
+public bytes before advancing. This check requires no further media writes.
+
+## Regeneration for sources that permit encoding
 
 Confirm that the deployed transcoder supports `force` before proceeding. Normal
 `POST /transcode` requests enter a durable queue and reuse verified outputs. A request with

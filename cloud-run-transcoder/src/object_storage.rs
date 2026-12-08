@@ -667,7 +667,7 @@ impl MediaStorage {
         self.download_pinned(object, Some(expected_sha), path).await
     }
 
-    async fn download_pinned(
+    pub(crate) async fn download_pinned(
         &self,
         object: &ObjectMetadata,
         expected_sha: Option<&str>,
