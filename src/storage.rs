@@ -245,6 +245,19 @@ pub(crate) fn media_read_policy() -> Result<MediaReadPolicy> {
     .map_err(|e| BlossomError::StorageError(e.into()))
 }
 
+/// Whether a storage read should bypass Fastly's HTTP readthrough cache.
+///
+/// Non-immutable derived media (`480p.mp4`, `720p.mp4`, HLS segments) does not
+/// carry a known content length in blob metadata for pre-clamping oversized
+/// `Range` requests, nor does it opt into `enable_immutable_storage_cache`.
+/// Leaving `pass` disabled lets Fastly's guest HTTP readthrough cache intercept
+/// oversized ranges (such as CDN 5 MiB cache slices `bytes=0-5242879` against a
+/// smaller derivative) and synthesize an RFC 9110-invalid `Content-Range` with
+/// `end >= total`, which upstream CDNs reject as HTTP 416.
+fn should_bypass_media_origin_cache(immutable: bool, uncached: bool, has_range: bool) -> bool {
+    uncached || (!immutable && has_range)
+}
+
 fn build_media_read_request(
     config: &S3Config,
     key: &str,
@@ -261,7 +274,7 @@ fn build_media_read_request(
         req.set_header("Range", range);
     }
     sign_request(&mut req, config, Some("UNSIGNED-PAYLOAD".into()))?;
-    if uncached {
+    if should_bypass_media_origin_cache(immutable, uncached, range.is_some()) {
         req.set_pass(true);
     } else if immutable {
         enable_immutable_storage_cache(&mut req, key);
@@ -6925,6 +6938,81 @@ mod tests {
             .get_header_str("Authorization")
             .unwrap()
             .contains("/us-west-004/s3/aws4_request"));
+    }
+
+    #[test]
+    fn should_bypass_media_origin_cache_truth_table() {
+        // Derived media range reads must bypass Fastly's HTTP readthrough cache.
+        assert!(super::should_bypass_media_origin_cache(false, false, true));
+        // Non-range derived media reads keep existing default behavior.
+        assert!(!super::should_bypass_media_origin_cache(
+            false, false, false
+        ));
+        // Immutable originals keep the immutable readthrough cache (ranges are pre-clamped).
+        assert!(!super::should_bypass_media_origin_cache(true, false, false));
+        assert!(!super::should_bypass_media_origin_cache(true, false, true));
+        // Explicitly uncached reads always bypass regardless of immutability or range.
+        assert!(super::should_bypass_media_origin_cache(false, true, false));
+        assert!(super::should_bypass_media_origin_cache(false, true, true));
+        assert!(super::should_bypass_media_origin_cache(true, true, false));
+        assert!(super::should_bypass_media_origin_cache(true, true, true));
+    }
+
+    #[test]
+    fn derived_media_range_read_bypasses_fastly_readthrough_cache() {
+        let config = super::S3Config {
+            access_key: "synthetic-access".into(),
+            secret_key: "synthetic-secret".into(),
+            bucket: "synthetic-authority".into(),
+            host: "s3.us-west-004.backblazeb2.com".into(),
+            region: "us-west-004".into(),
+        };
+
+        let derived_range = super::build_media_read_request(
+            &config,
+            "abc/hls/stream_480p.mp4",
+            Some("bytes=0-5242879"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            derived_range.get_header_str("Range"),
+            Some("bytes=0-5242879")
+        );
+        assert!(
+            format!("{derived_range:?}").contains("cache_override: Pass"),
+            "derived range reads must set pass to bypass Fastly readthrough cache, got: {derived_range:?}"
+        );
+
+        let derived_full =
+            super::build_media_read_request(&config, "abc/hls/master.m3u8", None, false, false)
+                .unwrap();
+        assert!(
+            !format!("{derived_full:?}").contains("cache_override: Pass"),
+            "derived full reads must not force pass, got: {derived_full:?}"
+        );
+
+        let immutable_range = super::build_media_read_request(
+            &config,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some("bytes=0-5017178"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !format!("{immutable_range:?}").contains("cache_override: Pass"),
+            "immutable range reads must keep immutable readthrough cache, got: {immutable_range:?}"
+        );
+
+        let uncached_full =
+            super::build_media_read_request(&config, "abc/vtt/main.vtt", None, false, true)
+                .unwrap();
+        assert!(
+            format!("{uncached_full:?}").contains("cache_override: Pass"),
+            "explicitly uncached reads must set pass, got: {uncached_full:?}"
+        );
     }
 
     use super::{
