@@ -86,6 +86,26 @@ pub fn normalize_origin_range(range: &str, size: u64) -> String {
     }
 }
 
+/// Clamp a single byte `Range` header to a known non-zero blob size before
+/// passing it to Fastly's immutable storage readthrough cache.
+///
+/// Fastly Compute's readthrough cache does not clamp an oversized `end` bound
+/// when synthesizing a `206 Partial Content` from a cached full object (for
+/// example, a 5 MiB CDN cache slice `bytes=0-5242879` against a smaller video):
+/// it emits an RFC 9110-invalid `Content-Range` with `end >= total` and streams
+/// the full object from offset 0. Leaving unknown/zero-size, multi-range, and
+/// malformed headers untouched preserves existing fallback behavior.
+pub fn normalize_cached_media_range(
+    range: Option<&str>,
+    expected_size: Option<u64>,
+) -> Option<String> {
+    let range = range?;
+    match expected_size.filter(|&size| size > 0) {
+        Some(size) => Some(normalize_origin_range(range, size)),
+        None => Some(range.to_owned()),
+    }
+}
+
 pub fn demand_origin_matches(
     status: u16,
     length: Option<&str>,
@@ -304,6 +324,46 @@ mod tests {
     #[test]
     fn invalid_reversed_range_is_ignored_like_other_malformed_ranges() {
         assert_eq!(single_range(Some("bytes=4-3")), None);
+    }
+    #[test]
+    fn normalize_cached_media_range_clamps_oversized_end_and_preserves_edge_cases() {
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=0-5242879"), Some(5_017_179)),
+            Some("bytes=0-5017178".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=1000-5242879"), Some(5_017_179)),
+            Some("bytes=1000-5017178".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=1000-"), Some(5_017_179)),
+            Some("bytes=1000-5017178".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=0-1023"), Some(5_017_179)),
+            Some("bytes=0-1023".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=-500"), Some(5_017_179)),
+            Some("bytes=5016679-5017178".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=5017179-5242879"), Some(5_017_179)),
+            Some("bytes=5017179-".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=0-5242879"), None),
+            Some("bytes=0-5242879".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=0-5242879"), Some(0)),
+            Some("bytes=0-5242879".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=0-10, 20-30"), Some(5_017_179)),
+            Some("bytes=0-10, 20-30".into())
+        );
+        assert_eq!(normalize_cached_media_range(None, Some(5_017_179)), None);
     }
     #[test]
     fn canary_is_disabled_without_exact_host_and_rejects_forwarded_host_conflicts() {

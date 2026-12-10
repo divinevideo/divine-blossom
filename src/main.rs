@@ -887,10 +887,11 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
 
     // Serve from the FOS mirror when it has the object, otherwise GCS (with
     // CDN fallback) and lazily copy the object into the mirror.
-    let result = if let Some(storage) = metadata.as_ref().and_then(|m|m.archive_storage.as_ref()) {
-        crate::storage::download_archive_original(&hash,range.as_deref(),storage)?
+    let expected_size = metadata.as_ref().map(|meta| meta.size);
+    let result = if let Some(storage) = metadata.as_ref().and_then(|m| m.archive_storage.as_ref()) {
+        crate::storage::download_archive_original(&hash, range.as_deref(), expected_size, storage)?
     } else {
-        download_blob_read_through(&hash,range.as_deref(),metadata.as_ref().map(|meta|meta.size))?
+        download_blob_read_through(&hash, range.as_deref(), expected_size)?
     };
     if result.b2_missing {
         canary::queue_canonical_b2_miss(&req, &hash, &result.response);
@@ -2925,7 +2926,7 @@ fn serve_original_as_quality_variant(
     }
 
     let result = if let Some(storage) = meta.archive_storage.as_ref() {
-        crate::storage::download_archive_original(hash, range, storage)?
+        crate::storage::download_archive_original(hash, range, Some(meta.size), storage)?
     } else {
         download_blob_read_through(hash, range, Some(meta.size))?
     };

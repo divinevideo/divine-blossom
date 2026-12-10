@@ -880,7 +880,11 @@ pub fn handle_admin_blob_content(req: Request, hash: &str) -> Result<Response> {
         .map(|s| s.to_string());
 
     // Download from storage (GCS with CDN fallback) — no moderation gating
-    let result = download_blob_with_fallback(hash, range.as_deref())?;
+    let normalized_range = crate::storage::normalize_cached_media_range(
+        range.as_deref(),
+        metadata.as_ref().map(|m| m.size),
+    );
+    let result = download_blob_with_fallback(hash, normalized_range.as_deref())?;
     let mut resp = result.response;
     set_admin_blob_response_headers(&mut resp, metadata.as_ref(), hash);
 

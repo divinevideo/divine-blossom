@@ -1452,6 +1452,8 @@ fn try_write_back_to_fos(hash: &str, bytes: &[u8], content_type: &str) {
     }
 }
 
+pub(crate) use blossom_core::canary::normalize_cached_media_range;
+
 /// Download a blob, preferring the FOS mirror, and lazily populate the mirror.
 ///
 /// Behaviour is identical to `download_blob_with_fallback` when both flags are
@@ -1461,10 +1463,12 @@ pub fn download_blob_read_through(
     range: Option<&str>,
     expected_size: Option<u64>,
 ) -> Result<FallbackDownloadResult> {
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    let effective_range = normalized_range.as_deref();
     let mut diagnostics = BlobFetchDiagnostics::default();
     if fos_read_enabled() {
         let started = Instant::now();
-        if let Some(response) = try_download_blob_from_fos(hash, range, expected_size) {
+        if let Some(response) = try_download_blob_from_fos(hash, effective_range, expected_size) {
             diagnostics.fos_lookup_ms = Some(started.elapsed().as_millis());
             diagnostics.fos_outcome = Some("hit");
             diagnostics.source = Some(SOURCE_FOS);
@@ -1485,7 +1489,7 @@ pub fn download_blob_read_through(
     }
 
     let started = Instant::now();
-    let result = download_blob_with_fallback(hash, range)?;
+    let result = download_blob_with_fallback(hash, effective_range)?;
     if result.source == SOURCE_GCS {
         diagnostics.gcs_fetch_ms = Some(started.elapsed().as_millis());
         diagnostics.source = Some(SOURCE_GCS);
@@ -1498,7 +1502,7 @@ pub fn download_blob_read_through(
         .response
         .get_header_str(STORAGE_CACHE_HEADER)
         .and_then(normalize_storage_cache_state);
-    Ok(write_back_if_eligible(hash, range, result, diagnostics))
+    Ok(write_back_if_eligible(hash, effective_range, result, diagnostics))
 }
 
 /// Mirror a GCS-served body into FOS when it is safe to buffer it.
@@ -6870,6 +6874,50 @@ mod tests {
     }
 
     #[test]
+    fn normalize_cached_media_range_clamps_oversized_end_and_preserves_edge_cases() {
+        // Bunny Cache Slice requests fixed 5 MiB slices against smaller videos.
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=0-5242879"), Some(5_017_179)),
+            Some("bytes=0-5017178".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=1000-5242879"), Some(5_017_179)),
+            Some("bytes=1000-5017178".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=1000-"), Some(5_017_179)),
+            Some("bytes=1000-5017178".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=0-1023"), Some(5_017_179)),
+            Some("bytes=0-1023".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=-500"), Some(5_017_179)),
+            Some("bytes=5016679-5017178".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=5017179-5242879"), Some(5_017_179)),
+            Some("bytes=5017179-".into())
+        );
+        // Unknown or zero metadata size leaves the caller's Range intact.
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=0-5242879"), None),
+            Some("bytes=0-5242879".into())
+        );
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=0-5242879"), Some(0)),
+            Some("bytes=0-5242879".into())
+        );
+        // Multi-range and absent headers pass through unchanged.
+        assert_eq!(
+            super::normalize_cached_media_range(Some("bytes=0-10, 20-30"), Some(5_017_179)),
+            Some("bytes=0-10, 20-30".into())
+        );
+        assert_eq!(super::normalize_cached_media_range(None, Some(5_017_179)), None);
+    }
+
+    #[test]
     fn b2_media_read_signs_region_and_preserves_range() {
         let config = super::S3Config {
             access_key: "synthetic-access".into(),
@@ -8263,8 +8311,28 @@ mod tests {
 }
 
 /// Archive originals bypass legacy global origin policy; public policy ran at the caller.
-pub(crate) fn download_archive_original(hash:&str, range:Option<&str>, receipt:&crate::blossom::ArchiveStorage)->Result<FallbackDownloadResult> {
-    if receipt.bucket!=get_config("b2_media_bucket")? {return Err(BlossomError::StorageError("Archive bucket mismatch".into()));}
-    let response=fetch_media_origin(StorageProvider::B2,hash,range,true,false).map_err(MediaFetchError::into_storage_error)?;
-    Ok(FallbackDownloadResult{response:blob_download_response(response)?,source:"b2".into(),diagnostics:None,b2_missing:false})
+pub(crate) fn download_archive_original(
+    hash: &str,
+    range: Option<&str>,
+    expected_size: Option<u64>,
+    receipt: &crate::blossom::ArchiveStorage,
+) -> Result<FallbackDownloadResult> {
+    if receipt.bucket != get_config("b2_media_bucket")? {
+        return Err(BlossomError::StorageError("Archive bucket mismatch".into()));
+    }
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    let response = fetch_media_origin(
+        StorageProvider::B2,
+        hash,
+        normalized_range.as_deref(),
+        true,
+        false,
+    )
+    .map_err(MediaFetchError::into_storage_error)?;
+    Ok(FallbackDownloadResult {
+        response: blob_download_response(response)?,
+        source: "b2".into(),
+        diagnostics: None,
+        b2_missing: false,
+    })
 }
