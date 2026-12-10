@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from publish_bunny_media import State, Reconciler, APIRefused
+from publish_bunny_media import State, Reconciler, APIRefused, extract_seed_hashes, fetch_seed_hashes
 
 BODY = b'public original'
 PARENT = hashlib.sha256(BODY).hexdigest()
@@ -464,6 +464,67 @@ class EnrollmentTests(unittest.TestCase):
     def test_journal_cannot_be_reused_for_another_source_scope(self):
         with self.assertRaises(ValueError):
             State(Path(self.tmp.name) / 'progress.sqlite', {'source': 'other'})
+
+    def test_pending_public_video_enrolls_while_gated_statuses_stay_ineligible(self):
+        self.kv.record['status'] = 'pending'
+        report = self.cycle()
+        self.assertEqual(report.get('ready'), 1)
+        self.assertEqual(self.state.status(PARENT), 'ready')
+        for blocked in ('age_restricted', 'restricted', 'banned', 'deleted'):
+            self.kv.record['status'] = blocked
+            self.state.set_setting('cursor', None)
+            rep = self.cycle()
+            self.assertEqual(rep.get('deferred'), 1, blocked)
+            self.assertIsNone(rep.get('ready'), blocked)
+
+    def test_seed_parents_prioritized_ahead_of_lexical_backlog_without_clobbering_cursor(self):
+        other = 'a' * 64
+        self.state.page([other], 'lexical-cursor')
+        self.kv.pages = [([other], 'next-cursor')]
+        self.kv.calls.clear()
+        report = self.worker.cycle(
+            max_pages=0,
+            page_size=10,
+            max_parents=1,
+            max_bytes=2 * 1024 ** 3,
+            seed_parents=[PARENT],
+        )
+        self.assertEqual(report.get('seeded'), 1)
+        self.assertEqual(report.get('ready'), 1)
+        self.assertEqual(self.kv.calls, [])
+        self.assertEqual(self.state.setting('cursor'), 'lexical-cursor')
+        # Uncertain jobs stay fenced even when re-seeded.
+        self.state.save(other, 'uncertain', {'published': []})
+        self.state.seed([other])
+        self.assertEqual(self.state.status(other), 'uncertain')
+
+    def test_extract_and_fetch_seed_hashes_validate_allowlist_and_order(self):
+        second = 'b' * 64
+        payload = {
+            'videos': [
+                {'video_url': f'https://media.divine.video/{PARENT}.mp4'},
+                {'sha256': second.upper()},
+                {'video_url': f'https://media.divine.video/{PARENT}'},
+                {'video_url': 'https://media.divine.video/not-a-hash'},
+            ]
+        }
+        self.assertEqual(extract_seed_hashes(payload), [PARENT, second])
+        class FakeHTTP:
+            def request(self, url, **kwargs):
+                self.url = url
+                return payload
+        http = FakeHTTP()
+        self.assertEqual(
+            fetch_seed_hashes('https://api.divine.video/api/videos?limit=50&sort=trending', http),
+            [PARENT, second],
+        )
+        for bad in (
+            'http://api.divine.video/api/videos',
+            'https://evil.example/api/videos',
+            'https://api.divine.video:8443/api/videos',
+        ):
+            with self.assertRaises(ValueError):
+                fetch_seed_hashes(bad, http)
 
 
 if __name__ == '__main__':

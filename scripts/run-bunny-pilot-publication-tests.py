@@ -445,9 +445,10 @@ def assert_case(server, case):
     elif case == "denied_during_prep":
         assert actions.count("put") == 0 and server.delivered is None, events
         assert [value for action,value in events if action == "policy"] == ["active","age_restricted"], events
-    elif case in ("active", "active_rendition", "delayed_publish"):
+    elif case in ("active", "active_rendition", "delayed_publish", "pending"):
+        expected_status = "pending" if case == "pending" else "active"
         assert actions.count("put") == 1 and server.delivered == BODY, events
-        assert [status for name, status in events if name == "policy"] == ["active"] * 5, events
+        assert [status for name, status in events if name == "policy"] == [expected_status] * 5, events
         assert not any(action in actions for action in ("delete", "purge")), events
     elif case in ("age_gate_after_put", "ready_delete_failure"):
         critical = [(name, value) for name, value in events if name != "read"]
@@ -476,7 +477,7 @@ def assert_case(server, case):
         assert server.delivered is None
         if case in ("disabled", "webhook_token"):
             assert not events
-        if case in ("pending", "age_restricted"):
+        if case == "age_restricted":
             assert [(name, value) for name, value in events if name == "policy"] == [("policy", case)], events
 
 
