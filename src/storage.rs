@@ -1088,8 +1088,10 @@ pub struct BlobFetchDiagnostics {
 pub fn download_blob_with_fallback(
     hash: &str,
     range: Option<&str>,
+    expected_size: Option<u64>,
 ) -> Result<FallbackDownloadResult> {
-    download_blob_with_fallback_impl(hash, range, true)
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    download_blob_with_fallback_impl(hash, normalized_range.as_deref(), true)
 }
 
 fn download_blob_with_fallback_impl(
@@ -1452,6 +1454,8 @@ fn try_write_back_to_fos(hash: &str, bytes: &[u8], content_type: &str) {
     }
 }
 
+pub(crate) use blossom_core::canary::normalize_cached_media_range;
+
 /// Download a blob, preferring the FOS mirror, and lazily populate the mirror.
 ///
 /// Behaviour is identical to `download_blob_with_fallback` when both flags are
@@ -1461,10 +1465,12 @@ pub fn download_blob_read_through(
     range: Option<&str>,
     expected_size: Option<u64>,
 ) -> Result<FallbackDownloadResult> {
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    let effective_range = normalized_range.as_deref();
     let mut diagnostics = BlobFetchDiagnostics::default();
     if fos_read_enabled() {
         let started = Instant::now();
-        if let Some(response) = try_download_blob_from_fos(hash, range, expected_size) {
+        if let Some(response) = try_download_blob_from_fos(hash, effective_range, expected_size) {
             diagnostics.fos_lookup_ms = Some(started.elapsed().as_millis());
             diagnostics.fos_outcome = Some("hit");
             diagnostics.source = Some(SOURCE_FOS);
@@ -1485,7 +1491,7 @@ pub fn download_blob_read_through(
     }
 
     let started = Instant::now();
-    let result = download_blob_with_fallback(hash, range)?;
+    let result = download_blob_with_fallback(hash, effective_range, expected_size)?;
     if result.source == SOURCE_GCS {
         diagnostics.gcs_fetch_ms = Some(started.elapsed().as_millis());
         diagnostics.source = Some(SOURCE_GCS);
@@ -1498,7 +1504,7 @@ pub fn download_blob_read_through(
         .response
         .get_header_str(STORAGE_CACHE_HEADER)
         .and_then(normalize_storage_cache_state);
-    Ok(write_back_if_eligible(hash, range, result, diagnostics))
+    Ok(write_back_if_eligible(hash, effective_range, result, diagnostics))
 }
 
 /// Mirror a GCS-served body into FOS when it is safe to buffer it.
@@ -6870,6 +6876,30 @@ mod tests {
     }
 
     #[test]
+    fn b2_media_read_request_uses_clamped_range_for_immutable_cache() {
+        let config = super::S3Config {
+            access_key: "synthetic-access".into(),
+            secret_key: "synthetic-secret".into(),
+            bucket: "synthetic-authority".into(),
+            host: "s3.us-west-004.backblazeb2.com".into(),
+            region: "us-west-004".into(),
+        };
+        let normalized = super::normalize_cached_media_range(
+            Some("bytes=0-5242879"),
+            Some(5_017_179),
+        );
+        let req = super::build_media_read_request(
+            &config,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            normalized.as_deref(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(req.get_header_str("Range"), Some("bytes=0-5017178"));
+    }
+
+    #[test]
     fn b2_media_read_signs_region_and_preserves_range() {
         let config = super::S3Config {
             access_key: "synthetic-access".into(),
@@ -8263,8 +8293,28 @@ mod tests {
 }
 
 /// Archive originals bypass legacy global origin policy; public policy ran at the caller.
-pub(crate) fn download_archive_original(hash:&str, range:Option<&str>, receipt:&crate::blossom::ArchiveStorage)->Result<FallbackDownloadResult> {
-    if receipt.bucket!=get_config("b2_media_bucket")? {return Err(BlossomError::StorageError("Archive bucket mismatch".into()));}
-    let response=fetch_media_origin(StorageProvider::B2,hash,range,true,false).map_err(MediaFetchError::into_storage_error)?;
-    Ok(FallbackDownloadResult{response:blob_download_response(response)?,source:"b2".into(),diagnostics:None,b2_missing:false})
+pub(crate) fn download_archive_original(
+    hash: &str,
+    range: Option<&str>,
+    expected_size: Option<u64>,
+    receipt: &crate::blossom::ArchiveStorage,
+) -> Result<FallbackDownloadResult> {
+    if receipt.bucket != get_config("b2_media_bucket")? {
+        return Err(BlossomError::StorageError("Archive bucket mismatch".into()));
+    }
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    let response = fetch_media_origin(
+        StorageProvider::B2,
+        hash,
+        normalized_range.as_deref(),
+        true,
+        false,
+    )
+    .map_err(MediaFetchError::into_storage_error)?;
+    Ok(FallbackDownloadResult {
+        response: blob_download_response(response)?,
+        source: "b2".into(),
+        diagnostics: None,
+        b2_missing: false,
+    })
 }
