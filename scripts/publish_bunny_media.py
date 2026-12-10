@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import urllib.parse
 
@@ -52,7 +53,8 @@ def extract_seed_hashes(payload, *, limit=MAX_SEED_PARENTS):
                 for key in ('video_url', 'url'):
                     val = item.get(key)
                     if isinstance(val, str):
-                        match = HEX_IN_URL.search(val.lower())
+                        path = urllib.parse.urlsplit(val).path.lower()
+                        match = HEX_IN_URL.search(path)
                         if match:
                             candidate = match.group(1)
                             break
@@ -65,8 +67,8 @@ def extract_seed_hashes(payload, *, limit=MAX_SEED_PARENTS):
 def fetch_seed_hashes(url, http=None, *, limit=MAX_SEED_PARENTS):
     """Fetch bounded priority parent hashes from an allowlisted HTTPS API endpoint."""
     parsed = urllib.parse.urlsplit(url)
-    if (parsed.scheme != 'https' or parsed.hostname not in ALLOWED_SEED_HOSTS
-            or parsed.port is not None or parsed.username or parsed.password):
+    if (parsed.scheme != 'https' or parsed.netloc.lower() not in ALLOWED_SEED_HOSTS
+            or parsed.fragment):
         raise ValueError('seed URL must target an allowlisted HTTPS host')
     client = http or JsonHTTP({'User-Agent': 'divine-bunny-enrollment/1'})
     reply = client.request(url, max_response_bytes=MAX_SEED_RESPONSE_BYTES, timeout=30)
@@ -75,10 +77,22 @@ def fetch_seed_hashes(url, http=None, *, limit=MAX_SEED_PARENTS):
 
 def read_seed_file(path, *, limit=MAX_SEED_PARENTS):
     path = Path(path)
-    if path.is_symlink() or path.stat().st_mode & 0o077 or path.stat().st_size > MAX_SEED_RESPONSE_BYTES:
-        raise ValueError('seed file must be private and bounded')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077
+                or st.st_size > MAX_SEED_RESPONSE_BYTES):
+            raise ValueError('seed file must be a private bounded regular file')
+        with os.fdopen(fd, 'rb') as handle:
+            fd = None
+            raw_bytes = handle.read(MAX_SEED_RESPONSE_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw_bytes) > MAX_SEED_RESPONSE_BYTES:
+        raise ValueError('seed file exceeds size bound')
     seen, out = set(), []
-    for line in path.read_text().splitlines():
+    for line in raw_bytes.decode('utf-8').splitlines():
         if len(out) >= limit:
             break
         raw = line.strip().lower()
@@ -181,7 +195,8 @@ class State:
         if previous is not None and previous != expected:
             self.close()
             raise ValueError('journal belongs to another source scope')
-        if 'scheduled' not in {r[1] for r in self.db.execute('pragma table_info(jobs)')}:
+        columns = {r[1] for r in self.db.execute('pragma table_info(jobs)')}
+        if 'scheduled' not in columns:
             # SQLite DDL needs an explicit transaction. A restart must see
             # either the complete legacy journal or the complete migration.
             self.db.execute('begin')
@@ -192,6 +207,10 @@ class State:
                 progress = self.data(parent)
                 if not progress.get('ready') and not progress.get('published'):
                     self.db.execute("update jobs set status='observed' where parent=?", (parent,))
+        if 'priority' not in columns:
+            if not self.db.in_transaction:
+                self.db.execute('begin')
+            self.db.execute('alter table jobs add column priority integer not null default 0')
         self.set_setting('binding', expected)
         self.db.execute("update jobs set status='uncertain' where status='inflight'")
         self.db.commit()
@@ -210,7 +229,12 @@ class State:
         self.db.commit()
 
     def seed(self, parents, *, dry_run=False):
-        """Enqueue or promote priority parents ahead of lexical backlog without touching cursor."""
+        """Enqueue unseen parents or promote queued/pending parents ahead of lexical backlog.
+
+        Already-terminal or fenced states (ready, refused, observed, uncertain, inflight)
+        are left untouched so repeated trending polls never starve un-enrolled items or
+        trigger redundant re-verification. Monotonic seq is preserved for LRU eviction.
+        """
         ordered = []
         seen = set()
         for parent in parents:
@@ -223,15 +247,12 @@ class State:
             return 0
         added_or_promoted = 0
         with self.db:
-            base = self.db.execute('select coalesce(min(seq),0) from jobs').fetchone()[0]
-            next_seq = base - len(ordered)
             for parent in ordered:
                 row = self.db.execute('select status from jobs where parent=?', (parent,)).fetchone()
                 if row is not None:
-                    if row[0] not in ('uncertain', 'inflight'):
-                        self.db.execute('update jobs set scheduled=1, seq=? where parent=?', (next_seq, parent))
+                    if row[0] in ('queued', 'pending'):
+                        self.db.execute('update jobs set scheduled=1, priority=1 where parent=?', (parent,))
                         added_or_promoted += 1
-                    next_seq += 1
                     continue
                 if self.db.execute('select count(*) from jobs').fetchone()[0] >= 10000:
                     self.db.execute("""
@@ -241,10 +262,11 @@ class State:
                     """, (not dry_run,))
                     if self.db.execute('select count(*) from jobs').fetchone()[0] >= 10000:
                         raise QueueFull('journal queue saturated')
-                self.db.execute("insert into jobs(parent,status,data,seq,scheduled) values (?,'queued','{}',?,1)",
-                                (parent, next_seq))
+                seq = self.db.execute('select coalesce(max(seq),0)+1 from jobs').fetchone()[0]
+                self.db.execute(
+                    "insert into jobs(parent,status,data,seq,scheduled,priority) values (?,'queued','{}',?,1,1)",
+                    (parent, seq))
                 added_or_promoted += 1
-                next_seq += 1
         return added_or_promoted
 
     def page(self, parents, cursor, *, dry_run=False):
@@ -280,12 +302,16 @@ class State:
     def save(self, parent, status, data, *, scheduled=None):
         if scheduled is None:
             scheduled = status in ('pending', 'observed')
-        self.db.execute('update jobs set status=?,data=?,scheduled=?,seq=(select max(seq)+1 from jobs) where parent=?',
-                        (status, json.dumps(data, sort_keys=True), scheduled, parent))
+        keep_priority = 1 if status in ('queued', 'pending') else 0
+        self.db.execute(
+            'update jobs set status=?,data=?,scheduled=?,priority=priority*?,seq=(select max(seq)+1 from jobs) where parent=?',
+            (status, json.dumps(data, sort_keys=True), scheduled, keep_priority, parent))
         self.db.commit()
 
     def rotate(self, parent):
-        self.db.execute('update jobs set seq=(select max(seq)+1 from jobs) where parent=?', (parent,))
+        self.db.execute(
+            'update jobs set priority=0,seq=(select max(seq)+1 from jobs) where parent=?',
+            (parent,))
         self.db.commit()
 
     def observed(self, parent, dry_run):
@@ -315,7 +341,8 @@ class State:
 
     def pending(self, limit):
         return [r[0] for r in self.db.execute(
-            "select parent from jobs where scheduled=1 and status not in ('uncertain','inflight') order by seq limit ?", (limit,))]
+            "select parent from jobs where scheduled=1 and status not in ('uncertain','inflight') "
+            "order by priority desc, seq limit ?", (limit,))]
 
 
 class Reconciler:
@@ -459,11 +486,11 @@ class Reconciler:
         self.state.save(parent, 'ready', progress)
         return 'ready'
 
-    def cycle(self, *, max_pages, page_size, max_parents, max_bytes, dry_run=False, seed_parents=()):
+    def cycle(self, *, max_pages, page_size, max_parents, max_bytes, dry_run=False, seed_parents=None):
         if not (0 <= max_pages <= 100 and 1 <= page_size <= 100 and 1 <= max_parents <= 1000
                 and type(max_bytes) is int and max_bytes > 0):
             raise ValueError('invalid enrollment bounds')
-        if max_pages == 0 and not seed_parents:
+        if max_pages == 0 and seed_parents is None:
             raise ValueError('invalid enrollment bounds')
         report = Counter()
         if seed_parents:
@@ -697,17 +724,23 @@ def main(argv=None):
     os.umask(0o077)
     try:
         config = configuration(args.config)
-        seed_parents = []
-        if args.seed_file is not None:
-            seed_parents.extend(read_seed_file(args.seed_file))
-        for url in args.seed_url:
-            seed_parents.extend(fetch_seed_hashes(url))
         args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if args.state_dir.is_symlink() or args.state_dir.stat().st_mode & 0o077:
             raise ValueError('state directory must be private')
         lock_fd = os.open(args.state_dir / 'worker.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(lock_fd, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seed_parents = None
+            if args.seed_file is not None or args.seed_url:
+                seed_parents = []
+                if args.seed_file is not None:
+                    seed_parents.extend(read_seed_file(args.seed_file, limit=MAX_SEED_PARENTS))
+                for url in args.seed_url:
+                    remaining = MAX_SEED_PARENTS - len(seed_parents)
+                    if remaining <= 0:
+                        break
+                    seed_parents.extend(fetch_seed_hashes(url, limit=remaining))
+                seed_parents = seed_parents[:MAX_SEED_PARENTS]
             from google.cloud import storage
             gcs = storage.Client()
             s3 = None

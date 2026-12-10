@@ -1,13 +1,21 @@
 """Behavioral enrollment tests with immutable synthetic storage and a real journal."""
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from publish_bunny_media import State, Reconciler, APIRefused, extract_seed_hashes, fetch_seed_hashes
+from publish_bunny_media import (
+    State,
+    Reconciler,
+    APIRefused,
+    extract_seed_hashes,
+    fetch_seed_hashes,
+    read_seed_file,
+)
 
 BODY = b'public original'
 PARENT = hashlib.sha256(BODY).hexdigest()
@@ -466,19 +474,25 @@ class EnrollmentTests(unittest.TestCase):
             State(Path(self.tmp.name) / 'progress.sqlite', {'source': 'other'})
 
     def test_pending_public_video_enrolls_while_gated_statuses_stay_ineligible(self):
+        for idx, blocked in enumerate(('age_restricted', 'restricted', 'banned', 'deleted')):
+            fresh_parent = format(idx + 1, '064x')
+            self.kv.record['status'] = blocked
+            self.kv.pages = [([fresh_parent], None)]
+            self.state.set_setting('cursor', None)
+            rep = self.worker.cycle(max_pages=1, page_size=100, max_parents=10, max_bytes=2 * 1024 ** 3)
+            self.assertGreaterEqual(rep.get('deferred', 0), 1, blocked)
+            self.assertIsNone(rep.get('ready'), blocked)
+            self.assertEqual(self.state.status(fresh_parent), 'observed', blocked)
         self.kv.record['status'] = 'pending'
-        report = self.cycle()
+        self.kv.pages = [([PARENT], None)]
+        self.state.set_setting('cursor', None)
+        report = self.worker.cycle(max_pages=1, page_size=100, max_parents=10, max_bytes=2 * 1024 ** 3)
         self.assertEqual(report.get('ready'), 1)
         self.assertEqual(self.state.status(PARENT), 'ready')
-        for blocked in ('age_restricted', 'restricted', 'banned', 'deleted'):
-            self.kv.record['status'] = blocked
-            self.state.set_setting('cursor', None)
-            rep = self.cycle()
-            self.assertEqual(rep.get('deferred'), 1, blocked)
-            self.assertIsNone(rep.get('ready'), blocked)
 
-    def test_seed_parents_prioritized_ahead_of_lexical_backlog_without_clobbering_cursor(self):
+    def test_seed_parents_prioritized_ahead_of_lexical_backlog_without_starvation_or_eviction_bug(self):
         other = 'a' * 64
+        second_seed = 'b' * 64
         self.state.page([other], 'lexical-cursor')
         self.kv.pages = [([other], 'next-cursor')]
         self.kv.calls.clear()
@@ -487,28 +501,62 @@ class EnrollmentTests(unittest.TestCase):
             page_size=10,
             max_parents=1,
             max_bytes=2 * 1024 ** 3,
-            seed_parents=[PARENT],
+            seed_parents=[PARENT, second_seed],
         )
-        self.assertEqual(report.get('seeded'), 1)
+        self.assertEqual(report.get('seeded'), 2)
         self.assertEqual(report.get('ready'), 1)
+        self.assertEqual(self.state.status(PARENT), 'ready')
         self.assertEqual(self.kv.calls, [])
         self.assertEqual(self.state.setting('cursor'), 'lexical-cursor')
-        # Uncertain jobs stay fenced even when re-seeded.
-        self.state.save(other, 'uncertain', {'published': []})
-        self.state.seed([other])
-        self.assertEqual(self.state.status(other), 'uncertain')
 
-    def test_extract_and_fetch_seed_hashes_validate_allowlist_and_order(self):
+        # Re-seeding the same trending list must skip already-ready PARENT so
+        # second_seed progresses instead of starving behind infinite PARENT retries.
+        self.assertEqual(self.state.seed([PARENT, second_seed]), 1)
+        self.assertEqual(self.state.pending(5)[0], second_seed)
+        self.assertNotIn(PARENT, self.state.pending(5))
+
+        # Terminal and fenced states (ready, refused, observed, uncertain) are never re-scheduled by seed().
+        for status in ('refused', 'observed', 'uncertain'):
+            self.state.save(other, status, {'published': []}, scheduled=False)
+            self.assertEqual(self.state.seed([other]), 0, status)
+            self.assertEqual(self.state.status(other), status)
+            self.assertNotIn(other, self.state.pending(5), status)
+
+        # Empty seed list with max_pages=0 is allowed when a seed source returned zero hashes.
+        empty_report = self.worker.cycle(
+            max_pages=0,
+            page_size=10,
+            max_parents=1,
+            max_bytes=2 * 1024 ** 3,
+            seed_parents=[],
+        )
+        self.assertEqual(empty_report.get('seeded', 0), 0)
+
+    def test_seed_on_saturated_journal_evicts_oldest_observed_not_promoted_or_ready_seed(self):
+        filler = [format(i + 10, '064x') for i in range(9999)]
+        self.state.page([PARENT] + filler, None)
+        self.state.save(filler[0], 'observed', {})
+        self.cycle()
+        self.assertEqual(self.state.status(PARENT), 'ready')
+        fresh = 'd' * 64
+        self.assertEqual(self.state.seed([PARENT, fresh]), 1)
+        self.assertEqual(self.state.status(PARENT), 'ready')
+        self.assertEqual(self.state.status(fresh), 'queued')
+        self.assertEqual(self.state.status(filler[0]), None)
+
+    def test_extract_fetch_and_read_seed_hashes_validate_bounds_and_permissions(self):
         second = 'b' * 64
+        query_decoy = 'c' * 64
         payload = {
             'videos': [
-                {'video_url': f'https://media.divine.video/{PARENT}.mp4'},
+                {'video_url': f'https://media.divine.video/{PARENT}.mp4?ref={query_decoy}'},
                 {'sha256': second.upper()},
                 {'video_url': f'https://media.divine.video/{PARENT}'},
-                {'video_url': 'https://media.divine.video/not-a-hash'},
+                {'video_url': f'https://media.divine.video/clip?sha={query_decoy}'},
             ]
         }
         self.assertEqual(extract_seed_hashes(payload), [PARENT, second])
+        self.assertEqual(extract_seed_hashes({'data': [second, PARENT]}, limit=1), [second])
         class FakeHTTP:
             def request(self, url, **kwargs):
                 self.url = url
@@ -522,9 +570,27 @@ class EnrollmentTests(unittest.TestCase):
             'http://api.divine.video/api/videos',
             'https://evil.example/api/videos',
             'https://api.divine.video:8443/api/videos',
+            'https://@api.divine.video/api/videos',
+            'https://api.divine.video:/api/videos',
+            'https://api.divine.video/api/videos#frag',
         ):
             with self.assertRaises(ValueError):
                 fetch_seed_hashes(bad, http)
+
+        seed_path = Path(self.tmp.name) / 'seeds.txt'
+        seed_path.write_text(f'# trending\n{PARENT}\n{second.upper()}\n{PARENT}\n')
+        os.chmod(seed_path, 0o600)
+        self.assertEqual(read_seed_file(seed_path), [PARENT, second])
+
+        os.chmod(seed_path, 0o644)
+        with self.assertRaises(ValueError):
+            read_seed_file(seed_path)
+
+        os.chmod(seed_path, 0o600)
+        link_path = Path(self.tmp.name) / 'seeds-link.txt'
+        link_path.symlink_to(seed_path)
+        with self.assertRaises(OSError):
+            read_seed_file(link_path)
 
 
 if __name__ == '__main__':
