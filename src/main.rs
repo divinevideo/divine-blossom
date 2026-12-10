@@ -2736,7 +2736,11 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
                     BlossomError::Internal(format!("Failed to persist audio source refs: {}", e))
                 })?;
                 // Serve cached audio via redirect or proxy
-                let result = download_blob_with_fallback(&mapping.audio_sha256, range.as_deref())?;
+                let result = download_blob_with_fallback(
+                    &mapping.audio_sha256,
+                    range.as_deref(),
+                    Some(mapping.size_bytes),
+                )?;
                 let mut resp = result.response;
                 add_audio_response_headers(
                     &mut resp,
@@ -2826,7 +2830,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
     })?;
 
     // 8. Download and serve the audio
-    let result = download_blob_with_fallback(&audio_sha256, range.as_deref())?;
+    let result = download_blob_with_fallback(&audio_sha256, range.as_deref(), Some(size))?;
     let mut resp = result.response;
     add_audio_response_headers(
         &mut resp,

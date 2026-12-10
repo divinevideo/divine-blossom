@@ -86,24 +86,52 @@ pub fn normalize_origin_range(range: &str, size: u64) -> String {
     }
 }
 
-/// Clamp a single byte `Range` header to a known non-zero blob size before
-/// passing it to Fastly's immutable storage readthrough cache.
+/// Clamp a single byte `Range` header only when it would trigger Fastly's
+/// immutable storage readthrough cache bugs on a known non-zero blob size:
 ///
-/// Fastly Compute's readthrough cache does not clamp an oversized `end` bound
-/// when synthesizing a `206 Partial Content` from a cached full object (for
-/// example, a 5 MiB CDN cache slice `bytes=0-5242879` against a smaller video):
-/// it emits an RFC 9110-invalid `Content-Range` with `end >= total` and streams
-/// the full object from offset 0. Leaving unknown/zero-size, multi-range, and
-/// malformed headers untouched preserves existing fallback behavior.
+/// - Closed range with `start < size && end >= size` (e.g. a 5 MiB CDN cache
+///   slice `bytes=0-5242879` against a smaller video): Fastly emits an RFC
+///   9110-invalid `Content-Range` with `end >= total` and streams the full
+///   object from offset 0. Clamp `end` to `size - 1`.
+/// - Suffix range with `suffix > size` (e.g. `bytes=-9999999`): Fastly
+///   underflows `size - suffix` in `Content-Range`. Clamp to `bytes=0-{size - 1}`.
+///
+/// Open-ended ranges (`bytes=start-`), in-bounds suffix ranges (`bytes=-N` with
+/// `N <= size`), ranges with `start >= size`, unknown/zero `expected_size`,
+/// multi-range headers, and malformed headers are left untouched so stale
+/// metadata cannot shift valid offsets or synthesize oversized ends.
 pub fn normalize_cached_media_range(
     range: Option<&str>,
     expected_size: Option<u64>,
 ) -> Option<String> {
     let range = range?;
-    match expected_size.filter(|&size| size > 0) {
-        Some(size) => Some(normalize_origin_range(range, size)),
-        None => Some(range.to_owned()),
+    let Some(size) = expected_size.filter(|&size| size > 0) else {
+        return Some(range.to_owned());
+    };
+    let Some(single) = single_range(Some(range)) else {
+        return Some(range.to_owned());
+    };
+    let Some((start_str, end_str)) = single.strip_prefix("bytes=").and_then(|v| v.split_once('-'))
+    else {
+        return Some(range.to_owned());
+    };
+    if start_str.is_empty() {
+        if let Ok(suffix) = end_str.parse::<u64>() {
+            if suffix > size {
+                return Some(format!("bytes=0-{}", size - 1));
+            }
+        }
+        return Some(range.to_owned());
     }
+    if end_str.is_empty() {
+        return Some(range.to_owned());
+    }
+    if let (Ok(start), Ok(end)) = (start_str.parse::<u64>(), end_str.parse::<u64>()) {
+        if start < size && end >= size {
+            return Some(format!("bytes={start}-{}", size - 1));
+        }
+    }
+    Some(range.to_owned())
 }
 
 pub fn demand_origin_matches(
@@ -326,7 +354,8 @@ mod tests {
         assert_eq!(single_range(Some("bytes=4-3")), None);
     }
     #[test]
-    fn normalize_cached_media_range_clamps_oversized_end_and_preserves_edge_cases() {
+    fn normalize_cached_media_range_clamps_only_oversized_bounds_and_preserves_safe_ranges() {
+        // Oversized closed range end is clamped to size - 1.
         assert_eq!(
             normalize_cached_media_range(Some("bytes=0-5242879"), Some(5_017_179)),
             Some("bytes=0-5017178".into())
@@ -335,9 +364,15 @@ mod tests {
             normalize_cached_media_range(Some("bytes=1000-5242879"), Some(5_017_179)),
             Some("bytes=1000-5017178".into())
         );
+        // Oversized suffix range is clamped to the full object to prevent u64 underflow.
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=-9999999"), Some(5_017_179)),
+            Some("bytes=0-5017178".into())
+        );
+        // Open-ended, in-bounds closed, in-bounds suffix, and start >= size ranges stay untouched.
         assert_eq!(
             normalize_cached_media_range(Some("bytes=1000-"), Some(5_017_179)),
-            Some("bytes=1000-5017178".into())
+            Some("bytes=1000-".into())
         );
         assert_eq!(
             normalize_cached_media_range(Some("bytes=0-1023"), Some(5_017_179)),
@@ -345,12 +380,17 @@ mod tests {
         );
         assert_eq!(
             normalize_cached_media_range(Some("bytes=-500"), Some(5_017_179)),
-            Some("bytes=5016679-5017178".into())
+            Some("bytes=-500".into())
+        );
+        assert_eq!(
+            normalize_cached_media_range(Some("bytes=-5017179"), Some(5_017_179)),
+            Some("bytes=-5017179".into())
         );
         assert_eq!(
             normalize_cached_media_range(Some("bytes=5017179-5242879"), Some(5_017_179)),
-            Some("bytes=5017179-".into())
+            Some("bytes=5017179-5242879".into())
         );
+        // Unknown/zero metadata size, multi-range, and absent headers stay untouched.
         assert_eq!(
             normalize_cached_media_range(Some("bytes=0-5242879"), None),
             Some("bytes=0-5242879".into())

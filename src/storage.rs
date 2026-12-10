@@ -1088,8 +1088,10 @@ pub struct BlobFetchDiagnostics {
 pub fn download_blob_with_fallback(
     hash: &str,
     range: Option<&str>,
+    expected_size: Option<u64>,
 ) -> Result<FallbackDownloadResult> {
-    download_blob_with_fallback_impl(hash, range, true)
+    let normalized_range = normalize_cached_media_range(range, expected_size);
+    download_blob_with_fallback_impl(hash, normalized_range.as_deref(), true)
 }
 
 fn download_blob_with_fallback_impl(
@@ -1489,7 +1491,7 @@ pub fn download_blob_read_through(
     }
 
     let started = Instant::now();
-    let result = download_blob_with_fallback(hash, effective_range)?;
+    let result = download_blob_with_fallback(hash, effective_range, expected_size)?;
     if result.source == SOURCE_GCS {
         diagnostics.gcs_fetch_ms = Some(started.elapsed().as_millis());
         diagnostics.source = Some(SOURCE_GCS);
@@ -6874,47 +6876,27 @@ mod tests {
     }
 
     #[test]
-    fn normalize_cached_media_range_clamps_oversized_end_and_preserves_edge_cases() {
-        // Bunny Cache Slice requests fixed 5 MiB slices against smaller videos.
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=0-5242879"), Some(5_017_179)),
-            Some("bytes=0-5017178".into())
+    fn b2_media_read_request_uses_clamped_range_for_immutable_cache() {
+        let config = super::S3Config {
+            access_key: "synthetic-access".into(),
+            secret_key: "synthetic-secret".into(),
+            bucket: "synthetic-authority".into(),
+            host: "s3.us-west-004.backblazeb2.com".into(),
+            region: "us-west-004".into(),
+        };
+        let normalized = super::normalize_cached_media_range(
+            Some("bytes=0-5242879"),
+            Some(5_017_179),
         );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=1000-5242879"), Some(5_017_179)),
-            Some("bytes=1000-5017178".into())
-        );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=1000-"), Some(5_017_179)),
-            Some("bytes=1000-5017178".into())
-        );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=0-1023"), Some(5_017_179)),
-            Some("bytes=0-1023".into())
-        );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=-500"), Some(5_017_179)),
-            Some("bytes=5016679-5017178".into())
-        );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=5017179-5242879"), Some(5_017_179)),
-            Some("bytes=5017179-".into())
-        );
-        // Unknown or zero metadata size leaves the caller's Range intact.
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=0-5242879"), None),
-            Some("bytes=0-5242879".into())
-        );
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=0-5242879"), Some(0)),
-            Some("bytes=0-5242879".into())
-        );
-        // Multi-range and absent headers pass through unchanged.
-        assert_eq!(
-            super::normalize_cached_media_range(Some("bytes=0-10, 20-30"), Some(5_017_179)),
-            Some("bytes=0-10, 20-30".into())
-        );
-        assert_eq!(super::normalize_cached_media_range(None, Some(5_017_179)), None);
+        let req = super::build_media_read_request(
+            &config,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            normalized.as_deref(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(req.get_header_str("Range"), Some("bytes=0-5017178"));
     }
 
     #[test]
