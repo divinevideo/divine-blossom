@@ -7360,6 +7360,11 @@ mod tests {
         assert!(!args
             .iter()
             .any(|arg| arg.contains("ts=TS") || arg.contains("TB") || arg.contains("1984")));
+        // Signalled priming is skipped the same way; only the edit differs.
+        assert_eq!(
+            AudioRemux::CopySkippingPrimingAndPadding(skip).ffmpeg_args(),
+            args
+        );
     }
 
     #[test]
@@ -7373,6 +7378,7 @@ mod tests {
         for audio in [
             AudioRemux::Copy,
             AudioRemux::CopySkippingPriming(skip),
+            AudioRemux::CopySkippingPrimingAndPadding(skip),
             AudioRemux::Reencode,
         ] {
             let args = crate::remux_ffmpeg_args(ts, mp4, audio);
@@ -7706,6 +7712,71 @@ stream_480p.m3u8
             .unwrap();
         assert_eq!((probed.display_width, probed.display_height), (480, 480));
         assert!(probed.has_audio);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn encoded_sound_skips_its_priming_and_padding_in_the_mp4() {
+        use crate::mp4::{read_movie_facts, track_edits_of, EMPTY_EDIT};
+
+        for sample_rate in [44_100, 48_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("source.mp4");
+            let output = dir.path().join("hls");
+            tokio::fs::create_dir(&output).await.unwrap();
+            let status = tokio::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=480x480:rate=30:duration=2")
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!(
+                    "sine=frequency=440:sample_rate={sample_rate}:duration=2"
+                ))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&input)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+
+            let info = crate::probe_video(&input).await.unwrap();
+            crate::encode_hls(&input, &output, false, &info)
+                .await
+                .unwrap();
+            let ts = output.join("stream_480p.ts");
+            let mp4 = output.join("stream_480p.mp4");
+            crate::remux_variant(&ts, &mp4, "stream_480p", crate::MediaPolicy::AllowEncode)
+                .await
+                .unwrap();
+
+            // The `.ts` carried the encoder's priming as sound ahead of the
+            // picture. The MP4 skips it instead of delaying the picture, so
+            // both start at zero exactly as in the `.ts`, and the sound ends
+            // with the picture rather than playing the end padding.
+            let data = tokio::fs::read(&mp4).await.unwrap();
+            let video = track_edits_of(&data, b"vide").unwrap();
+            let sound = track_edits_of(&data, b"soun").unwrap();
+            assert_eq!(video.len(), 1, "{sample_rate}: {video:?}");
+            assert_ne!(video[0].media_time, EMPTY_EDIT, "{sample_rate}");
+            assert_eq!(sound.len(), 1, "{sample_rate}: {sound:?}");
+            assert_eq!(sound[0].media_time, 1024, "{sample_rate}");
+            assert_eq!(
+                sound[0].segment_duration, video[0].segment_duration,
+                "{sample_rate}"
+            );
+            let facts = read_movie_facts(&data).unwrap();
+            assert_eq!(Some(facts.duration), facts.video_duration);
+            assert!(facts.has_usable_audio_config());
+
+            // Copy-only remuxes look for unsignalled silence only (#430), so
+            // the same `.ts` keeps today's layout there.
+            crate::remux_variant(&ts, &mp4, "stream_480p", crate::MediaPolicy::CopyOnly)
+                .await
+                .unwrap();
+            let data = tokio::fs::read(&mp4).await.unwrap();
+            let video = track_edits_of(&data, b"vide").unwrap();
+            assert_eq!(video[0].media_time, EMPTY_EDIT, "{sample_rate}");
+            assert_eq!(track_edits_of(&data, b"soun").unwrap()[0].media_time, 0);
+        }
     }
 
     #[tokio::test]
@@ -9275,6 +9346,11 @@ enum AudioRemux {
     /// signalled (#430). Both streams restart at their own first packet, then
     /// [`mp4::skip_audio_priming`] points the sound's edit past the priming.
     CopySkippingPriming(priming::PrimingSkip),
+    /// Copy as above, and signal the priming and end padding that the `.ts`
+    /// carried as sound. The same restart, then
+    /// [`mp4::skip_audio_priming_and_padding`] points the sound's edit past
+    /// the priming and ends it with the picture.
+    CopySkippingPrimingAndPadding(priming::PrimingSkip),
     /// Re-encode to AAC-LC. Only used when the copy path cannot produce a
     /// usable file, so a variant never disappears over an audio defect.
     Reencode,
@@ -9295,7 +9371,7 @@ impl AudioRemux {
     fn ffmpeg_args(self) -> &'static [&'static str] {
         match self {
             Self::Copy => &["-c:a", "copy", "-bsf:a", "aac_adtstoasc"],
-            Self::CopySkippingPriming(_) => &[
+            Self::CopySkippingPriming(_) | Self::CopySkippingPrimingAndPadding(_) => &[
                 "-bsf:v",
                 RESTART_VIDEO_BSF,
                 "-c:a",
@@ -9475,19 +9551,28 @@ async fn remux_variant(
     // uploads sent with `X-Divine-Video-Processing: copy-only`. Detection
     // cannot tell 10–80 ms of deliberate digital silence from priming, so such
     // an upload that opens with one has it skipped and its sound moved earlier
-    // against the picture by as much. That retiming is accepted. Allow-encode
-    // uploads are never checked and keep their sound timing as it is.
-    if policy == MediaPolicy::CopyOnly {
-        if let Some(skip) = find_unsignalled_priming(ts_path, variant).await {
-            let audio = AudioRemux::CopySkippingPriming(skip);
-            match remux_with_audio(ts_path, mp4_path, variant, audio).await {
-                Ok(()) => return Ok(()),
-                // The plain copy below is today's output: never worse.
-                Err(e) => warn!(
-                    "{}: keeping the leading silence, priming edit failed: {}",
-                    variant, e
-                ),
-            }
+    // against the picture by as much. That retiming is accepted.
+    //
+    // Allow-encode sound is never searched for silence. It carries signalled
+    // priming instead, from our encoder or a stream-copied upload, which the
+    // `.ts` holds as sound ahead of the picture. Skipping exactly that keeps
+    // the sound's timing against the picture as it is.
+    let skip = match policy {
+        MediaPolicy::CopyOnly => find_unsignalled_priming(ts_path, variant)
+            .await
+            .map(AudioRemux::CopySkippingPriming),
+        MediaPolicy::AllowEncode => find_priming_ahead_of_picture(ts_path, variant)
+            .await
+            .map(AudioRemux::CopySkippingPrimingAndPadding),
+    };
+    if let Some(audio) = skip {
+        match remux_with_audio(ts_path, mp4_path, variant, audio).await {
+            Ok(()) => return Ok(()),
+            // The plain copy below is today's output: never worse.
+            Err(e) => warn!(
+                "{}: keeping the leading silence, priming edit failed: {}",
+                variant, e
+            ),
         }
     }
     match remux_with_audio(ts_path, mp4_path, variant, AudioRemux::Copy).await {
@@ -9528,6 +9613,31 @@ async fn find_unsignalled_priming(ts_path: &Path, variant: &str) -> Option<primi
     }
 }
 
+/// Find the priming that `ts_path` carries ahead of its picture. A failed check
+/// only means the MP4 keeps playing it, with the picture held back by as much.
+async fn find_priming_ahead_of_picture(
+    ts_path: &Path,
+    variant: &str,
+) -> Option<priming::PrimingSkip> {
+    match priming::ahead_of_picture(ts_path).await {
+        Ok(Some(skip)) => {
+            info!(
+                "{}: sound carries {} samples of priming at {} Hz ahead of the picture",
+                variant, skip.samples, skip.sample_rate
+            );
+            Some(skip)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            warn!(
+                "{}: could not check for priming ahead of the picture: {}",
+                variant, e
+            );
+            None
+        }
+    }
+}
+
 /// Produce one MP4 variant, then check and correct what a looping player reads.
 async fn remux_with_audio(
     ts_path: &Path,
@@ -9553,11 +9663,21 @@ async fn remux_with_audio(
         return Err(anyhow!("sound track carries no usable AAC decoder config"));
     }
 
-    if let AudioRemux::CopySkippingPriming(skip) = audio {
-        // Both streams were restarted for this edit, so without it the sound
-        // would be out of step: a failure rejects the remux, and the caller
-        // falls back to the plain copy.
-        mp4::skip_audio_priming(&mut data, skip.samples, skip.sample_rate)?;
+    // Both streams were restarted for these edits, so without one the sound
+    // would be out of step: a failure rejects the remux, and the caller falls
+    // back to the plain copy.
+    let edited = match audio {
+        AudioRemux::CopySkippingPriming(skip) => {
+            mp4::skip_audio_priming(&mut data, skip.samples, skip.sample_rate)?;
+            Some(skip)
+        }
+        AudioRemux::CopySkippingPrimingAndPadding(skip) => {
+            mp4::skip_audio_priming_and_padding(&mut data, skip.samples, skip.sample_rate)?;
+            Some(skip)
+        }
+        AudioRemux::Copy | AudioRemux::Reencode => None,
+    };
+    if let Some(skip) = edited {
         replace_mp4(mp4_path, &data).await?;
         info!(
             "{}: sound starts {} samples into its media, past the priming",

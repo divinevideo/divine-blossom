@@ -13,6 +13,8 @@
 //! The sound track can also open with encoder priming that the source never
 //! signalled, which plays as silence at every seam. [`skip_audio_priming`]
 //! signals it after the fact with the sound track's edit list (issue #430).
+//! Sound remuxed from a `.ts` lost the edit that signalled its priming and
+//! end padding, and [`skip_audio_priming_and_padding`] writes it back.
 //!
 //! Everything here walks box headers only, so it never touches sample data and
 //! runs in microseconds regardless of file size.
@@ -70,15 +72,9 @@ impl MovieFacts {
         if video == 0 || self.duration <= video || self.timescale == 0 {
             return None;
         }
-        let overhang = self.duration - video;
         // A small tail is muxing granularity; a long one is source content.
         // Never shorten an intentional audio tail just to make the picture loop.
-        if u128::from(overhang) * 1000
-            > u128::from(self.timescale) * u128::from(MAX_VIDEO_OVERHANG_MILLIS)
-        {
-            return None;
-        }
-        Some(video)
+        is_muxing_overhang(self.duration - video, self.timescale).then_some(video)
     }
 
     /// Whether the sound track carries a usable AAC-LC decoder config.
@@ -95,6 +91,12 @@ impl MovieFacts {
             None => false,
         }
     }
+}
+
+/// Whether a tail of `overhang` past the picture, in `timescale`, is short
+/// enough to be muxing overhang rather than sound the clip carries on purpose.
+fn is_muxing_overhang(overhang: u64, timescale: u32) -> bool {
+    u128::from(overhang) * 1000 <= u128::from(timescale) * u128::from(MAX_VIDEO_OVERHANG_MILLIS)
 }
 
 /// Read the movie header and track durations out of an ISO-BMFF file.
@@ -194,6 +196,38 @@ const NORMAL_MEDIA_RATE: u32 = 0x0001_0000;
 /// and `mvhd.duration`. The file length and every chunk offset stay put, so a
 /// `+faststart` layout stays faststart.
 pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Result<()> {
+    edit_sound_track(data, samples, sample_rate, SoundEnd::Media)
+}
+
+/// As [`skip_audio_priming`], and also end the sound with the picture when it
+/// runs past it by no more than muxing overhang.
+///
+/// Behind the skipped priming, the media ends with the encoder's end padding:
+/// the rest of its last frame, up to 23 ms at 44.1 kHz. An MP4 trims it with
+/// the same edit, but a `.ts` cannot signal it, so the remux kept it as sound.
+/// A player that plays files back to back then plays it between them, as
+/// silence over the held last picture. Ending the sound with the picture, as
+/// [`MovieFacts::clamped_movie_duration`] already ends the movie, removes it.
+/// A longer tail is sound the source carries past its picture, and stays.
+pub fn skip_audio_priming_and_padding(
+    data: &mut [u8],
+    samples: u64,
+    sample_rate: u32,
+) -> Result<()> {
+    edit_sound_track(data, samples, sample_rate, SoundEnd::Picture)
+}
+
+/// Where the sound track's edit ends once it skips the priming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoundEnd {
+    /// With the rest of the media.
+    Media,
+    /// With the picture, when the media runs on past it by no more than
+    /// muxing overhang.
+    Picture,
+}
+
+fn edit_sound_track(data: &mut [u8], samples: u64, sample_rate: u32, end: SoundEnd) -> Result<()> {
     let moov = find_box(data, 0, data.len(), b"moov")
         .ok_or_else(|| anyhow!("no moov box: not a readable MP4"))?;
     let mvhd = find_box(data, moov.start, moov.end, b"mvhd")
@@ -203,7 +237,7 @@ pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Re
     ensure!(movie_timescale > 0, "movie timescale is zero");
 
     let mut sound = None;
-    let mut has_video = false;
+    let mut picture = None;
     let mut longest_other_track = 0u64;
     let traks: Vec<BoxSpan> = boxes_of_type(data, moov.start, moov.end, b"trak").collect();
     for trak in traks {
@@ -212,8 +246,9 @@ pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Re
             ensure!(sound.replace(trak).is_none(), "more than one sound track");
             continue;
         }
+        let duration = track_duration(data, &trak)?;
         if handler == Some(*b"vide") {
-            has_video = true;
+            picture = Some(picture.map_or(duration, |longest: u64| longest.max(duration)));
             let opens_empty = track_edits(data, &trak)?
                 .first()
                 .is_some_and(|edit| edit.media_time == EMPTY_EDIT);
@@ -225,10 +260,10 @@ pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Re
                 "the video track still opens with an empty edit"
             );
         }
-        longest_other_track = longest_other_track.max(track_duration(data, &trak)?);
+        longest_other_track = longest_other_track.max(duration);
     }
     let sound = sound.ok_or_else(|| anyhow!("no sound track"))?;
-    ensure!(has_video, "no video track to start the sound with");
+    let picture = picture.ok_or_else(|| anyhow!("no video track to start the sound with"))?;
 
     let (media_timescale, media_duration) = media_timescale_and_duration(data, &sound)?;
     ensure!(
@@ -262,6 +297,16 @@ pub fn skip_audio_priming(data: &mut [u8], samples: u64, sample_rate: u32) -> Re
         .filter(|duration| *duration > 0)
         .ok_or_else(|| anyhow!("skipping {samples} samples leaves no sound to play"))?;
     let duration = u64::try_from(duration)?;
+    let duration = match end {
+        SoundEnd::Picture
+            if picture > 0
+                && duration > picture
+                && is_muxing_overhang(duration - picture, movie_timescale) =>
+        {
+            picture
+        }
+        _ => duration,
+    };
     let movie_duration = longest_other_track.max(duration);
 
     // Encode every field before writing any, so a value that does not fit
@@ -1259,12 +1304,132 @@ mod tests {
         ];
         for (case, mut data, samples, rate) in cases {
             let before = data.clone();
-            assert!(
-                skip_audio_priming(&mut data, samples, rate).is_err(),
-                "{case}"
-            );
-            assert_eq!(data, before, "{case}");
+            for skip in [skip_audio_priming, skip_audio_priming_and_padding] {
+                assert!(skip(&mut data, samples, rate).is_err(), "{case}");
+                assert_eq!(data, before, "{case}");
+            }
         }
+    }
+
+    /// An encoded 6 s clip after both streams restarted, as ffmpeg 4.4
+    /// remuxes it from the `.ts`: 1024 samples of priming, 264600 of sound
+    /// and 616 of end padding, in a 1 ms movie timescale.
+    fn restarted_encode() -> Vec<u8> {
+        let mut moov = mvhd_v0(1000, 6038);
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v0(6000),
+            Some(edts_v0(&[(6000, 0)])),
+            mdhd_v0(90_000, 540_000),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v0(6038),
+            Some(edts_v0(&[(6038, 0)])),
+            mdhd_v0(44_100, 266_240),
+            Some(mp4a_stsd(Some(esds(&[0x12, 0x10])))),
+        ));
+        movie(moov)
+    }
+
+    #[test]
+    fn skipping_priming_and_padding_ends_the_sound_with_the_picture() {
+        let mut data = restarted_encode();
+        let before = data.clone();
+
+        skip_audio_priming_and_padding(&mut data, 1024, 44_100).unwrap();
+
+        // The sound plays samples 1024 to 265624, exactly the 6 s it was
+        // encoded from, and ends with the picture instead of 14 ms after it.
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6000, 1024)]);
+        assert_eq!(sound_track_duration(&data), 6000);
+        assert_eq!(track_edits_of(&data, b"vide").unwrap(), [edit(6000, 0)]);
+        let facts = read_movie_facts(&data).unwrap();
+        assert_eq!(facts.duration, 6000);
+        assert_eq!(facts.clamped_movie_duration(), None);
+        assert_eq!(data.len(), before.len());
+        assert_eq!(data[data.len() - 32..], before[before.len() - 32..]);
+
+        // #430's edit keeps the padding.
+        let mut data = restarted_encode();
+        skip_audio_priming(&mut data, 1024, 44_100).unwrap();
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6014, 1024)]);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 6014);
+    }
+
+    #[test]
+    fn a_90_khz_movie_ends_its_sound_with_the_picture_to_the_tick() {
+        // The same clip as ffmpeg 9 remuxes it, in a 90 kHz movie timescale.
+        let mut moov = mvhd_v1(90_000, 543_347);
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v1(540_000),
+            Some(edts_v1(&[(540_000, 0)])),
+            mdhd_v1(90_000, 540_000),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v1(543_347),
+            Some(edts_v1(&[(543_347, 0)])),
+            mdhd_v1(44_100, 266_240),
+            Some(mp4a_stsd(Some(esds(&[0x12, 0x10])))),
+        ));
+        let mut data = movie(moov);
+
+        skip_audio_priming_and_padding(&mut data, 1024, 44_100).unwrap();
+
+        assert_eq!(
+            track_edits_of(&data, b"soun").unwrap(),
+            [edit(540_000, 1024)]
+        );
+        assert_eq!(sound_track_duration(&data), 540_000);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 540_000);
+    }
+
+    /// A restarted remux with `picture` ms of video and `sound` ms of 44.1 kHz
+    /// sound, in a 1 ms movie timescale.
+    fn restarted_clip(picture: u32, sound: u32) -> Vec<u8> {
+        let mut moov = mvhd_v0(1000, picture.max(sound));
+        moov.extend_from_slice(&edited_trak(
+            b"vide",
+            tkhd_v0(picture),
+            Some(edts_v0(&[(picture, 0)])),
+            mdhd_v0(90_000, picture * 90),
+            None,
+        ));
+        moov.extend_from_slice(&edited_trak(
+            b"soun",
+            tkhd_v0(sound),
+            Some(edts_v0(&[(sound, 0)])),
+            mdhd_v0(44_100, sound * 441 / 10),
+            Some(mp4a_stsd(Some(esds(&[0x12, 0x10])))),
+        ));
+        movie(moov)
+    }
+
+    #[test]
+    fn sound_that_ends_before_the_picture_or_long_after_it_keeps_its_end() {
+        // 3008 samples is 69 ms: the rest ends before the picture, and is not
+        // lengthened to meet it.
+        let mut data = restarted_remux(&[(6500, 6000)], Some(&[(6525, 0)]));
+        skip_audio_priming_and_padding(&mut data, 3008, 44_100).unwrap();
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6456, 3008)]);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 6500);
+
+        // One sample is skipped in a whole tick. A rest of 250 ms past the
+        // picture is still muxing overhang; 251 ms is sound the clip carries
+        // on purpose, as for the movie duration clamp.
+        let mut data = restarted_clip(6000, 6251);
+        skip_audio_priming_and_padding(&mut data, 1, 44_100).unwrap();
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6000, 1)]);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 6000);
+
+        let mut data = restarted_clip(6000, 6252);
+        skip_audio_priming_and_padding(&mut data, 1, 44_100).unwrap();
+        assert_eq!(track_edits_of(&data, b"soun").unwrap(), [edit(6251, 1)]);
+        assert_eq!(read_movie_facts(&data).unwrap().duration, 6251);
     }
 
     #[test]

@@ -969,22 +969,33 @@ async fn copy_only_remux_skips_unsignalled_priming_without_re_encoding() {
         "fixture must open with priming and silence: {silent}"
     );
 
-    // Today's output, which new uploads keep: the sound plays its zeros and
-    // the picture waits 23 ms behind an empty edit for the encoder priming.
-    let plain = dir.path().join("plain.mp4");
-    crate::remux_variant(&ts, &plain, "stream_720p", crate::MediaPolicy::AllowEncode)
-        .await
-        .unwrap();
-    let plain_mp4 = tokio::fs::read(&plain).await.unwrap();
-    assert_eq!(sound_media_starts(&plain_mp4), [0]);
-    assert!(picture_opens_empty(&plain_mp4));
-    assert_eq!(pcm(&plain).await[..silent], source[..silent]);
+    // An allow-encode remux skips only the encoder priming that the `.ts`
+    // carries ahead of the picture. The zeros after it are the upload's own
+    // sound, and play.
+    let encoded = dir.path().join("encoded.mp4");
+    crate::remux_variant(
+        &ts,
+        &encoded,
+        "stream_720p",
+        crate::MediaPolicy::AllowEncode,
+    )
+    .await
+    .unwrap();
+    let encoded_mp4 = tokio::fs::read(&encoded).await.unwrap();
+    assert_eq!(sound_media_starts(&encoded_mp4), [1024]);
+    assert!(!picture_opens_empty(&encoded_mp4));
+    let played = pcm(&encoded).await;
+    assert_eq!(played[..], source[1024..1024 + played.len()]);
+    assert_eq!(
+        played.iter().take_while(|s| **s == 0.0).count(),
+        silent - 1024
+    );
 
     crate::remux_ts_to_fmp4(&hls, crate::MediaPolicy::CopyOnly)
         .await
         .unwrap();
     let expected_frames = frames(&ts).await;
-    let expected_packets = audio_packets(&plain).await;
+    let expected_packets = audio_packets(&encoded).await;
     for name in ["stream_720p.mp4", "stream_480p.mp4"] {
         let mp4 = hls.join(name);
         let data = tokio::fs::read(&mp4).await.unwrap();
