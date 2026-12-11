@@ -385,7 +385,9 @@ mod tests {
         };
 
         let expected = match case.as_str() {
-            "active" | "active_rendition" | "delayed_publish" | "appeal" => StatusCode::OK,
+            "active" | "active_rendition" | "delayed_publish" | "appeal" | "pending" => {
+                StatusCode::OK
+            }
             "source_unavailable" | "lost_permit_reply" => StatusCode::OK,
             "webhook_token" => StatusCode::UNAUTHORIZED,
             "checksum_mismatch" => StatusCode::CONFLICT,
@@ -396,8 +398,7 @@ mod tests {
             | "wrong_worker_primary"
             | "lost_worker_reply"
             | "invalid_worker_evidence" => StatusCode::BAD_GATEWAY,
-            "pending"
-            | "age_restricted"
+            "age_restricted"
             | "denied_during_prep"
             | "ready_delete_failure"
             | "age_gate_after_put"

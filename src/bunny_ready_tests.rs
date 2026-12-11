@@ -283,10 +283,18 @@ fn bunny_hls_family_contract() {
             StatusCode::OK
         )
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&pending.take_body_bytes()).unwrap()["paths"],
-        json!([])
-    );
+    let pending_body: Value = serde_json::from_slice(&pending.take_body_bytes()).unwrap();
+    let pending_paths = pending_body["paths"].as_array().unwrap();
+    assert_eq!(pending_paths.len(), 4);
+    assert!(pending_paths.contains(&rows[4]["path"]));
+    for row in &rows[5..] {
+        assert!(pending_paths.contains(&row["path"]));
+    }
+    for gated in ["age_restricted", "restricted"] {
+        control("policy-status", gated);
+        assert_eq!(selected(&selection), json!([]), "{gated}");
+    }
+    control("policy-status", "pending");
     for blocker in ["quarantine", "tombstone", "vanish"] {
         control("policy-blocker", blocker);
         assert_eq!(

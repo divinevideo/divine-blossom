@@ -523,8 +523,12 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
             return Err(denied());
         }
     }
-    // Let canonical delivery perform the viewer challenge or owner check.
-    if metadata.status != BlobStatus::Active || !metadata.mime_type.starts_with("video/") || metadata.size == 0 {
+    // Reactive moderation serves Active and Pending public videos; age-gated,
+    // restricted, banned, deleted, and quarantined blobs stay off Bunny.
+    if !matches!(metadata.status, BlobStatus::Active | BlobStatus::Pending)
+        || !metadata.mime_type.starts_with("video/")
+        || metadata.size == 0
+    {
         return Ok(None);
     }
     Ok(Some(metadata))

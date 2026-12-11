@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import urllib.parse
 
@@ -16,11 +17,93 @@ from b2_playback_family import _master, _variant, validate_source_identity
 from sync_b2_originals import JsonHTTP, ControlAPIError, Budget
 
 HEX = re.compile(r'[0-9a-f]{64}\Z')
+HEX_IN_URL = re.compile(r'(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])')
 MAX_OBJECT = 16 * 1024 * 1024
 MAX_PLAYLIST = 64 * 1024
+MAX_SEED_PARENTS = 1000
+MAX_SEED_RESPONSE_BYTES = 2 * 1024 * 1024
+ALLOWED_SEED_HOSTS = frozenset({'api.divine.video', 'relay.divine.video'})
 HLS = tuple(f'hls/stream_{r}.ts' for r in ('720p', '480p')) + tuple(
     f'hls/stream_{r}.m3u8' for r in ('720p', '480p')) + ('hls/master.m3u8',)
 SUFFIXES = ('', '720p.mp4', '480p.mp4') + HLS
+
+
+def extract_seed_hashes(payload, *, limit=MAX_SEED_PARENTS):
+    """Extract ordered unique lowercase 64-hex parent hashes from a Funnelcake API payload."""
+    items = payload if isinstance(payload, list) else (
+        payload.get('videos') if isinstance(payload, dict) and isinstance(payload.get('videos'), list) else
+        payload.get('data') if isinstance(payload, dict) and isinstance(payload.get('data'), list) else []
+    )
+    seen, out = set(), []
+    for item in items:
+        if len(out) >= limit:
+            break
+        candidate = None
+        if isinstance(item, str):
+            raw = item.strip().lower()
+            if HEX.fullmatch(raw):
+                candidate = raw
+        elif isinstance(item, dict):
+            for key in ('sha256', 'hash'):
+                val = item.get(key)
+                if isinstance(val, str) and HEX.fullmatch(val.strip().lower()):
+                    candidate = val.strip().lower()
+                    break
+            if candidate is None:
+                for key in ('video_url', 'url'):
+                    val = item.get(key)
+                    if isinstance(val, str):
+                        path = urllib.parse.urlsplit(val).path.lower()
+                        match = HEX_IN_URL.search(path)
+                        if match:
+                            candidate = match.group(1)
+                            break
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            out.append(candidate)
+    return out
+
+
+def fetch_seed_hashes(url, http=None, *, limit=MAX_SEED_PARENTS):
+    """Fetch bounded priority parent hashes from an allowlisted HTTPS API endpoint."""
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != 'https' or parsed.netloc.lower() not in ALLOWED_SEED_HOSTS
+            or parsed.fragment):
+        raise ValueError('seed URL must target an allowlisted HTTPS host')
+    client = http or JsonHTTP({'User-Agent': 'divine-bunny-enrollment/1'})
+    reply = client.request(url, max_response_bytes=MAX_SEED_RESPONSE_BYTES, timeout=30)
+    return extract_seed_hashes(reply, limit=limit)
+
+
+def read_seed_file(path, *, limit=MAX_SEED_PARENTS):
+    path = Path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077
+                or st.st_size > MAX_SEED_RESPONSE_BYTES):
+            raise ValueError('seed file must be a private bounded regular file')
+        with os.fdopen(fd, 'rb') as handle:
+            fd = None
+            raw_bytes = handle.read(MAX_SEED_RESPONSE_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw_bytes) > MAX_SEED_RESPONSE_BYTES:
+        raise ValueError('seed file exceeds size bound')
+    seen, out = set(), []
+    for line in raw_bytes.decode('utf-8').splitlines():
+        if len(out) >= limit:
+            break
+        raw = line.strip().lower()
+        if not raw or raw.startswith('#'):
+            continue
+        if not HEX.fullmatch(raw):
+            raise ValueError('invalid seed hash')
+        if raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return out
 
 
 def digest(body):
@@ -112,7 +195,8 @@ class State:
         if previous is not None and previous != expected:
             self.close()
             raise ValueError('journal belongs to another source scope')
-        if 'scheduled' not in {r[1] for r in self.db.execute('pragma table_info(jobs)')}:
+        columns = {r[1] for r in self.db.execute('pragma table_info(jobs)')}
+        if 'scheduled' not in columns:
             # SQLite DDL needs an explicit transaction. A restart must see
             # either the complete legacy journal or the complete migration.
             self.db.execute('begin')
@@ -123,6 +207,10 @@ class State:
                 progress = self.data(parent)
                 if not progress.get('ready') and not progress.get('published'):
                     self.db.execute("update jobs set status='observed' where parent=?", (parent,))
+        if 'priority' not in columns:
+            if not self.db.in_transaction:
+                self.db.execute('begin')
+            self.db.execute('alter table jobs add column priority integer not null default 0')
         self.set_setting('binding', expected)
         self.db.execute("update jobs set status='uncertain' where status='inflight'")
         self.db.commit()
@@ -139,6 +227,47 @@ class State:
     def set_setting(self, key, value):
         self.db.execute('insert or replace into settings values (?,?)', (key, value))
         self.db.commit()
+
+    def seed(self, parents, *, dry_run=False):
+        """Enqueue unseen parents or promote queued/pending parents ahead of lexical backlog.
+
+        Already-terminal or fenced states (ready, refused, observed, uncertain, inflight)
+        are left untouched so repeated trending polls never starve un-enrolled items or
+        trigger redundant re-verification. Monotonic seq is preserved for LRU eviction.
+        """
+        ordered = []
+        seen = set()
+        for parent in parents:
+            if not HEX.fullmatch(parent):
+                raise ValueError('invalid seed parent')
+            if parent not in seen:
+                seen.add(parent)
+                ordered.append(parent)
+        if not ordered:
+            return 0
+        added_or_promoted = 0
+        with self.db:
+            for parent in ordered:
+                row = self.db.execute('select status from jobs where parent=?', (parent,)).fetchone()
+                if row is not None:
+                    if row[0] in ('queued', 'pending'):
+                        self.db.execute('update jobs set scheduled=1, priority=1 where parent=?', (parent,))
+                        added_or_promoted += 1
+                    continue
+                if self.db.execute('select count(*) from jobs').fetchone()[0] >= 10000:
+                    self.db.execute("""
+                        delete from jobs where parent=(
+                            select parent from jobs where status='observed' or (status='ready' and ?)
+                            order by seq limit 1)
+                    """, (not dry_run,))
+                    if self.db.execute('select count(*) from jobs').fetchone()[0] >= 10000:
+                        raise QueueFull('journal queue saturated')
+                seq = self.db.execute('select coalesce(max(seq),0)+1 from jobs').fetchone()[0]
+                self.db.execute(
+                    "insert into jobs(parent,status,data,seq,scheduled,priority) values (?,'queued','{}',?,1,1)",
+                    (parent, seq))
+                added_or_promoted += 1
+        return added_or_promoted
 
     def page(self, parents, cursor, *, dry_run=False):
         with self.db:
@@ -173,12 +302,16 @@ class State:
     def save(self, parent, status, data, *, scheduled=None):
         if scheduled is None:
             scheduled = status in ('pending', 'observed')
-        self.db.execute('update jobs set status=?,data=?,scheduled=?,seq=(select max(seq)+1 from jobs) where parent=?',
-                        (status, json.dumps(data, sort_keys=True), scheduled, parent))
+        keep_priority = 1 if status in ('queued', 'pending') else 0
+        self.db.execute(
+            'update jobs set status=?,data=?,scheduled=?,priority=priority*?,seq=(select max(seq)+1 from jobs) where parent=?',
+            (status, json.dumps(data, sort_keys=True), scheduled, keep_priority, parent))
         self.db.commit()
 
     def rotate(self, parent):
-        self.db.execute('update jobs set seq=(select max(seq)+1 from jobs) where parent=?', (parent,))
+        self.db.execute(
+            'update jobs set priority=0,seq=(select max(seq)+1 from jobs) where parent=?',
+            (parent,))
         self.db.commit()
 
     def observed(self, parent, dry_run):
@@ -208,7 +341,8 @@ class State:
 
     def pending(self, limit):
         return [r[0] for r in self.db.execute(
-            "select parent from jobs where scheduled=1 and status not in ('uncertain','inflight') order by seq limit ?", (limit,))]
+            "select parent from jobs where scheduled=1 and status not in ('uncertain','inflight') "
+            "order by priority desc, seq limit ?", (limit,))]
 
 
 class Reconciler:
@@ -219,7 +353,8 @@ class Reconciler:
     def _metadata(self, parent):
         record = self.kv.metadata(parent)
         if (not isinstance(record, dict) or record.get('sha256') != parent
-                or record.get('status') != 'active' or record.get('transcode_status') != 'complete'
+                or record.get('status') not in ('active', 'pending')
+                or record.get('transcode_status') != 'complete'
                 or not isinstance(record.get('type'), str) or not record['type'].startswith('video/')
                 or type(record.get('transcode_generation')) is not int or record['transcode_generation'] <= 0):
             raise Ineligible()
@@ -351,11 +486,18 @@ class Reconciler:
         self.state.save(parent, 'ready', progress)
         return 'ready'
 
-    def cycle(self, *, max_pages, page_size, max_parents, max_bytes, dry_run=False):
-        if not (1 <= max_pages <= 100 and 1 <= page_size <= 100 and 1 <= max_parents <= 1000
+    def cycle(self, *, max_pages, page_size, max_parents, max_bytes, dry_run=False, seed_parents=None):
+        if not (0 <= max_pages <= 100 and 1 <= page_size <= 100 and 1 <= max_parents <= 1000
                 and type(max_bytes) is int and max_bytes > 0):
             raise ValueError('invalid enrollment bounds')
+        if max_pages == 0 and seed_parents is None:
+            raise ValueError('invalid enrollment bounds')
         report = Counter()
+        if seed_parents:
+            try:
+                report['seeded'] += self.state.seed(seed_parents, dry_run=dry_run)
+            except QueueFull:
+                report['saturated'] += 1
         for _ in range(max_pages):
             parents, cursor = self.kv.page(self.state.setting('cursor'), page_size)
             try:
@@ -572,6 +714,10 @@ def main(argv=None):
     parser.add_argument('--max-pages', type=int, default=1)
     parser.add_argument('--page-size', type=int, default=100)
     parser.add_argument('--max-parents', type=int, default=1)
+    parser.add_argument('--seed-url', action='append', default=[],
+                        help='Optional allowlisted HTTPS API URL returning trending/priority videos to enroll first')
+    parser.add_argument('--seed-file', type=Path,
+                        help='Optional private 0600 file of lowercase 64-hex parent hashes to enroll first')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--export-ready', type=Path, help='Optional private fixture inventory for CDN probes')
     args = parser.parse_args(argv)
@@ -584,6 +730,17 @@ def main(argv=None):
         lock_fd = os.open(args.state_dir / 'worker.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(lock_fd, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seed_parents = None
+            if args.seed_file is not None or args.seed_url:
+                seed_parents = []
+                if args.seed_file is not None:
+                    seed_parents.extend(read_seed_file(args.seed_file, limit=MAX_SEED_PARENTS))
+                for url in args.seed_url:
+                    remaining = MAX_SEED_PARENTS - len(seed_parents)
+                    if remaining <= 0:
+                        break
+                    seed_parents.extend(fetch_seed_hashes(url, limit=remaining))
+                seed_parents = seed_parents[:MAX_SEED_PARENTS]
             from google.cloud import storage
             gcs = storage.Client()
             s3 = None
@@ -605,7 +762,7 @@ def main(argv=None):
                     source('original'), source('derived'), GCSProducer(config['coordination_bucket'], gcs),
                     BunnyAdmin(os.environ['BUNNY_PILOT_ADMIN_TOKEN']), state).cycle(
                         max_pages=args.max_pages, page_size=args.page_size, max_parents=args.max_parents,
-                        max_bytes=args.max_bytes, dry_run=args.dry_run)
+                        max_bytes=args.max_bytes, dry_run=args.dry_run, seed_parents=seed_parents)
                 if args.export_ready is not None:
                     report['exported_ready_inventory'] = int(state.export_ready(args.export_ready))
                 print(json.dumps(report, sort_keys=True))
