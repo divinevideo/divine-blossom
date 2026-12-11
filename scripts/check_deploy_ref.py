@@ -280,6 +280,23 @@ def evaluate_cloud_run_service(
             "Wait for reconciliation to settle and retry."
         )
 
+    spec = service.get("spec")
+    spec_traffic = spec.get("traffic") if isinstance(spec, dict) else None
+    spec_routes_100_to_latest = isinstance(spec_traffic, list) and any(
+        isinstance(entry, dict)
+        and entry.get("latestRevision") is True
+        and entry.get("percent") == 100
+        for entry in spec_traffic
+    )
+    if not spec_routes_100_to_latest:
+        raise DeployRefError(
+            "Cloud Run spec.traffic does not route 100% to latestRevision; "
+            "an operator traffic pin or split is active and gcloud run deploy will preserve it. "
+            "Verify the intended revision and restore traffic with "
+            "'gcloud run services update-traffic blossom-upload-rust --to-latest "
+            "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
+        )
+
     latest_ready = status.get("latestReadyRevisionName")
     latest_created = status.get("latestCreatedRevisionName")
     if not isinstance(latest_ready, str) or not latest_ready.strip():
@@ -315,15 +332,15 @@ def evaluate_cloud_run_service(
     traffic = status.get("traffic")
     full_traffic_on_ready = isinstance(traffic, list) and any(
         isinstance(entry, dict)
+        and entry.get("latestRevision") is True
         and entry.get("revisionName") == latest_ready
         and entry.get("percent") == 100
         for entry in traffic
     )
     if not full_traffic_on_ready:
         raise DeployRefError(
-            f"Cloud Run traffic is not 100% on latestReadyRevisionName ({latest_ready}); "
-            "an operator traffic pin or split is active and gcloud run deploy will preserve it. "
-            "Verify the intended revision and restore traffic with "
+            f"Cloud Run status.traffic is not 100% on latestRevision ({latest_ready}); "
+            "wait for traffic migration to settle or verify traffic routing with "
             "'gcloud run services update-traffic blossom-upload-rust --to-latest "
             "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
         )
@@ -366,11 +383,32 @@ def evaluate_cloud_run_service(
         )
 
     if ready is None:
-        raise DeployRefError(
-            f"live readiness payload is required to verify built image provenance for {latest_ready}"
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision=latest_ready,
+            reason="readiness_unavailable",
+            message=(
+                f"Live /delete-blobs/ready response unavailable for {latest_ready}; "
+                "deploy required to restore verified readiness."
+            ),
         )
     if not isinstance(ready, dict):
         raise DeployRefError("Cloud Run readiness payload must be a JSON object")
+
+    raw_ready_rev = ready.get("revision")
+    ready_rev = raw_ready_rev.strip() if isinstance(raw_ready_rev, str) else ""
+    if ready_rev != latest_ready:
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision=latest_ready,
+            reason="readiness_revision_mismatch",
+            message=(
+                f"Live /delete-blobs/ready revision ({ready_rev or 'unset'}) "
+                f"does not match serving revision ({latest_ready}); deploy required."
+            ),
+        )
 
     raw_baked = ready.get("upload_tree_sha")
     baked_hash = raw_baked.strip().lower() if isinstance(raw_baked, str) else ""

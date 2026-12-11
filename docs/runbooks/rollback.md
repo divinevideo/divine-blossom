@@ -188,9 +188,15 @@ one `fastly-deploy` concurrency lock:
   explicitly restore traffic (`gcloud run services update-traffic
   blossom-upload-rust --to-latest --project=rich-compiler-479518-d2
   --region=us-central1`) before retrying.
-- Before manually rolling back Cloud Run or Fastly, confirm no `deploy` job is
-  running or queued in `fastly-deploy` so CI does not immediately publish over
-  the rollback.
+- Before manually rolling back Cloud Run or Fastly while `main` CI is active,
+  first pause automatic publishing by deleting `FASTLY_OUTER_DIAGNOSTICS_ACTIVE`
+  (`gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo
+  divinevideo/divine-blossom`) so runs still in `test` cannot enter
+  `fastly-deploy` and overwrite the rollback after your check. Then drain or
+  cancel any running or queued `main` CI runs (including jobs still in `test` as
+  well as `deploy` jobs in `fastly-deploy`), activate the rollback, and restore
+  `FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true` only after verifying outer VCL and
+  deciding to resume automatic publishes.
 - If `main` has advanced past a failed run (or after cancelling a pre-guard
   run), do **not** blindly dispatch `publish_compute=true` on `main`. First
   verify the active outer VCL matches current `main` (`envchain fastly-readonly

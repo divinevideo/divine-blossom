@@ -59,12 +59,19 @@ def _healthy_cloud_run_service(
     observed_generation: int = 59,
     ready_rev: str = "blossom-upload-rust-00054-abc",
     created_rev: str = "blossom-upload-rust-00054-abc",
+    spec_traffic: list[dict] | None = None,
 ) -> dict:
+    if spec_traffic is None:
+        spec_traffic = [
+            {"latestRevision": True, "percent": 100},
+            {"revisionName": "blossom-upload-rust-00033-vtc", "tag": "contract-v252"},
+        ]
     return {
         "metadata": {
             "generation": generation,
             "labels": {"cloud.googleapis.com/location": "us-central1"},
         },
+        "spec": {"traffic": spec_traffic},
         "status": {
             "observedGeneration": observed_generation,
             "latestCreatedRevisionName": created_rev,
@@ -104,7 +111,11 @@ def _healthy_cloud_run_revision(
     }
 
 
-def _healthy_ready_payload(tree_hash: str | None) -> dict:
+def _healthy_ready_payload(
+    tree_hash: str | None,
+    *,
+    revision: str | None = "blossom-upload-rust-00054-abc",
+) -> dict:
     payload: dict = {
         "status": "ready",
         "contract": "vanish-batch-v2",
@@ -117,6 +128,8 @@ def _healthy_ready_payload(tree_hash: str | None) -> dict:
     }
     if tree_hash is not None:
         payload["upload_tree_sha"] = tree_hash
+    if revision is not None:
+        payload["revision"] = revision
     return payload
 
 
@@ -327,20 +340,58 @@ class CloudRunReconciliationTests(unittest.TestCase):
             )
         self.assertIn("still reconciling", str(ctx.exception))
 
-    def test_fails_fast_when_operator_traffic_pin_or_split_is_active(self) -> None:
-        service = _healthy_cloud_run_service()
-        service["status"]["traffic"] = [
-            {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
-        ]
+    def test_fails_fast_when_spec_traffic_pins_same_or_older_revision_or_failed_rev(self) -> None:
+        pinned_same = _healthy_cloud_run_service(
+            spec_traffic=[
+                {"revisionName": "blossom-upload-rust-00054-abc", "percent": 100}
+            ]
+        )
         with self.assertRaises(guard.DeployRefError) as ctx:
             guard.evaluate_cloud_run_service(
-                service,
-                revision=_healthy_cloud_run_revision(self.EXPECTED),
-                ready=_healthy_ready_payload(self.EXPECTED),
+                pinned_same,
+                revision=_healthy_cloud_run_revision(self.OTHER),
+                ready=None,
                 expected_tree_hash=self.EXPECTED,
             )
-        self.assertIn("operator traffic pin or split", str(ctx.exception))
+        self.assertIn("spec.traffic", str(ctx.exception))
         self.assertIn("--to-latest", str(ctx.exception))
+
+        pinned_with_failed_rev = _healthy_cloud_run_service(
+            created_rev="blossom-upload-rust-00055-bad",
+            spec_traffic=[
+                {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
+            ],
+        )
+        with self.assertRaises(guard.DeployRefError) as ctx2:
+            guard.evaluate_cloud_run_service(
+                pinned_with_failed_rev,
+                revision=_healthy_cloud_run_revision(self.OTHER),
+                ready=None,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("spec.traffic", str(ctx2.exception))
+
+    def test_preflight_allows_repair_deploy_when_readiness_endpoint_unavailable(self) -> None:
+        decision = guard.evaluate_cloud_run_service(
+            _healthy_cloud_run_service(),
+            revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready=None,
+            expected_tree_hash=self.EXPECTED,
+        )
+        self.assertTrue(decision.should_deploy)
+        self.assertEqual(decision.reason, "readiness_unavailable")
+
+    def test_rejects_readiness_response_from_different_revision(self) -> None:
+        decision = guard.evaluate_cloud_run_service(
+            _healthy_cloud_run_service(),
+            revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready=_healthy_ready_payload(
+                self.EXPECTED, revision="blossom-upload-rust-00053-old"
+            ),
+            expected_tree_hash=self.EXPECTED,
+        )
+        self.assertTrue(decision.should_deploy)
+        self.assertEqual(decision.reason, "readiness_revision_mismatch")
 
     def test_deploys_when_revision_env_missing_cleared_or_mismatched(self) -> None:
         for live_env in (None, "", self.OTHER):
@@ -388,7 +439,7 @@ class CloudRunReconciliationTests(unittest.TestCase):
         self.assertTrue(decision.should_deploy)
         self.assertEqual(decision.reason, "service_not_ready")
 
-    def test_fails_closed_when_revision_or_ready_payload_missing_or_mismatched(self) -> None:
+    def test_fails_closed_when_revision_payload_missing_or_mismatched(self) -> None:
         with self.assertRaises(guard.DeployRefError):
             guard.evaluate_cloud_run_service(
                 _healthy_cloud_run_service(),
@@ -403,13 +454,6 @@ class CloudRunReconciliationTests(unittest.TestCase):
                     self.EXPECTED, name="blossom-upload-rust-00053-old"
                 ),
                 ready=_healthy_ready_payload(self.EXPECTED),
-                expected_tree_hash=self.EXPECTED,
-            )
-        with self.assertRaises(guard.DeployRefError):
-            guard.evaluate_cloud_run_service(
-                _healthy_cloud_run_service(),
-                revision=_healthy_cloud_run_revision(self.EXPECTED),
-                ready=None,
                 expected_tree_hash=self.EXPECTED,
             )
 
@@ -552,13 +596,13 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
             deploy_job.index("name: Verify deployed upload revision is serving 100% traffic"),
         )
         self.assertLess(
-            deploy_job.index("id: deploy-ref-final"),
-            deploy_job.index("fastly compute publish"),
-        )
-        self.assertLess(
             deploy_job.index(
                 "name: Verify serving upload revision and batch cleanup contract before publish"
             ),
+            deploy_job.index("id: deploy-ref-final"),
+        )
+        self.assertLess(
+            deploy_job.index("id: deploy-ref-final"),
             deploy_job.index("fastly compute publish"),
         )
 

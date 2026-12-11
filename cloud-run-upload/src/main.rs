@@ -865,6 +865,13 @@ fn baked_upload_tree_sha() -> Option<&'static str> {
         .as_deref()
 }
 
+fn runtime_revision() -> Option<String> {
+    std::env::var("K_REVISION")
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 async fn handle_delete_blobs_ready() -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ready",
@@ -876,6 +883,7 @@ async fn handle_delete_blobs_ready() -> impl IntoResponse {
         "bunny_pilot_worker": "verified-v2",
         "delivery_probe": "authenticated-v1",
         "upload_tree_sha": baked_upload_tree_sha(),
+        "revision": runtime_revision(),
     }))
 }
 
@@ -2242,6 +2250,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["private_family_cleanup"], "all-versions-v1");
         assert!(body.get("upload_tree_sha").is_some());
+        assert!(body.get("revision").is_some());
     }
 
     #[test]
