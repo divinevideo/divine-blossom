@@ -3601,13 +3601,15 @@ fn invalidate_bunny_pilot(hashes: &[String], delivery_targets: usize) -> Result<
                 Err(BlossomError::NotFound(_)) => Ok(true),
                 Err(error) => Err(error),
             },
-            |newly_denied, check_gate| {
-                // The first execution may also spend seven policy reads and two
-                // gate-claim reads. When outer Bunny delivery zones also purge
-                // in this execution (up to four hosts during rotation), claim
-                // the denial gate first and defer B2/pilot work to drain so the
-                // execution stays within Fastly's 32-subrequest ceiling.
-                if newly_denied && delivery_targets > 0 {
+            |newly_denied, readback_retried, check_gate| {
+                // The first execution may also spend seven policy reads, two
+                // gate-claim reads, and up to two lag-readback retries. When
+                // outer Bunny delivery zones also purge in this execution (up to
+                // four hosts during rotation), or when gate-claim readback
+                // retried on KV origin lag, claim the denial gate first and
+                // defer B2/pilot work to drain so the execution stays within
+                // Fastly's 32-subrequest ceiling.
+                if newly_denied && (delivery_targets > 0 || readback_retried) {
                     crate::bunny_ready::invalidate(hash)?;
                     return Err(BlossomError::StorageError(
                         "Bunny pilot eviction pending bounded retry".into(),

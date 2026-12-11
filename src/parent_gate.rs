@@ -660,6 +660,7 @@ pub(crate) fn archive_owned(hash:&str,attempt:&str)->Result<bool> {
 pub(crate) fn bunny_claim(hash: &str, attempt: &str) -> Result<String> {
     let observed = refresh_lagging_copying_gate(hash, attempt, lookup_bunny_gate(hash)?)?;
     claim_observed_bunny_gate(hash, attempt, observed, &BUNNY_PUBLISH_CLAIM_READBACK_DELAYS_MS)
+        .map(|(generation, _)| generation)
 }
 
 /// Bounded read-after-write retry schedules sized to keep worst-case backend
@@ -758,13 +759,14 @@ fn refresh_lagging_copying_gate(
         return Ok(observed);
     }
     let stale_generation = generation.clone();
-    retry_bunny_gate_after_delay(
+    retry_bunny_gate_after_delay_counted(
         observed,
         || lookup_bunny_gate(hash),
         Some(&stale_generation),
         &BUNNY_PUBLISH_REFRESH_DELAYS_MS,
         wait_bunny_gate_interval,
     )
+    .map(|(observed, _)| observed)
 }
 
 fn is_stale_bunny_readback(observed: Option<&Observed>, previous_generation: Option<&str>) -> bool {
@@ -776,38 +778,64 @@ fn is_stale_bunny_readback(observed: Option<&Observed>, previous_generation: Opt
 }
 
 /// Poll `read` after sleeping each interval in `delays_ms` until the origin
-/// advances past `previous_generation` (or exhausts the bounded backoff).
-fn retry_bunny_gate_after_delay(
+/// advances past `previous_generation` (or exhausts the bounded backoff),
+/// returning the final observation and how many retry polls were executed.
+fn retry_bunny_gate_after_delay_counted(
     mut observed: Option<Observed>,
     mut read: impl FnMut() -> Result<Option<Observed>>,
     previous_generation: Option<&str>,
     delays_ms: &[u64],
     mut sleep: impl FnMut(std::time::Duration) -> Result<()>,
-) -> Result<Option<Observed>> {
+) -> Result<(Option<Observed>, usize)> {
+    let mut retries = 0;
     for &ms in delays_ms {
         sleep(std::time::Duration::from_millis(ms))?;
+        retries += 1;
         observed = read()?;
         if !is_stale_bunny_readback(observed.as_ref(), previous_generation) {
-            return Ok(observed);
+            return Ok((observed, retries));
         }
     }
-    Ok(observed)
+    Ok((observed, retries))
+}
+
+#[cfg(test)]
+fn retry_bunny_gate_after_delay(
+    observed: Option<Observed>,
+    read: impl FnMut() -> Result<Option<Observed>>,
+    previous_generation: Option<&str>,
+    delays_ms: &[u64],
+    sleep: impl FnMut(std::time::Duration) -> Result<()>,
+) -> Result<Option<Observed>> {
+    retry_bunny_gate_after_delay_counted(observed, read, previous_generation, delays_ms, sleep)
+        .map(|(observed, _)| observed)
 }
 
 /// Fastly KV writes (`InsertMode::Add` and CAS updates) can lag briefly before
 /// materializing on `kv_origin`; read once immediately and only sleep/retry
 /// while origin still shows `None` or the pre-write generation.
-fn read_back_bunny_gate(
+fn read_back_bunny_gate_counted(
     mut read: impl FnMut() -> Result<Option<Observed>>,
     previous_generation: Option<&str>,
     delays_ms: &[u64],
     sleep: impl FnMut(std::time::Duration) -> Result<()>,
-) -> Result<Option<Observed>> {
+) -> Result<(Option<Observed>, usize)> {
     let observed = read()?;
     if !is_stale_bunny_readback(observed.as_ref(), previous_generation) {
-        return Ok(observed);
+        return Ok((observed, 0));
     }
-    retry_bunny_gate_after_delay(observed, read, previous_generation, delays_ms, sleep)
+    retry_bunny_gate_after_delay_counted(observed, read, previous_generation, delays_ms, sleep)
+}
+
+#[cfg(test)]
+fn read_back_bunny_gate(
+    read: impl FnMut() -> Result<Option<Observed>>,
+    previous_generation: Option<&str>,
+    delays_ms: &[u64],
+    sleep: impl FnMut(std::time::Duration) -> Result<()>,
+) -> Result<Option<Observed>> {
+    read_back_bunny_gate_counted(read, previous_generation, delays_ms, sleep)
+        .map(|(observed, _)| observed)
 }
 
 fn claim_observed_bunny_gate(
@@ -815,12 +843,12 @@ fn claim_observed_bunny_gate(
     attempt: &str,
     observed: Option<Observed>,
     readback_delays_ms: &[u64],
-) -> Result<String> {
+) -> Result<(String, usize)> {
     let (previous_generation, previous) = match observed {
         Some(Observed {
             gate: Gate::Copying { attempt_id },
             generation,
-        }) if attempt_id == attempt => return Ok(generation),
+        }) if attempt_id == attempt => return Ok((generation, 0)),
         Some(Observed {
             gate: Gate::Released { .. },
             generation: prev,
@@ -840,17 +868,17 @@ fn claim_observed_bunny_gate(
         },
         previous,
     )?;
-    let current = read_back_bunny_gate(
+    let (current, retries) = read_back_bunny_gate_counted(
         || lookup_bunny_gate(hash),
         previous_generation.as_deref(),
         readback_delays_ms,
         wait_bunny_gate_interval,
-    )?
-    .ok_or_else(unavailable)?;
+    )?;
+    let current = current.ok_or_else(unavailable)?;
     if hold_reason(Some(&current), attempt, None).is_some() {
         return Err(stale());
     }
-    Ok(current.generation)
+    Ok((current.generation, retries))
 }
 
 /// The generation was read at origin for this exact attempt. A takeover or
@@ -875,7 +903,7 @@ pub(crate) fn await_bunny_release_visible(hash: &str, previous_generation: &str)
     if !kv_origin_lag_possible() {
         return;
     }
-    let _ = retry_bunny_gate_after_delay(
+    let _ = retry_bunny_gate_after_delay_counted(
         None,
         || lookup_bunny_gate(hash),
         Some(previous_generation),
@@ -886,25 +914,27 @@ pub(crate) fn await_bunny_release_visible(hash: &str, previous_generation: &str)
 
 /// Run a delivery-replica removal with copy exclusion. The permanent erasure
 /// state already excludes every publisher and is never released here.
+/// Passes `(newly_denied, readback_retried, check_gate)` to `remove` so callers
+/// can defer tail work to drain when lag-readback retries consumed subrequests.
 pub(crate) fn with_delivery_removal<T>(
     hash: &str,
     should_revoke: impl FnOnce() -> Result<bool>,
-    remove: impl FnOnce(bool, &dyn Fn() -> Result<()>) -> Result<T>,
+    remove: impl FnOnce(bool, bool, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<Option<T>> {
     let observed = lookup_bunny_gate(hash)?;
     let attempt = format!("bunny-cleanup-{hash}");
-    let (generation, newly_denied) = match observed {
+    let (generation, newly_denied, readback_retried) = match observed {
         Some(Observed {
             gate: Gate::Erasing {},
             ..
-        }) => return remove(false, &|| Ok(())).map(Some),
+        }) => return remove(false, false, &|| Ok(())).map(Some),
         Some(Observed {
             gate: Gate::Copying { attempt_id },
             generation,
-        }) if attempt_id == attempt => (generation, false),
+        }) if attempt_id == attempt => (generation, false, false),
         observed => {
             let revoke = format!("bunny-revoke-{hash}");
-            let previous = claim_observed_bunny_gate(
+            let (previous, revoke_retries) = claim_observed_bunny_gate(
                 hash,
                 &revoke,
                 observed,
@@ -927,20 +957,20 @@ pub(crate) fn with_delivery_removal<T>(
                 },
                 Some(generation(&previous).ok_or_else(unavailable)?),
             )?;
-            let current = read_back_bunny_gate(
+            let (current, cleanup_retries) = read_back_bunny_gate_counted(
                 || lookup_bunny_gate(hash),
                 Some(&previous),
                 &BUNNY_REMOVAL_READBACK_DELAYS_MS,
                 wait_bunny_gate_interval,
-            )?
-            .ok_or_else(unavailable)?;
+            )?;
+            let current = current.ok_or_else(unavailable)?;
             if hold_reason(Some(&current), &attempt, None).is_some() {
                 return Err(stale());
             }
-            (current.generation, true)
+            (current.generation, true, revoke_retries + cleanup_retries > 0)
         }
     };
-    let result = remove(newly_denied, &|| {
+    let result = remove(newly_denied, readback_retried, &|| {
         check_bunny_gate(hash, &attempt, &generation)
     })?;
     bunny_release(hash, &attempt, &generation)?;
@@ -1787,9 +1817,46 @@ mod tests {
     }
 
     #[test]
+    fn wait_bunny_gate_interval_and_lag_readback_execute_under_host_timer() {
+        // Exercises the real wasm32 `fastly_async_io::select` host timer under Viceroy
+        // (and std::thread::sleep on host targets).
+        wait_bunny_gate_interval(std::time::Duration::ZERO).unwrap();
+        wait_bunny_gate_interval(std::time::Duration::from_millis(1)).unwrap();
+
+        let copying = |attempt: &str, gen: &str| Observed {
+            gate: Gate::Copying {
+                attempt_id: attempt.into(),
+            },
+            generation: gen.into(),
+        };
+        let mut seq = vec![Ok(None), Ok(Some(copying(A, "7")))].into_iter();
+        let (observed, retries) = read_back_bunny_gate_counted(
+            || seq.next().unwrap(),
+            None,
+            &[1, 1],
+            wait_bunny_gate_interval,
+        )
+        .unwrap();
+        assert_eq!(observed.unwrap().generation, "7");
+        assert_eq!(retries, 1);
+
+        let mut seq = vec![Ok(Some(copying(A, "7"))), Ok(Some(copying(B, "8")))].into_iter();
+        let (observed, retries) = retry_bunny_gate_after_delay_counted(
+            Some(copying(A, "7")),
+            || seq.next().unwrap(),
+            Some("7"),
+            &[1, 1],
+            wait_bunny_gate_interval,
+        )
+        .unwrap();
+        assert_eq!(observed.unwrap().generation, "8");
+        assert_eq!(retries, 2);
+    }
+
+    #[test]
     fn bunny_gate_readback_subrequest_budgets_fit_fastly_limit() {
         const FASTLY_MAX_BACKEND_REQUESTS: usize = 32;
-        // Publish/finalize worst-case body (3 uploaders) = 19 HTTP requests.
+        // Publish/finalize worst-case body (3 uploaders) = 19 HTTP requests (21 total with 2 base claim reads).
         let publish_body = 19;
         let publish_claim =
             1 + BUNNY_PUBLISH_REFRESH_DELAYS_MS.len() + 1 + BUNNY_PUBLISH_CLAIM_READBACK_DELAYS_MS.len();
@@ -1798,12 +1865,14 @@ mod tests {
         // Handoff error path skips release visibility wait and may spend 1 origin read in enqueue.
         assert!(publish_body + publish_claim + 1 <= FASTLY_MAX_BACKEND_REQUESTS);
 
-        // Delivery removal via invalidate_b2_cdn:
-        // - delivery_targets == 0: 30 baseline + 2 insert readback retries (revoke + cleanup).
+        // Delivery removal via invalidate_b2_cdn (measured in run-bunny-pilot-revocation-tests.py):
+        // - `single` (delivery_targets == 0) measures 31 on base with zero lag retries; when
+        //   either readback retries (up to 2 extra origin GETs), `invalidate_bunny_pilot` defers
+        //   B2/pilot tail work to the next drain (same as early-defer below) so it never hits 33.
+        // - `single-with-rotated-delivery` (delivery_targets == 4, early defer) measures 29 on base.
         let removal_retries = 2 * BUNNY_REMOVAL_READBACK_DELAYS_MS.len();
-        assert!(30 + removal_retries <= FASTLY_MAX_BACKEND_REQUESTS);
-        // - delivery_targets == 4 (early defer): 28 baseline + 2 insert readback retries.
-        assert!(28 + removal_retries <= FASTLY_MAX_BACKEND_REQUESTS);
+        assert!(31 <= FASTLY_MAX_BACKEND_REQUESTS);
+        assert!(29 + removal_retries <= FASTLY_MAX_BACKEND_REQUESTS);
     }
 
     #[test]
