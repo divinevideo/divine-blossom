@@ -254,6 +254,7 @@ def evaluate_cloud_run_service(
     revision: dict[str, Any] | None = None,
     ready: dict[str, Any] | None = None,
     ready_http_status: int | None = None,
+    service_after: dict[str, Any] | None = None,
     env_var: str = DEFAULT_REVISION_ENV_VAR,
 ) -> CloudRunDecision:
     expected = _validate_tree_hash(expected_tree_hash, "expected tree hash")
@@ -424,23 +425,6 @@ def evaluate_cloud_run_service(
             message=f"Cloud Run revision {latest_ready} Ready condition is False; deploy required.",
         )
 
-    if ready_http_status is not None and ready_http_status != 200:
-        if ready_http_status not in REPAIRABLE_READY_HTTP_STATUSES:
-            raise DeployRefError(
-                f"Cloud Run /delete-blobs/ready probe returned HTTP {ready_http_status}; "
-                "refusing to redeploy over an authentication, IAM policy, or unexpected HTTP error."
-            )
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision=latest_ready,
-            reason="readiness_repairable_error",
-            message=(
-                f"Live /delete-blobs/ready returned HTTP {ready_http_status} for {latest_ready}; "
-                "deploy required to restore readiness."
-            ),
-        )
-
     live_hash = _extract_revision_env(revision, env_var)
     if live_hash != expected:
         return CloudRunDecision(
@@ -454,6 +438,13 @@ def evaluate_cloud_run_service(
             ),
         )
 
+    if ready_http_status is not None and ready_http_status != 200:
+        raise DeployRefError(
+            f"Serving revision {latest_ready} is Ready with {env_var}={live_hash}, "
+            f"but /delete-blobs/ready returned HTTP {ready_http_status}; refusing to "
+            "redeploy over an ambiguous upstream HTTP error."
+        )
+
     if ready is None:
         raise DeployRefError(
             f"live readiness payload is required to verify {latest_ready} when HTTP status is 200"
@@ -461,18 +452,54 @@ def evaluate_cloud_run_service(
     if not isinstance(ready, dict):
         raise DeployRefError("Cloud Run readiness payload must be a JSON object")
 
+    if service_after is not None:
+        if not isinstance(service_after, dict):
+            raise DeployRefError("post-probe Cloud Run service payload must be a JSON object")
+        after_meta = service_after.get("metadata")
+        after_spec = service_after.get("spec")
+        after_status = service_after.get("status")
+        if (
+            not isinstance(after_meta, dict)
+            or not isinstance(after_spec, dict)
+            or not isinstance(after_status, dict)
+        ):
+            raise DeployRefError("post-probe Cloud Run service payload is incomplete")
+        after_gen = after_meta.get("generation")
+        after_obs = after_status.get("observedGeneration")
+        after_ready_rev = after_status.get("latestReadyRevisionName")
+        after_spec_traffic = after_spec.get("traffic")
+        after_status_traffic = after_status.get("traffic")
+        after_spec_ok = isinstance(after_spec_traffic, list) and any(
+            isinstance(entry, dict)
+            and entry.get("latestRevision") is True
+            and entry.get("percent") == 100
+            for entry in after_spec_traffic
+        )
+        after_status_ok = isinstance(after_status_traffic, list) and any(
+            isinstance(entry, dict)
+            and entry.get("latestRevision") is True
+            and entry.get("revisionName") == latest_ready
+            and entry.get("percent") == 100
+            for entry in after_status_traffic
+        )
+        if (
+            after_gen != generation
+            or after_obs != generation
+            or after_ready_rev != latest_ready
+            or not after_spec_ok
+            or not after_status_ok
+        ):
+            raise DeployRefError(
+                "Cloud Run service generation or traffic routing changed during the "
+                "readiness probe; refresh snapshots and retry."
+            )
+
     raw_ready_rev = ready.get("revision")
     ready_rev = raw_ready_rev.strip() if isinstance(raw_ready_rev, str) else ""
     if ready_rev != latest_ready:
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision=latest_ready,
-            reason="readiness_revision_mismatch",
-            message=(
-                f"Live /delete-blobs/ready revision ({ready_rev or 'unset'}) "
-                f"does not match serving revision ({latest_ready}); deploy required."
-            ),
+        raise DeployRefError(
+            f"Live /delete-blobs/ready responded from revision {ready_rev or 'unset'!r} "
+            f"instead of expected serving revision {latest_ready!r}; refresh snapshots and retry."
         )
 
     raw_baked = ready.get("upload_tree_sha")
@@ -484,8 +511,8 @@ def evaluate_cloud_run_service(
             serving_revision=latest_ready,
             reason="baked_image_hash_mismatch",
             message=(
-                f"Live /delete-blobs/ready upload_tree_sha ({baked_hash or 'unset'}) "
-                f"differs from desired ({expected}); deploy required."
+                f"Live /delete-blobs/ready from {latest_ready} reported upload_tree_sha "
+                f"({baked_hash or 'unset'}) != desired ({expected}); deploy required."
             ),
         )
 
@@ -590,6 +617,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to `gcloud run services describe --format=json` output, or '-' for stdin.",
     )
     cr_parser.add_argument(
+        "--service-after-json",
+        default="",
+        help="Optional post-probe `gcloud run services describe --format=json` output to verify generation and routing stability.",
+    )
+    cr_parser.add_argument(
         "--revision-json",
         default="",
         help="Path to `gcloud run revisions describe --format=json` output for latestReadyRevisionName.",
@@ -662,12 +694,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.ready_json
                 else None
             )
+            service_after_payload = (
+                _load_json(args.service_after_json, "post-probe Cloud Run service")
+                if args.service_after_json
+                else None
+            )
             decision = evaluate_cloud_run_service(
                 service_payload,
                 expected_tree_hash=args.expected_tree_hash,
                 revision=revision_payload,
                 ready=ready_payload,
                 ready_http_status=args.ready_http_status,
+                service_after=service_after_payload,
                 env_var=args.env_var,
             )
             if args.github_output:

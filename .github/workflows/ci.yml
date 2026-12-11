@@ -125,12 +125,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify commit is still main head
-        id: deploy-ref
-        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
-
       - name: Log in to GHCR
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -138,18 +133,20 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Extract metadata
         id: meta
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=sha
             type=raw,value=latest
+
+      - name: Verify commit is still main head
+        id: deploy-ref
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
       - name: Build and push
         if: steps.deploy-ref.outputs.should_deploy == 'true'
@@ -222,31 +219,51 @@ jobs:
           PROJECT_ID: rich-compiler-479518-d2
           EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
         run: |
-          gcloud run services describe blossom-upload-rust \
-            --project="$PROJECT_ID" \
-            --region=us-central1 \
-            --format=json > /tmp/blossom-upload-service.json
-          LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service.json)
-          EXTRA_ARGS=()
-          if [ -n "$LATEST_READY" ]; then
-            gcloud run revisions describe "$LATEST_READY" \
+          reconcile_once() {
+            timeout 30 gcloud run services describe blossom-upload-rust \
               --project="$PROJECT_ID" \
               --region=us-central1 \
-              --format=json > /tmp/blossom-upload-revision.json
-            EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision.json)
+              --format=json > /tmp/blossom-upload-service.json || return 1
+            LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service.json) || return 1
+            EXTRA_ARGS=()
+            if [ -n "$LATEST_READY" ]; then
+              timeout 30 gcloud run revisions describe "$LATEST_READY" \
+                --project="$PROJECT_ID" \
+                --region=us-central1 \
+                --format=json > /tmp/blossom-upload-revision.json || return 1
+              EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision.json)
+            fi
+            HTTP_CODE=$(curl --connect-timeout 5 --max-time 15 -sS \
+              -o /tmp/blossom-upload-ready.json \
+              -w '%{http_code}' \
+              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready) || return 1
+            timeout 30 gcloud run services describe blossom-upload-rust \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-service-after.json || return 1
+            EXTRA_ARGS+=(--service-after-json /tmp/blossom-upload-service-after.json --ready-http-status "$HTTP_CODE")
+            if [ "$HTTP_CODE" = "200" ]; then
+              EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready.json)
+            fi
+            python3 scripts/check_deploy_ref.py check-cloud-run \
+              --expected-tree-hash "$EXPECTED_TREE_HASH" \
+              --service-json /tmp/blossom-upload-service.json \
+              "${EXTRA_ARGS[@]}"
+          }
+          RECONCILED=false
+          for attempt in 1 2 3; do
+            if reconcile_once; then
+              RECONCILED=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 2
+            fi
+          done
+          if [ "$RECONCILED" != "true" ]; then
+            echo "::error::Upload service preflight reconciliation failed after 3 attempts."
+            exit 1
           fi
-          HTTP_CODE=$(curl --retry 3 --retry-delay 2 -sS \
-            -o /tmp/blossom-upload-ready.json \
-            -w '%{http_code}' \
-            https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
-          EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
-          if [ "$HTTP_CODE" = "200" ]; then
-            EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready.json)
-          fi
-          python3 scripts/check_deploy_ref.py check-cloud-run \
-            --expected-tree-hash "$EXPECTED_TREE_HASH" \
-            --service-json /tmp/blossom-upload-service.json \
-            "${EXTRA_ARGS[@]}"
 
       - name: Re-verify commit is still main head before upload deploy
         id: deploy-ref-upload
@@ -267,34 +284,41 @@ jobs:
           PROJECT_ID: rich-compiler-479518-d2
           EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
         run: |
-          VERIFIED=false
-          for attempt in 1 2 3 4 5; do
-            gcloud run services describe blossom-upload-rust \
+          verify_once() {
+            timeout 30 gcloud run services describe blossom-upload-rust \
               --project="$PROJECT_ID" \
               --region=us-central1 \
-              --format=json > /tmp/blossom-upload-service-post.json
-            LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-post.json)
+              --format=json > /tmp/blossom-upload-service-post.json || return 1
+            LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-post.json) || return 1
             EXTRA_ARGS=()
             if [ -n "$LATEST_READY" ]; then
-              gcloud run revisions describe "$LATEST_READY" \
+              timeout 30 gcloud run revisions describe "$LATEST_READY" \
                 --project="$PROJECT_ID" \
                 --region=us-central1 \
-                --format=json > /tmp/blossom-upload-revision-post.json
+                --format=json > /tmp/blossom-upload-revision-post.json || return 1
               EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision-post.json)
             fi
-            HTTP_CODE=$(curl --retry 5 --retry-delay 2 -sS \
+            HTTP_CODE=$(curl --connect-timeout 5 --max-time 15 -sS \
               -o /tmp/blossom-upload-ready-post.json \
               -w '%{http_code}' \
-              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
-            EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
+              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready) || return 1
+            timeout 30 gcloud run services describe blossom-upload-rust \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-service-post-after.json || return 1
+            EXTRA_ARGS+=(--service-after-json /tmp/blossom-upload-service-post-after.json --ready-http-status "$HTTP_CODE")
             if [ "$HTTP_CODE" = "200" ]; then
               EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready-post.json)
             fi
-            if python3 scripts/check_deploy_ref.py check-cloud-run \
+            python3 scripts/check_deploy_ref.py check-cloud-run \
               --require-live \
               --expected-tree-hash "$EXPECTED_TREE_HASH" \
               --service-json /tmp/blossom-upload-service-post.json \
-              "${EXTRA_ARGS[@]}"; then
+              "${EXTRA_ARGS[@]}"
+          }
+          VERIFIED=false
+          for attempt in 1 2 3 4 5; do
+            if verify_once; then
               VERIFIED=true
               break
             fi
@@ -334,37 +358,44 @@ jobs:
           PROJECT_ID: rich-compiler-479518-d2
           EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
         run: |
-          VERIFIED=false
-          for attempt in 1 2 3; do
-            gcloud run services describe blossom-upload-rust \
+          verify_once() {
+            timeout 30 gcloud run services describe blossom-upload-rust \
               --project="$PROJECT_ID" \
               --region=us-central1 \
-              --format=json > /tmp/blossom-upload-service-edge.json
-            LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-edge.json)
+              --format=json > /tmp/blossom-upload-service-edge.json || return 1
+            LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-edge.json) || return 1
             EXTRA_ARGS=()
             if [ -n "$LATEST_READY" ]; then
-              gcloud run revisions describe "$LATEST_READY" \
+              timeout 30 gcloud run revisions describe "$LATEST_READY" \
                 --project="$PROJECT_ID" \
                 --region=us-central1 \
-                --format=json > /tmp/blossom-upload-revision-edge.json
+                --format=json > /tmp/blossom-upload-revision-edge.json || return 1
               EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision-edge.json)
             fi
-            HTTP_CODE=$(curl --retry 5 --retry-delay 2 -sS \
+            HTTP_CODE=$(curl --connect-timeout 5 --max-time 15 -sS \
               -o /tmp/blossom-upload-ready-edge.json \
               -w '%{http_code}' \
-              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
-            EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
+              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready) || return 1
+            timeout 30 gcloud run services describe blossom-upload-rust \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-service-edge-after.json || return 1
+            EXTRA_ARGS+=(--service-after-json /tmp/blossom-upload-service-edge-after.json --ready-http-status "$HTTP_CODE")
             if [ "$HTTP_CODE" = "200" ]; then
               EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready-edge.json)
             fi
-            if [ "$HTTP_CODE" = "200" ] && \
-               jq -e '.status == "ready" and .contract == "vanish-batch-v2" and .private_family_cleanup == "all-versions-v1" and .max_hashes == 20 and .deadline_seconds == 30 and .vanish_audit == "authenticated-v1" and .delivery_probe == "authenticated-v1" and .bunny_pilot_worker == "verified-v2"' \
-                 /tmp/blossom-upload-ready-edge.json >/dev/null && \
-               python3 scripts/check_deploy_ref.py check-cloud-run \
-                 --require-live \
-                 --expected-tree-hash "$EXPECTED_TREE_HASH" \
-                 --service-json /tmp/blossom-upload-service-edge.json \
-                 "${EXTRA_ARGS[@]}"; then
+            [ "$HTTP_CODE" = "200" ] || return 1
+            jq -e '.status == "ready" and .contract == "vanish-batch-v2" and .private_family_cleanup == "all-versions-v1" and .max_hashes == 20 and .deadline_seconds == 30 and .vanish_audit == "authenticated-v1" and .delivery_probe == "authenticated-v1" and .bunny_pilot_worker == "verified-v2"' \
+              /tmp/blossom-upload-ready-edge.json >/dev/null || return 1
+            python3 scripts/check_deploy_ref.py check-cloud-run \
+              --require-live \
+              --expected-tree-hash "$EXPECTED_TREE_HASH" \
+              --service-json /tmp/blossom-upload-service-edge.json \
+              "${EXTRA_ARGS[@]}"
+          }
+          VERIFIED=false
+          for attempt in 1 2 3; do
+            if verify_once; then
               VERIFIED=true
               break
             fi
@@ -377,21 +408,21 @@ jobs:
             exit 1
           fi
 
+      # When this run did not mutate Cloud Run, re-check origin/main right before
+      # publishing Fastly so a superseded run exits cleanly without touching edge.
+      # When this run already shifted Cloud Run traffic for GITHUB_SHA, complete
+      # the locked (upload + Fastly) pair atomically under fastly-deploy so a
+      # newer push (queued in fastly-deploy) never leaves a stranded split release.
       - name: Re-verify commit is still main head before publish
         id: deploy-ref-final
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy != 'true'
         run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
-      - name: Fail loudly on partial release if main advanced after upload deploy
-        if: steps.deploy-ref-upload.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy != 'true'
-        run: |
-          echo "::error::Partial release: blossom-upload-rust was deployed for ${GITHUB_SHA} before refs/heads/main advanced to ${REMOTE_HEAD}. Fastly Compute publish was skipped; ensure the newer main run completes or dispatch publish_compute=true on main after verifying outer VCL."
-          exit 1
-        env:
-          REMOTE_HEAD: ${{ steps.deploy-ref-final.outputs.remote_head }}
-
       - name: Deploy to Fastly
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true') && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        if: >-
+          steps.deploy-ref.outputs.should_deploy == 'true' &&
+          ((steps.live-upload.outputs.deploy == 'true' && steps.deploy-ref-upload.outputs.should_deploy == 'true') ||
+           (steps.live-upload.outputs.deploy != 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'))
         env:
           FASTLY_API_TOKEN: ${{ secrets.FASTLY_API_TOKEN }}
         run: fastly compute publish --token "$FASTLY_API_TOKEN" --service-id "$FASTLY_SERVICE_ID" --comment "deploy from ${{ github.sha }}"
@@ -432,20 +463,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify commit is still main head
-        id: deploy-ref
-        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
-
       - name: Authenticate to Google Cloud
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up Cloud SDK
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: google-github-actions/setup-gcloud@v2
+
+      - name: Verify commit is still main head
+        id: deploy-ref
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
       - name: Deploy process-blob to Cloud Run
         if: steps.deploy-ref.outputs.should_deploy == 'true'
