@@ -72,11 +72,9 @@ class UploadDeployContractTest(unittest.TestCase):
             self.assertNotIn("TRANSCODER_URL=", env_update)
             self.assertNotIn("TRANSCRIBER_URL=", env_update)
             self.assertNotIn("TRANSCODE_QUEUE_INVOKER_SA=", env_update)
-            self.assertNotIn("--update-labels", result.stdout)
+            self.assertIn(",UPLOAD_TREE_SHA=,", f"{env_update},")
 
-    def test_deploy_passes_upload_tree_sha_label_when_set(self) -> None:
-        self.assertNotIn("--clear-labels", self.script)
-        self.assertNotIn("--labels ", self.script)
+    def test_deploy_sets_or_clears_upload_tree_sha_revision_env(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             gcloud = Path(directory) / "gcloud"
             gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
@@ -92,9 +90,18 @@ class UploadDeployContractTest(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=env, check=True,
             )
-            self.assertIn("--update-labels\nupload-tree-sha=0123456789abcdef0123456789abcdef", result.stdout)
+            env_update = result.stdout.split("--update-env-vars\n", 1)[1].splitlines()[0]
+            self.assertIn(",UPLOAD_TREE_SHA=0123456789abcdef0123456789abcdef", env_update)
 
-            bad_env = dict(env, UPLOAD_TREE_SHA="INVALID LABEL!")
+            manual_env = dict(env)
+            manual_env.pop("UPLOAD_TREE_SHA", None)
+            manual_result = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=manual_env, check=True,
+            )
+            manual_update = manual_result.stdout.split("--update-env-vars\n", 1)[1].splitlines()[0]
+            self.assertIn(",UPLOAD_TREE_SHA=,", f"{manual_update},")
+
+            bad_env = dict(env, UPLOAD_TREE_SHA="INVALID,VALUE")
             bad_result = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=bad_env, check=False,
             )

@@ -154,8 +154,9 @@ gh variable set FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
   --repo divinevideo/divine-blossom
 ```
 
-If a push workflow failed only at that guard, rerun failed jobs on the original
-commit rather than publishing a different checkout:
+If a push workflow failed only at that guard and its workflow revision includes
+the `scripts/check_deploy_ref.py` deploy guard, rerun failed jobs on the
+original commit rather than publishing a different checkout:
 
 ```bash
 gh run rerun <workflow-run-id> \
@@ -167,12 +168,17 @@ gh run watch <workflow-run-id> \
   --exit-status
 ```
 
-If another commit merged to `main` before that rerun executes, the deploy guard
-skips publishing with a notice and exits green so the older commit cannot roll
-back `main`. Always confirm which commit is actually active on Fastly
-(`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`)
-after the rerun; if `main` moved and its own deploy did not run, dispatch `CI`
-on `main` with `publish_compute=true` instead.
+Do **not** use `gh run rerun --failed` on a pre-guard workflow run created
+before the deploy-ref guard merged, because GitHub reruns execute the original
+unguarded workflow revision; cancel any stale queued or running pre-guard
+deploy runs instead. On guarded runs, if another commit merged to `main` before
+the rerun executes, the deploy guard skips publishing with a notice and exits
+green, and if Cloud Run was rolled back or drifted since `deploy-upload` ran,
+`deploy` fails closed before `fastly compute publish`. In either case — or if
+`main` moved and its own deploy did not run — dispatch `CI` on `main` with
+`publish_compute=true` (which reconciles `cloud-run-upload` first and then
+publishes Compute) and confirm which commit is active on Fastly
+(`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`).
 
 The deploy job must run `fastly compute publish`. Do not replace it with separate
 build and deploy commands. A routine publish does not purge the cache.

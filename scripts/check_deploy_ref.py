@@ -7,8 +7,10 @@ Subcommands:
 - ``tree-hash``: compute a deterministic 32-char lowercase hex SHA-256 digest
   over the Git tree OIDs of one or more repository paths at a commit SHA.
 - ``check-cloud-run``: inspect ``gcloud run services describe --format=json``
-  output and decide whether the live service is already serving 100% traffic
-  from a ready revision matching the expected build-input tree hash.
+  and the serving revision's ``gcloud run revisions describe --format=json``
+  output to verify whether the live service is reconciled, Ready, serving 100%
+  traffic from ``latestReadyRevisionName``, and running a revision whose
+  immutable ``UPLOAD_TREE_SHA`` env var matches the expected tree hash.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TREE_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF_SECONDS = 2.0
-DEFAULT_CLOUD_RUN_LABEL = "upload-tree-sha"
+DEFAULT_REVISION_ENV_VAR = "UPLOAD_TREE_SHA"
 
 
 class DeployRefError(RuntimeError):
@@ -46,6 +48,7 @@ class DeployRefDecision(NamedTuple):
 class CloudRunDecision(NamedTuple):
     should_deploy: bool
     live_tree_hash: str
+    serving_revision: str
     reason: str
     message: str
 
@@ -208,31 +211,74 @@ def compute_tree_hash(
     return hasher.hexdigest()[:32]
 
 
+def _has_ready_true(conditions: Any) -> bool:
+    return isinstance(conditions, list) and any(
+        isinstance(cond, dict)
+        and cond.get("type") == "Ready"
+        and cond.get("status") == "True"
+        for cond in conditions
+    )
+
+
+def _extract_revision_env(revision: dict[str, Any], env_var: str) -> str:
+    spec = revision.get("spec")
+    if not isinstance(spec, dict):
+        return ""
+    containers = spec.get("containers")
+    if not isinstance(containers, list) or not containers:
+        return ""
+    first = containers[0]
+    if not isinstance(first, dict):
+        return ""
+    env_entries = first.get("env")
+    if not isinstance(env_entries, list):
+        return ""
+    for entry in env_entries:
+        if isinstance(entry, dict) and entry.get("name") == env_var:
+            raw = entry.get("value")
+            return raw.strip().lower() if isinstance(raw, str) else ""
+    return ""
+
+
 def evaluate_cloud_run_service(
     service: dict[str, Any],
     *,
     expected_tree_hash: str,
-    label_key: str = DEFAULT_CLOUD_RUN_LABEL,
+    revision: dict[str, Any] | None = None,
+    env_var: str = DEFAULT_REVISION_ENV_VAR,
 ) -> CloudRunDecision:
     expected = _validate_tree_hash(expected_tree_hash, "expected tree hash")
     if not isinstance(service, dict):
         raise DeployRefError("Cloud Run service payload must be a JSON object")
 
     metadata = service.get("metadata")
-    labels = metadata.get("labels") if isinstance(metadata, dict) else None
-    live_hash = ""
-    if isinstance(labels, dict):
-        raw_live = labels.get(label_key)
-        if isinstance(raw_live, str):
-            live_hash = raw_live.strip().lower()
-
     status = service.get("status")
-    if not isinstance(status, dict):
+    if not isinstance(metadata, dict) or not isinstance(status, dict):
         return CloudRunDecision(
             should_deploy=True,
-            live_tree_hash=live_hash,
+            live_tree_hash="",
+            serving_revision="",
             reason="missing_service_status",
-            message="Cloud Run service status is missing; deploying upload service.",
+            message="Cloud Run service metadata or status is missing; deploy required.",
+        )
+
+    generation = metadata.get("generation")
+    observed_generation = status.get("observedGeneration")
+    if (
+        not isinstance(generation, int)
+        or isinstance(generation, bool)
+        or generation <= 0
+        or observed_generation != generation
+    ):
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision="",
+            reason="generation_not_observed",
+            message=(
+                f"Cloud Run status.observedGeneration ({observed_generation!r}) does not "
+                f"match metadata.generation ({generation!r}); service is still reconciling."
+            ),
         )
 
     latest_ready = status.get("latestReadyRevisionName")
@@ -240,35 +286,31 @@ def evaluate_cloud_run_service(
     if not isinstance(latest_ready, str) or not latest_ready.strip():
         return CloudRunDecision(
             should_deploy=True,
-            live_tree_hash=live_hash,
+            live_tree_hash="",
+            serving_revision="",
             reason="missing_ready_revision",
-            message="Cloud Run has no latestReadyRevisionName; deploying upload service.",
+            message="Cloud Run has no latestReadyRevisionName; deploy required.",
         )
 
     if latest_created != latest_ready:
         return CloudRunDecision(
             should_deploy=True,
-            live_tree_hash=live_hash,
+            live_tree_hash="",
+            serving_revision=latest_ready,
             reason="latest_revision_not_ready",
             message=(
                 f"Cloud Run latestCreatedRevisionName ({latest_created!r}) does not match "
-                f"latestReadyRevisionName ({latest_ready!r}); deploying upload service."
+                f"latestReadyRevisionName ({latest_ready!r}); deploy required."
             ),
         )
 
-    conditions = status.get("conditions")
-    ready_ok = isinstance(conditions, list) and any(
-        isinstance(cond, dict)
-        and cond.get("type") == "Ready"
-        and cond.get("status") == "True"
-        for cond in conditions
-    )
-    if not ready_ok:
+    if not _has_ready_true(status.get("conditions")):
         return CloudRunDecision(
             should_deploy=True,
-            live_tree_hash=live_hash,
+            live_tree_hash="",
+            serving_revision=latest_ready,
             reason="service_not_ready",
-            message="Cloud Run service Ready condition is not True; deploying upload service.",
+            message="Cloud Run service Ready condition is not True; deploy required.",
         )
 
     traffic = status.get("traffic")
@@ -281,31 +323,60 @@ def evaluate_cloud_run_service(
     if not full_traffic_on_ready:
         return CloudRunDecision(
             should_deploy=True,
-            live_tree_hash=live_hash,
+            live_tree_hash="",
+            serving_revision=latest_ready,
             reason="traffic_not_on_latest_ready",
             message=(
-                f"Cloud Run traffic is not 100% on {latest_ready}; deploying upload service."
+                f"Cloud Run traffic is not 100% on {latest_ready} "
+                "(an operator traffic pin or split may be active)."
             ),
         )
 
+    if revision is None:
+        raise DeployRefError(
+            f"serving revision payload is required to verify {latest_ready}"
+        )
+    if not isinstance(revision, dict):
+        raise DeployRefError("Cloud Run revision payload must be a JSON object")
+
+    rev_meta = revision.get("metadata")
+    rev_name = rev_meta.get("name") if isinstance(rev_meta, dict) else None
+    if rev_name != latest_ready:
+        raise DeployRefError(
+            f"revision payload {rev_name!r} does not match serving revision {latest_ready!r}"
+        )
+
+    rev_status = revision.get("status")
+    if not isinstance(rev_status, dict) or not _has_ready_true(rev_status.get("conditions")):
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision=latest_ready,
+            reason="serving_revision_not_ready",
+            message=f"Cloud Run revision {latest_ready} Ready condition is not True.",
+        )
+
+    live_hash = _extract_revision_env(revision, env_var)
     if live_hash != expected:
         return CloudRunDecision(
             should_deploy=True,
             live_tree_hash=live_hash,
+            serving_revision=latest_ready,
             reason="tree_hash_mismatch",
             message=(
-                f"Live Cloud Run {label_key} ({live_hash or 'unset'}) differs from "
-                f"desired ({expected}); deploying upload service."
+                f"Serving revision {latest_ready} {env_var} ({live_hash or 'unset'}) "
+                f"differs from desired ({expected}); deploy required."
             ),
         )
 
     return CloudRunDecision(
         should_deploy=False,
         live_tree_hash=live_hash,
+        serving_revision=latest_ready,
         reason="already_live",
         message=(
-            f"Cloud Run revision {latest_ready} is Ready with 100% traffic and "
-            f"{label_key}={live_hash}; skipping upload rebuild."
+            f"Cloud Run revision {latest_ready} (generation {generation}) is Ready "
+            f"with 100% traffic and {env_var}={live_hash}."
         ),
     )
 
@@ -314,6 +385,17 @@ def _write_outputs(path: Path, values: dict[str, str]) -> None:
     with path.open("a", encoding="utf-8") as handle:
         for key, value in values.items():
             handle.write(f"{key}={value}\n")
+
+
+def _load_json(path_arg: str, label: str) -> Any:
+    if path_arg == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(path_arg).read_text(encoding="utf-8")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise DeployRefError(f"invalid {label} JSON: {exc}") from exc
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -370,7 +452,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     cr_parser = subparsers.add_parser(
         "check-cloud-run",
-        help="Decide whether a Cloud Run service needs deployment for a desired tree hash.",
+        help="Verify whether a Cloud Run service and its serving revision match a tree hash.",
     )
     cr_parser.add_argument(
         "--expected-tree-hash",
@@ -378,14 +460,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Desired 32-char lowercase hex tree hash.",
     )
     cr_parser.add_argument(
-        "--label",
-        default=DEFAULT_CLOUD_RUN_LABEL,
-        help=f"Cloud Run service label key (default: {DEFAULT_CLOUD_RUN_LABEL}).",
+        "--env-var",
+        default=DEFAULT_REVISION_ENV_VAR,
+        help=f"Immutable revision env var holding the tree hash (default: {DEFAULT_REVISION_ENV_VAR}).",
     )
     cr_parser.add_argument(
         "--service-json",
         default="-",
         help="Path to `gcloud run services describe --format=json` output, or '-' for stdin.",
+    )
+    cr_parser.add_argument(
+        "--revision-json",
+        default="",
+        help="Path to `gcloud run revisions describe --format=json` output for latestReadyRevisionName.",
+    )
+    cr_parser.add_argument(
+        "--require-live",
+        action="store_true",
+        help="Exit non-zero if the expected tree hash is not actively serving 100%% traffic.",
     )
     cr_parser.add_argument(
         "--github-output",
@@ -428,18 +520,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "check-cloud-run":
-            if args.service_json == "-":
-                raw = sys.stdin.read()
-            else:
-                raw = Path(args.service_json).read_text(encoding="utf-8")
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise DeployRefError(f"invalid Cloud Run service JSON: {exc}") from exc
+            service_payload = _load_json(args.service_json, "Cloud Run service")
+            revision_payload = (
+                _load_json(args.revision_json, "Cloud Run revision")
+                if args.revision_json
+                else None
+            )
             decision = evaluate_cloud_run_service(
-                payload,
+                service_payload,
                 expected_tree_hash=args.expected_tree_hash,
-                label_key=args.label,
+                revision=revision_payload,
+                env_var=args.env_var,
             )
             if args.github_output:
                 _write_outputs(
@@ -447,9 +538,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "deploy": "true" if decision.should_deploy else "false",
                         "live_tree_hash": decision.live_tree_hash,
+                        "serving_revision": decision.serving_revision,
                         "reason": decision.reason,
                     },
                 )
+            if args.require_live and decision.should_deploy:
+                print(f"::error::{decision.message}", file=sys.stderr)
+                return 1
             print(decision.message)
             return 0
 

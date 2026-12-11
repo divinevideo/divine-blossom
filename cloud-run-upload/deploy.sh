@@ -50,6 +50,17 @@ if [ "${PROJECT_ID}" != "${PRODUCTION_PROJECT_ID}" ] ||
   TRANSCRIBER_URL="${TRANSCRIBER_URL:-${TRANSCODER_URL}}"
 fi
 UPLOAD_ENV_VARS="GCS_BUCKET=${GCS_BUCKET},CDN_BASE_URL=${CDN_BASE_URL},SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT}"
+if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
+  if [[ ! "${UPLOAD_TREE_SHA}" =~ ^[0-9a-f]{32}$ ]]; then
+    echo "Refusing deploy: invalid UPLOAD_TREE_SHA '${UPLOAD_TREE_SHA}' (expected 32 lowercase hex chars)." >&2
+    exit 1
+  fi
+  UPLOAD_ENV_VARS+=",UPLOAD_TREE_SHA=${UPLOAD_TREE_SHA}"
+else
+  # Explicitly clear inherited revision provenance on manual/unpinned deploys so
+  # CI reconciliation never mistakes a manual build for a CI-verified tree hash.
+  UPLOAD_ENV_VARS+=",UPLOAD_TREE_SHA="
+fi
 for binding in TRANSCODER_URL TRANSCRIBER_URL TRANSCODE_QUEUE TRANSCODE_QUEUE_INVOKER_SA; do
   if [ "${!binding+present}" = present ]; then
     UPLOAD_ENV_VARS+=",${binding}=${!binding}"
@@ -61,29 +72,20 @@ trap 'rm -rf "${BUILD_CONTEXT}"' EXIT
 bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
 
 echo "Deploying ${SERVICE_NAME} from source..."
-DEPLOY_ARGS=(
-  --project "${PROJECT_ID}"
-  --region "${REGION}"
-  --source "${BUILD_CONTEXT}"
-  --allow-unauthenticated
-  --service-account "${SERVICE_ACCOUNT}"
-  --cpu 2
-  --memory 1Gi
-  --concurrency "${CONCURRENCY}"
-  --timeout 300
-  --max-instances "${MAX_INSTANCES}"
-  --min-instances "${MIN_INSTANCES}"
-  --update-env-vars "${UPLOAD_ENV_VARS}"
+gcloud run deploy "${SERVICE_NAME}" \
+  --project "${PROJECT_ID}" \
+  --region "${REGION}" \
+  --source "${BUILD_CONTEXT}" \
+  --allow-unauthenticated \
+  --service-account "${SERVICE_ACCOUNT}" \
+  --cpu 2 \
+  --memory 1Gi \
+  --concurrency "${CONCURRENCY}" \
+  --timeout 300 \
+  --max-instances "${MAX_INSTANCES}" \
+  --min-instances "${MIN_INSTANCES}" \
+  --update-env-vars "${UPLOAD_ENV_VARS}" \
   --update-secrets "SENTRY_DSN=${SENTRY_SECRET}:latest,WEBHOOK_SECRET=${WEBHOOK_SECRET}:latest"
-)
-if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
-  if [[ ! "${UPLOAD_TREE_SHA}" =~ ^[a-z0-9_-]{1,63}$ ]]; then
-    echo "Refusing deploy: invalid UPLOAD_TREE_SHA label value '${UPLOAD_TREE_SHA}'." >&2
-    exit 1
-  fi
-  DEPLOY_ARGS+=(--update-labels "upload-tree-sha=${UPLOAD_TREE_SHA}")
-fi
-gcloud run deploy "${SERVICE_NAME}" "${DEPLOY_ARGS[@]}"
 
 echo "Done! Service URL:"
 gcloud run services describe "${SERVICE_NAME}" \

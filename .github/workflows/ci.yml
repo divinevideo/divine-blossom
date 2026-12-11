@@ -22,7 +22,7 @@ env:
   FASTLY_SERVICE_ID: pOvEEWykEbpnylqst1KTrR
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -166,7 +166,11 @@ jobs:
 
   deploy-upload:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.is_main_head == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.test.outputs.is_main_head == 'true' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_compute && !inputs.purge_cache))
     concurrency:
       group: deploy-upload
       cancel-in-progress: false
@@ -212,9 +216,19 @@ jobs:
             --project="$PROJECT_ID" \
             --region=us-central1 \
             --format=json > /tmp/blossom-upload-service.json
+          LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service.json)
+          REV_ARGS=()
+          if [ -n "$LATEST_READY" ]; then
+            gcloud run revisions describe "$LATEST_READY" \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-revision.json
+            REV_ARGS=(--revision-json /tmp/blossom-upload-revision.json)
+          fi
           python3 scripts/check_deploy_ref.py check-cloud-run \
             --expected-tree-hash "$EXPECTED_TREE_HASH" \
-            --service-json /tmp/blossom-upload-service.json
+            --service-json /tmp/blossom-upload-service.json \
+            "${REV_ARGS[@]}"
 
       - name: Deploy upload service before dependent edge code
         if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true'
@@ -223,6 +237,31 @@ jobs:
           PROJECT_ID: rich-compiler-479518-d2
           UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}
         run: ./deploy.sh
+
+      - name: Verify deployed upload revision is serving 100% traffic
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true'
+        env:
+          PROJECT_ID: rich-compiler-479518-d2
+          EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
+        run: |
+          gcloud run services describe blossom-upload-rust \
+            --project="$PROJECT_ID" \
+            --region=us-central1 \
+            --format=json > /tmp/blossom-upload-service-post.json
+          LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-post.json)
+          REV_ARGS=()
+          if [ -n "$LATEST_READY" ]; then
+            gcloud run revisions describe "$LATEST_READY" \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-revision-post.json
+            REV_ARGS=(--revision-json /tmp/blossom-upload-revision-post.json)
+          fi
+          python3 scripts/check_deploy_ref.py check-cloud-run \
+            --require-live \
+            --expected-tree-hash "$EXPECTED_TREE_HASH" \
+            --service-json /tmp/blossom-upload-service-post.json \
+            "${REV_ARGS[@]}"
 
       - name: Verify batch cleanup contract is active
         if: steps.deploy-ref.outputs.should_deploy == 'true'
@@ -237,14 +276,18 @@ jobs:
       always() &&
       needs.test.result == 'success' &&
       needs.test.outputs.is_main_head == 'true' &&
+      needs.deploy-upload.result == 'success' &&
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' && needs.deploy-upload.result == 'success') ||
+      (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_compute && !inputs.purge_cache))
     concurrency:
       group: fastly-deploy
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -278,15 +321,64 @@ jobs:
         with:
           key: wasm32-wasip1
 
-      - name: Verify batch cleanup contract is active
+      - name: Re-verify commit is still main head before publish
+        id: deploy-ref-final
         if: steps.deploy-ref.outputs.should_deploy == 'true'
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
+
+      - name: Compute upload build-input tree hash for publish verification
+        id: upload-tree
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        run: >-
+          python3 scripts/check_deploy_ref.py tree-hash
+          --sha "$GITHUB_SHA"
+          --paths cloud-run-upload blossom-core
+
+      - name: Authenticate to Google Cloud
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Verify serving upload revision matches commit before publish
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        env:
+          PROJECT_ID: rich-compiler-479518-d2
+          EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
+        run: |
+          gcloud run services describe blossom-upload-rust \
+            --project="$PROJECT_ID" \
+            --region=us-central1 \
+            --format=json > /tmp/blossom-upload-service-edge.json
+          LATEST_READY=$(jq -r '.status.latestReadyRevisionName // ""' /tmp/blossom-upload-service-edge.json)
+          REV_ARGS=()
+          if [ -n "$LATEST_READY" ]; then
+            gcloud run revisions describe "$LATEST_READY" \
+              --project="$PROJECT_ID" \
+              --region=us-central1 \
+              --format=json > /tmp/blossom-upload-revision-edge.json
+            REV_ARGS=(--revision-json /tmp/blossom-upload-revision-edge.json)
+          fi
+          python3 scripts/check_deploy_ref.py check-cloud-run \
+            --require-live \
+            --expected-tree-hash "$EXPECTED_TREE_HASH" \
+            --service-json /tmp/blossom-upload-service-edge.json \
+            "${REV_ARGS[@]}"
+
+      - name: Verify batch cleanup contract is active
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
         run: |
           curl --retry 10 --retry-all-errors --retry-delay 3 -fsS \
             https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready \
             | jq -e '.status == "ready" and .contract == "vanish-batch-v2" and .private_family_cleanup == "all-versions-v1" and .max_hashes == 20 and .deadline_seconds == 30 and .vanish_audit == "authenticated-v1" and .delivery_probe == "authenticated-v1" and .bunny_pilot_worker == "verified-v2"'
 
       - name: Deploy to Fastly
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
         env:
           FASTLY_API_TOKEN: ${{ secrets.FASTLY_API_TOKEN }}
         run: fastly compute publish --token "$FASTLY_API_TOKEN" --service-id "$FASTLY_SERVICE_ID" --comment "deploy from ${{ github.sha }}"
