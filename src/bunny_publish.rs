@@ -85,6 +85,7 @@ pub(crate) fn with_gate<T>(
     let result = action(&attempt, &generation, &check_gate, &mut may_release);
     if may_release {
         parent_gate::bunny_release(hash, &attempt, &generation)?;
+        parent_gate::await_bunny_release_visible(hash, &generation);
     }
     result
 }
