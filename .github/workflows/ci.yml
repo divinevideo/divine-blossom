@@ -30,12 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       is_main_head: ${{ steps.deploy-ref.outputs.should_deploy }}
-      upload_deploy_needed: ${{ steps.upload-deploy-ref.outputs.should_deploy }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          # Full history lets push-to-main deploy gates inspect commit ancestry.
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         run: |
@@ -109,31 +105,11 @@ jobs:
 
       - name: Check whether commit is still main head
         id: deploy-ref
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        run: python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main
-
-      - name: Detect upload service changes for deploy gating
-        id: upload-changes
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || \
-             ! git cat-file -e "$BEFORE^{commit}" || \
-             ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- cloud-run-upload blossom-core; then
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Check whether commit is still latest upload service change on main
-        id: upload-deploy-ref
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.upload-changes.outputs.deploy == 'true'
-        run: >-
-          python3 scripts/check_deploy_ref.py
-          --sha "$GITHUB_SHA"
-          --ref refs/heads/main
-          --paths cloud-run-upload blossom-core
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.publish_compute && !inputs.purge_cache))
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
   docker:
     needs: test
@@ -141,6 +117,7 @@ jobs:
     concurrency:
       group: docker-publish
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -150,7 +127,7 @@ jobs:
 
       - name: Verify commit is still main head
         id: deploy-ref
-        run: python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
       - name: Log in to GHCR
         if: steps.deploy-ref.outputs.should_deploy == 'true'
@@ -189,57 +166,62 @@ jobs:
 
   deploy-upload:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.upload_deploy_needed == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.is_main_head == 'true'
     concurrency:
       group: deploy-upload
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Detect upload service changes
-        id: upload-changes
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || \
-             ! git cat-file -e "$BEFORE^{commit}" || \
-             ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- cloud-run-upload blossom-core; then
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Verify commit is still latest upload service change on main
+      - name: Verify commit is still main head
         id: deploy-ref
-        if: steps.upload-changes.outputs.deploy == 'true'
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
+
+      - name: Compute upload build-input tree hash
+        id: upload-tree
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
         run: >-
-          python3 scripts/check_deploy_ref.py
+          python3 scripts/check_deploy_ref.py tree-hash
           --sha "$GITHUB_SHA"
-          --ref refs/heads/main
           --paths cloud-run-upload blossom-core
 
       - name: Authenticate to Google Cloud
-        if: steps.upload-changes.outputs.deploy == 'true' && steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up Cloud SDK
-        if: steps.upload-changes.outputs.deploy == 'true' && steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Reconcile live upload service revision
+        id: live-upload
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        env:
+          PROJECT_ID: rich-compiler-479518-d2
+          EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
+        run: |
+          gcloud run services describe blossom-upload-rust \
+            --project="$PROJECT_ID" \
+            --region=us-central1 \
+            --format=json > /tmp/blossom-upload-service.json
+          python3 scripts/check_deploy_ref.py check-cloud-run \
+            --expected-tree-hash "$EXPECTED_TREE_HASH" \
+            --service-json /tmp/blossom-upload-service.json
+
       - name: Deploy upload service before dependent edge code
-        if: steps.upload-changes.outputs.deploy == 'true' && steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true'
         working-directory: cloud-run-upload
         env:
           PROJECT_ID: rich-compiler-479518-d2
+          UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}
         run: ./deploy.sh
 
       - name: Verify batch cleanup contract is active
@@ -256,18 +238,19 @@ jobs:
       needs.test.result == 'success' &&
       needs.test.outputs.is_main_head == 'true' &&
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' && (needs.deploy-upload.result == 'success' || needs.deploy-upload.result == 'skipped')) ||
+      ((github.event_name == 'push' && needs.deploy-upload.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_compute && !inputs.purge_cache))
     concurrency:
       group: fastly-deploy
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Verify commit is still main head
         id: deploy-ref
-        run: python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
       - name: Verify required outer VCL is active
         if: steps.deploy-ref.outputs.should_deploy == 'true'
@@ -317,6 +300,7 @@ jobs:
     concurrency:
       group: fastly-deploy
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     steps:
       - name: Install Fastly CLI
@@ -335,6 +319,7 @@ jobs:
     concurrency:
       group: deploy-process-blob
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -344,7 +329,7 @@ jobs:
 
       - name: Verify commit is still main head
         id: deploy-ref
-        run: python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
       - name: Authenticate to Google Cloud
         if: steps.deploy-ref.outputs.should_deploy == 'true'

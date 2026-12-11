@@ -61,20 +61,29 @@ trap 'rm -rf "${BUILD_CONTEXT}"' EXIT
 bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
 
 echo "Deploying ${SERVICE_NAME} from source..."
-gcloud run deploy "${SERVICE_NAME}" \
-  --project "${PROJECT_ID}" \
-  --region "${REGION}" \
-  --source "${BUILD_CONTEXT}" \
-  --allow-unauthenticated \
-  --service-account "${SERVICE_ACCOUNT}" \
-  --cpu 2 \
-  --memory 1Gi \
-  --concurrency "${CONCURRENCY}" \
-  --timeout 300 \
-  --max-instances "${MAX_INSTANCES}" \
-  --min-instances "${MIN_INSTANCES}" \
-  --update-env-vars "${UPLOAD_ENV_VARS}" \
+DEPLOY_ARGS=(
+  --project "${PROJECT_ID}"
+  --region "${REGION}"
+  --source "${BUILD_CONTEXT}"
+  --allow-unauthenticated
+  --service-account "${SERVICE_ACCOUNT}"
+  --cpu 2
+  --memory 1Gi
+  --concurrency "${CONCURRENCY}"
+  --timeout 300
+  --max-instances "${MAX_INSTANCES}"
+  --min-instances "${MIN_INSTANCES}"
+  --update-env-vars "${UPLOAD_ENV_VARS}"
   --update-secrets "SENTRY_DSN=${SENTRY_SECRET}:latest,WEBHOOK_SECRET=${WEBHOOK_SECRET}:latest"
+)
+if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
+  if [[ ! "${UPLOAD_TREE_SHA}" =~ ^[a-z0-9_-]{1,63}$ ]]; then
+    echo "Refusing deploy: invalid UPLOAD_TREE_SHA label value '${UPLOAD_TREE_SHA}'." >&2
+    exit 1
+  fi
+  DEPLOY_ARGS+=(--update-labels "upload-tree-sha=${UPLOAD_TREE_SHA}")
+fi
+gcloud run deploy "${SERVICE_NAME}" "${DEPLOY_ARGS[@]}"
 
 echo "Done! Service URL:"
 gcloud run services describe "${SERVICE_NAME}" \

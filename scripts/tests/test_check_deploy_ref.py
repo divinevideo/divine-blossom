@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import io
 from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -52,6 +53,34 @@ def _extract_job(workflow: str, job_name: str) -> str:
     return match.group("body")
 
 
+def _healthy_cloud_run_service(tree_hash: str | None) -> dict:
+    labels = {"cloud.googleapis.com/location": "us-central1"}
+    if tree_hash is not None:
+        labels["upload-tree-sha"] = tree_hash
+    return {
+        "metadata": {"labels": labels},
+        "status": {
+            "latestCreatedRevisionName": "blossom-upload-rust-00054-abc",
+            "latestReadyRevisionName": "blossom-upload-rust-00054-abc",
+            "conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": "RoutesReady", "status": "True"},
+            ],
+            "traffic": [
+                {
+                    "revisionName": "blossom-upload-rust-00033-vtc",
+                    "tag": "contract-v252",
+                },
+                {
+                    "latestRevision": True,
+                    "percent": 100,
+                    "revisionName": "blossom-upload-rust-00054-abc",
+                },
+            ],
+        },
+    }
+
+
 class CheckDeployRefGitTests(unittest.TestCase):
     def _make_origin_and_clone(
         self, tmp: str, *, shallow: bool = False
@@ -66,7 +95,9 @@ class CheckDeployRefGitTests(unittest.TestCase):
         _git(work, "config", "user.name", "Test Bot")
         _git(work, "config", "user.email", "test@example.invalid")
         _git(work, "remote", "add", "origin", str(bare))
-        sha1 = _commit_file(work, "src/lib.rs", "// v1\n", "initial")
+        _commit_file(work, "cloud-run-upload/src/main.rs", "// upload v1\n", "upload v1")
+        _commit_file(work, "blossom-core/src/lib.rs", "// core v1\n", "core v1")
+        sha1 = _commit_file(work, "src/lib.rs", "// edge v1\n", "edge v1")
         _git(work, "push", "origin", "main")
 
         clone = root / "clone"
@@ -94,7 +125,7 @@ class CheckDeployRefGitTests(unittest.TestCase):
     def test_superseded_commit_skips_deploy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work, clone, sha1 = self._make_origin_and_clone(tmp)
-            sha2 = _commit_file(work, "src/lib.rs", "// v2\n", "second")
+            sha2 = _commit_file(work, "src/lib.rs", "// edge v2\n", "edge v2")
             _git(work, "push", "origin", "main")
 
             decision = guard.check_deploy_ref(
@@ -106,105 +137,6 @@ class CheckDeployRefGitTests(unittest.TestCase):
             self.assertFalse(decision.should_deploy)
             self.assertEqual(decision.remote_head, sha2)
             self.assertEqual(decision.reason, "superseded_by_remote_head")
-
-    def test_path_scoped_allows_ancestor_when_newer_commits_do_not_touch_paths(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work, clone, _sha1 = self._make_origin_and_clone(tmp)
-            sha_upload = _commit_file(
-                work, "cloud-run-upload/src/main.rs", "// upload v1\n", "upload change"
-            )
-            _git(work, "push", "origin", "main")
-            _git(clone, "fetch", "origin", "main")
-            _git(clone, "checkout", sha_upload)
-
-            sha_edge = _commit_file(work, "src/storage.rs", "// edge fix\n", "edge fix")
-            _git(work, "push", "origin", "main")
-
-            decision = guard.check_deploy_ref(
-                sha=sha_upload,
-                paths=("cloud-run-upload", "blossom-core"),
-                cwd=clone,
-                attempts=1,
-                backoff_seconds=0,
-            )
-            self.assertTrue(decision.should_deploy)
-            self.assertEqual(decision.remote_head, sha_edge)
-            self.assertEqual(decision.reason, "no_newer_path_changes")
-
-    def test_path_scoped_skips_when_newer_commit_touches_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work, clone, _sha1 = self._make_origin_and_clone(tmp)
-            sha_upload1 = _commit_file(
-                work, "cloud-run-upload/src/main.rs", "// upload v1\n", "upload v1"
-            )
-            _git(work, "push", "origin", "main")
-            _git(clone, "fetch", "origin", "main")
-            _git(clone, "checkout", sha_upload1)
-
-            sha_upload2 = _commit_file(
-                work, "blossom-core/src/lib.rs", "// core v2\n", "core v2"
-            )
-            _git(work, "push", "origin", "main")
-
-            decision = guard.check_deploy_ref(
-                sha=sha_upload1,
-                paths=("cloud-run-upload", "blossom-core"),
-                cwd=clone,
-                attempts=1,
-                backoff_seconds=0,
-            )
-            self.assertFalse(decision.should_deploy)
-            self.assertEqual(decision.remote_head, sha_upload2)
-            self.assertEqual(decision.reason, "superseded_by_newer_path_changes")
-
-    def test_path_scoped_unshallows_shallow_clone(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work, clone, sha1 = self._make_origin_and_clone(tmp, shallow=True)
-            self.assertEqual(
-                _git(clone, "rev-parse", "--is-shallow-repository"), "true"
-            )
-            _commit_file(work, "README.md", "doc1\n", "doc1")
-            sha3 = _commit_file(work, "README.md", "doc2\n", "doc2")
-            _git(work, "push", "origin", "main")
-
-            decision = guard.check_deploy_ref(
-                sha=sha1,
-                paths=("cloud-run-upload", "blossom-core"),
-                cwd=clone,
-                attempts=1,
-                backoff_seconds=0,
-            )
-            self.assertTrue(decision.should_deploy)
-            self.assertEqual(decision.remote_head, sha3)
-            self.assertEqual(decision.reason, "no_newer_path_changes")
-
-    def test_path_scoped_skips_non_ancestor_commit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work, clone, sha1 = self._make_origin_and_clone(tmp)
-            _git(work, "checkout", "-b", "side")
-            side_sha = _commit_file(
-                work, "cloud-run-upload/src/main.rs", "// side\n", "side branch"
-            )
-            _git(work, "push", "origin", "side")
-            _git(clone, "fetch", "origin", "side")
-            _git(clone, "checkout", side_sha)
-
-            _git(work, "checkout", "main")
-            main_sha = _commit_file(work, "src/lib.rs", "// main v2\n", "main v2")
-            _git(work, "push", "origin", "main")
-
-            decision = guard.check_deploy_ref(
-                sha=side_sha,
-                paths=("cloud-run-upload", "blossom-core"),
-                cwd=clone,
-                attempts=1,
-                backoff_seconds=0,
-            )
-            self.assertFalse(decision.should_deploy)
-            self.assertEqual(decision.remote_head, main_sha)
-            self.assertEqual(decision.reason, "not_ancestor_of_remote_head")
 
     def test_fails_closed_when_remote_ref_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -236,7 +168,62 @@ class CheckDeployRefGitTests(unittest.TestCase):
                 backoff_seconds=0,
             )
 
-    def test_cli_writes_github_output_and_notice_on_superseded_commit(self) -> None:
+    def test_tree_hash_tracks_only_specified_paths_and_works_on_shallow_clone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work, clone, sha1 = self._make_origin_and_clone(tmp, shallow=True)
+            h1 = guard.compute_tree_hash(
+                sha=sha1,
+                paths=("cloud-run-upload", "blossom-core"),
+                cwd=clone,
+            )
+            h1_reordered = guard.compute_tree_hash(
+                sha=sha1,
+                paths=("blossom-core/", "cloud-run-upload", "blossom-core"),
+                cwd=clone,
+            )
+            self.assertEqual(len(h1), 32)
+            self.assertEqual(h1, h1_reordered)
+
+            sha_unrelated = _commit_file(work, "src/lib.rs", "// edge v2\n", "edge v2")
+            h_unrelated = guard.compute_tree_hash(
+                sha=sha_unrelated,
+                paths=("cloud-run-upload", "blossom-core"),
+                cwd=work,
+            )
+            self.assertEqual(h1, h_unrelated)
+
+            sha_core = _commit_file(work, "blossom-core/src/lib.rs", "// core v2\n", "core v2")
+            h_core = guard.compute_tree_hash(
+                sha=sha_core,
+                paths=("cloud-run-upload", "blossom-core"),
+                cwd=work,
+            )
+            self.assertNotEqual(h1, h_core)
+
+            # A merge commit that takes a second parent's upload file still changes the hash.
+            _git(work, "checkout", "-b", "feature", sha1)
+            _commit_file(work, "cloud-run-upload/src/main.rs", "// feature upload\n", "feature")
+            _git(work, "checkout", "main")
+            _git(work, "merge", "--no-ff", "feature", "-m", "merge feature")
+            sha_merge = _git(work, "rev-parse", "HEAD")
+            h_merge = guard.compute_tree_hash(
+                sha=sha_merge,
+                paths=("cloud-run-upload", "blossom-core"),
+                cwd=work,
+            )
+            self.assertNotEqual(h_core, h_merge)
+
+    def test_tree_hash_fails_closed_on_missing_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _work, clone, sha1 = self._make_origin_and_clone(tmp)
+            with self.assertRaises(guard.DeployRefError):
+                guard.compute_tree_hash(
+                    sha=sha1,
+                    paths=("cloud-run-upload", "does-not-exist"),
+                    cwd=clone,
+                )
+
+    def test_cli_check_writes_github_output_and_notice_on_superseded_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work, clone, sha1 = self._make_origin_and_clone(tmp)
             sha2 = _commit_file(work, "src/lib.rs", "// v2\n", "second")
@@ -247,6 +234,7 @@ class CheckDeployRefGitTests(unittest.TestCase):
                 [
                     sys.executable,
                     str(ROOT / "scripts" / "check_deploy_ref.py"),
+                    "check",
                     "--sha",
                     sha1,
                     "--ref",
@@ -270,9 +258,101 @@ class CheckDeployRefGitTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            code = guard.main(["--sha", "bad"])
+            code = guard.main(["check", "--sha", "bad"])
         self.assertEqual(code, 1)
         self.assertIn("::error::invalid candidate SHA", stderr.getvalue())
+
+
+class CloudRunReconciliationTests(unittest.TestCase):
+    EXPECTED = "0123456789abcdef0123456789abcdef"
+    OTHER = "fedcba9876543210fedcba9876543210"
+
+    def test_skips_deploy_when_ready_100_percent_and_label_matches(self) -> None:
+        decision = guard.evaluate_cloud_run_service(
+            _healthy_cloud_run_service(self.EXPECTED),
+            expected_tree_hash=self.EXPECTED,
+        )
+        self.assertFalse(decision.should_deploy)
+        self.assertEqual(decision.reason, "already_live")
+        self.assertEqual(decision.live_tree_hash, self.EXPECTED)
+
+    def test_deploys_when_label_missing_or_mismatched(self) -> None:
+        for live_label in (None, self.OTHER):
+            with self.subTest(live_label=live_label):
+                decision = guard.evaluate_cloud_run_service(
+                    _healthy_cloud_run_service(live_label),
+                    expected_tree_hash=self.EXPECTED,
+                )
+                self.assertTrue(decision.should_deploy)
+                self.assertEqual(decision.reason, "tree_hash_mismatch")
+
+    def test_deploys_when_latest_created_revision_not_ready(self) -> None:
+        service = _healthy_cloud_run_service(self.EXPECTED)
+        service["status"]["latestCreatedRevisionName"] = "blossom-upload-rust-00055-bad"
+        decision = guard.evaluate_cloud_run_service(
+            service, expected_tree_hash=self.EXPECTED
+        )
+        self.assertTrue(decision.should_deploy)
+        self.assertEqual(decision.reason, "latest_revision_not_ready")
+
+    def test_deploys_when_ready_condition_false(self) -> None:
+        service = _healthy_cloud_run_service(self.EXPECTED)
+        service["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+        decision = guard.evaluate_cloud_run_service(
+            service, expected_tree_hash=self.EXPECTED
+        )
+        self.assertTrue(decision.should_deploy)
+        self.assertEqual(decision.reason, "service_not_ready")
+
+    def test_deploys_when_traffic_not_100_percent_on_latest_ready(self) -> None:
+        service = _healthy_cloud_run_service(self.EXPECTED)
+        service["status"]["traffic"] = [
+            {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
+        ]
+        decision = guard.evaluate_cloud_run_service(
+            service, expected_tree_hash=self.EXPECTED
+        )
+        self.assertTrue(decision.should_deploy)
+        self.assertEqual(decision.reason, "traffic_not_on_latest_ready")
+
+    def test_cli_check_cloud_run_writes_outputs_and_fails_closed_on_bad_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service_file = Path(tmp) / "service.json"
+            output_file = Path(tmp) / "github_output.txt"
+            service_file.write_text(
+                json.dumps(_healthy_cloud_run_service(self.EXPECTED)),
+                encoding="utf-8",
+            )
+            code = guard.main(
+                [
+                    "check-cloud-run",
+                    "--expected-tree-hash",
+                    self.EXPECTED,
+                    "--service-json",
+                    str(service_file),
+                    "--github-output",
+                    str(output_file),
+                ]
+            )
+            self.assertEqual(code, 0)
+            output = output_file.read_text(encoding="utf-8")
+            self.assertIn("deploy=false\n", output)
+            self.assertIn("reason=already_live\n", output)
+
+            service_file.write_text("{not-json", encoding="utf-8")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                bad_code = guard.main(
+                    [
+                        "check-cloud-run",
+                        "--expected-tree-hash",
+                        self.EXPECTED,
+                        "--service-json",
+                        str(service_file),
+                    ]
+                )
+            self.assertEqual(bad_code, 1)
+            self.assertIn("::error::invalid Cloud Run service JSON", stderr.getvalue())
 
 
 class CiWorkflowDeployRaceContractTests(unittest.TestCase):
@@ -280,67 +360,71 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    def test_test_job_publishes_deploy_gate_outputs(self) -> None:
+    def test_test_job_publishes_main_head_gate_without_blocking_manual_purge(self) -> None:
         test_job = _extract_job(self.workflow, "test")
         self.assertIn("outputs:", test_job)
         self.assertIn("is_main_head: ${{ steps.deploy-ref.outputs.should_deploy }}", test_job)
         self.assertIn(
-            "upload_deploy_needed: ${{ steps.upload-deploy-ref.outputs.should_deploy }}",
+            "inputs.publish_compute && !inputs.purge_cache",
             test_job,
         )
-        self.assertIn("fetch-depth: 0", test_job)
         self.assertIn(
-            'python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main',
+            'python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main',
             test_job,
         )
-        self.assertIn("--paths cloud-run-upload blossom-core", test_job)
 
-    def test_main_head_deploy_jobs_are_serialized_and_double_checked(self) -> None:
+    def test_all_deploy_and_purge_concurrency_groups_preserve_queue(self) -> None:
         expected = {
-            "docker": ("docker-publish", "uses: docker/build-push-action@v6"),
-            "deploy": ("fastly-deploy", "fastly compute publish"),
-            "deploy-process-blob": ("deploy-process-blob", "gcloud run deploy process-blob"),
+            "docker": "docker-publish",
+            "deploy-upload": "deploy-upload",
+            "deploy": "fastly-deploy",
+            "purge-cache": "fastly-deploy",
+            "deploy-process-blob": "deploy-process-blob",
         }
-        for job_name, (group, mutation_marker) in expected.items():
+        for job_name, group in expected.items():
+            with self.subTest(job=job_name):
+                job = _extract_job(self.workflow, job_name)
+                self.assertIn(f"group: {group}", job)
+                self.assertIn("cancel-in-progress: false", job)
+                self.assertIn("queue: max", job)
+
+    def test_all_deploy_jobs_require_live_main_head_before_mutating(self) -> None:
+        expected = {
+            "docker": "uses: docker/build-push-action@v6",
+            "deploy-upload": "run: ./deploy.sh",
+            "deploy": "fastly compute publish",
+            "deploy-process-blob": "gcloud run deploy process-blob",
+        }
+        for job_name, mutation_marker in expected.items():
             with self.subTest(job=job_name):
                 job = _extract_job(self.workflow, job_name)
                 self.assertIn("needs.test.outputs.is_main_head == 'true'", job)
-                self.assertIn(f"group: {group}", job)
-                self.assertIn("cancel-in-progress: false", job)
                 self.assertIn("id: deploy-ref", job)
                 self.assertIn(
-                    'python3 scripts/check_deploy_ref.py --sha "$GITHUB_SHA" --ref refs/heads/main',
+                    'python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main',
                     job,
                 )
                 self.assertLess(
-                    job.index("scripts/check_deploy_ref.py"),
+                    job.index("scripts/check_deploy_ref.py check"),
                     job.index(mutation_marker),
                 )
                 self.assertIn("steps.deploy-ref.outputs.should_deploy == 'true'", job)
 
-    def test_deploy_upload_is_serialized_and_path_scoped(self) -> None:
-        job = _extract_job(self.workflow, "deploy-upload")
-        self.assertIn("needs.test.outputs.upload_deploy_needed == 'true'", job)
-        self.assertIn("group: deploy-upload", job)
-        self.assertIn("cancel-in-progress: false", job)
-        self.assertIn("fetch-depth: 0", job)
-        self.assertIn("scripts/check_deploy_ref.py", job)
-        self.assertIn("--paths cloud-run-upload blossom-core", job)
+    def test_deploy_upload_reconciles_live_cloud_run_and_fastly_requires_success(self) -> None:
+        upload_job = _extract_job(self.workflow, "deploy-upload")
+        self.assertIn("scripts/check_deploy_ref.py tree-hash", upload_job)
+        self.assertIn("--paths cloud-run-upload blossom-core", upload_job)
+        self.assertIn("gcloud run services describe blossom-upload-rust", upload_job)
+        self.assertIn("scripts/check_deploy_ref.py check-cloud-run", upload_job)
+        self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", upload_job)
         self.assertLess(
-            job.index("scripts/check_deploy_ref.py"),
-            job.index("./deploy.sh"),
-        )
-        self.assertIn(
-            "steps.upload-changes.outputs.deploy == 'true' && steps.deploy-ref.outputs.should_deploy == 'true'",
-            job,
+            upload_job.index("scripts/check_deploy_ref.py check-cloud-run"),
+            upload_job.index("run: ./deploy.sh"),
         )
 
-    def test_fastly_deploy_accepts_skipped_upload_job_only_with_success(self) -> None:
         deploy_job = _extract_job(self.workflow, "deploy")
-        self.assertIn(
-            "(needs.deploy-upload.result == 'success' || needs.deploy-upload.result == 'skipped')",
-            deploy_job,
-        )
+        self.assertIn("needs.deploy-upload.result == 'success'", deploy_job)
+        self.assertNotIn("needs.deploy-upload.result == 'skipped'", deploy_job)
 
 
 if __name__ == "__main__":

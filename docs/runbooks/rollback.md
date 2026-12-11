@@ -167,6 +167,13 @@ gh run watch <workflow-run-id> \
   --exit-status
 ```
 
+If another commit merged to `main` before that rerun executes, the deploy guard
+skips publishing with a notice and exits green so the older commit cannot roll
+back `main`. Always confirm which commit is actually active on Fastly
+(`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`)
+after the rerun; if `main` moved and its own deploy did not run, dispatch `CI`
+on `main` with `publish_compute=true` instead.
+
 The deploy job must run `fastly compute publish`. Do not replace it with separate
 build and deploy commands. A routine publish does not purge the cache.
 

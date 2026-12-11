@@ -28,7 +28,7 @@ class UploadDeployContractTest(unittest.TestCase):
                              (ROOT / "blossom-core/src/bunny_worker.rs").read_bytes())
             self.assertIn("COPY blossom-core /blossom-core", (staged / "Dockerfile").read_text())
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("-- cloud-run-upload blossom-core; then", workflow)
+        self.assertIn("--paths cloud-run-upload blossom-core", workflow)
         self.assertIn('and .bunny_pilot_worker == "verified-v2"', workflow)
         self.assertIn('--source "${BUILD_CONTEXT}"', self.script)
 
@@ -72,6 +72,34 @@ class UploadDeployContractTest(unittest.TestCase):
             self.assertNotIn("TRANSCODER_URL=", env_update)
             self.assertNotIn("TRANSCRIBER_URL=", env_update)
             self.assertNotIn("TRANSCODE_QUEUE_INVOKER_SA=", env_update)
+            self.assertNotIn("--update-labels", result.stdout)
+
+    def test_deploy_passes_upload_tree_sha_label_when_set(self) -> None:
+        self.assertNotIn("--clear-labels", self.script)
+        self.assertNotIn("--labels ", self.script)
+        with tempfile.TemporaryDirectory() as directory:
+            gcloud = Path(directory) / "gcloud"
+            gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            gcloud.chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                PATH=f"{directory}:{env['PATH']}",
+                PROJECT_ID="rich-compiler-479518-d2",
+                SERVICE_NAME="blossom-upload-rust",
+                GCS_BUCKET="divine-blossom-media",
+                UPLOAD_TREE_SHA="0123456789abcdef0123456789abcdef",
+            )
+            result = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn("--update-labels\nupload-tree-sha=0123456789abcdef0123456789abcdef", result.stdout)
+
+            bad_env = dict(env, UPLOAD_TREE_SHA="INVALID LABEL!")
+            bad_result = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=bad_env, check=False,
+            )
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("invalid UPLOAD_TREE_SHA", bad_result.stderr)
 
 
 if __name__ == "__main__":
