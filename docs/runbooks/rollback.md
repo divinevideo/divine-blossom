@@ -171,17 +171,30 @@ gh run watch <workflow-run-id> \
 
 Do **not** use `gh run rerun --failed` on a pre-guard workflow run created
 before the deploy-ref guard merged, because GitHub reruns execute the original
-unguarded workflow revision. Cancel any stale queued or running pre-guard runs,
-verify their `deploy` job actually terminated (because pre-guard runs used
-`always()`, use GitHub's force-cancel endpoint if an already-started run keeps
-going), and confirm the active Fastly Compute version has settled before taking
-the next action.
+unguarded workflow revision (where `deploy-upload` also ran outside
+`fastly-deploy`). During cutover, drain or cancel any stale queued or running
+pre-guard runs, verify both their `deploy-upload` and `deploy` jobs actually
+terminated (because pre-guard `deploy` used `always()`, use GitHub's
+force-cancel endpoint if an already-started run keeps going), and confirm both
+Cloud Run (`blossom-upload-rust`) and Fastly Compute have settled before
+starting a guarded release.
 
-On guarded runs, upload reconciliation and Fastly Compute publish execute under
-one `fastly-deploy` concurrency lock:
+On guarded runs, upload reconciliation and Fastly Compute publish are serialized
+under one `fastly-deploy` concurrency lock (with Fastly CLI and Rust tooling
+installed before Cloud Run is touched):
 
 - If another commit merged to `main` before the rerun executes, the deploy guard
   skips publishing with a notice and exits green.
+- If a `deploy` job is cancelled or fails after `blossom-upload-rust` shifted
+  traffic but before `fastly compute publish` succeeded, inspect both the active
+  Fastly Compute version (`fastly service version list --service-id
+  pOvEEWykEbpnylqst1KTrR --json`) and the serving `blossom-upload-rust`
+  revision (`gcloud run services describe blossom-upload-rust
+  --project=rich-compiler-479518-d2 --region=us-central1`). Because
+  `blossom-upload-rust` stays backward-compatible with the prior edge, either
+  converge both services to `main` by dispatching `CI` on `main` with
+  `publish_compute=true` (after verifying outer VCL matches `main`) or pin/roll
+  back `blossom-upload-rust` if the new upload revision itself is faulty.
 - If an operator traffic pin or split is active on `blossom-upload-rust`, CI
   fails closed before building a new Cloud Run revision (because `gcloud run
   deploy` preserves active traffic pins). Verify the intended revision and

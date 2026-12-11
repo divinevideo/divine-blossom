@@ -34,6 +34,7 @@ HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TREE_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF_SECONDS = 2.0
+DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
 DEFAULT_REVISION_ENV_VAR = "UPLOAD_TREE_SHA"
 
 
@@ -81,14 +82,21 @@ def _run_git(
     *,
     cwd: Path | None = None,
     check: bool = True,
+    timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd) if cwd is not None else None,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DeployRefError(
+            f"git {' '.join(args)} timed out after {timeout_seconds}s"
+        ) from exc
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
         raise DeployRefError(f"git {' '.join(args)} failed: {detail}")
@@ -345,6 +353,62 @@ def evaluate_cloud_run_service(
 
     latest_ready = status.get("latestReadyRevisionName")
     latest_created = status.get("latestCreatedRevisionName")
+
+    if service_after is not None:
+        if not isinstance(service_after, dict):
+            raise DeployRefError("post-probe Cloud Run service payload must be a JSON object")
+        after_meta = service_after.get("metadata")
+        after_spec = service_after.get("spec")
+        after_status = service_after.get("status")
+        if (
+            not isinstance(after_meta, dict)
+            or not isinstance(after_spec, dict)
+            or not isinstance(after_status, dict)
+        ):
+            raise DeployRefError("post-probe Cloud Run service payload is incomplete")
+        after_gen = after_meta.get("generation")
+        after_obs = after_status.get("observedGeneration")
+        after_ready_status = _ready_condition_status(after_status.get("conditions"))
+        after_ready_rev = after_status.get("latestReadyRevisionName")
+        after_created_rev = after_status.get("latestCreatedRevisionName")
+        after_spec_traffic = after_spec.get("traffic")
+        after_spec_ok = isinstance(after_spec_traffic, list) and any(
+            isinstance(entry, dict)
+            and entry.get("latestRevision") is True
+            and entry.get("percent") == 100
+            for entry in after_spec_traffic
+        )
+        if not after_spec_ok:
+            raise DeployRefError(
+                "Cloud Run spec.traffic changed during the readiness probe and no longer "
+                "routes 100% to latestRevision; refresh snapshots and verify routing."
+            )
+        if (
+            after_gen != generation
+            or after_obs != generation
+            or after_ready_status != ready_status
+            or after_ready_rev != latest_ready
+            or after_created_rev != latest_created
+        ):
+            raise DeployRefError(
+                "Cloud Run service generation, Ready status, or revisions changed during "
+                "the readiness probe; refresh snapshots and retry."
+            )
+        if ready_status == "True" and isinstance(latest_ready, str) and latest_ready.strip():
+            after_status_traffic = after_status.get("traffic")
+            after_status_ok = isinstance(after_status_traffic, list) and any(
+                isinstance(entry, dict)
+                and entry.get("latestRevision") is True
+                and entry.get("revisionName") == latest_ready
+                and entry.get("percent") == 100
+                for entry in after_status_traffic
+            )
+            if not after_status_ok:
+                raise DeployRefError(
+                    "Cloud Run status.traffic changed during the readiness probe; "
+                    "refresh snapshots and retry."
+                )
+
     if ready_status == "False":
         return CloudRunDecision(
             should_deploy=True,
@@ -355,12 +419,9 @@ def evaluate_cloud_run_service(
         )
 
     if not isinstance(latest_ready, str) or not latest_ready.strip():
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision="",
-            reason="missing_ready_revision",
-            message="Cloud Run has no latestReadyRevisionName; deploy required.",
+        raise DeployRefError(
+            "Cloud Run service reports Ready=True without latestReadyRevisionName; "
+            "incomplete service state."
         )
 
     if latest_created != latest_ready:
@@ -451,48 +512,6 @@ def evaluate_cloud_run_service(
         )
     if not isinstance(ready, dict):
         raise DeployRefError("Cloud Run readiness payload must be a JSON object")
-
-    if service_after is not None:
-        if not isinstance(service_after, dict):
-            raise DeployRefError("post-probe Cloud Run service payload must be a JSON object")
-        after_meta = service_after.get("metadata")
-        after_spec = service_after.get("spec")
-        after_status = service_after.get("status")
-        if (
-            not isinstance(after_meta, dict)
-            or not isinstance(after_spec, dict)
-            or not isinstance(after_status, dict)
-        ):
-            raise DeployRefError("post-probe Cloud Run service payload is incomplete")
-        after_gen = after_meta.get("generation")
-        after_obs = after_status.get("observedGeneration")
-        after_ready_rev = after_status.get("latestReadyRevisionName")
-        after_spec_traffic = after_spec.get("traffic")
-        after_status_traffic = after_status.get("traffic")
-        after_spec_ok = isinstance(after_spec_traffic, list) and any(
-            isinstance(entry, dict)
-            and entry.get("latestRevision") is True
-            and entry.get("percent") == 100
-            for entry in after_spec_traffic
-        )
-        after_status_ok = isinstance(after_status_traffic, list) and any(
-            isinstance(entry, dict)
-            and entry.get("latestRevision") is True
-            and entry.get("revisionName") == latest_ready
-            and entry.get("percent") == 100
-            for entry in after_status_traffic
-        )
-        if (
-            after_gen != generation
-            or after_obs != generation
-            or after_ready_rev != latest_ready
-            or not after_spec_ok
-            or not after_status_ok
-        ):
-            raise DeployRefError(
-                "Cloud Run service generation or traffic routing changed during the "
-                "readiness probe; refresh snapshots and retry."
-            )
 
     raw_ready_rev = ready.get("revision")
     ready_rev = raw_ready_rev.strip() if isinstance(raw_ready_rev, str) else ""

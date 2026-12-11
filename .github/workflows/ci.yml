@@ -193,6 +193,29 @@ jobs:
             exit 1
           fi
 
+      # Prepare Fastly CLI and Rust toolchain before mutating Cloud Run so
+      # tooling or download failures abort before upload traffic shifts.
+      # TODO: replace with fastly/compute-actions when it supports wasm32-wasip1
+      - name: Install Fastly CLI
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        env:
+          FASTLY_CLI_VERSION: v14.0.4
+          FASTLY_CLI_SHA256: 8b270d3c5f03499c63b1db593a9150dd38adfa9701b0b2fc9c774b795cf85acf
+        run: |
+          curl --retry 3 --retry-all-errors -fsSL -o /tmp/fastly.tar.gz \
+            "https://github.com/fastly/cli/releases/download/${FASTLY_CLI_VERSION}/fastly_${FASTLY_CLI_VERSION}_linux-amd64.tar.gz"
+          echo "${FASTLY_CLI_SHA256}  /tmp/fastly.tar.gz" | sha256sum -c -
+          tar xzf /tmp/fastly.tar.gz -C /usr/local/bin/
+
+      - name: Install Rust toolchain
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        run: rustup target add wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        with:
+          key: wasm32-wasip1
+
       - name: Compute upload build-input tree hash
         id: upload-tree
         if: steps.deploy-ref.outputs.should_deploy == 'true'
@@ -330,27 +353,6 @@ jobs:
             echo "::error::Post-deploy Cloud Run verification failed after 5 attempts."
             exit 1
           fi
-
-      # TODO: replace with fastly/compute-actions when it supports wasm32-wasip1
-      - name: Install Fastly CLI
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
-        env:
-          FASTLY_CLI_VERSION: v14.0.4
-          FASTLY_CLI_SHA256: 8b270d3c5f03499c63b1db593a9150dd38adfa9701b0b2fc9c774b795cf85acf
-        run: |
-          curl --retry 3 --retry-all-errors -fsSL -o /tmp/fastly.tar.gz \
-            "https://github.com/fastly/cli/releases/download/${FASTLY_CLI_VERSION}/fastly_${FASTLY_CLI_VERSION}_linux-amd64.tar.gz"
-          echo "${FASTLY_CLI_SHA256}  /tmp/fastly.tar.gz" | sha256sum -c -
-          tar xzf /tmp/fastly.tar.gz -C /usr/local/bin/
-
-      - name: Install Rust toolchain
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
-        run: rustup target add wasm32-wasip1
-
-      - uses: Swatinem/rust-cache@v2
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
-        with:
-          key: wasm32-wasip1
 
       - name: Verify serving upload revision and batch cleanup contract before publish
         if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')

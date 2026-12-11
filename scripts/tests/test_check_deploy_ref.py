@@ -449,15 +449,43 @@ class CloudRunReconciliationTests(unittest.TestCase):
             observed_generation=60,
             spec_traffic=[{"revisionName": "blossom-upload-rust-00054-abc", "percent": 100}],
         )
-        with self.assertRaises(guard.DeployRefError) as ctx:
+        # Must fail closed on both matching-provenance AND repair (drifted-env) paths.
+        for live_env in (self.EXPECTED, None):
+            with self.subTest(live_env=live_env):
+                with self.assertRaises(guard.DeployRefError) as ctx:
+                    guard.evaluate_cloud_run_service(
+                        _healthy_cloud_run_service(),
+                        revision=_healthy_cloud_run_revision(live_env),
+                        ready=_healthy_ready_payload(self.EXPECTED),
+                        service_after=pinned_after,
+                        expected_tree_hash=self.EXPECTED,
+                    )
+                self.assertIn("changed during the readiness probe", str(ctx.exception))
+
+        # Second snapshot reporting Ready=Unknown must also fail closed even if
+        # generation and traffic match.
+        unknown_after = _healthy_cloud_run_service()
+        unknown_after["status"]["conditions"] = [{"type": "Ready", "status": "Unknown"}]
+        with self.assertRaises(guard.DeployRefError) as ctx2:
             guard.evaluate_cloud_run_service(
                 _healthy_cloud_run_service(),
                 revision=_healthy_cloud_run_revision(self.EXPECTED),
                 ready=_healthy_ready_payload(self.EXPECTED),
-                service_after=pinned_after,
+                service_after=unknown_after,
                 expected_tree_hash=self.EXPECTED,
             )
-        self.assertIn("changed during the readiness probe", str(ctx.exception))
+        self.assertIn("changed during the readiness probe", str(ctx2.exception))
+
+        # Ready=True without latestReadyRevisionName is incomplete state, not repairable.
+        missing_rev = _healthy_cloud_run_service(ready_rev="")
+        with self.assertRaises(guard.DeployRefError) as ctx3:
+            guard.evaluate_cloud_run_service(
+                missing_rev,
+                revision=None,
+                ready=None,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("incomplete service state", str(ctx3.exception))
 
     def test_fails_closed_on_incomplete_service_or_non_terminal_ready_condition(self) -> None:
         with self.assertRaises(guard.DeployRefError):
@@ -704,6 +732,10 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
         self.assertIn("id: deploy-ref-final", deploy_job)
         self.assertLess(
             deploy_job.index("name: Verify required outer VCL is active"),
+            deploy_job.index("name: Install Fastly CLI"),
+        )
+        self.assertLess(
+            deploy_job.index("name: Install Fastly CLI"),
             deploy_job.index("id: deploy-ref-upload"),
         )
         self.assertLess(
