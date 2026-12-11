@@ -273,6 +273,38 @@ def evaluate_cloud_run_service(
             "refusing to deploy without complete service state."
         )
 
+    annotations = metadata.get("annotations")
+    annotations_dict = annotations if isinstance(annotations, dict) else {}
+    if ready_http_status is not None and ready_http_status != 200:
+        if ready_http_status not in REPAIRABLE_READY_HTTP_STATUSES:
+            raise DeployRefError(
+                f"Cloud Run /delete-blobs/ready probe returned HTTP {ready_http_status}; "
+                "refusing to redeploy over an authentication, IAM policy, or unexpected HTTP error."
+            )
+        if ready_http_status == 404:
+            ingress = annotations_dict.get("run.googleapis.com/ingress")
+            ingress_status = annotations_dict.get("run.googleapis.com/ingress-status")
+            default_url_disabled = annotations_dict.get(
+                "run.googleapis.com/default-url-disabled"
+            )
+            if (
+                (isinstance(ingress, str) and ingress.strip() and ingress.strip() != "all")
+                or (
+                    isinstance(ingress_status, str)
+                    and ingress_status.strip()
+                    and ingress_status.strip() != "all"
+                )
+                or (
+                    isinstance(default_url_disabled, str)
+                    and default_url_disabled.strip().lower() == "true"
+                )
+            ):
+                raise DeployRefError(
+                    "Cloud Run /delete-blobs/ready returned HTTP 404 while ingress is "
+                    "restricted or the default URL is disabled; refusing to treat a "
+                    "platform access restriction as a missing route."
+                )
+
     spec_traffic = spec.get("traffic")
     spec_routes_100_to_latest = isinstance(spec_traffic, list) and any(
         isinstance(entry, dict)

@@ -189,14 +189,14 @@ one `fastly-deploy` concurrency lock:
   blossom-upload-rust --to-latest --project=rich-compiler-479518-d2
   --region=us-central1`) before retrying.
 - Before manually rolling back Cloud Run or Fastly while `main` CI is active,
-  first pause automatic publishing by deleting `FASTLY_OUTER_DIAGNOSTICS_ACTIVE`
-  (`gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo
-  divinevideo/divine-blossom`) so runs still in `test` cannot enter
-  `fastly-deploy` and overwrite the rollback after your check. Then drain or
-  cancel any running or queued `main` CI runs (including jobs still in `test` as
-  well as `deploy` jobs in `fastly-deploy`), activate the rollback, and restore
-  `FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true` only after verifying outer VCL and
-  deciding to resume automatic publishes.
+  first delete `FASTLY_OUTER_DIAGNOSTICS_ACTIVE` (`gh variable delete
+  FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo divinevideo/divine-blossom`). That
+  fails the in-job gate inside `fastly-deploy` so runs still in `test` cannot
+  mutate Cloud Run or Fastly once they reach `deploy`; because an already-running
+  `deploy` job may have passed that gate, also drain or cancel any running or
+  queued `main` CI runs and confirm submitted provider operations have settled
+  before activating the rollback. Restore `FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true`
+  only after verifying outer VCL and deciding to resume automatic publishes.
 - If `main` has advanced past a failed run (or after cancelling a pre-guard
   run), do **not** blindly dispatch `publish_compute=true` on `main`. First
   verify the active outer VCL matches current `main` (`envchain fastly-readonly
@@ -232,15 +232,16 @@ Rollback restores the exact versions recorded before deployment. Before
 activating any rollback while `main` CI is active, pause automatic publishing
 and drain in-flight runs so CI cannot overwrite the rollback:
 
-1. Remove the CI publish acknowledgement so runs still in `test` cannot enter
-   `fastly-deploy` and publish over the rollback:
+1. Remove the CI publish acknowledgement so new `deploy` runs fail their
+   in-job gate inside `fastly-deploy` before mutating Cloud Run or Fastly:
 
    ```bash
    gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
      --repo divinevideo/divine-blossom
    ```
 
-2. Check for running or queued `main` CI runs (both `test` and `deploy` in
+2. Because an already-running `deploy` job may have passed that gate, check for
+   running or queued `main` CI runs (both `test` and `deploy` in
    `fastly-deploy`), cancel any active runs, and wait until any already-submitted
    Cloud Run or Fastly publish operations have settled (verify the live
    versions before continuing).

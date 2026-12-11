@@ -248,8 +248,13 @@ jobs:
             --service-json /tmp/blossom-upload-service.json \
             "${EXTRA_ARGS[@]}"
 
-      - name: Deploy upload service before dependent edge code
+      - name: Re-verify commit is still main head before upload deploy
+        id: deploy-ref-upload
         if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true'
+        run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
+
+      - name: Deploy upload service before dependent edge code
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true' && steps.deploy-ref-upload.outputs.should_deploy == 'true'
         working-directory: cloud-run-upload
         env:
           PROJECT_ID: rich-compiler-479518-d2
@@ -257,11 +262,12 @@ jobs:
         run: ./deploy.sh
 
       - name: Verify deployed upload revision is serving 100% traffic
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy == 'true' && steps.deploy-ref-upload.outputs.should_deploy == 'true'
         env:
           PROJECT_ID: rich-compiler-479518-d2
           EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
         run: |
+          VERIFIED=false
           for attempt in 1 2 3 4 5; do
             gcloud run services describe blossom-upload-rust \
               --project="$PROJECT_ID" \
@@ -276,48 +282,59 @@ jobs:
                 --format=json > /tmp/blossom-upload-revision-post.json
               EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision-post.json)
             fi
-            curl --retry 5 --retry-all-errors --retry-delay 2 -fsS \
-              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready \
-              > /tmp/blossom-upload-ready-post.json
-            if [ -n "$LATEST_READY" ] && \
-               jq -e --arg sha "$EXPECTED_TREE_HASH" --arg rev "$LATEST_READY" \
-                 '.upload_tree_sha == $sha and .revision == $rev' \
-                 /tmp/blossom-upload-ready-post.json >/dev/null; then
+            HTTP_CODE=$(curl --retry 5 --retry-delay 2 -sS \
+              -o /tmp/blossom-upload-ready-post.json \
+              -w '%{http_code}' \
+              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
+            EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
+            if [ "$HTTP_CODE" = "200" ]; then
+              EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready-post.json)
+            fi
+            if python3 scripts/check_deploy_ref.py check-cloud-run \
+              --require-live \
+              --expected-tree-hash "$EXPECTED_TREE_HASH" \
+              --service-json /tmp/blossom-upload-service-post.json \
+              "${EXTRA_ARGS[@]}"; then
+              VERIFIED=true
               break
             fi
             if [ "$attempt" -lt 5 ]; then
               sleep 3
             fi
           done
-          python3 scripts/check_deploy_ref.py check-cloud-run \
-            --require-live \
-            --expected-tree-hash "$EXPECTED_TREE_HASH" \
-            --service-json /tmp/blossom-upload-service-post.json \
-            --ready-json /tmp/blossom-upload-ready-post.json \
-            "${EXTRA_ARGS[@]}"
+          if [ "$VERIFIED" != "true" ]; then
+            echo "::error::Post-deploy Cloud Run verification failed after 5 attempts."
+            exit 1
+          fi
 
       # TODO: replace with fastly/compute-actions when it supports wasm32-wasip1
       - name: Install Fastly CLI
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
+        env:
+          FASTLY_CLI_VERSION: v14.0.4
+          FASTLY_CLI_SHA256: 8b270d3c5f03499c63b1db593a9150dd38adfa9701b0b2fc9c774b795cf85acf
         run: |
-          curl -sL https://github.com/fastly/cli/releases/download/v14.0.4/fastly_v14.0.4_linux-amd64.tar.gz \
-            | tar xz -C /usr/local/bin/
+          curl --retry 3 --retry-all-errors -fsSL -o /tmp/fastly.tar.gz \
+            "https://github.com/fastly/cli/releases/download/${FASTLY_CLI_VERSION}/fastly_${FASTLY_CLI_VERSION}_linux-amd64.tar.gz"
+          echo "${FASTLY_CLI_SHA256}  /tmp/fastly.tar.gz" | sha256sum -c -
+          tar xzf /tmp/fastly.tar.gz -C /usr/local/bin/
 
       - name: Install Rust toolchain
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
         run: rustup target add wasm32-wasip1
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
         with:
           key: wasm32-wasip1
 
       - name: Verify serving upload revision and batch cleanup contract before publish
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
         env:
           PROJECT_ID: rich-compiler-479518-d2
           EXPECTED_TREE_HASH: ${{ steps.upload-tree.outputs.tree_hash }}
         run: |
+          VERIFIED=false
           for attempt in 1 2 3; do
             gcloud run services describe blossom-upload-rust \
               --project="$PROJECT_ID" \
@@ -332,35 +349,49 @@ jobs:
                 --format=json > /tmp/blossom-upload-revision-edge.json
               EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision-edge.json)
             fi
-            curl --retry 10 --retry-all-errors --retry-delay 3 -fsS \
-              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready \
-              > /tmp/blossom-upload-ready-edge.json
-            if [ -n "$LATEST_READY" ] && \
-               jq -e --arg sha "$EXPECTED_TREE_HASH" --arg rev "$LATEST_READY" \
-                 '.upload_tree_sha == $sha and .revision == $rev' \
-                 /tmp/blossom-upload-ready-edge.json >/dev/null; then
+            HTTP_CODE=$(curl --retry 5 --retry-delay 2 -sS \
+              -o /tmp/blossom-upload-ready-edge.json \
+              -w '%{http_code}' \
+              https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
+            EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
+            if [ "$HTTP_CODE" = "200" ]; then
+              EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready-edge.json)
+            fi
+            if [ "$HTTP_CODE" = "200" ] && \
+               jq -e '.status == "ready" and .contract == "vanish-batch-v2" and .private_family_cleanup == "all-versions-v1" and .max_hashes == 20 and .deadline_seconds == 30 and .vanish_audit == "authenticated-v1" and .delivery_probe == "authenticated-v1" and .bunny_pilot_worker == "verified-v2"' \
+                 /tmp/blossom-upload-ready-edge.json >/dev/null && \
+               python3 scripts/check_deploy_ref.py check-cloud-run \
+                 --require-live \
+                 --expected-tree-hash "$EXPECTED_TREE_HASH" \
+                 --service-json /tmp/blossom-upload-service-edge.json \
+                 "${EXTRA_ARGS[@]}"; then
+              VERIFIED=true
               break
             fi
             if [ "$attempt" -lt 3 ]; then
               sleep 2
             fi
           done
-          jq -e '.status == "ready" and .contract == "vanish-batch-v2" and .private_family_cleanup == "all-versions-v1" and .max_hashes == 20 and .deadline_seconds == 30 and .vanish_audit == "authenticated-v1" and .delivery_probe == "authenticated-v1" and .bunny_pilot_worker == "verified-v2"' \
-            /tmp/blossom-upload-ready-edge.json
-          python3 scripts/check_deploy_ref.py check-cloud-run \
-            --require-live \
-            --expected-tree-hash "$EXPECTED_TREE_HASH" \
-            --service-json /tmp/blossom-upload-service-edge.json \
-            --ready-json /tmp/blossom-upload-ready-edge.json \
-            "${EXTRA_ARGS[@]}"
+          if [ "$VERIFIED" != "true" ]; then
+            echo "::error::Pre-publish Cloud Run and batch cleanup contract verification failed after 3 attempts."
+            exit 1
+          fi
 
       - name: Re-verify commit is still main head before publish
         id: deploy-ref-final
-        if: steps.deploy-ref.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true')
         run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
+      - name: Fail loudly on partial release if main advanced after upload deploy
+        if: steps.deploy-ref-upload.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy != 'true'
+        run: |
+          echo "::error::Partial release: blossom-upload-rust was deployed for ${GITHUB_SHA} before refs/heads/main advanced to ${REMOTE_HEAD}. Fastly Compute publish was skipped; ensure the newer main run completes or dispatch publish_compute=true on main after verifying outer VCL."
+          exit 1
+        env:
+          REMOTE_HEAD: ${{ steps.deploy-ref-final.outputs.remote_head }}
+
       - name: Deploy to Fastly
-        if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.deploy-ref-final.outputs.should_deploy == 'true'
+        if: steps.deploy-ref.outputs.should_deploy == 'true' && (steps.live-upload.outputs.deploy != 'true' || steps.deploy-ref-upload.outputs.should_deploy == 'true') && steps.deploy-ref-final.outputs.should_deploy == 'true'
         env:
           FASTLY_API_TOKEN: ${{ secrets.FASTLY_API_TOKEN }}
         run: fastly compute publish --token "$FASTLY_API_TOKEN" --service-id "$FASTLY_SERVICE_ID" --comment "deploy from ${{ github.sha }}"

@@ -386,15 +386,44 @@ class CloudRunReconciliationTests(unittest.TestCase):
 
         for forbidden in (401, 403, 429):
             with self.subTest(http_status=forbidden):
+                for service in (
+                    _healthy_cloud_run_service(),
+                    _healthy_cloud_run_service(created_rev="blossom-upload-rust-00055-bad"),
+                    {
+                        **_healthy_cloud_run_service(),
+                        "status": {
+                            **_healthy_cloud_run_service()["status"],
+                            "conditions": [{"type": "Ready", "status": "False"}],
+                        },
+                    },
+                ):
+                    with self.assertRaises(guard.DeployRefError) as ctx:
+                        guard.evaluate_cloud_run_service(
+                            service,
+                            revision=_healthy_cloud_run_revision(self.EXPECTED),
+                            ready=None,
+                            ready_http_status=forbidden,
+                            expected_tree_hash=self.EXPECTED,
+                        )
+                    self.assertIn(f"HTTP {forbidden}", str(ctx.exception))
+
+        for restriction in (
+            {"run.googleapis.com/ingress": "internal"},
+            {"run.googleapis.com/ingress-status": "internal-and-cloud-load-balancing"},
+            {"run.googleapis.com/default-url-disabled": "true"},
+        ):
+            with self.subTest(restriction=restriction):
+                restricted = _healthy_cloud_run_service()
+                restricted["metadata"]["annotations"] = restriction
                 with self.assertRaises(guard.DeployRefError) as ctx:
                     guard.evaluate_cloud_run_service(
-                        _healthy_cloud_run_service(),
+                        restricted,
                         revision=_healthy_cloud_run_revision(self.EXPECTED),
                         ready=None,
-                        ready_http_status=forbidden,
+                        ready_http_status=404,
                         expected_tree_hash=self.EXPECTED,
                     )
-                self.assertIn(f"HTTP {forbidden}", str(ctx.exception))
+                self.assertIn("restricted or the default URL is disabled", str(ctx.exception))
 
     def test_fails_closed_on_incomplete_service_or_non_terminal_ready_condition(self) -> None:
         with self.assertRaises(guard.DeployRefError):
@@ -631,10 +660,18 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
         self.assertIn("gcloud run revisions describe", deploy_job)
         self.assertIn("--ready-json", deploy_job)
         self.assertIn("--ready-http-status", deploy_job)
+        self.assertIn("id: deploy-ref-upload", deploy_job)
+        self.assertIn("Fail loudly on partial release if main advanced after upload deploy", deploy_job)
+        self.assertIn("FASTLY_CLI_SHA256:", deploy_job)
+        self.assertIn("sha256sum -c -", deploy_job)
         self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", deploy_job)
         self.assertIn("id: deploy-ref-final", deploy_job)
         self.assertLess(
             deploy_job.index("name: Verify required outer VCL is active"),
+            deploy_job.index("id: deploy-ref-upload"),
+        )
+        self.assertLess(
+            deploy_job.index("id: deploy-ref-upload"),
             deploy_job.index("run: ./deploy.sh"),
         )
         self.assertLess(
