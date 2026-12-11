@@ -658,7 +658,74 @@ pub(crate) fn archive_owned(hash:&str,attempt:&str)->Result<bool> {
 /// Use authoritative reads on both sides of the CAS so a cold POP costs
 /// exactly the same backend requests as a warm one.
 pub(crate) fn bunny_claim(hash: &str, attempt: &str) -> Result<String> {
-    claim_observed_bunny_gate(hash, attempt, lookup_bunny_gate(hash)?)
+    let observed = refresh_lagging_copying_gate(hash, attempt, lookup_bunny_gate(hash)?)?;
+    claim_observed_bunny_gate(hash, attempt, observed)
+}
+
+const BUNNY_CLAIM_READBACK_DELAYS_MS: [u64; 5] = [100, 200, 400, 800, 1500];
+
+/// A just-completed `bunny_release` can briefly lag on the KV origin API while
+/// the local edge store already holds the newer generation. Only poll origin
+/// when the edge store has already moved past the stale `Copying` generation.
+fn refresh_lagging_copying_gate(
+    hash: &str,
+    attempt: &str,
+    observed: Option<Observed>,
+) -> Result<Option<Observed>> {
+    let Some(Observed {
+        gate: Gate::Copying { ref attempt_id },
+        ref generation,
+    }) = observed
+    else {
+        return Ok(observed);
+    };
+    if attempt_id == attempt {
+        return Ok(observed);
+    }
+    let edge_advanced = crate::metadata::open_store()
+        .ok()
+        .and_then(|store| lookup(&store, hash).ok().flatten())
+        .is_some_and(|edge| edge.generation != *generation);
+    if !edge_advanced {
+        return Ok(observed);
+    }
+    read_back_bunny_gate(
+        || lookup_bunny_gate(hash),
+        Some(generation),
+        &BUNNY_CLAIM_READBACK_DELAYS_MS,
+        std::thread::sleep,
+    )
+}
+
+fn is_stale_bunny_readback(observed: Option<&Observed>, previous_generation: Option<&str>) -> bool {
+    match (observed, previous_generation) {
+        (None, _) => true,
+        (Some(current), Some(previous)) => current.generation == previous,
+        (Some(_), None) => false,
+    }
+}
+
+/// Fastly KV writes (`InsertMode::Add` and CAS updates) can lag briefly before
+/// materializing on `kv_origin`; poll until the origin advances past the
+/// pre-write generation (or exhausts the bounded backoff).
+fn read_back_bunny_gate(
+    mut read: impl FnMut() -> Result<Option<Observed>>,
+    previous_generation: Option<&str>,
+    delays_ms: &[u64],
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<Option<Observed>> {
+    let mut observed = read()?;
+    if !is_stale_bunny_readback(observed.as_ref(), previous_generation) {
+        return Ok(observed);
+    }
+    for &ms in delays_ms {
+        sleep(std::time::Duration::from_millis(ms));
+        observed = read()?;
+        if !is_stale_bunny_readback(observed.as_ref(), previous_generation) {
+            return Ok(observed);
+        }
+    }
+    Ok(observed)
 }
 
 fn claim_observed_bunny_gate(
@@ -666,27 +733,37 @@ fn claim_observed_bunny_gate(
     attempt: &str,
     observed: Option<Observed>,
 ) -> Result<String> {
-    let previous = match observed {
+    let (previous_generation, previous) = match observed {
         Some(Observed {
             gate: Gate::Copying { attempt_id },
             generation,
         }) if attempt_id == attempt => return Ok(generation),
         Some(Observed {
             gate: Gate::Released { .. },
-            generation: previous,
-        }) => Some(generation(&previous).ok_or_else(unavailable)?),
-        None => None,
+            generation: prev,
+        }) => {
+            let parsed = generation(&prev).ok_or_else(unavailable)?;
+            (Some(prev), Some(parsed))
+        }
+        None => (None, None),
         _ => return Err(stale()),
     };
+    let store = crate::metadata::open_store()?;
     insert(
-        &crate::metadata::open_store()?,
+        &store,
         hash,
         &Gate::Copying {
             attempt_id: attempt.to_owned(),
         },
         previous,
     )?;
-    let current = lookup_bunny_gate(hash)?.ok_or_else(unavailable)?;
+    let current = read_back_bunny_gate(
+        || lookup_bunny_gate(hash),
+        previous_generation.as_deref(),
+        &BUNNY_CLAIM_READBACK_DELAYS_MS,
+        std::thread::sleep,
+    )?
+    .ok_or_else(unavailable)?;
     if hold_reason(Some(&current), attempt, None).is_some() {
         return Err(stale());
     }
@@ -708,6 +785,18 @@ pub(crate) fn bunny_release(hash: &str, attempt: &str, expected: &str) -> Result
     )
 }
 
+/// Best-effort wait for a committed `bunny_release` to materialize on the KV
+/// origin API so back-to-back requests for the next asset in a family do not
+/// observe the just-released `Copying` generation on a different POP.
+pub(crate) fn await_bunny_release_visible(hash: &str, previous_generation: &str) {
+    let _ = read_back_bunny_gate(
+        || lookup_bunny_gate(hash),
+        Some(previous_generation),
+        &BUNNY_CLAIM_READBACK_DELAYS_MS,
+        std::thread::sleep,
+    );
+}
+
 /// Run a delivery-replica removal with copy exclusion. The permanent erasure
 /// state already excludes every publisher and is never released here.
 pub(crate) fn with_delivery_removal<T>(
@@ -715,8 +804,8 @@ pub(crate) fn with_delivery_removal<T>(
     should_revoke: impl FnOnce() -> Result<bool>,
     remove: impl FnOnce(bool, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<Option<T>> {
-    let observed = lookup_bunny_gate(hash)?;
     let attempt = format!("bunny-cleanup-{hash}");
+    let observed = refresh_lagging_copying_gate(hash, &attempt, lookup_bunny_gate(hash)?)?;
     let (generation, newly_denied) = match observed {
         Some(Observed {
             gate: Gate::Erasing {},
@@ -746,7 +835,13 @@ pub(crate) fn with_delivery_removal<T>(
                 },
                 Some(generation(&previous).ok_or_else(unavailable)?),
             )?;
-            let current = lookup_bunny_gate(hash)?.ok_or_else(unavailable)?;
+            let current = read_back_bunny_gate(
+                || lookup_bunny_gate(hash),
+                Some(&previous),
+                &BUNNY_CLAIM_READBACK_DELAYS_MS,
+                std::thread::sleep,
+            )?
+            .ok_or_else(unavailable)?;
             if hold_reason(Some(&current), &attempt, None).is_some() {
                 return Err(stale());
             }
@@ -1379,6 +1474,115 @@ mod tests {
             assert_eq!(origin_calls, 1);
             assert_eq!(edge_calls, 0);
         }
+    }
+
+    #[test]
+    fn bunny_gate_readback_handles_immediate_lagging_add_lagging_cas_and_takeover() {
+        let obs = |gate: Gate, generation: &str| Observed {
+            gate,
+            generation: generation.into(),
+        };
+        let released = |gen: &str| {
+            obs(
+                Gate::Released {
+                    version: 1,
+                    settled_attempt_id: B.into(),
+                    released_from_generation: "1".into(),
+                },
+                gen,
+            )
+        };
+        let copying = |attempt: &str, gen: &str| {
+            obs(
+                Gate::Copying {
+                    attempt_id: attempt.into(),
+                },
+                gen,
+            )
+        };
+
+        // 1. Immediate hit on Add or CAS performs zero sleeps and one read.
+        let mut reads = 0;
+        let mut sleeps = Vec::new();
+        let immediate = read_back_bunny_gate(
+            || {
+                reads += 1;
+                Ok(Some(copying(A, "20")))
+            },
+            Some("10"),
+            &[50, 100],
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert_eq!(immediate.unwrap().generation, "20");
+        assert_eq!(reads, 1);
+        assert!(sleeps.is_empty());
+
+        // 2. Lagging InsertMode::Add (None -> None -> Some) retries with backoff.
+        let mut seq = vec![Ok(None), Ok(None), Ok(Some(copying(A, "1")))].into_iter();
+        let mut sleeps = Vec::new();
+        let added = read_back_bunny_gate(
+            || seq.next().unwrap(),
+            None,
+            &[50, 100, 200],
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert_eq!(added.unwrap().generation, "1");
+        assert_eq!(sleeps, vec![50, 100]);
+
+        // 3. Lagging CAS update (old gen -> old gen -> new gen) retries until generation advances.
+        let mut seq = vec![
+            Ok(Some(released("10"))),
+            Ok(Some(released("10"))),
+            Ok(Some(copying(A, "11"))),
+        ]
+        .into_iter();
+        let mut sleeps = Vec::new();
+        let updated = read_back_bunny_gate(
+            || seq.next().unwrap(),
+            Some("10"),
+            &[50, 100, 200],
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert_eq!(updated.unwrap().generation, "11");
+        assert_eq!(sleeps, vec![50, 100]);
+
+        // 4. Genuine takeover (different generation, different attempt) stops immediately.
+        let mut sleeps = Vec::new();
+        let takeover = read_back_bunny_gate(
+            || Ok(Some(copying(B, "12"))),
+            Some("10"),
+            &[50, 100],
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert_eq!(takeover.unwrap().generation, "12");
+        assert!(sleeps.is_empty());
+
+        // 5. Persistent lag exhausts backoff and returns the last observation.
+        let mut sleeps = Vec::new();
+        let exhausted = read_back_bunny_gate(
+            || Ok(None),
+            None,
+            &[50, 100],
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert!(exhausted.is_none());
+        assert_eq!(sleeps, vec![50, 100]);
+
+        // 6. Read error propagates immediately without sleeping.
+        let mut sleeps = Vec::new();
+        let err = read_back_bunny_gate(
+            || Err(unavailable()),
+            None,
+            &[50, 100],
+            |d| sleeps.push(d.as_millis() as u64),
+        );
+        assert!(err.is_err());
+        assert!(sleeps.is_empty());
     }
 
     #[test]
