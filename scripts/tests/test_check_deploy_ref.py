@@ -371,15 +371,60 @@ class CloudRunReconciliationTests(unittest.TestCase):
             )
         self.assertIn("spec.traffic", str(ctx2.exception))
 
-    def test_preflight_allows_repair_deploy_when_readiness_endpoint_unavailable(self) -> None:
-        decision = guard.evaluate_cloud_run_service(
-            _healthy_cloud_run_service(),
-            revision=_healthy_cloud_run_revision(self.EXPECTED),
-            ready=None,
-            expected_tree_hash=self.EXPECTED,
-        )
-        self.assertTrue(decision.should_deploy)
-        self.assertEqual(decision.reason, "readiness_unavailable")
+    def test_preflight_allows_repair_on_404_503_and_fails_closed_on_401_403(self) -> None:
+        for repairable in (404, 503):
+            with self.subTest(http_status=repairable):
+                decision = guard.evaluate_cloud_run_service(
+                    _healthy_cloud_run_service(),
+                    revision=_healthy_cloud_run_revision(self.EXPECTED),
+                    ready=None,
+                    ready_http_status=repairable,
+                    expected_tree_hash=self.EXPECTED,
+                )
+                self.assertTrue(decision.should_deploy)
+                self.assertEqual(decision.reason, "readiness_repairable_error")
+
+        for forbidden in (401, 403, 429):
+            with self.subTest(http_status=forbidden):
+                with self.assertRaises(guard.DeployRefError) as ctx:
+                    guard.evaluate_cloud_run_service(
+                        _healthy_cloud_run_service(),
+                        revision=_healthy_cloud_run_revision(self.EXPECTED),
+                        ready=None,
+                        ready_http_status=forbidden,
+                        expected_tree_hash=self.EXPECTED,
+                    )
+                self.assertIn(f"HTTP {forbidden}", str(ctx.exception))
+
+    def test_fails_closed_on_incomplete_service_or_non_terminal_ready_condition(self) -> None:
+        with self.assertRaises(guard.DeployRefError):
+            guard.evaluate_cloud_run_service(
+                {"metadata": {"generation": 1}, "spec": {"traffic": []}},
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+
+        unknown_service = _healthy_cloud_run_service()
+        unknown_service["status"]["conditions"] = [{"type": "Ready", "status": "Unknown"}]
+        with self.assertRaises(guard.DeployRefError) as ctx:
+            guard.evaluate_cloud_run_service(
+                unknown_service,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("non-terminal", str(ctx.exception))
+
+        unknown_rev = _healthy_cloud_run_revision(self.EXPECTED, ready="Unknown")
+        with self.assertRaises(guard.DeployRefError) as ctx2:
+            guard.evaluate_cloud_run_service(
+                _healthy_cloud_run_service(),
+                revision=unknown_rev,
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("non-terminal", str(ctx2.exception))
 
     def test_rejects_readiness_response_from_different_revision(self) -> None:
         decision = guard.evaluate_cloud_run_service(
@@ -437,7 +482,7 @@ class CloudRunReconciliationTests(unittest.TestCase):
             expected_tree_hash=self.EXPECTED,
         )
         self.assertTrue(decision.should_deploy)
-        self.assertEqual(decision.reason, "service_not_ready")
+        self.assertEqual(decision.reason, "service_failed")
 
     def test_fails_closed_when_revision_payload_missing_or_mismatched(self) -> None:
         with self.assertRaises(guard.DeployRefError):
@@ -585,6 +630,7 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
         self.assertIn("gcloud run services describe blossom-upload-rust", deploy_job)
         self.assertIn("gcloud run revisions describe", deploy_job)
         self.assertIn("--ready-json", deploy_job)
+        self.assertIn("--ready-http-status", deploy_job)
         self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", deploy_job)
         self.assertIn("id: deploy-ref-final", deploy_job)
         self.assertLess(

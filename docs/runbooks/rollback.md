@@ -228,27 +228,36 @@ propagation evidence.
 
 ## Roll back Fastly
 
-Rollback restores the exact versions recorded before deployment. For a paired
-diagnostics change, restore Compute first so new Compute metadata stops before
-the non-stripping outer VCL is restored:
+Rollback restores the exact versions recorded before deployment. Before
+activating any rollback while `main` CI is active, pause automatic publishing
+and drain in-flight runs so CI cannot overwrite the rollback:
 
-```bash
-envchain fastly-global fastly service version activate \
-  --service-id pOvEEWykEbpnylqst1KTrR \
-  --version <previous-compute-version>
-```
+1. Remove the CI publish acknowledgement so runs still in `test` cannot enter
+   `fastly-deploy` and publish over the rollback:
+
+   ```bash
+   gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
+     --repo divinevideo/divine-blossom
+   ```
+
+2. Check for running or queued `main` CI runs (both `test` and `deploy` in
+   `fastly-deploy`), cancel any active runs, and wait until any already-submitted
+   Cloud Run or Fastly publish operations have settled (verify the live
+   versions before continuing).
+
+3. Restore Compute first so new Compute metadata stops before any non-stripping
+   outer VCL is restored:
+
+   ```bash
+   envchain fastly-global fastly service version activate \
+     --service-id pOvEEWykEbpnylqst1KTrR \
+     --version <previous-compute-version>
+   ```
 
 Confirm the Compute version is active and run the smoke checks. Then, only if
-the outer VCL change also needs rollback, remove the CI acknowledgement before
-restoring a version that lacks the required stripping. This prevents a later
-merge from treating a stale acknowledgement as proof that the VCL is active:
-
-```bash
-gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
-  --repo divinevideo/divine-blossom
-```
-
-After verifying the variable is absent, restore the previous outer version:
+the outer VCL change also needs rollback (after confirming
+`FASTLY_OUTER_DIAGNOSTICS_ACTIVE` is absent), restore the previous outer
+version:
 
 ```bash
 envchain fastly-global fastly service version activate \
@@ -256,7 +265,9 @@ envchain fastly-global fastly service version activate \
   --version <previous-outer-version>
 ```
 
-Confirm both active versions and run the smoke checks again. Do not globally
+Confirm both active versions and run the smoke checks again. Re-enable
+`FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true` only after verifying the active outer VCL
+matches `main` and you are ready to resume automatic publishes. Do not globally
 purge as a routine rollback step. Blob responses are content-addressed, and a
 global purge forces the full catalogue cold.
 

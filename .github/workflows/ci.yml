@@ -235,9 +235,12 @@ jobs:
               --format=json > /tmp/blossom-upload-revision.json
             EXTRA_ARGS+=(--revision-json /tmp/blossom-upload-revision.json)
           fi
-          if curl --retry 3 --retry-all-errors --retry-delay 2 -fsS \
-            https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready \
-            > /tmp/blossom-upload-ready.json; then
+          HTTP_CODE=$(curl --retry 3 --retry-delay 2 -sS \
+            -o /tmp/blossom-upload-ready.json \
+            -w '%{http_code}' \
+            https://blossom-upload-rust-149672065768.us-central1.run.app/delete-blobs/ready)
+          EXTRA_ARGS+=(--ready-http-status "$HTTP_CODE")
+          if [ "$HTTP_CODE" = "200" ]; then
             EXTRA_ARGS+=(--ready-json /tmp/blossom-upload-ready.json)
           fi
           python3 scripts/check_deploy_ref.py check-cloud-run \

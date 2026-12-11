@@ -214,13 +214,17 @@ def compute_tree_hash(
     return hasher.hexdigest()[:32]
 
 
-def _has_ready_true(conditions: Any) -> bool:
-    return isinstance(conditions, list) and any(
-        isinstance(cond, dict)
-        and cond.get("type") == "Ready"
-        and cond.get("status") == "True"
-        for cond in conditions
-    )
+def _ready_condition_status(conditions: Any) -> str:
+    if not isinstance(conditions, list):
+        return ""
+    for cond in conditions:
+        if isinstance(cond, dict) and cond.get("type") == "Ready":
+            raw = cond.get("status")
+            return raw.strip() if isinstance(raw, str) else ""
+    return ""
+
+
+REPAIRABLE_READY_HTTP_STATUSES = frozenset({404, 500, 502, 503, 504})
 
 
 def _extract_revision_env(revision: dict[str, Any], env_var: str) -> str:
@@ -249,6 +253,7 @@ def evaluate_cloud_run_service(
     expected_tree_hash: str,
     revision: dict[str, Any] | None = None,
     ready: dict[str, Any] | None = None,
+    ready_http_status: int | None = None,
     env_var: str = DEFAULT_REVISION_ENV_VAR,
 ) -> CloudRunDecision:
     expected = _validate_tree_hash(expected_tree_hash, "expected tree hash")
@@ -256,14 +261,32 @@ def evaluate_cloud_run_service(
         raise DeployRefError("Cloud Run service payload must be a JSON object")
 
     metadata = service.get("metadata")
+    spec = service.get("spec")
     status = service.get("status")
-    if not isinstance(metadata, dict) or not isinstance(status, dict):
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision="",
-            reason="missing_service_status",
-            message="Cloud Run service metadata or status is missing; deploy required.",
+    if (
+        not isinstance(metadata, dict)
+        or not isinstance(spec, dict)
+        or not isinstance(status, dict)
+    ):
+        raise DeployRefError(
+            "Cloud Run service payload is missing metadata, spec, or status; "
+            "refusing to deploy without complete service state."
+        )
+
+    spec_traffic = spec.get("traffic")
+    spec_routes_100_to_latest = isinstance(spec_traffic, list) and any(
+        isinstance(entry, dict)
+        and entry.get("latestRevision") is True
+        and entry.get("percent") == 100
+        for entry in spec_traffic
+    )
+    if not spec_routes_100_to_latest:
+        raise DeployRefError(
+            "Cloud Run spec.traffic does not route 100% to latestRevision; "
+            "an operator traffic pin or split is active and gcloud run deploy will preserve it. "
+            "Verify the intended revision and restore traffic with "
+            "'gcloud run services update-traffic blossom-upload-rust --to-latest "
+            "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
         )
 
     generation = metadata.get("generation")
@@ -280,25 +303,24 @@ def evaluate_cloud_run_service(
             "Wait for reconciliation to settle and retry."
         )
 
-    spec = service.get("spec")
-    spec_traffic = spec.get("traffic") if isinstance(spec, dict) else None
-    spec_routes_100_to_latest = isinstance(spec_traffic, list) and any(
-        isinstance(entry, dict)
-        and entry.get("latestRevision") is True
-        and entry.get("percent") == 100
-        for entry in spec_traffic
-    )
-    if not spec_routes_100_to_latest:
+    ready_status = _ready_condition_status(status.get("conditions"))
+    if ready_status not in ("True", "False"):
         raise DeployRefError(
-            "Cloud Run spec.traffic does not route 100% to latestRevision; "
-            "an operator traffic pin or split is active and gcloud run deploy will preserve it. "
-            "Verify the intended revision and restore traffic with "
-            "'gcloud run services update-traffic blossom-upload-rust --to-latest "
-            "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
+            f"Cloud Run service Ready condition is {ready_status or 'missing'!r} (non-terminal); "
+            "service is still reconciling. Wait for a terminal Ready state and retry."
         )
 
     latest_ready = status.get("latestReadyRevisionName")
     latest_created = status.get("latestCreatedRevisionName")
+    if ready_status == "False":
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision=latest_ready if isinstance(latest_ready, str) else "",
+            reason="service_failed",
+            message="Cloud Run service Ready condition is False (terminal failure); deploy required.",
+        )
+
     if not isinstance(latest_ready, str) or not latest_ready.strip():
         return CloudRunDecision(
             should_deploy=True,
@@ -318,15 +340,6 @@ def evaluate_cloud_run_service(
                 f"Cloud Run latestCreatedRevisionName ({latest_created!r}) does not match "
                 f"latestReadyRevisionName ({latest_ready!r}); deploy required."
             ),
-        )
-
-    if not _has_ready_true(status.get("conditions")):
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision=latest_ready,
-            reason="service_not_ready",
-            message="Cloud Run service Ready condition is not True; deploy required.",
         )
 
     traffic = status.get("traffic")
@@ -360,13 +373,40 @@ def evaluate_cloud_run_service(
         )
 
     rev_status = revision.get("status")
-    if not isinstance(rev_status, dict) or not _has_ready_true(rev_status.get("conditions")):
+    rev_ready_status = (
+        _ready_condition_status(rev_status.get("conditions"))
+        if isinstance(rev_status, dict)
+        else ""
+    )
+    if rev_ready_status not in ("True", "False"):
+        raise DeployRefError(
+            f"Cloud Run revision {latest_ready} Ready condition is "
+            f"{rev_ready_status or 'missing'!r} (non-terminal); wait for reconciliation and retry."
+        )
+    if rev_ready_status == "False":
         return CloudRunDecision(
             should_deploy=True,
             live_tree_hash="",
             serving_revision=latest_ready,
             reason="serving_revision_not_ready",
-            message=f"Cloud Run revision {latest_ready} Ready condition is not True.",
+            message=f"Cloud Run revision {latest_ready} Ready condition is False; deploy required.",
+        )
+
+    if ready_http_status is not None and ready_http_status != 200:
+        if ready_http_status not in REPAIRABLE_READY_HTTP_STATUSES:
+            raise DeployRefError(
+                f"Cloud Run /delete-blobs/ready probe returned HTTP {ready_http_status}; "
+                "refusing to redeploy over an authentication, IAM policy, or unexpected HTTP error."
+            )
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash="",
+            serving_revision=latest_ready,
+            reason="readiness_repairable_error",
+            message=(
+                f"Live /delete-blobs/ready returned HTTP {ready_http_status} for {latest_ready}; "
+                "deploy required to restore readiness."
+            ),
         )
 
     live_hash = _extract_revision_env(revision, env_var)
@@ -383,15 +423,8 @@ def evaluate_cloud_run_service(
         )
 
     if ready is None:
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision=latest_ready,
-            reason="readiness_unavailable",
-            message=(
-                f"Live /delete-blobs/ready response unavailable for {latest_ready}; "
-                "deploy required to restore verified readiness."
-            ),
+        raise DeployRefError(
+            f"live readiness payload is required to verify {latest_ready} when HTTP status is 200"
         )
     if not isinstance(ready, dict):
         raise DeployRefError("Cloud Run readiness payload must be a JSON object")
@@ -535,6 +568,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to live `/delete-blobs/ready` JSON response verifying the built image hash.",
     )
     cr_parser.add_argument(
+        "--ready-http-status",
+        type=int,
+        default=None,
+        help="HTTP status code returned by `/delete-blobs/ready` (fails closed on 401/403 or other non-repairable statuses).",
+    )
+    cr_parser.add_argument(
         "--require-live",
         action="store_true",
         help="Exit non-zero if the expected tree hash is not actively serving 100%% traffic.",
@@ -596,6 +635,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_tree_hash=args.expected_tree_hash,
                 revision=revision_payload,
                 ready=ready_payload,
+                ready_http_status=args.ready_http_status,
                 env_var=args.env_var,
             )
             if args.github_output:
