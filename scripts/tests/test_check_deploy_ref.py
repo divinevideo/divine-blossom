@@ -614,6 +614,115 @@ class CloudRunReconciliationTests(unittest.TestCase):
             )
         self.assertIn("non-configuration", str(ctx.exception))
 
+        # ConfigurationsReady flipping from False -> True (now a route failure)
+        # between snapshots must fail closed for retry rather than authorizing repair.
+        with self.assertRaises(guard.DeployRefError) as ctx_flip:
+            guard.evaluate_cloud_run_service(
+                config_failed,
+                service_after=route_failed,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=None,
+                ready_http_status=503,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("changed during the readiness probe", str(ctx_flip.exception))
+
+        # A brand-new service with Ready=False, ConfigurationsReady=False, and no
+        # latestReadyRevisionName still authorizes repair when stable across snapshots.
+        initial_failed = _healthy_cloud_run_service()
+        initial_failed["status"]["conditions"] = [
+            {"type": "Ready", "status": "False"},
+            {"type": "ConfigurationsReady", "status": "False"},
+        ]
+        initial_failed["status"]["latestReadyRevisionName"] = ""
+        initial_failed["status"]["traffic"] = []
+        initial_decision = guard.evaluate_cloud_run_service(
+            initial_failed,
+            service_after=initial_failed,
+            revision=None,
+            ready=None,
+            ready_http_status=503,
+            expected_tree_hash=self.EXPECTED,
+        )
+        self.assertTrue(initial_decision.should_deploy)
+        self.assertEqual(initial_decision.reason, "service_failed")
+
+    def test_early_repair_paths_validate_both_traffic_snapshots_and_ready_revision(self) -> None:
+        # 1. latestCreated != latestReady must reject pre-probe traffic split/drift.
+        split_pre = _healthy_cloud_run_service(created_rev="blossom-upload-rust-00055-bad")
+        split_pre["status"]["traffic"] = [
+            {
+                "revisionName": "blossom-upload-rust-00054-ok",
+                "latestRevision": True,
+                "percent": 50,
+            },
+            {
+                "revisionName": "blossom-upload-rust-00053-old",
+                "latestRevision": False,
+                "percent": 50,
+            },
+        ]
+        with self.assertRaises(guard.DeployRefError) as ctx_pre:
+            guard.evaluate_cloud_run_service(
+                split_pre,
+                service_after=split_pre,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("status.traffic is not 100%", str(ctx_pre.exception))
+
+        # 2. latestCreated != latestReady must reject post-probe traffic change.
+        healthy_pre = _healthy_cloud_run_service(created_rev="blossom-upload-rust-00055-bad")
+        with self.assertRaises(guard.DeployRefError) as ctx_post:
+            guard.evaluate_cloud_run_service(
+                healthy_pre,
+                service_after=split_pre,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("status.traffic changed", str(ctx_post.exception))
+
+        # 3. Explicit HTTP 200 K_REVISION contradiction must fail closed before
+        # latest_revision_not_ready, serving_revision_not_ready, and service_failed.
+        wrong_rev_ready = _healthy_ready_payload(
+            self.EXPECTED, revision="blossom-upload-rust-00053-other"
+        )
+        with self.assertRaises(guard.DeployRefError) as ctx_latest:
+            guard.evaluate_cloud_run_service(
+                healthy_pre,
+                service_after=healthy_pre,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=wrong_rev_ready,
+                ready_http_status=200,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("refresh snapshots and retry", str(ctx_latest.exception))
+
+        with self.assertRaises(guard.DeployRefError) as ctx_rev:
+            guard.evaluate_cloud_run_service(
+                _healthy_cloud_run_service(),
+                service_after=_healthy_cloud_run_service(),
+                revision=_healthy_cloud_run_revision(self.EXPECTED, ready="False"),
+                ready=wrong_rev_ready,
+                ready_http_status=200,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("refresh snapshots and retry", str(ctx_rev.exception))
+
+        # 4. Legacy bootstrap response with no 'revision' field still allows repair.
+        legacy_decision = guard.evaluate_cloud_run_service(
+            healthy_pre,
+            service_after=healthy_pre,
+            revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready={"status": "ready"},
+            ready_http_status=200,
+            expected_tree_hash=self.EXPECTED,
+        )
+        self.assertTrue(legacy_decision.should_deploy)
+        self.assertEqual(legacy_decision.reason, "latest_revision_not_ready")
+
     def test_fails_closed_when_revision_payload_missing_or_mismatched(self) -> None:
         with self.assertRaises(guard.DeployRefError):
             guard.evaluate_cloud_run_service(
@@ -795,6 +904,7 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
         self.assertIn("FASTLY_CLI_SHA256:", deploy_job)
         self.assertIn("sha256sum -c -", deploy_job)
         self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", deploy_job)
+        self.assertIn('PRESERVE_IAM_POLICY: "true"', deploy_job)
         self.assertIn("id: deploy-ref-final", deploy_job)
         self.assertLess(
             deploy_job.index("name: Verify required outer VCL is active"),

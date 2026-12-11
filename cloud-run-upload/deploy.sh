@@ -50,6 +50,8 @@ if [ "${PROJECT_ID}" != "${PRODUCTION_PROJECT_ID}" ] ||
   TRANSCRIBER_URL="${TRANSCRIBER_URL:-${TRANSCODER_URL}}"
 fi
 UPLOAD_ENV_VARS="GCS_BUCKET=${GCS_BUCKET},CDN_BASE_URL=${CDN_BASE_URL},SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT}"
+REPO_ROOT=""
+HEAD_SHA=""
 if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
   if [[ ! "${UPLOAD_TREE_SHA}" =~ ^[0-9a-f]{32}$ ]]; then
     echo "Refusing deploy: invalid UPLOAD_TREE_SHA '${UPLOAD_TREE_SHA}' (expected 32 lowercase hex chars)." >&2
@@ -80,26 +82,56 @@ for binding in TRANSCODER_URL TRANSCRIBER_URL TRANSCODE_QUEUE TRANSCODE_QUEUE_IN
   fi
 done
 
+PRESERVE_IAM_POLICY="${PRESERVE_IAM_POLICY:-false}"
+case "${PRESERVE_IAM_POLICY}" in
+  true|false) ;;
+  *)
+    echo "Refusing deploy: invalid PRESERVE_IAM_POLICY '${PRESERVE_IAM_POLICY}' (expected 'true' or 'false')." >&2
+    exit 1
+    ;;
+esac
+
 BUILD_CONTEXT="$(mktemp -d)"
-trap 'rm -rf "${BUILD_CONTEXT}"' EXIT
-bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
+ARCHIVE_ROOT=""
+cleanup() {
+  rm -rf "${BUILD_CONTEXT}" "${ARCHIVE_ROOT}"
+}
+trap cleanup EXIT
+if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
+  # Stage marked builds directly from the verified Git commit tree so local
+  # assume-unchanged edits or gitignored files cannot diverge from UPLOAD_TREE_SHA.
+  ARCHIVE_ROOT="$(mktemp -d)"
+  git -C "${REPO_ROOT}" archive "${HEAD_SHA}" -- cloud-run-upload blossom-core | tar -x -C "${ARCHIVE_ROOT}"
+  bash "${ARCHIVE_ROOT}/cloud-run-upload/prepare-build-context.sh" "${BUILD_CONTEXT}"
+else
+  bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
+fi
 printf '%s\n' "${UPLOAD_TREE_SHA:-}" > "${BUILD_CONTEXT}/upload-tree-sha.txt"
 
-echo "Deploying ${SERVICE_NAME} from source..."
-gcloud run deploy "${SERVICE_NAME}" \
-  --project "${PROJECT_ID}" \
-  --region "${REGION}" \
-  --source "${BUILD_CONTEXT}" \
-  --allow-unauthenticated \
-  --service-account "${SERVICE_ACCOUNT}" \
-  --cpu 2 \
-  --memory 1Gi \
-  --concurrency "${CONCURRENCY}" \
-  --timeout 300 \
-  --max-instances "${MAX_INSTANCES}" \
-  --min-instances "${MIN_INSTANCES}" \
-  --update-env-vars "${UPLOAD_ENV_VARS}" \
+DEPLOY_ARGS=(
+  --project "${PROJECT_ID}"
+  --region "${REGION}"
+  --source "${BUILD_CONTEXT}"
+  --service-account "${SERVICE_ACCOUNT}"
+  --cpu 2
+  --memory 1Gi
+  --concurrency "${CONCURRENCY}"
+  --timeout 300
+  --max-instances "${MAX_INSTANCES}"
+  --min-instances "${MIN_INSTANCES}"
+  --update-env-vars "${UPLOAD_ENV_VARS}"
   --update-secrets "SENTRY_DSN=${SENTRY_SECRET}:latest,WEBHOOK_SECRET=${WEBHOOK_SECRET}:latest"
+)
+if [ "${PRESERVE_IAM_POLICY}" = "true" ]; then
+  # Automated CI reconciliation preserves the service's existing IAM invoker
+  # policy instead of re-enabling public invocation after an operator revoked it.
+  DEPLOY_ARGS+=(--quiet)
+else
+  DEPLOY_ARGS+=(--allow-unauthenticated)
+fi
+
+echo "Deploying ${SERVICE_NAME} from source..."
+gcloud run deploy "${SERVICE_NAME}" "${DEPLOY_ARGS[@]}"
 
 echo "Done! Service URL:"
 gcloud run services describe "${SERVICE_NAME}" \

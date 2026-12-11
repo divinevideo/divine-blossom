@@ -266,6 +266,41 @@ def _check_404_platform_restriction(metadata: dict[str, Any], label: str) -> Non
 REPAIRABLE_READY_HTTP_STATUSES = frozenset({404, 500, 502, 503, 504})
 
 
+def _status_traffic_100_on_latest(status: dict[str, Any], latest_ready: str) -> bool:
+    traffic = status.get("traffic")
+    return isinstance(traffic, list) and any(
+        isinstance(entry, dict)
+        and entry.get("latestRevision") is True
+        and entry.get("revisionName") == latest_ready
+        and entry.get("percent") == 100
+        for entry in traffic
+    )
+
+
+def _check_ready_revision_consistency(
+    ready: dict[str, Any] | None, latest_ready: Any
+) -> None:
+    if ready is None:
+        return
+    if not isinstance(ready, dict):
+        raise DeployRefError("Cloud Run readiness payload must be a JSON object")
+    raw_ready_rev = ready.get("revision")
+    if raw_ready_rev is None:
+        return
+    if not isinstance(raw_ready_rev, str):
+        raise DeployRefError("Cloud Run readiness payload 'revision' must be a string")
+    ready_rev = raw_ready_rev.strip()
+    if not ready_rev:
+        return
+    expected_rev = latest_ready.strip() if isinstance(latest_ready, str) else ""
+    if ready_rev != expected_rev:
+        raise DeployRefError(
+            f"Live /delete-blobs/ready responded from revision {ready_rev!r} "
+            f"instead of expected serving revision {expected_rev or 'unset'!r}; "
+            "refresh snapshots and retry."
+        )
+
+
 def _extract_revision_env(revision: dict[str, Any], env_var: str) -> str:
     spec = revision.get("spec")
     if not isinstance(spec, dict):
@@ -358,27 +393,33 @@ def evaluate_cloud_run_service(
             f"Cloud Run service Ready condition is {ready_status or 'missing'!r} (non-terminal); "
             "service is still reconciling. Wait for a terminal Ready state and retry."
         )
+    config_ready = _condition_status(status.get("conditions"), "ConfigurationsReady")
 
     latest_ready = status.get("latestReadyRevisionName")
     latest_created = status.get("latestCreatedRevisionName")
 
+    after_status: dict[str, Any] | None = None
     if service_after is not None:
         if not isinstance(service_after, dict):
             raise DeployRefError("post-probe Cloud Run service payload must be a JSON object")
         after_meta = service_after.get("metadata")
         after_spec = service_after.get("spec")
-        after_status = service_after.get("status")
+        after_status_raw = service_after.get("status")
         if (
             not isinstance(after_meta, dict)
             or not isinstance(after_spec, dict)
-            or not isinstance(after_status, dict)
+            or not isinstance(after_status_raw, dict)
         ):
             raise DeployRefError("post-probe Cloud Run service payload is incomplete")
+        after_status = after_status_raw
         if ready_http_status == 404:
             _check_404_platform_restriction(after_meta, "post-probe")
         after_gen = after_meta.get("generation")
         after_obs = after_status.get("observedGeneration")
         after_ready_status = _ready_condition_status(after_status.get("conditions"))
+        after_config_ready = _condition_status(
+            after_status.get("conditions"), "ConfigurationsReady"
+        )
         after_ready_rev = after_status.get("latestReadyRevisionName")
         after_created_rev = after_status.get("latestCreatedRevisionName")
         after_spec_traffic = after_spec.get("traffic")
@@ -397,30 +438,51 @@ def evaluate_cloud_run_service(
             after_gen != generation
             or after_obs != generation
             or after_ready_status != ready_status
+            or after_config_ready != config_ready
             or after_ready_rev != latest_ready
             or after_created_rev != latest_created
         ):
             raise DeployRefError(
-                "Cloud Run service generation, Ready status, or revisions changed during "
-                "the readiness probe; refresh snapshots and retry."
+                "Cloud Run service generation, Ready status, ConfigurationsReady status, "
+                "or revisions changed during the readiness probe; refresh snapshots and retry."
             )
-        if ready_status == "True" and isinstance(latest_ready, str) and latest_ready.strip():
-            after_status_traffic = after_status.get("traffic")
-            after_status_ok = isinstance(after_status_traffic, list) and any(
-                isinstance(entry, dict)
-                and entry.get("latestRevision") is True
-                and entry.get("revisionName") == latest_ready
-                and entry.get("percent") == 100
-                for entry in after_status_traffic
+
+    if ready_status == "True":
+        if (
+            not isinstance(latest_ready, str)
+            or not latest_ready.strip()
+            or not isinstance(latest_created, str)
+            or not latest_created.strip()
+        ):
+            raise DeployRefError(
+                "Cloud Run service reports Ready=True without both latestReadyRevisionName "
+                "and latestCreatedRevisionName; incomplete service state."
             )
-            if not after_status_ok:
-                raise DeployRefError(
-                    "Cloud Run status.traffic changed during the readiness probe; "
-                    "refresh snapshots and retry."
-                )
+
+    if isinstance(latest_ready, str) and latest_ready.strip():
+        if not _status_traffic_100_on_latest(status, latest_ready):
+            raise DeployRefError(
+                f"Cloud Run status.traffic is not 100% on latestRevision ({latest_ready}); "
+                "wait for traffic migration to settle or verify traffic routing with "
+                "'gcloud run services update-traffic blossom-upload-rust --to-latest "
+                "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
+            )
+        if after_status is not None and not _status_traffic_100_on_latest(
+            after_status, latest_ready
+        ):
+            raise DeployRefError(
+                "Cloud Run status.traffic changed during the readiness probe; "
+                "refresh snapshots and retry."
+            )
+    elif after_status is not None and after_status.get("traffic") != status.get("traffic"):
+        raise DeployRefError(
+            "Cloud Run status.traffic changed during the readiness probe; "
+            "refresh snapshots and retry."
+        )
+
+    _check_ready_revision_consistency(ready, latest_ready)
 
     if ready_status == "False":
-        config_ready = _condition_status(status.get("conditions"), "ConfigurationsReady")
         if config_ready != "False":
             raise DeployRefError(
                 f"Cloud Run service Ready is False while ConfigurationsReady is "
@@ -438,16 +500,7 @@ def evaluate_cloud_run_service(
             ),
         )
 
-    if (
-        not isinstance(latest_ready, str)
-        or not latest_ready.strip()
-        or not isinstance(latest_created, str)
-        or not latest_created.strip()
-    ):
-        raise DeployRefError(
-            "Cloud Run service reports Ready=True without both latestReadyRevisionName "
-            "and latestCreatedRevisionName; incomplete service state."
-        )
+    assert isinstance(latest_ready, str) and isinstance(latest_created, str)
 
     if latest_created != latest_ready:
         return CloudRunDecision(
@@ -459,22 +512,6 @@ def evaluate_cloud_run_service(
                 f"Cloud Run latestCreatedRevisionName ({latest_created!r}) does not match "
                 f"latestReadyRevisionName ({latest_ready!r}); deploy required."
             ),
-        )
-
-    traffic = status.get("traffic")
-    full_traffic_on_ready = isinstance(traffic, list) and any(
-        isinstance(entry, dict)
-        and entry.get("latestRevision") is True
-        and entry.get("revisionName") == latest_ready
-        and entry.get("percent") == 100
-        for entry in traffic
-    )
-    if not full_traffic_on_ready:
-        raise DeployRefError(
-            f"Cloud Run status.traffic is not 100% on latestRevision ({latest_ready}); "
-            "wait for traffic migration to settle or verify traffic routing with "
-            "'gcloud run services update-traffic blossom-upload-rust --to-latest "
-            "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
         )
 
     if revision is None:
@@ -510,17 +547,6 @@ def evaluate_cloud_run_service(
             reason="serving_revision_not_ready",
             message=f"Cloud Run revision {latest_ready} Ready condition is False; deploy required.",
         )
-
-    if ready is not None:
-        if not isinstance(ready, dict):
-            raise DeployRefError("Cloud Run readiness payload must be a JSON object")
-        raw_ready_rev = ready.get("revision")
-        if isinstance(raw_ready_rev, str) and raw_ready_rev.strip():
-            if raw_ready_rev.strip() != latest_ready:
-                raise DeployRefError(
-                    f"Live /delete-blobs/ready responded from revision {raw_ready_rev.strip()!r} "
-                    f"instead of expected serving revision {latest_ready!r}; refresh snapshots and retry."
-                )
 
     live_hash = _extract_revision_env(revision, env_var)
     if live_hash != expected:

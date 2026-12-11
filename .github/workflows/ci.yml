@@ -299,6 +299,7 @@ jobs:
         env:
           PROJECT_ID: rich-compiler-479518-d2
           UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}
+          PRESERVE_IAM_POLICY: "true"
         run: ./deploy.sh
 
       - name: Verify deployed upload revision is serving 100% traffic
