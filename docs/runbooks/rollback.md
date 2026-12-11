@@ -154,8 +154,10 @@ gh variable set FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
   --repo divinevideo/divine-blossom
 ```
 
-If a push workflow failed only at that guard, rerun failed jobs on the original
-commit rather than publishing a different checkout:
+If a push workflow failed only at that guard, its workflow revision includes
+the `scripts/check_deploy_ref.py` deploy guard, and `main` has not advanced,
+rerun failed jobs on the original commit rather than publishing a different
+checkout:
 
 ```bash
 gh run rerun <workflow-run-id> \
@@ -166,6 +168,63 @@ gh run watch <workflow-run-id> \
   --repo divinevideo/divine-blossom \
   --exit-status
 ```
+
+Do **not** use `gh run rerun --failed` on a pre-guard workflow run created
+before the deploy-ref guard merged, because GitHub reruns execute the original
+unguarded workflow revision (where `deploy-upload`, `docker`, and
+`deploy-process-blob` also ran without the new serialization). Before merging
+or starting the first guarded release, drain or cancel any stale queued or
+running pre-guard runs, verify their `deploy-upload`, `deploy`, `docker`, and
+`deploy-process-blob` jobs actually terminated (because pre-guard `deploy` used
+`always()`, use GitHub's force-cancel endpoint if an already-started run keeps
+going), and confirm both Cloud Run (`blossom-upload-rust`, `process-blob`) and
+Fastly Compute have settled.
+
+On guarded runs, upload reconciliation and Fastly Compute publish are serialized
+under one `fastly-deploy` concurrency lock (with Fastly CLI and Rust tooling
+installed before Cloud Run is touched):
+
+- If another commit merged to `main` before the rerun executes, the deploy guard
+  skips publishing with a notice and exits green.
+- If a `deploy` job is cancelled or fails after `blossom-upload-rust` shifted
+  traffic but before `fastly compute publish` succeeded, inspect both the active
+  Fastly Compute version (`fastly service version list --service-id
+  pOvEEWykEbpnylqst1KTrR --json`) and the serving `blossom-upload-rust`
+  revision (`gcloud run services describe blossom-upload-rust
+  --project=rich-compiler-479518-d2 --region=us-central1`). Because
+  `blossom-upload-rust` stays backward-compatible with the prior edge, either
+  converge both services to `main` by dispatching `CI` on `main` with
+  `publish_compute=true` (after verifying outer VCL matches `main`) or pin/roll
+  back `blossom-upload-rust` if the new upload revision itself is faulty.
+- If an operator traffic pin or split is active on `blossom-upload-rust`, CI
+  fails closed before building a new Cloud Run revision (because `gcloud run
+  deploy` preserves active traffic pins). Verify the intended revision before
+  restoring traffic: if the latest revision is healthy, restore traffic with
+  `gcloud run services update-traffic blossom-upload-rust --to-latest
+  --project=rich-compiler-479518-d2 --region=us-central1` and retry; if the
+  latest revision is faulty, keep the healthy pin serving, deploy and verify the
+  fixed revision at zero traffic with a Cloud Run tag (`gcloud run deploy
+  blossom-upload-rust ... --no-traffic --tag=verify-fix`), confirm the tagged
+  URL passes `/delete-blobs/ready` and smoke checks, and only then run
+  `--to-latest` and resume CI.
+- Before manually rolling back Cloud Run or Fastly while `main` CI is active,
+  first delete `FASTLY_OUTER_DIAGNOSTICS_ACTIVE` (`gh variable delete
+  FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo divinevideo/divine-blossom`). That
+  fails the in-job gate inside `fastly-deploy` so runs still in `test` cannot
+  mutate Cloud Run or Fastly once they reach `deploy`; because an already-running
+  `deploy` job may have passed that gate, also drain or cancel any running or
+  queued `main` CI runs and confirm submitted provider operations have settled
+  before activating the rollback. Restore `FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true`
+  only after verifying outer VCL and deciding to resume automatic publishes.
+- If `main` has advanced past a failed run (or after cancelling a pre-guard
+  run), do **not** blindly dispatch `publish_compute=true` on `main`. First
+  verify the active outer VCL matches current `main` (`envchain fastly-readonly
+  python3 scripts/sync_outer_vcl.py diff`) and confirm no Cloud Run traffic pin
+  is active; only then dispatch `CI` on `main` with `publish_compute=true`
+  (which checks `FASTLY_OUTER_DIAGNOSTICS_ACTIVE`, reconciles
+  `cloud-run-upload`, and publishes Compute from current `main`) and verify the
+  active Compute version comment afterward
+  (`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`).
 
 The deploy job must run `fastly compute publish`. Do not replace it with separate
 build and deploy commands. A routine publish does not purge the cache.
@@ -188,27 +247,37 @@ propagation evidence.
 
 ## Roll back Fastly
 
-Rollback restores the exact versions recorded before deployment. For a paired
-diagnostics change, restore Compute first so new Compute metadata stops before
-the non-stripping outer VCL is restored:
+Rollback restores the exact versions recorded before deployment. Before
+activating any rollback while `main` CI is active, pause automatic publishing
+and drain in-flight runs so CI cannot overwrite the rollback:
 
-```bash
-envchain fastly-global fastly service version activate \
-  --service-id pOvEEWykEbpnylqst1KTrR \
-  --version <previous-compute-version>
-```
+1. Remove the CI publish acknowledgement so new `deploy` runs fail their
+   in-job gate inside `fastly-deploy` before mutating Cloud Run or Fastly:
+
+   ```bash
+   gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
+     --repo divinevideo/divine-blossom
+   ```
+
+2. Because an already-running `deploy` job may have passed that gate, check for
+   running or queued `main` CI runs (both `test` and `deploy` in
+   `fastly-deploy`), cancel any active runs, and wait until any already-submitted
+   Cloud Run or Fastly publish operations have settled (verify the live
+   versions before continuing).
+
+3. Restore Compute first so new Compute metadata stops before any non-stripping
+   outer VCL is restored:
+
+   ```bash
+   envchain fastly-global fastly service version activate \
+     --service-id pOvEEWykEbpnylqst1KTrR \
+     --version <previous-compute-version>
+   ```
 
 Confirm the Compute version is active and run the smoke checks. Then, only if
-the outer VCL change also needs rollback, remove the CI acknowledgement before
-restoring a version that lacks the required stripping. This prevents a later
-merge from treating a stale acknowledgement as proof that the VCL is active:
-
-```bash
-gh variable delete FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
-  --repo divinevideo/divine-blossom
-```
-
-After verifying the variable is absent, restore the previous outer version:
+the outer VCL change also needs rollback (after confirming
+`FASTLY_OUTER_DIAGNOSTICS_ACTIVE` is absent), restore the previous outer
+version:
 
 ```bash
 envchain fastly-global fastly service version activate \
@@ -216,7 +285,9 @@ envchain fastly-global fastly service version activate \
   --version <previous-outer-version>
 ```
 
-Confirm both active versions and run the smoke checks again. Do not globally
+Confirm both active versions and run the smoke checks again. Re-enable
+`FASTLY_OUTER_DIAGNOSTICS_ACTIVE=true` only after verifying the active outer VCL
+matches `main` and you are ready to resume automatic publishes. Do not globally
 purge as a routine rollback step. Blob responses are content-addressed, and a
 global purge forces the full catalogue cold.
 
