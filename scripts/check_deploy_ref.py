@@ -222,14 +222,45 @@ def compute_tree_hash(
     return hasher.hexdigest()[:32]
 
 
-def _ready_condition_status(conditions: Any) -> str:
+def _condition_status(conditions: Any, cond_type: str) -> str:
     if not isinstance(conditions, list):
         return ""
     for cond in conditions:
-        if isinstance(cond, dict) and cond.get("type") == "Ready":
+        if isinstance(cond, dict) and cond.get("type") == cond_type:
             raw = cond.get("status")
             return raw.strip() if isinstance(raw, str) else ""
     return ""
+
+
+def _ready_condition_status(conditions: Any) -> str:
+    return _condition_status(conditions, "Ready")
+
+
+def _check_404_platform_restriction(metadata: dict[str, Any], label: str) -> None:
+    annotations = metadata.get("annotations")
+    annotations_dict = annotations if isinstance(annotations, dict) else {}
+    ingress = annotations_dict.get("run.googleapis.com/ingress")
+    ingress_status = annotations_dict.get("run.googleapis.com/ingress-status")
+    default_url_disabled = annotations_dict.get(
+        "run.googleapis.com/default-url-disabled"
+    )
+    if (
+        (isinstance(ingress, str) and ingress.strip() and ingress.strip() != "all")
+        or (
+            isinstance(ingress_status, str)
+            and ingress_status.strip()
+            and ingress_status.strip() != "all"
+        )
+        or (
+            isinstance(default_url_disabled, str)
+            and default_url_disabled.strip().lower() == "true"
+        )
+    ):
+        raise DeployRefError(
+            f"Cloud Run /delete-blobs/ready returned HTTP 404 while {label} ingress is "
+            "restricted or the default URL is disabled; refusing to treat a "
+            "platform access restriction as a missing route."
+        )
 
 
 REPAIRABLE_READY_HTTP_STATUSES = frozenset({404, 500, 502, 503, 504})
@@ -282,8 +313,6 @@ def evaluate_cloud_run_service(
             "refusing to deploy without complete service state."
         )
 
-    annotations = metadata.get("annotations")
-    annotations_dict = annotations if isinstance(annotations, dict) else {}
     if ready_http_status is not None and ready_http_status != 200:
         if ready_http_status not in REPAIRABLE_READY_HTTP_STATUSES:
             raise DeployRefError(
@@ -291,28 +320,7 @@ def evaluate_cloud_run_service(
                 "refusing to redeploy over an authentication, IAM policy, or unexpected HTTP error."
             )
         if ready_http_status == 404:
-            ingress = annotations_dict.get("run.googleapis.com/ingress")
-            ingress_status = annotations_dict.get("run.googleapis.com/ingress-status")
-            default_url_disabled = annotations_dict.get(
-                "run.googleapis.com/default-url-disabled"
-            )
-            if (
-                (isinstance(ingress, str) and ingress.strip() and ingress.strip() != "all")
-                or (
-                    isinstance(ingress_status, str)
-                    and ingress_status.strip()
-                    and ingress_status.strip() != "all"
-                )
-                or (
-                    isinstance(default_url_disabled, str)
-                    and default_url_disabled.strip().lower() == "true"
-                )
-            ):
-                raise DeployRefError(
-                    "Cloud Run /delete-blobs/ready returned HTTP 404 while ingress is "
-                    "restricted or the default URL is disabled; refusing to treat a "
-                    "platform access restriction as a missing route."
-                )
+            _check_404_platform_restriction(metadata, "pre-probe")
 
     spec_traffic = spec.get("traffic")
     spec_routes_100_to_latest = isinstance(spec_traffic, list) and any(
@@ -366,6 +374,8 @@ def evaluate_cloud_run_service(
             or not isinstance(after_status, dict)
         ):
             raise DeployRefError("post-probe Cloud Run service payload is incomplete")
+        if ready_http_status == 404:
+            _check_404_platform_restriction(after_meta, "post-probe")
         after_gen = after_meta.get("generation")
         after_obs = after_status.get("observedGeneration")
         after_ready_status = _ready_condition_status(after_status.get("conditions"))
@@ -410,18 +420,33 @@ def evaluate_cloud_run_service(
                 )
 
     if ready_status == "False":
+        config_ready = _condition_status(status.get("conditions"), "ConfigurationsReady")
+        if config_ready != "False":
+            raise DeployRefError(
+                f"Cloud Run service Ready is False while ConfigurationsReady is "
+                f"{config_ready or 'missing'!r}; refusing to redeploy over a non-configuration "
+                "(e.g., routing/TLS) failure."
+            )
         return CloudRunDecision(
             should_deploy=True,
             live_tree_hash="",
             serving_revision=latest_ready if isinstance(latest_ready, str) else "",
             reason="service_failed",
-            message="Cloud Run service Ready condition is False (terminal failure); deploy required.",
+            message=(
+                "Cloud Run service Ready and ConfigurationsReady are False "
+                "(terminal configuration failure); deploy required."
+            ),
         )
 
-    if not isinstance(latest_ready, str) or not latest_ready.strip():
+    if (
+        not isinstance(latest_ready, str)
+        or not latest_ready.strip()
+        or not isinstance(latest_created, str)
+        or not latest_created.strip()
+    ):
         raise DeployRefError(
-            "Cloud Run service reports Ready=True without latestReadyRevisionName; "
-            "incomplete service state."
+            "Cloud Run service reports Ready=True without both latestReadyRevisionName "
+            "and latestCreatedRevisionName; incomplete service state."
         )
 
     if latest_created != latest_ready:
@@ -486,6 +511,17 @@ def evaluate_cloud_run_service(
             message=f"Cloud Run revision {latest_ready} Ready condition is False; deploy required.",
         )
 
+    if ready is not None:
+        if not isinstance(ready, dict):
+            raise DeployRefError("Cloud Run readiness payload must be a JSON object")
+        raw_ready_rev = ready.get("revision")
+        if isinstance(raw_ready_rev, str) and raw_ready_rev.strip():
+            if raw_ready_rev.strip() != latest_ready:
+                raise DeployRefError(
+                    f"Live /delete-blobs/ready responded from revision {raw_ready_rev.strip()!r} "
+                    f"instead of expected serving revision {latest_ready!r}; refresh snapshots and retry."
+                )
+
     live_hash = _extract_revision_env(revision, env_var)
     if live_hash != expected:
         return CloudRunDecision(
@@ -510,8 +546,6 @@ def evaluate_cloud_run_service(
         raise DeployRefError(
             f"live readiness payload is required to verify {latest_ready} when HTTP status is 200"
         )
-    if not isinstance(ready, dict):
-        raise DeployRefError("Cloud Run readiness payload must be a JSON object")
 
     raw_ready_rev = ready.get("revision")
     ready_rev = raw_ready_rev.strip() if isinstance(raw_ready_rev, str) else ""
@@ -703,21 +737,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "check-cloud-run":
             service_payload = _load_json(args.service_json, "Cloud Run service")
-            revision_payload = (
-                _load_json(args.revision_json, "Cloud Run revision")
-                if args.revision_json
-                else None
-            )
-            ready_payload = (
-                _load_json(args.ready_json, "Cloud Run readiness")
-                if args.ready_json
-                else None
-            )
-            service_after_payload = (
-                _load_json(args.service_after_json, "post-probe Cloud Run service")
-                if args.service_after_json
-                else None
-            )
+            if not isinstance(service_payload, dict):
+                raise DeployRefError("Cloud Run service payload must be a JSON object")
+            revision_payload = None
+            if args.revision_json:
+                revision_payload = _load_json(args.revision_json, "Cloud Run revision")
+                if not isinstance(revision_payload, dict):
+                    raise DeployRefError("Cloud Run revision payload must be a JSON object")
+            ready_payload = None
+            if args.ready_json:
+                ready_payload = _load_json(args.ready_json, "Cloud Run readiness")
+                if not isinstance(ready_payload, dict):
+                    raise DeployRefError("Cloud Run readiness payload must be a JSON object")
+            service_after_payload = None
+            if args.service_after_json:
+                service_after_payload = _load_json(
+                    args.service_after_json, "post-probe Cloud Run service"
+                )
+                if not isinstance(service_after_payload, dict):
+                    raise DeployRefError(
+                        "post-probe Cloud Run service payload must be a JSON object"
+                    )
             decision = evaluate_cloud_run_service(
                 service_payload,
                 expected_tree_hash=args.expected_tree_hash,

@@ -171,13 +171,14 @@ gh run watch <workflow-run-id> \
 
 Do **not** use `gh run rerun --failed` on a pre-guard workflow run created
 before the deploy-ref guard merged, because GitHub reruns execute the original
-unguarded workflow revision (where `deploy-upload` also ran outside
-`fastly-deploy`). During cutover, drain or cancel any stale queued or running
-pre-guard runs, verify both their `deploy-upload` and `deploy` jobs actually
-terminated (because pre-guard `deploy` used `always()`, use GitHub's
-force-cancel endpoint if an already-started run keeps going), and confirm both
-Cloud Run (`blossom-upload-rust`) and Fastly Compute have settled before
-starting a guarded release.
+unguarded workflow revision (where `deploy-upload`, `docker`, and
+`deploy-process-blob` also ran without the new serialization). Before merging
+or starting the first guarded release, drain or cancel any stale queued or
+running pre-guard runs, verify their `deploy-upload`, `deploy`, `docker`, and
+`deploy-process-blob` jobs actually terminated (because pre-guard `deploy` used
+`always()`, use GitHub's force-cancel endpoint if an already-started run keeps
+going), and confirm both Cloud Run (`blossom-upload-rust`, `process-blob`) and
+Fastly Compute have settled.
 
 On guarded runs, upload reconciliation and Fastly Compute publish are serialized
 under one `fastly-deploy` concurrency lock (with Fastly CLI and Rust tooling
@@ -197,10 +198,15 @@ installed before Cloud Run is touched):
   back `blossom-upload-rust` if the new upload revision itself is faulty.
 - If an operator traffic pin or split is active on `blossom-upload-rust`, CI
   fails closed before building a new Cloud Run revision (because `gcloud run
-  deploy` preserves active traffic pins). Verify the intended revision and
-  explicitly restore traffic (`gcloud run services update-traffic
-  blossom-upload-rust --to-latest --project=rich-compiler-479518-d2
-  --region=us-central1`) before retrying.
+  deploy` preserves active traffic pins). Verify the intended revision before
+  restoring traffic: if the latest revision is healthy, restore traffic with
+  `gcloud run services update-traffic blossom-upload-rust --to-latest
+  --project=rich-compiler-479518-d2 --region=us-central1` and retry; if the
+  latest revision is faulty, keep the healthy pin serving, deploy and verify the
+  fixed revision at zero traffic with a Cloud Run tag (`gcloud run deploy
+  blossom-upload-rust ... --no-traffic --tag=verify-fix`), confirm the tagged
+  URL passes `/delete-blobs/ready` and smoke checks, and only then run
+  `--to-latest` and resume CI.
 - Before manually rolling back Cloud Run or Fastly while `main` CI is active,
   first delete `FASTLY_OUTER_DIAGNOSTICS_ACTIVE` (`gh variable delete
   FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo divinevideo/divine-blossom`). That

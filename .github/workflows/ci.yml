@@ -412,9 +412,9 @@ jobs:
 
       # When this run did not mutate Cloud Run, re-check origin/main right before
       # publishing Fastly so a superseded run exits cleanly without touching edge.
-      # When this run already shifted Cloud Run traffic for GITHUB_SHA, complete
-      # the locked (upload + Fastly) pair atomically under fastly-deploy so a
-      # newer push (queued in fastly-deploy) never leaves a stranded split release.
+      # When this run already shifted Cloud Run traffic for GITHUB_SHA, finish
+      # publishing Fastly for GITHUB_SHA under the serialized fastly-deploy lock
+      # so a newer push queued behind it does not split the pair.
       - name: Re-verify commit is still main head before publish
         id: deploy-ref-final
         if: steps.deploy-ref.outputs.should_deploy == 'true' && steps.live-upload.outputs.deploy != 'true'

@@ -443,6 +443,20 @@ class CloudRunReconciliationTests(unittest.TestCase):
                     )
                 self.assertIn("restricted or the default URL is disabled", str(ctx.exception))
 
+        # Post-probe 404 restriction must also fail closed even when pre-probe was unrestricted.
+        restricted_after = _healthy_cloud_run_service()
+        restricted_after["metadata"]["annotations"] = {"run.googleapis.com/ingress": "internal"}
+        with self.assertRaises(guard.DeployRefError) as ctx_after:
+            guard.evaluate_cloud_run_service(
+                _healthy_cloud_run_service(),
+                revision=_healthy_cloud_run_revision(None),
+                ready=None,
+                ready_http_status=404,
+                service_after=restricted_after,
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("restricted or the default URL is disabled", str(ctx_after.exception))
+
     def test_fails_closed_when_service_generation_or_routing_changes_during_probe(self) -> None:
         pinned_after = _healthy_cloud_run_service(
             generation=60,
@@ -476,16 +490,19 @@ class CloudRunReconciliationTests(unittest.TestCase):
             )
         self.assertIn("changed during the readiness probe", str(ctx2.exception))
 
-        # Ready=True without latestReadyRevisionName is incomplete state, not repairable.
-        missing_rev = _healthy_cloud_run_service(ready_rev="")
-        with self.assertRaises(guard.DeployRefError) as ctx3:
-            guard.evaluate_cloud_run_service(
-                missing_rev,
-                revision=None,
-                ready=None,
-                expected_tree_hash=self.EXPECTED,
-            )
-        self.assertIn("incomplete service state", str(ctx3.exception))
+        # Ready=True without latestReadyRevisionName or latestCreatedRevisionName is incomplete state.
+        for incomplete in (
+            _healthy_cloud_run_service(ready_rev=""),
+            _healthy_cloud_run_service(created_rev=""),
+        ):
+            with self.assertRaises(guard.DeployRefError) as ctx3:
+                guard.evaluate_cloud_run_service(
+                    incomplete,
+                    revision=None,
+                    ready=None,
+                    expected_tree_hash=self.EXPECTED,
+                )
+            self.assertIn("incomplete service state", str(ctx3.exception))
 
     def test_fails_closed_on_incomplete_service_or_non_terminal_ready_condition(self) -> None:
         with self.assertRaises(guard.DeployRefError):
@@ -518,16 +535,19 @@ class CloudRunReconciliationTests(unittest.TestCase):
         self.assertIn("non-terminal", str(ctx2.exception))
 
     def test_rejects_readiness_response_from_different_revision_for_retry(self) -> None:
-        with self.assertRaises(guard.DeployRefError) as ctx:
-            guard.evaluate_cloud_run_service(
-                _healthy_cloud_run_service(),
-                revision=_healthy_cloud_run_revision(self.EXPECTED),
-                ready=_healthy_ready_payload(
-                    self.EXPECTED, revision="blossom-upload-rust-00053-old"
-                ),
-                expected_tree_hash=self.EXPECTED,
-            )
-        self.assertIn("refresh snapshots and retry", str(ctx.exception))
+        # Must fail closed for retry on BOTH matching and drifted revision env.
+        for live_env in (self.EXPECTED, None):
+            with self.subTest(live_env=live_env):
+                with self.assertRaises(guard.DeployRefError) as ctx:
+                    guard.evaluate_cloud_run_service(
+                        _healthy_cloud_run_service(),
+                        revision=_healthy_cloud_run_revision(live_env),
+                        ready=_healthy_ready_payload(
+                            self.EXPECTED, revision="blossom-upload-rust-00053-old"
+                        ),
+                        expected_tree_hash=self.EXPECTED,
+                    )
+                self.assertIn("refresh snapshots and retry", str(ctx.exception))
 
     def test_deploys_when_revision_env_missing_cleared_or_mismatched(self) -> None:
         for live_env in (None, "", self.OTHER):
@@ -563,17 +583,36 @@ class CloudRunReconciliationTests(unittest.TestCase):
         self.assertTrue(decision.should_deploy)
         self.assertEqual(decision.reason, "latest_revision_not_ready")
 
-    def test_deploys_when_ready_condition_false(self) -> None:
-        service = _healthy_cloud_run_service()
-        service["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+    def test_deploys_only_on_configuration_failure_and_fails_closed_on_route_failure(self) -> None:
+        config_failed = _healthy_cloud_run_service()
+        config_failed["status"]["conditions"] = [
+            {"type": "Ready", "status": "False"},
+            {"type": "ConfigurationsReady", "status": "False"},
+            {"type": "RoutesReady", "status": "True"},
+        ]
         decision = guard.evaluate_cloud_run_service(
-            service,
+            config_failed,
             revision=_healthy_cloud_run_revision(self.EXPECTED),
             ready=_healthy_ready_payload(self.EXPECTED),
             expected_tree_hash=self.EXPECTED,
         )
         self.assertTrue(decision.should_deploy)
         self.assertEqual(decision.reason, "service_failed")
+
+        route_failed = _healthy_cloud_run_service()
+        route_failed["status"]["conditions"] = [
+            {"type": "Ready", "status": "False"},
+            {"type": "ConfigurationsReady", "status": "True"},
+            {"type": "RoutesReady", "status": "False"},
+        ]
+        with self.assertRaises(guard.DeployRefError) as ctx:
+            guard.evaluate_cloud_run_service(
+                route_failed,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("non-configuration", str(ctx.exception))
 
     def test_fails_closed_when_revision_payload_missing_or_mismatched(self) -> None:
         with self.assertRaises(guard.DeployRefError):
@@ -650,6 +689,33 @@ class CloudRunReconciliationTests(unittest.TestCase):
                 )
             self.assertEqual(stale_code, 1)
             self.assertIn("reported upload_tree_sha", stderr.getvalue())
+
+            # JSON null in --service-after-json must fail closed, never skip validation.
+            null_after = Path(tmp) / "null_after.json"
+            null_after.write_text("null", encoding="utf-8")
+            ready_file.write_text(
+                json.dumps(_healthy_ready_payload(self.EXPECTED)), encoding="utf-8"
+            )
+            stderr2 = io.StringIO()
+            with redirect_stderr(stderr2):
+                null_code = guard.main(
+                    [
+                        "check-cloud-run",
+                        "--require-live",
+                        "--expected-tree-hash",
+                        self.EXPECTED,
+                        "--service-json",
+                        str(service_file),
+                        "--service-after-json",
+                        str(null_after),
+                        "--revision-json",
+                        str(revision_file),
+                        "--ready-json",
+                        str(ready_file),
+                    ]
+                )
+            self.assertEqual(null_code, 1)
+            self.assertIn("must be a JSON object", stderr2.getvalue())
 
 
 class CiWorkflowDeployRaceContractTests(unittest.TestCase):

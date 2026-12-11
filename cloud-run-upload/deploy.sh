@@ -55,6 +55,19 @@ if [ -n "${UPLOAD_TREE_SHA:-}" ]; then
     echo "Refusing deploy: invalid UPLOAD_TREE_SHA '${UPLOAD_TREE_SHA}' (expected 32 lowercase hex chars)." >&2
     exit 1
   fi
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if ! git -C "${REPO_ROOT}" rev-parse --verify HEAD >/dev/null 2>&1 || \
+     ! git -C "${REPO_ROOT}" diff --quiet HEAD -- cloud-run-upload blossom-core || \
+     [ -n "$(git -C "${REPO_ROOT}" ls-files --others --exclude-standard -- cloud-run-upload blossom-core)" ]; then
+    echo "Refusing deploy: UPLOAD_TREE_SHA requires a clean Git checkout of cloud-run-upload and blossom-core. Unset UPLOAD_TREE_SHA for manual/dirty deploys." >&2
+    exit 1
+  fi
+  HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+  COMPUTED_TREE_SHA="$(cd "${REPO_ROOT}" && python3 "${REPO_ROOT}/scripts/check_deploy_ref.py" tree-hash --sha "${HEAD_SHA}" --paths cloud-run-upload blossom-core)"
+  if [ "${UPLOAD_TREE_SHA}" != "${COMPUTED_TREE_SHA}" ]; then
+    echo "Refusing deploy: UPLOAD_TREE_SHA (${UPLOAD_TREE_SHA}) does not match HEAD tree hash (${COMPUTED_TREE_SHA}). Unset UPLOAD_TREE_SHA for manual deploys." >&2
+    exit 1
+  fi
   UPLOAD_ENV_VARS+=",UPLOAD_TREE_SHA=${UPLOAD_TREE_SHA}"
 else
   # Explicitly clear inherited revision provenance on manual/unpinned deploys so

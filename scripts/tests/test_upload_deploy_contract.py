@@ -80,21 +80,16 @@ class UploadDeployContractTest(unittest.TestCase):
             gcloud = Path(directory) / "gcloud"
             gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
             gcloud.chmod(0o755)
-            env = dict(os.environ)
-            env.update(
-                PATH=f"{directory}:{env['PATH']}",
+            base_env = dict(os.environ)
+            base_env.update(
+                PATH=f"{directory}:{base_env['PATH']}",
                 PROJECT_ID="rich-compiler-479518-d2",
                 SERVICE_NAME="blossom-upload-rust",
                 GCS_BUCKET="divine-blossom-media",
-                UPLOAD_TREE_SHA="0123456789abcdef0123456789abcdef",
             )
-            result = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=env, check=True,
-            )
-            env_update = result.stdout.split("--update-env-vars\n", 1)[1].splitlines()[0]
-            self.assertIn(",UPLOAD_TREE_SHA=0123456789abcdef0123456789abcdef", env_update)
 
-            manual_env = dict(env)
+            # Manual deploy (no UPLOAD_TREE_SHA) succeeds and clears revision env.
+            manual_env = dict(base_env)
             manual_env.pop("UPLOAD_TREE_SHA", None)
             manual_result = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=manual_env, check=True,
@@ -102,12 +97,80 @@ class UploadDeployContractTest(unittest.TestCase):
             manual_update = manual_result.stdout.split("--update-env-vars\n", 1)[1].splitlines()[0]
             self.assertIn(",UPLOAD_TREE_SHA=,", f"{manual_update},")
 
-            bad_env = dict(env, UPLOAD_TREE_SHA="INVALID,VALUE")
+            # Malformed or stale/arbitrary UPLOAD_TREE_SHA is rejected.
+            bad_env = dict(base_env, UPLOAD_TREE_SHA="INVALID,VALUE")
             bad_result = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=bad_env, check=False,
             )
             self.assertNotEqual(bad_result.returncode, 0)
             self.assertIn("invalid UPLOAD_TREE_SHA", bad_result.stderr)
+
+            stale_env = dict(base_env, UPLOAD_TREE_SHA="0123456789abcdef0123456789abcdef")
+            stale_result = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT)], text=True, capture_output=True, env=stale_env, check=False,
+            )
+            self.assertNotEqual(stale_result.returncode, 0)
+            self.assertIn("Refusing deploy:", stale_result.stderr)
+
+            # Clean Git checkout with the exact matching tree hash succeeds.
+            clean_repo = Path(directory) / "repo"
+            subprocess.run(
+                ["git", "init", "-b", "main", str(clean_repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(["git", "-C", str(clean_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(clean_repo), "config", "user.email", "t@example.invalid"], check=True)
+            for rel in (
+                "cloud-run-upload/deploy.sh",
+                "cloud-run-upload/prepare-build-context.sh",
+                "cloud-run-upload/Cargo.toml",
+                "cloud-run-upload/Cargo.lock",
+                "cloud-run-upload/Dockerfile",
+                "cloud-run-upload/src/main.rs",
+                "blossom-core/Cargo.toml",
+                "blossom-core/src/lib.rs",
+                "scripts/check_deploy_ref.py",
+            ):
+                dst = clean_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((ROOT / rel).read_bytes())
+                dst.chmod((ROOT / rel).stat().st_mode)
+            subprocess.run(["git", "-C", str(clean_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(clean_repo), "commit", "-m", "seed"], check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "-C", str(clean_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            exact_hash = subprocess.run(
+                [
+                    "python3",
+                    str(clean_repo / "scripts/check_deploy_ref.py"),
+                    "tree-hash",
+                    "--sha",
+                    head_sha,
+                    "--paths",
+                    "cloud-run-upload",
+                    "blossom-core",
+                ],
+                cwd=str(clean_repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            ci_env = dict(base_env, UPLOAD_TREE_SHA=exact_hash)
+            ci_result = subprocess.run(
+                ["bash", str(clean_repo / "cloud-run-upload/deploy.sh")],
+                text=True,
+                capture_output=True,
+                env=ci_env,
+                check=True,
+            )
+            ci_update = ci_result.stdout.split("--update-env-vars\n", 1)[1].splitlines()[0]
+            self.assertIn(f",UPLOAD_TREE_SHA={exact_hash}", ci_update)
 
 
 if __name__ == "__main__":
