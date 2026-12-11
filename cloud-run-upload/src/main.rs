@@ -839,6 +839,32 @@ async fn probe_delivery(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+const BAKED_UPLOAD_TREE_SHA_PATH: &str = "/app/upload-tree-sha.txt";
+
+fn parse_baked_upload_tree_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn baked_upload_tree_sha() -> Option<&'static str> {
+    static BAKED_SHA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BAKED_SHA
+        .get_or_init(|| {
+            std::fs::read_to_string(BAKED_UPLOAD_TREE_SHA_PATH)
+                .ok()
+                .and_then(|raw| parse_baked_upload_tree_sha(&raw))
+        })
+        .as_deref()
+}
+
 async fn handle_delete_blobs_ready() -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ready",
@@ -849,6 +875,7 @@ async fn handle_delete_blobs_ready() -> impl IntoResponse {
         "vanish_audit": "authenticated-v1",
         "bunny_pilot_worker": "verified-v2",
         "delivery_probe": "authenticated-v1",
+        "upload_tree_sha": baked_upload_tree_sha(),
     }))
 }
 
@@ -2214,6 +2241,21 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["private_family_cleanup"], "all-versions-v1");
+        assert!(body.get("upload_tree_sha").is_some());
+    }
+
+    #[test]
+    fn parse_baked_upload_tree_sha_requires_32_lowercase_hex_chars() {
+        assert_eq!(
+            super::parse_baked_upload_tree_sha("0123456789abcdef0123456789abcdef\n").as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(super::parse_baked_upload_tree_sha(""), None);
+        assert_eq!(
+            super::parse_baked_upload_tree_sha("0123456789ABCDEF0123456789ABCDEF"),
+            None
+        );
+        assert_eq!(super::parse_baked_upload_tree_sha("0123456789abcdef"), None);
     }
 
     #[test]

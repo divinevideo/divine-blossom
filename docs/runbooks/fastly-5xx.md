@@ -197,9 +197,10 @@ following:
    both automatic and manually requested Compute publishes. A missing or false
    value makes the deploy job fail visibly without publishing. If the original
    push workflow failed only at this gate, set the variable and rerun its failed
-   jobs as described in [Fastly deploy and rollback](rollback.md#publish-compute-through-ci).
-   Do not dispatch `publish_compute` from the current `main`: it may have
-   advanced to a different commit. This order is required because Compute may
+   jobs while `main` is still on that commit as described in
+   [Fastly deploy and rollback](rollback.md#publish-compute-through-ci).
+   Do not dispatch `publish_compute` from a later `main` commit without first
+   verifying the active outer VCL matches that commit. This order is required because Compute may
    emit internal response metadata that the deliver snippet strips; publishing
    Compute first can expose those headers until the outer version is active.
 5. Validate each failure stage separately with approved, controlled requests.

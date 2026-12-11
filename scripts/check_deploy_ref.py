@@ -6,11 +6,14 @@ Subcommands:
   target remote branch (fails closed on remote/git errors).
 - ``tree-hash``: compute a deterministic 32-char lowercase hex SHA-256 digest
   over the Git tree OIDs of one or more repository paths at a commit SHA.
-- ``check-cloud-run``: inspect ``gcloud run services describe --format=json``
-  and the serving revision's ``gcloud run revisions describe --format=json``
-  output to verify whether the live service is reconciled, Ready, serving 100%
-  traffic from ``latestReadyRevisionName``, and running a revision whose
-  immutable ``UPLOAD_TREE_SHA`` env var matches the expected tree hash.
+- ``check-cloud-run``: inspect ``gcloud run services describe --format=json``,
+  the serving revision's ``gcloud run revisions describe --format=json``, and
+  the live ``/delete-blobs/ready`` JSON response to verify whether the live
+  service is reconciled, Ready, serving 100% traffic from
+  ``latestReadyRevisionName``, and running a built image whose baked
+  ``upload_tree_sha`` and revision ``UPLOAD_TREE_SHA`` env var both match the
+  expected tree hash. Fails closed on active traffic pins/splits or
+  in-progress Cloud Run generation reconciliation.
 """
 
 from __future__ import annotations
@@ -245,6 +248,7 @@ def evaluate_cloud_run_service(
     *,
     expected_tree_hash: str,
     revision: dict[str, Any] | None = None,
+    ready: dict[str, Any] | None = None,
     env_var: str = DEFAULT_REVISION_ENV_VAR,
 ) -> CloudRunDecision:
     expected = _validate_tree_hash(expected_tree_hash, "expected tree hash")
@@ -270,15 +274,10 @@ def evaluate_cloud_run_service(
         or generation <= 0
         or observed_generation != generation
     ):
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision="",
-            reason="generation_not_observed",
-            message=(
-                f"Cloud Run status.observedGeneration ({observed_generation!r}) does not "
-                f"match metadata.generation ({generation!r}); service is still reconciling."
-            ),
+        raise DeployRefError(
+            f"Cloud Run status.observedGeneration ({observed_generation!r}) does not "
+            f"match metadata.generation ({generation!r}); service is still reconciling. "
+            "Wait for reconciliation to settle and retry."
         )
 
     latest_ready = status.get("latestReadyRevisionName")
@@ -321,15 +320,12 @@ def evaluate_cloud_run_service(
         for entry in traffic
     )
     if not full_traffic_on_ready:
-        return CloudRunDecision(
-            should_deploy=True,
-            live_tree_hash="",
-            serving_revision=latest_ready,
-            reason="traffic_not_on_latest_ready",
-            message=(
-                f"Cloud Run traffic is not 100% on {latest_ready} "
-                "(an operator traffic pin or split may be active)."
-            ),
+        raise DeployRefError(
+            f"Cloud Run traffic is not 100% on latestReadyRevisionName ({latest_ready}); "
+            "an operator traffic pin or split is active and gcloud run deploy will preserve it. "
+            "Verify the intended revision and restore traffic with "
+            "'gcloud run services update-traffic blossom-upload-rust --to-latest "
+            "--project=rich-compiler-479518-d2 --region=us-central1' before retrying."
         )
 
     if revision is None:
@@ -369,14 +365,35 @@ def evaluate_cloud_run_service(
             ),
         )
 
+    if ready is None:
+        raise DeployRefError(
+            f"live readiness payload is required to verify built image provenance for {latest_ready}"
+        )
+    if not isinstance(ready, dict):
+        raise DeployRefError("Cloud Run readiness payload must be a JSON object")
+
+    raw_baked = ready.get("upload_tree_sha")
+    baked_hash = raw_baked.strip().lower() if isinstance(raw_baked, str) else ""
+    if baked_hash != expected:
+        return CloudRunDecision(
+            should_deploy=True,
+            live_tree_hash=baked_hash,
+            serving_revision=latest_ready,
+            reason="baked_image_hash_mismatch",
+            message=(
+                f"Live /delete-blobs/ready upload_tree_sha ({baked_hash or 'unset'}) "
+                f"differs from desired ({expected}); deploy required."
+            ),
+        )
+
     return CloudRunDecision(
         should_deploy=False,
-        live_tree_hash=live_hash,
+        live_tree_hash=baked_hash,
         serving_revision=latest_ready,
         reason="already_live",
         message=(
             f"Cloud Run revision {latest_ready} (generation {generation}) is Ready "
-            f"with 100% traffic and {env_var}={live_hash}."
+            f"with 100% traffic, {env_var}={live_hash}, and baked upload_tree_sha={baked_hash}."
         ),
     )
 
@@ -475,6 +492,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to `gcloud run revisions describe --format=json` output for latestReadyRevisionName.",
     )
     cr_parser.add_argument(
+        "--ready-json",
+        default="",
+        help="Path to live `/delete-blobs/ready` JSON response verifying the built image hash.",
+    )
+    cr_parser.add_argument(
         "--require-live",
         action="store_true",
         help="Exit non-zero if the expected tree hash is not actively serving 100%% traffic.",
@@ -526,10 +548,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.revision_json
                 else None
             )
+            ready_payload = (
+                _load_json(args.ready_json, "Cloud Run readiness")
+                if args.ready_json
+                else None
+            )
             decision = evaluate_cloud_run_service(
                 service_payload,
                 expected_tree_hash=args.expected_tree_hash,
                 revision=revision_payload,
+                ready=ready_payload,
                 env_var=args.env_var,
             )
             if args.github_output:

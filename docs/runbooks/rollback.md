@@ -154,9 +154,10 @@ gh variable set FASTLY_OUTER_DIAGNOSTICS_ACTIVE \
   --repo divinevideo/divine-blossom
 ```
 
-If a push workflow failed only at that guard and its workflow revision includes
-the `scripts/check_deploy_ref.py` deploy guard, rerun failed jobs on the
-original commit rather than publishing a different checkout:
+If a push workflow failed only at that guard, its workflow revision includes
+the `scripts/check_deploy_ref.py` deploy guard, and `main` has not advanced,
+rerun failed jobs on the original commit rather than publishing a different
+checkout:
 
 ```bash
 gh run rerun <workflow-run-id> \
@@ -170,15 +171,35 @@ gh run watch <workflow-run-id> \
 
 Do **not** use `gh run rerun --failed` on a pre-guard workflow run created
 before the deploy-ref guard merged, because GitHub reruns execute the original
-unguarded workflow revision; cancel any stale queued or running pre-guard
-deploy runs instead. On guarded runs, if another commit merged to `main` before
-the rerun executes, the deploy guard skips publishing with a notice and exits
-green, and if Cloud Run was rolled back or drifted since `deploy-upload` ran,
-`deploy` fails closed before `fastly compute publish`. In either case — or if
-`main` moved and its own deploy did not run — dispatch `CI` on `main` with
-`publish_compute=true` (which reconciles `cloud-run-upload` first and then
-publishes Compute) and confirm which commit is active on Fastly
-(`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`).
+unguarded workflow revision. Cancel any stale queued or running pre-guard runs,
+verify their `deploy` job actually terminated (because pre-guard runs used
+`always()`, use GitHub's force-cancel endpoint if an already-started run keeps
+going), and confirm the active Fastly Compute version has settled before taking
+the next action.
+
+On guarded runs, upload reconciliation and Fastly Compute publish execute under
+one `fastly-deploy` concurrency lock:
+
+- If another commit merged to `main` before the rerun executes, the deploy guard
+  skips publishing with a notice and exits green.
+- If an operator traffic pin or split is active on `blossom-upload-rust`, CI
+  fails closed before building a new Cloud Run revision (because `gcloud run
+  deploy` preserves active traffic pins). Verify the intended revision and
+  explicitly restore traffic (`gcloud run services update-traffic
+  blossom-upload-rust --to-latest --project=rich-compiler-479518-d2
+  --region=us-central1`) before retrying.
+- Before manually rolling back Cloud Run or Fastly, confirm no `deploy` job is
+  running or queued in `fastly-deploy` so CI does not immediately publish over
+  the rollback.
+- If `main` has advanced past a failed run (or after cancelling a pre-guard
+  run), do **not** blindly dispatch `publish_compute=true` on `main`. First
+  verify the active outer VCL matches current `main` (`envchain fastly-readonly
+  python3 scripts/sync_outer_vcl.py diff`) and confirm no Cloud Run traffic pin
+  is active; only then dispatch `CI` on `main` with `publish_compute=true`
+  (which checks `FASTLY_OUTER_DIAGNOSTICS_ACTIVE`, reconciles
+  `cloud-run-upload`, and publishes Compute from current `main`) and verify the
+  active Compute version comment afterward
+  (`fastly service version list --service-id pOvEEWykEbpnylqst1KTrR --json`).
 
 The deploy job must run `fastly compute publish`. Do not replace it with separate
 build and deploy commands. A routine publish does not purge the cache.

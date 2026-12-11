@@ -27,6 +27,7 @@ class UploadDeployContractTest(unittest.TestCase):
             self.assertEqual((staged / "blossom-core/src/bunny_worker.rs").read_bytes(),
                              (ROOT / "blossom-core/src/bunny_worker.rs").read_bytes())
             self.assertIn("COPY blossom-core /blossom-core", (staged / "Dockerfile").read_text())
+            self.assertIn("COPY upload-tree-sha.tx[t] /app/", (staged / "Dockerfile").read_text())
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("--paths cloud-run-upload blossom-core", workflow)
         self.assertIn('and .bunny_pilot_worker == "verified-v2"', workflow)

@@ -70,6 +70,7 @@ done
 BUILD_CONTEXT="$(mktemp -d)"
 trap 'rm -rf "${BUILD_CONTEXT}"' EXIT
 bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
+printf '%s\n' "${UPLOAD_TREE_SHA:-}" > "${BUILD_CONTEXT}/upload-tree-sha.txt"
 
 echo "Deploying ${SERVICE_NAME} from source..."
 gcloud run deploy "${SERVICE_NAME}" \

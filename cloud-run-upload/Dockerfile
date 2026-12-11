@@ -35,6 +35,7 @@ RUN apt-get update && apt-get install -y ca-certificates ffmpeg && rm -rf /var/l
 
 # Copy binary from builder
 COPY --from=builder /app/target/release/blossom-upload /app/blossom-upload
+COPY upload-tree-sha.tx[t] /app/
 
 ENV PORT=8080
 

@@ -104,6 +104,22 @@ def _healthy_cloud_run_revision(
     }
 
 
+def _healthy_ready_payload(tree_hash: str | None) -> dict:
+    payload: dict = {
+        "status": "ready",
+        "contract": "vanish-batch-v2",
+        "private_family_cleanup": "all-versions-v1",
+        "max_hashes": 20,
+        "deadline_seconds": 30,
+        "vanish_audit": "authenticated-v1",
+        "bunny_pilot_worker": "verified-v2",
+        "delivery_probe": "authenticated-v1",
+    }
+    if tree_hash is not None:
+        payload["upload_tree_sha"] = tree_hash
+    return payload
+
+
 class CheckDeployRefGitTests(unittest.TestCase):
     def _make_origin_and_clone(
         self, tmp: str, *, shallow: bool = False
@@ -289,10 +305,11 @@ class CloudRunReconciliationTests(unittest.TestCase):
     EXPECTED = "0123456789abcdef0123456789abcdef"
     OTHER = "fedcba9876543210fedcba9876543210"
 
-    def test_skips_deploy_when_generation_ready_traffic_and_revision_env_match(self) -> None:
+    def test_skips_deploy_when_service_revision_and_baked_image_match(self) -> None:
         decision = guard.evaluate_cloud_run_service(
             _healthy_cloud_run_service(),
             revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready=_healthy_ready_payload(self.EXPECTED),
             expected_tree_hash=self.EXPECTED,
         )
         self.assertFalse(decision.should_deploy)
@@ -300,14 +317,30 @@ class CloudRunReconciliationTests(unittest.TestCase):
         self.assertEqual(decision.live_tree_hash, self.EXPECTED)
         self.assertEqual(decision.serving_revision, "blossom-upload-rust-00054-abc")
 
-    def test_deploys_when_observed_generation_lags_metadata_generation(self) -> None:
-        decision = guard.evaluate_cloud_run_service(
-            _healthy_cloud_run_service(generation=60, observed_generation=59),
-            revision=_healthy_cloud_run_revision(self.EXPECTED),
-            expected_tree_hash=self.EXPECTED,
-        )
-        self.assertTrue(decision.should_deploy)
-        self.assertEqual(decision.reason, "generation_not_observed")
+    def test_fails_closed_when_observed_generation_lags_metadata_generation(self) -> None:
+        with self.assertRaises(guard.DeployRefError) as ctx:
+            guard.evaluate_cloud_run_service(
+                _healthy_cloud_run_service(generation=60, observed_generation=59),
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("still reconciling", str(ctx.exception))
+
+    def test_fails_fast_when_operator_traffic_pin_or_split_is_active(self) -> None:
+        service = _healthy_cloud_run_service()
+        service["status"]["traffic"] = [
+            {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
+        ]
+        with self.assertRaises(guard.DeployRefError) as ctx:
+            guard.evaluate_cloud_run_service(
+                service,
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        self.assertIn("operator traffic pin or split", str(ctx.exception))
+        self.assertIn("--to-latest", str(ctx.exception))
 
     def test_deploys_when_revision_env_missing_cleared_or_mismatched(self) -> None:
         for live_env in (None, "", self.OTHER):
@@ -315,15 +348,29 @@ class CloudRunReconciliationTests(unittest.TestCase):
                 decision = guard.evaluate_cloud_run_service(
                     _healthy_cloud_run_service(),
                     revision=_healthy_cloud_run_revision(live_env),
+                    ready=_healthy_ready_payload(self.EXPECTED),
                     expected_tree_hash=self.EXPECTED,
                 )
                 self.assertTrue(decision.should_deploy)
                 self.assertEqual(decision.reason, "tree_hash_mismatch")
 
+    def test_deploys_when_baked_image_hash_mismatches_despite_inherited_env(self) -> None:
+        for baked in (None, "", self.OTHER):
+            with self.subTest(baked=baked):
+                decision = guard.evaluate_cloud_run_service(
+                    _healthy_cloud_run_service(),
+                    revision=_healthy_cloud_run_revision(self.EXPECTED),
+                    ready=_healthy_ready_payload(baked),
+                    expected_tree_hash=self.EXPECTED,
+                )
+                self.assertTrue(decision.should_deploy)
+                self.assertEqual(decision.reason, "baked_image_hash_mismatch")
+
     def test_deploys_when_latest_created_revision_not_ready(self) -> None:
         decision = guard.evaluate_cloud_run_service(
             _healthy_cloud_run_service(created_rev="blossom-upload-rust-00055-bad"),
             revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready=_healthy_ready_payload(self.EXPECTED),
             expected_tree_hash=self.EXPECTED,
         )
         self.assertTrue(decision.should_deploy)
@@ -335,29 +382,18 @@ class CloudRunReconciliationTests(unittest.TestCase):
         decision = guard.evaluate_cloud_run_service(
             service,
             revision=_healthy_cloud_run_revision(self.EXPECTED),
+            ready=_healthy_ready_payload(self.EXPECTED),
             expected_tree_hash=self.EXPECTED,
         )
         self.assertTrue(decision.should_deploy)
         self.assertEqual(decision.reason, "service_not_ready")
 
-    def test_deploys_when_traffic_pinned_to_older_revision(self) -> None:
-        service = _healthy_cloud_run_service()
-        service["status"]["traffic"] = [
-            {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
-        ]
-        decision = guard.evaluate_cloud_run_service(
-            service,
-            revision=_healthy_cloud_run_revision(self.EXPECTED),
-            expected_tree_hash=self.EXPECTED,
-        )
-        self.assertTrue(decision.should_deploy)
-        self.assertEqual(decision.reason, "traffic_not_on_latest_ready")
-
-    def test_fails_closed_when_revision_payload_missing_or_mismatched(self) -> None:
+    def test_fails_closed_when_revision_or_ready_payload_missing_or_mismatched(self) -> None:
         with self.assertRaises(guard.DeployRefError):
             guard.evaluate_cloud_run_service(
                 _healthy_cloud_run_service(),
                 revision=None,
+                ready=_healthy_ready_payload(self.EXPECTED),
                 expected_tree_hash=self.EXPECTED,
             )
         with self.assertRaises(guard.DeployRefError):
@@ -366,19 +402,31 @@ class CloudRunReconciliationTests(unittest.TestCase):
                 revision=_healthy_cloud_run_revision(
                     self.EXPECTED, name="blossom-upload-rust-00053-old"
                 ),
+                ready=_healthy_ready_payload(self.EXPECTED),
+                expected_tree_hash=self.EXPECTED,
+            )
+        with self.assertRaises(guard.DeployRefError):
+            guard.evaluate_cloud_run_service(
+                _healthy_cloud_run_service(),
+                revision=_healthy_cloud_run_revision(self.EXPECTED),
+                ready=None,
                 expected_tree_hash=self.EXPECTED,
             )
 
-    def test_cli_require_live_fails_on_pinned_traffic_and_succeeds_when_live(self) -> None:
+    def test_cli_require_live_rejects_stale_baked_image_and_succeeds_when_live(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service_file = Path(tmp) / "service.json"
             revision_file = Path(tmp) / "revision.json"
+            ready_file = Path(tmp) / "ready.json"
             output_file = Path(tmp) / "github_output.txt"
             service_file.write_text(
                 json.dumps(_healthy_cloud_run_service()), encoding="utf-8"
             )
             revision_file.write_text(
                 json.dumps(_healthy_cloud_run_revision(self.EXPECTED)), encoding="utf-8"
+            )
+            ready_file.write_text(
+                json.dumps(_healthy_ready_payload(self.EXPECTED)), encoding="utf-8"
             )
             code = guard.main(
                 [
@@ -390,6 +438,8 @@ class CloudRunReconciliationTests(unittest.TestCase):
                     str(service_file),
                     "--revision-json",
                     str(revision_file),
+                    "--ready-json",
+                    str(ready_file),
                     "--github-output",
                     str(output_file),
                 ]
@@ -399,14 +449,12 @@ class CloudRunReconciliationTests(unittest.TestCase):
             self.assertIn("deploy=false\n", output)
             self.assertIn("reason=already_live\n", output)
 
-            pinned = _healthy_cloud_run_service()
-            pinned["status"]["traffic"] = [
-                {"revisionName": "blossom-upload-rust-00053-old", "percent": 100}
-            ]
-            service_file.write_text(json.dumps(pinned), encoding="utf-8")
+            ready_file.write_text(
+                json.dumps(_healthy_ready_payload(self.OTHER)), encoding="utf-8"
+            )
             stderr = io.StringIO()
             with redirect_stderr(stderr):
-                pin_code = guard.main(
+                stale_code = guard.main(
                     [
                         "check-cloud-run",
                         "--require-live",
@@ -416,10 +464,12 @@ class CloudRunReconciliationTests(unittest.TestCase):
                         str(service_file),
                         "--revision-json",
                         str(revision_file),
+                        "--ready-json",
+                        str(ready_file),
                     ]
                 )
-            self.assertEqual(pin_code, 1)
-            self.assertIn("::error::Cloud Run traffic is not 100%", stderr.getvalue())
+            self.assertEqual(stale_code, 1)
+            self.assertIn("::error::Live /delete-blobs/ready upload_tree_sha", stderr.getvalue())
 
 
 class CiWorkflowDeployRaceContractTests(unittest.TestCase):
@@ -449,7 +499,6 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
     def test_all_deploy_and_purge_concurrency_groups_preserve_queue(self) -> None:
         expected = {
             "docker": "docker-publish",
-            "deploy-upload": "deploy-upload",
             "deploy": "fastly-deploy",
             "purge-cache": "fastly-deploy",
             "deploy-process-blob": "deploy-process-blob",
@@ -464,7 +513,6 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
     def test_all_deploy_jobs_require_live_main_head_before_mutating(self) -> None:
         expected = {
             "docker": "uses: docker/build-push-action@v6",
-            "deploy-upload": "run: ./deploy.sh",
             "deploy": "fastly compute publish",
             "deploy-process-blob": "gcloud run deploy process-blob",
         }
@@ -483,33 +531,34 @@ class CiWorkflowDeployRaceContractTests(unittest.TestCase):
                 )
                 self.assertIn("steps.deploy-ref.outputs.should_deploy == 'true'", job)
 
-    def test_upload_reconciliation_and_fastly_publish_boundary_verification(self) -> None:
-        upload_job = _extract_job(self.workflow, "deploy-upload")
-        self.assertIn("inputs.publish_compute && !inputs.purge_cache", upload_job)
-        self.assertIn("scripts/check_deploy_ref.py tree-hash", upload_job)
-        self.assertIn("--paths cloud-run-upload blossom-core", upload_job)
-        self.assertIn("gcloud run services describe blossom-upload-rust", upload_job)
-        self.assertIn("gcloud run revisions describe", upload_job)
-        self.assertIn("scripts/check_deploy_ref.py check-cloud-run", upload_job)
-        self.assertIn("--require-live", upload_job)
-        self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", upload_job)
-        self.assertLess(
-            upload_job.index("run: ./deploy.sh"),
-            upload_job.index("--require-live"),
-        )
-
+    def test_single_release_lock_covers_upload_and_fastly_without_always(self) -> None:
+        self.assertNotIn("\n  deploy-upload:\n", self.workflow)
         deploy_job = _extract_job(self.workflow, "deploy")
+        self.assertNotIn("always()", deploy_job)
         self.assertIn("id-token: write", deploy_job)
-        self.assertIn("needs.deploy-upload.result == 'success'", deploy_job)
-        self.assertNotIn("needs.deploy-upload.result == 'skipped'", deploy_job)
+        self.assertIn("scripts/check_deploy_ref.py tree-hash", deploy_job)
+        self.assertIn("--paths cloud-run-upload blossom-core", deploy_job)
+        self.assertIn("gcloud run services describe blossom-upload-rust", deploy_job)
+        self.assertIn("gcloud run revisions describe", deploy_job)
+        self.assertIn("--ready-json", deploy_job)
+        self.assertIn("UPLOAD_TREE_SHA: ${{ steps.upload-tree.outputs.tree_hash }}", deploy_job)
         self.assertIn("id: deploy-ref-final", deploy_job)
-        self.assertIn("--require-live", deploy_job)
+        self.assertLess(
+            deploy_job.index("name: Verify required outer VCL is active"),
+            deploy_job.index("run: ./deploy.sh"),
+        )
+        self.assertLess(
+            deploy_job.index("run: ./deploy.sh"),
+            deploy_job.index("name: Verify deployed upload revision is serving 100% traffic"),
+        )
         self.assertLess(
             deploy_job.index("id: deploy-ref-final"),
             deploy_job.index("fastly compute publish"),
         )
         self.assertLess(
-            deploy_job.index("--require-live"),
+            deploy_job.index(
+                "name: Verify serving upload revision and batch cleanup contract before publish"
+            ),
             deploy_job.index("fastly compute publish"),
         )
 
