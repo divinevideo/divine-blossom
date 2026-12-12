@@ -1,7 +1,13 @@
 // Real SQLite + SigV4 + B2 erasure + Bunny purge adapter tests.
 
 import { DatabaseSync } from "node:sqlite";
-import { B2Blobs, BunnyPurger, normalizeCachedMediaRange, SqlCatalog } from "./adapters.ts";
+import {
+  B2Blobs,
+  BunnyPurger,
+  FastlyKvOverlayCatalog,
+  normalizeCachedMediaRange,
+  SqlCatalog,
+} from "./adapters.ts";
 import type { BlobRecord } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
@@ -321,4 +327,244 @@ Deno.test("normalizeCachedMediaRange clamps oversized closed and suffix ranges a
   equal(res.status, 206);
   equal(seenRange, "bytes=0-9");
   await res.body?.cancel();
+});
+
+Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombstones/quarantine, and promotes atomically on CAS", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", {
+    execute({ sql, args }) {
+      return Promise.resolve({
+        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
+      });
+    },
+  });
+
+  const kvHash = "1".repeat(64);
+  const tombHash = "2".repeat(64);
+  const quarHash = "3".repeat(64);
+  const brokenHash = "4".repeat(64);
+  const nullFenceHash = "5".repeat(64);
+  const missingStatusHash = "6".repeat(64);
+  const badQuarHash = "7".repeat(64);
+  const coOwner = "c".repeat(64);
+  // Also create 12 extra KV blobs to verify kv:<offset> pagination and vanish convergence past cap.
+  const bulkHashes = Array.from({ length: 12 }, (_, i) => `8${String(i).padStart(63, "0")}`);
+  const kvStore = new Map<string, string>([
+    [
+      `blob:${kvHash}`,
+      JSON.stringify({
+        sha256: kvHash,
+        size: 4096,
+        type: "video/mp4",
+        uploaded: "2026-11-21T06:34:42Z",
+        owner: OWNER,
+        status: "active",
+        dim: "720x720",
+        transcode_status: "complete",
+        transcode_generation: 7,
+        video_encoding_allowed: false,
+      }),
+    ],
+    [`refs:${kvHash}`, JSON.stringify([OWNER, coOwner])],
+    [
+      `blob:${tombHash}`,
+      JSON.stringify({
+        sha256: tombHash,
+        size: 100,
+        type: "video/mp4",
+        uploaded: 1700000000,
+        owner: OWNER,
+        status: "active",
+      }),
+    ],
+    [`tombstone:${tombHash}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [
+      `blob:${quarHash}`,
+      JSON.stringify({
+        sha256: quarHash,
+        size: 200,
+        type: "video/mp4",
+        uploaded: 1700000001,
+        owner: OWNER,
+        status: "active",
+      }),
+    ],
+    [
+      `quarantine:v1:${quarHash}`,
+      JSON.stringify({
+        version: 1,
+        holds: { "review:1": { version: 1, active: true }, "old:0": { version: 1, active: false } },
+      }),
+    ],
+    [`blob:${nullFenceHash}`, "null"],
+    [
+      `blob:${missingStatusHash}`,
+      JSON.stringify({ sha256: missingStatusHash, size: 10, owner: OWNER }),
+    ],
+    [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
+    [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
+  ]);
+  for (const [i, bh] of bulkHashes.entries()) {
+    kvStore.set(
+      `blob:${bh}`,
+      JSON.stringify({
+        sha256: bh,
+        size: 100 + i,
+        type: "video/mp4",
+        uploaded: 1700001000 + i,
+        owner: OWNER,
+        status: "active",
+      }),
+    );
+  }
+
+  let kvFetches = 0;
+  const overlay = new FastlyKvOverlayCatalog(
+    sqlCatalog,
+    { storeId: "store12345678", apiToken: "synthetic-fastly-token" },
+    (input) => {
+      kvFetches++;
+      const url = new URL(typeof input === "string" ? input : (input as Request).url);
+      const rawKey = decodeURIComponent(url.pathname.split("/keys/")[1] ?? "");
+      if (rawKey.endsWith(brokenHash)) {
+        return Promise.resolve(new Response("upstream error", { status: 503 }));
+      }
+      const val = kvStore.get(rawKey);
+      if (val === undefined) {
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      return Promise.resolve(new Response(val, { status: 200 }));
+    },
+  );
+
+  try {
+    // 1. Read-only miss returns KV blob with revision 0 + merged refs:<hash> co-owners WITHOUT writing SQL.
+    const kvRec = await overlay.get(kvHash);
+    equal(kvRec?.hash, kvHash);
+    equal(kvRec?.revision, 0);
+    equal(kvRec?.status, "active");
+    equal(kvRec?.owners, [OWNER, coOwner]);
+    equal(kvRec?.dim, "720x720");
+    equal(kvRec?.transcodeGeneration, 7);
+    equal(kvRec?.videoEncodingAllowed, false);
+    equal(await sqlCatalog.get(kvHash), null);
+
+    // 1b. Literal JSON "null" erasure fence returns null (not 503); missing status fails closed.
+    equal(await overlay.get(nullFenceHash), null);
+    await rejects(() => overlay.get(missingStatusHash));
+    await rejects(() => overlay.getQuarantineHolds(badQuarHash));
+
+    // 2. Tombstone overrides active KV blob metadata.
+    const tombRec = await overlay.get(tombHash);
+    equal(tombRec?.status, "deleted");
+    equal(tombRec?.held, true);
+    equal(tombRec?.revision, 0);
+
+    // 3. Quarantine holds are read from Fastly KV, block requireUnquarantined CAS, and reject silent release.
+    equal(await overlay.getQuarantineHolds(quarHash), ["review:1"]);
+    await rejects(() => overlay.removeQuarantineHold(quarHash, "review:1"));
+    equal(
+      await overlay.cas(
+        quarHash,
+        0,
+        { ...(await overlay.get(quarHash))!, revision: 1, status: "active" },
+        { requireUnquarantined: true },
+      ),
+      false,
+    );
+
+    // 4. List hides tombstoned/quarantined entries for public & owner views, includes quarantined only
+    // for vanish (includeQuarantined: true), and paginates past per-call KV fetch cap via kv:<offset>.
+    const ownerPage1 = await overlay.list(OWNER, 100, null, { includeRestricted: true });
+    equal(ownerPage1.items.some((i) => i.hash === quarHash), false);
+    equal(ownerPage1.items.some((i) => i.hash === tombHash), false);
+    equal(ownerPage1.nextCursor !== null && ownerPage1.nextCursor.startsWith("kv:"), true);
+    const ownerPage2 = await overlay.list(OWNER, 100, ownerPage1.nextCursor, {
+      includeRestricted: true,
+    });
+    const allListedHashes = [...ownerPage1.items, ...ownerPage2.items].map((i) => i.hash).sort();
+    equal(allListedHashes, [kvHash, ...bulkHashes].sort());
+    equal(ownerPage2.nextCursor, null);
+    await rejects(() => overlay.list(OWNER, 10, "kv:notanumber"));
+
+    const vanishPage1 = await overlay.list(OWNER, 100, null, {
+      includeRestricted: true,
+      includeQuarantined: true,
+    });
+    equal(vanishPage1.items.some((i) => i.hash === quarHash), true);
+
+    // 5. Unlinking OWNER from a shared KV blob removes it from OWNER's list (even though list:<OWNER>
+    // still contains it in read-only KV) while preserving coOwner's access.
+    equal(
+      await overlay.cas(kvHash, 0, { ...kvRec!, revision: 1, owners: [coOwner] }),
+      true,
+    );
+    const afterUnlink = await overlay.list(OWNER, 100, null, { includeRestricted: true });
+    equal(afterUnlink.items.some((i) => i.hash === kvHash), false);
+
+    // 6. Concurrent CAS mutations from revision 0 on a KV-only blob atomically promote ONE winner.
+    const bulk0 = (await overlay.get(bulkHashes[0]))!;
+    const races = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        overlay.cas(bulkHashes[0], 0, {
+          ...bulk0,
+          revision: 1,
+          status: "banned",
+          cleanupPending: true,
+        }, { purge: { reason: "moderation_ban", deleteB2: true, createdAt: 1800000500 } })),
+    );
+    equal(races.filter(Boolean).length, 1);
+
+    // 7. After promotion, SQL is authoritative (Fastly KV is NOT consulted on get).
+    const fetchesBefore = kvFetches;
+    const promoted = await overlay.get(bulkHashes[0]);
+    equal(promoted?.revision, 1);
+    equal(promoted?.status, "banned");
+    equal(kvFetches, fetchesBefore);
+    equal((await overlay.listDuePurges(1800000500, 10)).length, 1);
+
+    // 8. This small legacy list still drains when a caller repeats without a cursor.
+    for (let round = 0; round < 5; round++) {
+      const p = await overlay.list(OWNER, 100, null, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
+      const erasable = p.items.filter((item) => item.hash !== quarHash);
+      if (erasable.length === 0 && p.nextCursor === null) break;
+      for (const item of erasable) {
+        await overlay.cas(item.hash, item.revision, {
+          ...item,
+          revision: item.revision + 1,
+          owners: [],
+          status: "deleted",
+          cleanupPending: true,
+        });
+      }
+    }
+    const finalList = await overlay.list(OWNER, 100, null, { includeRestricted: true });
+    equal(finalList.items, []);
+    equal(finalList.nextCursor, null);
+
+    // A full final SQL page still has a continuation into KV. Promoted rows
+    // appear on the SQL side only and respect legacy holds there too.
+    const activeRec = { ...(await overlay.get(quarHash))!, revision: 1 };
+    equal(await overlay.cas(quarHash, 0, activeRec), true);
+    const sqlPage = await overlay.list(OWNER, 1, null, { includeQuarantined: true });
+    equal(sqlPage.items.map((item) => item.hash), [quarHash]);
+    equal(sqlPage.nextCursor, "kv:0");
+    const kvPage = await overlay.list(OWNER, 100, sqlPage.nextCursor, {
+      includeQuarantined: true,
+    });
+    equal(kvPage.items, []);
+    equal(kvPage.nextCursor, null);
+    const visible = await overlay.list(OWNER, 100);
+    equal(visible.items, []);
+    equal(visible.nextCursor, null);
+
+    // 9. Fastly KV 5xx fails closed instead of pretending the blob does not exist.
+    await rejects(() => overlay.get(brokenHash));
+  } finally {
+    db.close();
+  }
 });

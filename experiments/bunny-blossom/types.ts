@@ -118,8 +118,10 @@ export interface UserSummary {
 }
 
 export interface ListOptions {
-  /** Include owner-only `restricted` and quarantined rows (only for authenticated owner / admin / vanish). */
+  /** Include owner-only `restricted` rows (only for authenticated owner / admin / vanish). */
   includeRestricted?: boolean;
+  /** Include quarantined rows for admin and vanish, never for public or owner listings. */
+  includeQuarantined?: boolean;
 }
 
 export interface CasOptions {
@@ -194,6 +196,8 @@ export interface AuthSecrets {
 export interface CacheConfig {
   /** Enable public CDN caching on unrestricted Active media responses. */
   publicMediaCaching?: boolean;
+  /** Also cache unauthenticated, unquarantined Pending media at the CDN edge (parity with src/main.rs). */
+  cachePendingPublic?: boolean;
   /** Browser max-age in seconds for public immutable media (default 300). */
   browserMaxAgeSecs?: number;
   /** CDN edge s-maxage in seconds for public media (default 86400). */
@@ -220,6 +224,8 @@ export interface Config {
   bunnyDeliveryHost?: string;
   /** Version banner returned by GET /version. */
   versionBanner?: string;
+  /** Whether a read-through Fastly KV metadata overlay is enabled. */
+  fastlyKvFallback?: boolean;
 }
 
 /**

@@ -40,13 +40,19 @@ Eliminates Fastly Compute (`fastly-blossom`) and Fastly KV (`blossom_metadata`) 
 
 #### Prerequisites before any canonical DNS cutover
 
-1. **Durable SQL primary**: Provision a production-grade libSQL/Turso or Postgres-backed HTTP primary (do not cut over canonical DNS onto a preview database without failover write-durability guarantees).
-2. **Catalog migration and sync**: Run `experiments/bunny-blossom/migrate_kv_to_sql.py` from Fastly KV (`blossom_metadata`), then operate dual-write or a bounded cutover freeze window so metadata revisions do not diverge.
+1. **SQL primary**: Provision a Bunny Database (`blossom-prod`) or durable libSQL/Postgres primary and apply `experiments/bunny-blossom/schema.sql`. Note that Bunny Database preview caps individual databases at 1 GB; do not bulk-load the entire 33M+ cold archive catalog into a 1 GB database.
+2. **Single-writer catalog cutover (`FastlyKvOverlayCatalog`)**:
+   - Isolate the shadow from production mutation traffic, including callbacks, moderation, archive imports, and purge drains. `BLOSSOM_WRITES_ENABLED=false` disables client writes, not all internal and administrative writes.
+   - Bind `BLOSSOM_FASTLY_KV_STORE_ID` and a dedicated read-only `BLOSSOM_FASTLY_API_TOKEN` with `BLOSSOM_FASTLY_KV_READ_QUARANTINE=true` during shadow verification. Do not share the token with deployment or write tooling. Enable `BLOSSOM_CACHE_PENDING_PUBLIC` only after verifying Bunny cache eviction for pending media across moderation, quarantine, and erasure paths.
+   - Keep production traffic on the current origin until the expected peak request volume fits the actual Fastly API quota with headroom. Fastly [documents a default of 6,000 reads per minute](https://www.fastly.com/documentation/reference/api/#rate-limiting). An uncached legacy media response can fetch blob metadata, tombstone, co-owners, and quarantine twice (before and after opening the media), and list and vanish scans share the quota. Verify the account limit and include retries, lists, and private or uncached media in the budget. Do not cut over if that budget is insufficient.
+   - Before enabling Bunny writes, stop and drain Fastly metadata mutations and keep the legacy KV snapshot read-only. Seed active `quarantine:v1:*` holds from that frozen snapshot into a clean SQL quarantine table with `experiments/bunny-blossom/migrate_kv_to_sql.py --quarantine-only --kv-store-id <store-id> --sql-url <url>`. The import adds active holds; a repeat import does not remove holds that were released on Fastly before the freeze. Reconcile any earlier seed before proceeding.
+   - After verifying hold parity, switch the Pull Zone origin and writer routes together. Set `BLOSSOM_FASTLY_KV_READ_QUARANTINE=false` so Bunny SQL is the sole hold authority. Read misses still fall through to legacy metadata, but mutations promote rows into SQL rather than updating Fastly KV.
 3. **Internal archive traffic**: Coordinate `archive-publisher` (`divine-resurrection-publisher`) cutover or completion before switching canonical `media.divine.video` so `/internal/archive/v1/*` routes have full parity or are already drained.
 4. **Streaming uploads**: Verify `PUT /upload` and resumable `/upload/init` + `/upload/<id>/complete` in staging via both `nak blossom upload` and `blossom-client-sdk`. Note that Bunny Pull Zone Origin Middleware exhibited 502s on streamed `PUT` uploads in earlier probes (`divine-blossom#405`); validate Standalone vs direct `upload.divine.video` upload delegation before cutting over canonical `PUT /upload`.
 5. **Required secret bindings**:
    - `BLOSSOM_PUBLIC_ORIGIN`, `BLOSSOM_ALLOWED_HOSTS`
    - `BLOSSOM_SQL_URL`, `BLOSSOM_SQL_TOKEN`
+   - Optional read-through overlay: `BLOSSOM_FASTLY_KV_STORE_ID`, `BLOSSOM_FASTLY_API_TOKEN`, `BLOSSOM_FASTLY_KV_READ_QUARANTINE`
    - `BLOSSOM_B2_REGION`, `BLOSSOM_B2_BUCKET`, `BLOSSOM_B2_BUCKET_ID`, `BLOSSOM_B2_KEY_ID`, `BLOSSOM_B2_KEY`, `BLOSSOM_B2_ERASER_ID`, `BLOSSOM_B2_ERASER_KEY`
    - Optional `BLOSSOM_GCS_BUCKET`, `BLOSSOM_GCS_ACCESS_KEY`, `BLOSSOM_GCS_SECRET_KEY` (until GCS fallback is retired)
    - `BLOSSOM_BUNNY_API_KEY`, `BLOSSOM_PURGE_HOSTS`
@@ -56,9 +62,10 @@ Eliminates Fastly Compute (`fastly-blossom`) and Fastly KV (`blossom_metadata`) 
 6. **Staging verification gate**:
    - Run `cd experiments/bunny-blossom && deno task verify` and confirm 100% pass.
    - Deploy to isolated staging script (`deploy_bunny_blossom.py`) and verify `/health`, `/version`, classic Vine `/720p.mp4` fallback (`X-Blossom-Fallback: original`), 206 Range seeking + oversized Range clamping, HLS playback, `X-Divine-Thumbnail-Token` on-demand thumbnail generation, `GET /internal/media-status/<hash>` token isolation, authenticated `age_restricted` and `restricted` reads, upload delegation, transcode webhook updates, and cached-copy moderation takedown + Bunny purge.
+   - Verify both user and admin vanish callers continue while `remaining` is true, sending the returned `next_cursor` as `?cursor=` on the next request (omit it when null). Include accounts whose first legacy page has no actionable entries. Do not route vanish to Bunny until callers support this continuation; retrying from the first page does not guarantee progress.
 
-**Instant Phase 2 Rollback (< 5 minutes):**
-- Repoint Pull Zone `divine-media-cdn` (`7067084`) origin back to Fastly Blossom (`separately-robust-roughy.edgecompute.app`) or switch DNS back to the Fastly fallback zone; keep Fastly KV synced / readable during the observation window until sign-off.
+**Phase 2 rollback:**
+- Repoint to Fastly only if Bunny has not accepted any writes since the snapshot, or after freezing Bunny writes and verifying that Fastly reflects every intervening change, including moderation, holds, and erasures. The overlay does not sync SQL writes back to Fastly. If parity cannot be demonstrated, keep the old origin out of service and repair the Bunny side instead.
 
 ### Phase 3 — Fastly Fallback Removal and Resource Retirement
 
