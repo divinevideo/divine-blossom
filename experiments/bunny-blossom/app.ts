@@ -432,6 +432,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   const browserMaxAge = config.cache?.browserMaxAgeSecs ?? 300;
   const edgeMaxAge = config.cache?.edgeMaxAgeSecs ?? 86400;
 
+  async function listForVanish(owner: string, cursor: string | null) {
+    try {
+      return await config.catalog.list(owner, 100, cursor, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "invalid cursor") return null;
+      throw err;
+    }
+  }
+
   async function bestEffortPurge(hash: string, reason: string, deleteB2 = false): Promise<void> {
     await config.catalog.enqueuePurge(hash, reason, deleteB2, now());
     if (config.purger && !deleteB2) {
@@ -1948,10 +1960,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       } catch {
         return jsonResp(401, { error: "invalid vanish authorization" });
       }
-      const page = await config.catalog.list(owner, 100, null, {
-        includeRestricted: true,
-        includeQuarantined: true,
-      });
+      const cursor = url.searchParams.get("cursor");
+      const page = await listForVanish(owner, cursor);
+      if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
       let unlinked = 0;
       let skippedHeld = 0;
@@ -1994,6 +2005,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         unlinked,
         skipped_held: skippedHeld,
         remaining: page.nextCursor !== null || casSkipped,
+        next_cursor: casSkipped ? cursor : page.nextCursor,
       });
     }
 
@@ -2526,10 +2538,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const body = await readJson<{ pubkey?: string }>(req);
       const pubkey = body.pubkey?.toLowerCase() ?? "";
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
-      const page = await config.catalog.list(pubkey, 100, null, {
-        includeRestricted: true,
-        includeQuarantined: true,
-      });
+      const cursor = url.searchParams.get("cursor");
+      const page = await listForVanish(pubkey, cursor);
+      if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
       let skippedHeld = 0;
       let casSkipped = false;
@@ -2574,6 +2585,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         erased,
         skipped_held: skippedHeld,
         remaining: page.nextCursor !== null || casSkipped,
+        next_cursor: casSkipped ? cursor : page.nextCursor,
       });
     }
 
@@ -2608,7 +2620,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const pubkey = path.slice("/admin/api/user/".length).toLowerCase();
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
       const cursor = url.searchParams.get("cursor");
-      const page = await config.catalog.list(pubkey, 100, cursor, { includeRestricted: true });
+      const page = await config.catalog.list(pubkey, 100, cursor, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
       return jsonResp(200, { pubkey, blobs: page.items, next_cursor: page.nextCursor });
     }
 

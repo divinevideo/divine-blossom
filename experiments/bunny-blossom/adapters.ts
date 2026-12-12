@@ -1009,13 +1009,16 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
     const seen = new Set(localItems.map((item) => item.hash));
     const merged = [...localItems];
-    // Cap per-call Fastly KV blob fetches to stay well inside edge subrequest limits while
-    // skipping already-promoted/deleted SQL rows cheaply so /vanish converges across any list size.
+    // Bound legacy work per page; callers can keep advancing even when a
+    // page contains no visible or actionable records.
     const maxKvFetches = Math.min(bounded, 10);
     let kvFetches = 0;
     let idx = kvOffset ?? 0;
+    // Promoted, malformed, or duplicate entries must not permit an unbounded
+    // scan even when they don't consume the Fastly fetch budget.
+    const scanEnd = Math.min(rawHashes.length, idx + 20);
 
-    while (idx < rawHashes.length && merged.length < bounded && kvFetches < maxKvFetches) {
+    while (idx < scanEnd && merged.length < bounded && kvFetches < maxKvFetches) {
       const candidate = rawHashes[idx];
       idx++;
       if (typeof candidate !== "string") continue;

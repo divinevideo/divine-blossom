@@ -524,7 +524,7 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(kvFetches, fetchesBefore);
     equal((await overlay.listDuePurges(1800000500, 10)).length, 1);
 
-    // 8. Repeated no-cursor vanish loops converge past all 12 bulk KV blobs without starving.
+    // 8. This small legacy list still drains when a caller repeats without a cursor.
     for (let round = 0; round < 5; round++) {
       const p = await overlay.list(OWNER, 100, null, {
         includeRestricted: true,

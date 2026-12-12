@@ -120,7 +120,7 @@ export interface UserSummary {
 export interface ListOptions {
   /** Include owner-only `restricted` rows (only for authenticated owner / admin / vanish). */
   includeRestricted?: boolean;
-  /** Include quarantined rows (only for vanish accounting, never public or owner listings). */
+  /** Include quarantined rows for admin and vanish, never for public or owner listings. */
   includeQuarantined?: boolean;
 }
 

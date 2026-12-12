@@ -3,7 +3,7 @@
 import { Buffer } from "node:buffer";
 import { DatabaseSync } from "node:sqlite";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
-import { SqlCatalog } from "./adapters.ts";
+import { FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
 import { createApp, hex } from "./app.ts";
 import type { Blobs, CdnPurger } from "./types.ts";
 
@@ -364,6 +364,16 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
     equal(listRes.status, 200);
     equal((await listRes.json() as unknown[]).length, 0);
 
+    const adminList = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/user/${ownerPub}`, {
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(adminList.status, 200);
+    equal((await adminList.json() as { blobs: { hash: string }[] }).blobs.map((b) => b.hash), [
+      hash,
+    ]);
+
     // Owner DELETE and DELETE /vanish must refuse to delete quarantined blobs
     const delWhileQuarantined = await ctx.app(
       new Request(`${ctx.origin}/${hash}`, {
@@ -599,6 +609,77 @@ Deno.test("archive import and GDPR vanish work end-to-end", async () => {
     equal(vanish.status, 202);
     equal((await vanish.json() as { erased: number }).erased, 1);
     equal((await ctx.app(new Request(`${ctx.origin}/${h}`))).status, 404);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("both vanish routes continue across empty legacy pages", async () => {
+  const ctx = await setup();
+  try {
+    for (const isAdmin of [false, true]) {
+      const sk = generateSecretKey();
+      const owner = getPublicKey(sk);
+      const hashes = Array.from(
+        { length: 31 },
+        (_, i) => `${isAdmin ? "a" : "b"}${i.toString(16).padStart(63, "0")}`,
+      );
+      const rows = new Map(hashes.map((hash, index) => [
+        `blob:${hash}`,
+        JSON.stringify({
+          owner,
+          status: index < 30 ? "banned" : "active",
+          uploaded: ctx.now,
+          size: 10,
+        }),
+      ]));
+      rows.set(`list:${owner}`, JSON.stringify(hashes));
+      const catalog = new FastlyKvOverlayCatalog(
+        ctx.catalog,
+        { storeId: "synthetic-store", apiToken: "synthetic" },
+        (input) => {
+          const key = decodeURIComponent(String(input).split("/keys/")[1]);
+          const value = rows.get(key);
+          return Promise.resolve(new Response(value ?? null, { status: value ? 200 : 404 }));
+        },
+      );
+      for (const hash of hashes.slice(0, 20)) {
+        const row = (await catalog.get(hash))!;
+        equal(await catalog.cas(hash, 0, { ...row, revision: 1, status: "deleted" }), true);
+      }
+      const app = createApp({
+        origin: ctx.origin,
+        catalog,
+        blobs: ctx.blobs,
+        secrets: { adminToken: ctx.adminToken },
+        writesEnabled: true,
+        now: () => ctx.now,
+      });
+      const vanish = async (cursor?: string) => {
+        const url = new URL(isAdmin ? "/admin/api/vanish" : "/vanish", ctx.origin);
+        if (cursor) url.searchParams.set("cursor", cursor);
+        const res = await app(
+          new Request(url, {
+            method: isAdmin ? "POST" : "DELETE",
+            headers: {
+              authorization: isAdmin
+                ? `Bearer ${ctx.adminToken}`
+                : blossomAuth(sk, "vanish", ctx.now),
+            },
+            body: isAdmin ? JSON.stringify({ pubkey: owner }) : undefined,
+          }),
+        );
+        equal(res.status, 202);
+        const { erased, remaining, next_cursor } = await res.json();
+        return { erased, remaining, next_cursor };
+      };
+      const first = await vanish();
+      equal(first, { erased: 0, remaining: true, next_cursor: "kv:20" });
+      const second = await vanish(first.next_cursor);
+      equal(second, { erased: 0, remaining: true, next_cursor: "kv:30" });
+      equal(await vanish(second.next_cursor), { erased: 1, remaining: false, next_cursor: null });
+      equal((await ctx.catalog.get(hashes[30]))?.status, "deleted");
+    }
   } finally {
     ctx.db.close();
   }
