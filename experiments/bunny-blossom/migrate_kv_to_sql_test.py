@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Unit tests for Fastly KV -> Bunny SQL metadata migration."""
 
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
+import migrate_kv_to_sql
 from migrate_kv_to_sql import (
     extract_active_quarantine_holds,
+    fetch_fastly_kv_entries,
+    list_fastly_kv_keys,
     migrate_entries,
     parse_unix_ts,
     transform_kv_blob,
@@ -93,25 +99,109 @@ class MigrateKvToSqlTests(unittest.TestCase):
             db_path = Path(tmp) / "blossom.db"
             migrate_entries(entries, sqlite_path=db_path)
 
-            # Simulate newer runtime revision deleting H1 and clearing blob_owners
+            # Simulate newer runtime promotion at revision 1 (e.g. FastlyKvOverlayCatalog ban/delete)
             conn = sqlite3.connect(str(db_path))
             try:
                 with conn:
-                    conn.execute("UPDATE blobs SET revision = 2, status = 'deleted' WHERE hash = ?", (H1,))
+                    conn.execute("UPDATE blobs SET revision = 1, status = 'deleted' WHERE hash = ?", (H1,))
                     conn.execute("DELETE FROM blob_owners WHERE hash = ?", (H1,))
             finally:
                 conn.close()
 
-            # Re-running migration (revision 1) must NOT overwrite blobs or re-insert blob_owners
+            # Re-running migration must NOT clobber runtime revision 1 rows or re-insert blob_owners
             migrate_entries(entries, sqlite_path=db_path)
             conn = sqlite3.connect(str(db_path))
             try:
                 row = conn.execute("SELECT revision, status FROM blobs WHERE hash = ?", (H1,)).fetchone()
-                self.assertEqual(row, (2, "deleted"))
+                self.assertEqual(row, (1, "deleted"))
                 owners = conn.execute("SELECT owner FROM blob_owners WHERE hash = ?", (H1,)).fetchall()
                 self.assertEqual(owners, [])
             finally:
                 conn.close()
+
+    def test_tombstone_only_and_refs_co_owners(self) -> None:
+        co_owner = "d" * 64
+        tomb_only = "e" * 64
+        entries = [
+            (
+                f"blob:{H1}",
+                {
+                    "sha256": H1,
+                    "size": 100,
+                    "type": "video/mp4",
+                    "uploaded": 1700000000,
+                    "owner": OWNER,
+                    "status": "active",
+                },
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "blossom.db"
+            summary = migrate_entries(
+                entries,
+                tombstones={tomb_only},
+                refs_by_hash={H1: [co_owner]},
+                sqlite_path=db_path,
+            )
+            self.assertEqual(summary, {"transformed": 2, "written": 2, "skipped": 0})
+            conn = sqlite3.connect(str(db_path))
+            try:
+                owners = conn.execute("SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner", (H1,)).fetchall()
+                self.assertEqual(owners, [(OWNER,), (co_owner,)])
+                tomb = conn.execute("SELECT status, held FROM blobs WHERE hash = ?", (tomb_only,)).fetchone()
+                self.assertEqual(tomb, ("deleted", 1))
+            finally:
+                conn.close()
+
+    def test_list_fastly_kv_keys_strips_colon_prefix_and_filters_client_side(self) -> None:
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode()
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def fake_urlopen(req, timeout=20):
+            seen_urls.append(req.full_url)
+            return _FakeResp({"data": [f"quarantine:v1:{H1}", f"quarantine_other:{H2}"], "meta": {}})
+
+        with mock.patch.object(migrate_kv_to_sql.urllib.request, "urlopen", side_effect=fake_urlopen):
+            keys = list_fastly_kv_keys("store123", "tok", prefix="quarantine:v1:")
+        self.assertEqual(keys, [f"quarantine:v1:{H1}"])
+        self.assertEqual(len(seen_urls), 1)
+        self.assertIn("prefix=quarantine&", seen_urls[0])
+        self.assertNotIn("prefix=quarantine%3A", seen_urls[0])
+
+    def test_fetch_fastly_kv_entries_fails_closed_on_5xx_and_skips_null_fence(self) -> None:
+        class _FakeResp:
+            def __init__(self, text: str) -> None:
+                self._raw = text.encode()
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch.object(migrate_kv_to_sql, "list_fastly_kv_keys", return_value=[f"blob:{H1}"]):
+            with mock.patch.object(migrate_kv_to_sql.urllib.request, "urlopen", return_value=_FakeResp("null")):
+                self.assertEqual(fetch_fastly_kv_entries("store123", "tok", prefix="blob:"), [])
+
+            err = urllib.error.HTTPError("https://api.fastly.com/x", 503, "Service Unavailable", {}, io.BytesIO(b"err"))
+            with mock.patch.object(migrate_kv_to_sql.urllib.request, "urlopen", side_effect=err):
+                with self.assertRaises(urllib.error.HTTPError):
+                    fetch_fastly_kv_entries("store123", "tok", prefix="quarantine:v1:", fail_on_error=True)
 
     def test_transform_rejects_bad_hash(self) -> None:
         self.assertIsNone(transform_kv_blob("blob:notahash", {"status": "active"}))
@@ -128,21 +218,26 @@ class MigrateKvToSqlTests(unittest.TestCase):
             },
         )
         self.assertEqual(holds, [(H1, "review:active")])
+        with self.assertRaises(ValueError):
+            extract_active_quarantine_holds(f"quarantine:v1:{H1}", {"version": 2, "holds": {}})
+        with self.assertRaises(ValueError):
+            extract_active_quarantine_holds(f"quarantine:v1:{H1}", {"version": 1, "holds": {"h": {"active": "yes"}}})
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "blossom.db"
-            summary = migrate_entries([], quarantine_holds=holds, sqlite_path=db_path)
-            self.assertEqual(
-                summary,
-                {
-                    "transformed": 0,
-                    "written": 0,
-                    "skipped": 0,
-                    "quarantine_holds": 1,
-                    "quarantine_holds_written": 1,
-                },
-            )
+            backup_path = Path(tmp) / "backup.json"
+            backup_path.write_text(json.dumps({
+                f"blob:{H2}": {"sha256": H2, "size": 1, "type": "video/mp4", "uploaded": 1, "owner": OWNER, "status": "active"},
+                f"quarantine:v1:{H1}": {"version": 1, "holds": {"review:active": {"version": 1, "active": True}}},
+            }))
+            rc = migrate_kv_to_sql.main([
+                "--from-backup", str(backup_path),
+                "--quarantine-only",
+                "--sqlite-path", str(db_path),
+            ])
+            self.assertEqual(rc, 0)
             conn = sqlite3.connect(str(db_path))
             try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 0)
                 rows = conn.execute("SELECT hash, hold_id FROM quarantine_holds").fetchall()
                 self.assertEqual(rows, [(H1, "review:active")])
             finally:

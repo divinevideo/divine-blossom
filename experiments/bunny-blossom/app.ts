@@ -1879,9 +1879,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       try {
         page = await config.catalog.list(targetPubkey, limit, cursor, {
           includeRestricted: isAuthenticatedOwner,
+          includeQuarantined: false,
         });
-      } catch {
-        return jsonResp(400, { error: "invalid cursor" });
+      } catch (err) {
+        if (err instanceof Error && err.message === "invalid cursor") {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        throw err;
       }
       const extra: Record<string, string> = {};
       if (page.nextCursor) extra["x-next-cursor"] = page.nextCursor;
@@ -1944,7 +1948,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       } catch {
         return jsonResp(401, { error: "invalid vanish authorization" });
       }
-      const page = await config.catalog.list(owner, 100, null, { includeRestricted: true });
+      const page = await config.catalog.list(owner, 100, null, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
       let erased = 0;
       let unlinked = 0;
       let skippedHeld = 0;
@@ -2519,7 +2526,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const body = await readJson<{ pubkey?: string }>(req);
       const pubkey = body.pubkey?.toLowerCase() ?? "";
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
-      const page = await config.catalog.list(pubkey, 100, null, { includeRestricted: true });
+      const page = await config.catalog.list(pubkey, 100, null, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
       let erased = 0;
       let skippedHeld = 0;
       let casSkipped = false;

@@ -371,14 +371,18 @@ export class SqlCatalog implements Catalog {
   ): Promise<ListPage> {
     const bounded = Math.max(1, Math.min(limit, 100));
     const normalizedOwner = owner.toLowerCase();
+    const quarantineFilter = options?.includeQuarantined
+      ? ""
+      : "AND NOT EXISTS (SELECT 1 FROM quarantine_holds q WHERE q.hash = b.hash)";
     const visibilityClause = options?.includeRestricted
       ? `b.status NOT IN ('deleted', 'banned')
           AND b.held = 0
-          AND b.gate IS NULL`
+          AND b.gate IS NULL
+          ${quarantineFilter}`
       : `b.status NOT IN ('deleted', 'banned', 'restricted')
           AND b.held = 0
           AND b.gate IS NULL
-          AND NOT EXISTS (SELECT 1 FROM quarantine_holds q WHERE q.hash = b.hash)`;
+          ${quarantineFilter}`;
     let sql: string;
     let args: (string | number | null)[];
 
@@ -630,12 +634,19 @@ export function parseFastlyKvBlob(
   hash: string,
   raw: Record<string, unknown>,
   isTombstone: boolean,
+  extraOwners: Iterable<string> = [],
 ): BlobRecord {
   const normalizedHash = hash.toLowerCase();
   if (!HASH.test(normalizedHash)) throw new Error("corrupt metadata hash");
-  const status = isTombstone
-    ? "deleted"
-    : normalizeStatus(typeof raw.status === "string" ? raw.status : "pending");
+  let status: BlobRecord["status"];
+  if (isTombstone) {
+    status = "deleted";
+  } else {
+    if (typeof raw.status !== "string" || !raw.status.trim()) {
+      throw new Error("corrupt metadata status");
+    }
+    status = normalizeStatus(raw.status.trim());
+  }
   const rawSize = Number(raw.size ?? 0);
   const size = Number.isInteger(rawSize) && rawSize >= 0 ? rawSize : 0;
   const type = typeof raw.type === "string" && raw.type.length > 0
@@ -643,17 +654,17 @@ export function parseFastlyKvBlob(
     : "application/octet-stream";
   const uploaded = parseFastlyUnixTs(raw.uploaded);
   const owners: string[] = [];
-  if (typeof raw.owner === "string" && HASH.test(raw.owner.toLowerCase())) {
-    owners.push(raw.owner.toLowerCase());
-  }
-  if (Array.isArray(raw.owners)) {
-    for (const o of raw.owners) {
-      if (typeof o === "string" && HASH.test(o.toLowerCase())) {
-        const lower = o.toLowerCase();
-        if (!owners.includes(lower)) owners.push(lower);
-      }
+  const addOwner = (candidate: unknown) => {
+    if (typeof candidate === "string" && HASH.test(candidate.toLowerCase())) {
+      const lower = candidate.toLowerCase();
+      if (!owners.includes(lower)) owners.push(lower);
     }
+  };
+  addOwner(raw.owner);
+  if (Array.isArray(raw.owners)) {
+    for (const o of raw.owners) addOwner(o);
   }
+  for (const o of extraOwners) addOwner(o);
 
   return {
     revision: 0,
@@ -748,7 +759,8 @@ export function parseFastlyKvBlob(
 }
 
 /**
- * Parse a Fastly KV `quarantine:v1:<hash>` payload. Fails closed on malformed JSON or structure.
+ * Parse a Fastly KV `quarantine:v1:<hash>` payload. Fails closed on malformed JSON, unexpected
+ * version, or invalid hold entries (matching blossom-core::quarantine).
  */
 export function parseFastlyQuarantineHolds(rawText: string): string[] {
   const parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -756,6 +768,7 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
     typeof parsed !== "object" ||
     parsed === null ||
     Array.isArray(parsed) ||
+    parsed.version !== 1 ||
     typeof parsed.holds !== "object" ||
     parsed.holds === null ||
     Array.isArray(parsed.holds)
@@ -765,16 +778,37 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
   const active: string[] = [];
   for (const [holdId, entry] of Object.entries(parsed.holds as Record<string, unknown>)) {
     if (
-      typeof entry === "object" &&
-      entry !== null &&
-      !Array.isArray(entry) &&
-      (entry as Record<string, unknown>).active === true
+      !holdId ||
+      typeof entry !== "object" ||
+      entry === null ||
+      Array.isArray(entry) ||
+      typeof (entry as Record<string, unknown>).active !== "boolean"
     ) {
+      throw new Error("corrupt quarantine state");
+    }
+    if ((entry as Record<string, unknown>).active === true) {
       active.push(holdId);
     }
   }
   active.sort();
   return active;
+}
+
+function parseFastlyBlobRefs(rawText: string): string[] {
+  const parsed = JSON.parse(rawText) as unknown;
+  if (parsed === null) return [];
+  if (!Array.isArray(parsed)) {
+    throw new Error("corrupt Fastly KV blob refs");
+  }
+  const refs: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string" || !HASH.test(item.toLowerCase())) {
+      throw new Error("corrupt Fastly KV blob refs");
+    }
+    const lower = item.toLowerCase();
+    if (!refs.includes(lower)) refs.push(lower);
+  }
+  return refs;
 }
 
 /**
@@ -837,9 +871,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const local = await this.primary.get(normalizedHash);
     if (local !== null) return local;
 
-    const [blobRes, tombstoneRes] = await Promise.all([
+    const [blobRes, tombstoneRes, refsRes] = await Promise.all([
       this.fetchKvKey(`blob:${normalizedHash}`),
       this.fetchKvKey(`tombstone:${normalizedHash}`),
+      this.fetchKvKey(`refs:${normalizedHash}`),
     ]);
     if (tombstoneRes.found) {
       let raw: Record<string, unknown> = {};
@@ -858,10 +893,18 @@ export class FastlyKvOverlayCatalog implements Catalog {
     if (!blobRes.found) return null;
 
     const parsed = JSON.parse(blobRes.text);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    // Fastly Blossom writes literal JSON `null` to `blob:<hash>` as an erasure generation fence.
+    if (parsed === null) return null;
+    if (typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("corrupt Fastly KV blob metadata");
     }
-    return parseFastlyKvBlob(normalizedHash, parsed as Record<string, unknown>, false);
+    const extraOwners = refsRes.found ? parseFastlyBlobRefs(refsRes.text) : [];
+    return parseFastlyKvBlob(
+      normalizedHash,
+      parsed as Record<string, unknown>,
+      false,
+      extraOwners,
+    );
   }
 
   async cas(
@@ -909,53 +952,93 @@ export class FastlyKvOverlayCatalog implements Catalog {
     options?: ListOptions,
   ): Promise<ListPage> {
     const bounded = Math.max(1, Math.min(limit, 100));
-    const localPage = await this.primary.list(owner, bounded, cursor, options);
-    if (cursor || localPage.items.length >= bounded) {
-      return localPage;
-    }
     const normalizedOwner = owner.toLowerCase();
+
+    let kvOffset: number | null = null;
+    if (cursor && cursor.startsWith("kv:")) {
+      const rawOffset = cursor.slice(3);
+      if (!/^\d+$/.test(rawOffset)) throw new Error("invalid cursor");
+      kvOffset = Number(rawOffset);
+      if (!Number.isSafeInteger(kvOffset)) throw new Error("invalid cursor");
+    }
+
+    let localItems: BlobRecord[] = [];
+    if (kvOffset === null) {
+      const localPage = await this.primary.list(normalizedOwner, bounded, cursor, options);
+      if (localPage.nextCursor !== null || localPage.items.length >= bounded) {
+        return localPage;
+      }
+      localItems = localPage.items;
+    }
+
     const kvList = await this.fetchKvKey(`list:${normalizedOwner}`);
-    if (!kvList.found) return localPage;
+    if (!kvList.found) {
+      return { items: localItems, nextCursor: null };
+    }
 
     let rawHashes: unknown;
     try {
       rawHashes = JSON.parse(kvList.text);
     } catch {
-      return localPage;
+      throw new Error("corrupt Fastly KV user list");
     }
-    if (!Array.isArray(rawHashes)) return localPage;
+    if (rawHashes === null) {
+      return { items: localItems, nextCursor: null };
+    }
+    if (!Array.isArray(rawHashes)) {
+      throw new Error("corrupt Fastly KV user list");
+    }
 
-    const seen = new Set(localPage.items.map((item) => item.hash));
-    const merged = [...localPage.items];
-    const maxCandidates = 30;
-    let inspected = 0;
+    const seen = new Set(localItems.map((item) => item.hash));
+    const merged = [...localItems];
+    // Cap per-call Fastly KV blob fetches to stay well inside edge subrequest limits while
+    // skipping already-promoted/deleted SQL rows cheaply so /vanish converges across any list size.
+    const maxKvFetches = Math.min(bounded, 10);
+    let kvFetches = 0;
+    let idx = kvOffset ?? 0;
 
-    for (const candidate of rawHashes) {
-      if (merged.length >= bounded || inspected >= maxCandidates) break;
+    while (idx < rawHashes.length && merged.length < bounded && kvFetches < maxKvFetches) {
+      const candidate = rawHashes[idx];
+      idx++;
       if (typeof candidate !== "string") continue;
       const h = candidate.toLowerCase();
       if (!HASH.test(h) || seen.has(h)) continue;
       seen.add(h);
-      inspected++;
 
-      const [rec, holds] = await Promise.all([
-        this.get(h),
-        this.getQuarantineHolds(h),
-      ]);
+      // Check Bunny SQL first: rows already promoted/deleted/unlinked in SQL cost 0 Fastly KV calls.
+      const localRec = await this.primary.get(h);
+      let rec: BlobRecord | null;
+      let holds: string[];
+      if (localRec !== null) {
+        rec = localRec;
+        holds = options?.includeQuarantined ? [] : await this.getQuarantineHolds(h);
+      } else {
+        kvFetches++;
+        [rec, holds] = await Promise.all([
+          this.get(h),
+          options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
+        ]);
+      }
+
       if (!rec) continue;
+      if (!rec.owners.includes(normalizedOwner)) continue;
       if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
         continue;
       }
-      if (!options?.includeRestricted && (rec.status === "restricted" || holds.length > 0)) {
+      if (!options?.includeRestricted && rec.status === "restricted") {
+        continue;
+      }
+      if (!options?.includeQuarantined && holds.length > 0) {
         continue;
       }
       merged.push(rec);
     }
 
     merged.sort((a, b) => (b.uploaded - a.uploaded) || a.hash.localeCompare(b.hash));
+    const nextCursor = idx < rawHashes.length ? `kv:${idx}` : null;
     return {
       items: merged.slice(0, bounded),
-      nextCursor: localPage.nextCursor,
+      nextCursor,
     };
   }
 
@@ -975,8 +1058,17 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.addQuarantineHold(hash, holdId, now);
   }
 
-  removeQuarantineHold(hash: string, holdId: string): Promise<void> {
-    return this.primary.removeQuarantineHold(hash, holdId);
+  async removeQuarantineHold(hash: string, holdId: string): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    if (this.readQuarantineFallback) {
+      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
+      if (kvHolds.includes(holdId)) {
+        throw new Error(
+          "cannot release Fastly KV quarantine hold while BLOSSOM_FASTLY_KV_READ_QUARANTINE is enabled",
+        );
+      }
+    }
+    await this.primary.removeQuarantineHold(normalizedHash, holdId);
   }
 
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null> {

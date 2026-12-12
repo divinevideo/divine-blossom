@@ -56,6 +56,11 @@ const allowedHosts = (env("BLOSSOM_ALLOWED_HOSTS") ?? "")
 
 const fastlyKvStoreId = env("BLOSSOM_FASTLY_KV_STORE_ID");
 const fastlyApiToken = env("BLOSSOM_FASTLY_API_TOKEN");
+if (Boolean(fastlyKvStoreId) !== Boolean(fastlyApiToken)) {
+  throw new Error(
+    "BLOSSOM_FASTLY_KV_STORE_ID and BLOSSOM_FASTLY_API_TOKEN must both be set or both omitted",
+  );
+}
 const fastlyKvReadQuarantine = env("BLOSSOM_FASTLY_KV_READ_QUARANTINE") !== "false";
 
 const sqlCatalog = new SqlCatalog(sqlUrl, sqlToken);

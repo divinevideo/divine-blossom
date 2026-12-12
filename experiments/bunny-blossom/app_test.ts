@@ -351,7 +351,7 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
       200,
     );
 
-    // Unauthenticated /list/<pubkey> hides quarantined blobs; authenticated owner still sees them
+    // Both unauthenticated and owner /list/<pubkey> hide quarantined blobs (parity with src/metadata.rs)
     const anonListRes = await ctx.app(new Request(`${ctx.origin}/list/${ownerPub}`));
     equal(anonListRes.status, 200);
     equal((await anonListRes.json() as unknown[]).length, 0);
@@ -362,7 +362,7 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
       }),
     );
     equal(listRes.status, 200);
-    equal((await listRes.json() as unknown[]).length, 1);
+    equal((await listRes.json() as unknown[]).length, 0);
 
     // Owner DELETE and DELETE /vanish must refuse to delete quarantined blobs
     const delWhileQuarantined = await ctx.app(

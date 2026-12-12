@@ -126,63 +126,49 @@ def transform_kv_blob(
 
 
 def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]]]:
-    """Produce parameterized SQL statements to idempotently upsert a blob and its owners."""
+    """Produce parameterized SQL statements to idempotently seed a missing blob and its owners.
+
+    Never overwrites an existing row (including runtime `revision = 1` promotions) and never
+    re-inserts owners for a hash that already exists in `blobs`.
+    """
     encoded = json.dumps(record, separators=(",", ":"), sort_keys=True)
     primary_owner = record["owners"][0] if record["owners"] else ""
-    stmts: list[tuple[str, list[Any]]] = [
-        (
-            """INSERT INTO blobs(
-                hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner,
-                transcode_status, transcode_generation, transcript_status, transcript_generation,
-                gate, cleanup_pending, body
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(hash) DO UPDATE SET
-                status = excluded.status,
-                age_restricted = excluded.age_restricted,
-                held = excluded.held,
-                size = excluded.size,
-                mime_type = excluded.mime_type,
-                uploaded = excluded.uploaded,
-                owner = excluded.owner,
-                transcode_status = excluded.transcode_status,
-                transcode_generation = excluded.transcode_generation,
-                transcript_status = excluded.transcript_status,
-                transcript_generation = excluded.transcript_generation,
-                body = excluded.body
-            WHERE blobs.revision <= excluded.revision""",
-            [
-                record["hash"],
-                record["revision"],
-                record["status"],
-                1 if record["ageRestricted"] else 0,
-                1 if record["held"] else 0,
-                record["size"],
-                record["type"],
-                record["uploaded"],
-                primary_owner,
-                record.get("transcodeStatus"),
-                record.get("transcodeGeneration"),
-                record.get("transcriptStatus"),
-                record.get("transcriptGeneration"),
-                record["gate"],
-                1 if record["cleanupPending"] else 0,
-                encoded,
-            ],
-        )
-    ]
-    stmts.append((
-        "DELETE FROM blob_owners WHERE hash = ? AND EXISTS (SELECT 1 FROM blobs WHERE hash = ? AND revision <= ?)",
-        [record["hash"], record["hash"], record["revision"]],
-    ))
+    stmts: list[tuple[str, list[Any]]] = []
     if record["status"] != "deleted" and not record["held"]:
         for owner in record["owners"]:
             stmts.append((
-                """INSERT OR REPLACE INTO blob_owners(owner, hash, uploaded)
-                SELECT ?, ?, ? WHERE EXISTS (
-                    SELECT 1 FROM blobs WHERE hash = ? AND revision <= ? AND status != 'deleted' AND held = 0
+                """INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
+                SELECT ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM blobs WHERE hash = ?
                 )""",
-                [owner, record["hash"], record["uploaded"], record["hash"], record["revision"]],
+                [owner, record["hash"], record["uploaded"], record["hash"]],
             ))
+    stmts.append((
+        """INSERT INTO blobs(
+            hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner,
+            transcode_status, transcode_generation, transcript_status, transcript_generation,
+            gate, cleanup_pending, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(hash) DO NOTHING""",
+        [
+            record["hash"],
+            record["revision"],
+            record["status"],
+            1 if record["ageRestricted"] else 0,
+            1 if record["held"] else 0,
+            record["size"],
+            record["type"],
+            record["uploaded"],
+            primary_owner,
+            record.get("transcodeStatus"),
+            record.get("transcodeGeneration"),
+            record.get("transcriptStatus"),
+            record.get("transcriptGeneration"),
+            record["gate"],
+            1 if record["cleanupPending"] else 0,
+            encoded,
+        ],
+    ))
     return stmts
 
 
@@ -267,6 +253,7 @@ def fetch_fastly_kv_entries(
     max_pages: int = 0,
     page_size: int = 100,
     allow_truncated: bool = False,
+    fail_on_error: bool = True,
 ) -> list[tuple[str, dict[str, Any]]]:
     entries: list[tuple[str, dict[str, Any]]] = []
     keys = list_fastly_kv_keys(
@@ -285,10 +272,21 @@ def fetch_fastly_kv_entries(
         try:
             with urllib.request.urlopen(kreq, timeout=15) as kr:
                 meta = json.loads(kr.read().decode())
+            if meta is None and key.startswith("blob:"):
+                # Literal JSON `null` is a Fastly KV erasure generation fence; skip.
+                continue
             if isinstance(meta, dict):
                 entries.append((key, meta))
-        except (urllib.error.HTTPError, json.JSONDecodeError):
-            continue
+            elif fail_on_error:
+                raise ValueError(f"Unexpected non-object KV value for key prefix {prefix!r}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            if fail_on_error:
+                raise
+        except json.JSONDecodeError:
+            if fail_on_error:
+                raise
     return entries
 
 
@@ -316,18 +314,27 @@ def fetch_fastly_kv_tombstones(
 
 
 def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tuple[str, str]]:
-    """Extract active `(hash, hold_id)` rows from a `quarantine:v1:<hash>` KV entry."""
+    """Extract active `(hash, hold_id)` rows from a `quarantine:v1:<hash>` KV entry (fail-closed)."""
     if not kv_key.startswith("quarantine:v1:"):
         return []
     hash_val = kv_key[len("quarantine:v1:"):].strip().lower()
     if not HASH_RE.fullmatch(hash_val):
-        return []
+        raise ValueError("invalid quarantine hash key")
+    if raw.get("version") != 1:
+        raise ValueError("unsupported quarantine state version")
     holds = raw.get("holds")
     if not isinstance(holds, dict):
-        return []
+        raise ValueError("corrupt quarantine holds map")
     out: list[tuple[str, str]] = []
     for hold_id, entry in sorted(holds.items()):
-        if isinstance(hold_id, str) and hold_id and isinstance(entry, dict) and entry.get("active") is True:
+        if (
+            not isinstance(hold_id, str)
+            or not hold_id
+            or not isinstance(entry, dict)
+            or not isinstance(entry.get("active"), bool)
+        ):
+            raise ValueError("corrupt quarantine hold entry")
+        if entry["active"] is True:
             out.append((hash_val, hold_id))
     return out
 
@@ -347,6 +354,7 @@ def fetch_fastly_kv_quarantine_holds(
         max_pages=max_pages,
         page_size=page_size,
         allow_truncated=allow_truncated,
+        fail_on_error=True,
     )
     rows: list[tuple[str, str]] = []
     for key, raw in entries:
@@ -354,10 +362,48 @@ def fetch_fastly_kv_quarantine_holds(
     return rows
 
 
+def fetch_fastly_kv_refs(
+    store_id: str,
+    token: str,
+    *,
+    max_pages: int = 0,
+    page_size: int = 100,
+    allow_truncated: bool = False,
+) -> dict[str, list[str]]:
+    refs: dict[str, list[str]] = {}
+    keys = list_fastly_kv_keys(
+        store_id,
+        token,
+        prefix="refs:",
+        max_pages=max_pages,
+        page_size=page_size,
+        allow_truncated=allow_truncated,
+    )
+    for key in keys:
+        h = key[len("refs:"):].strip().lower()
+        if not HASH_RE.fullmatch(h):
+            continue
+        kreq = urllib.request.Request(
+            f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
+            headers={"Fastly-Key": token},
+        )
+        try:
+            with urllib.request.urlopen(kreq, timeout=15) as kr:
+                parsed = json.loads(kr.read().decode())
+            if isinstance(parsed, list):
+                refs[h] = [str(o).strip().lower() for o in parsed if isinstance(o, str)]
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+    return refs
+
+
 def migrate_entries(
     entries: list[tuple[str, dict[str, Any]]],
     *,
     tombstones: set[str] | None = None,
+    refs_by_hash: dict[str, list[str]] | None = None,
     quarantine_holds: list[tuple[str, str]] | None = None,
     sqlite_path: Path | None = None,
     sql_url: str | None = None,
@@ -365,16 +411,31 @@ def migrate_entries(
     dry_run: bool = False,
 ) -> dict[str, int]:
     tombstones = tombstones or set()
+    refs_by_hash = refs_by_hash or {}
     quarantine_holds = quarantine_holds or []
     records: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
     skipped = 0
     for key, meta in entries:
         h = key[len("blob:"):].strip().lower() if key.startswith("blob:") else ""
-        rec = transform_kv_blob(key, meta, is_tombstone=(h in tombstones))
+        rec = transform_kv_blob(
+            key,
+            meta,
+            extra_owners=refs_by_hash.get(h, ()),
+            is_tombstone=(h in tombstones),
+        )
         if rec is None:
             skipped += 1
         else:
+            seen_hashes.add(rec["hash"])
             records.append(rec)
+
+    # Preserve tombstone-only hashes even when no `blob:<hash>` entry exists.
+    for h in sorted(tombstones - seen_hashes):
+        if HASH_RE.fullmatch(h):
+            rec = transform_kv_blob(f"blob:{h}", {"status": "deleted"}, is_tombstone=True)
+            if rec is not None:
+                records.append(rec)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
     hold_stmts: list[tuple[str, list[Any]]] = [
@@ -444,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
 
     entries: list[tuple[str, dict[str, Any]]] = []
     tombstones: set[str] = set()
+    refs_by_hash: dict[str, list[str]] = {}
     quarantine_holds: list[tuple[str, str]] = []
     if args.from_backup:
         raw = json.loads(args.from_backup.read_text())
@@ -452,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
                 tombstones.add(k[len("tombstone:"):].strip().lower())
             elif k.startswith("quarantine:v1:") and isinstance(v, dict):
                 quarantine_holds.extend(extract_active_quarantine_holds(k, v))
+            elif not args.quarantine_only and k.startswith("refs:") and isinstance(v, list):
+                h = k[len("refs:"):].strip().lower()
+                if HASH_RE.fullmatch(h):
+                    refs_by_hash[h] = [str(o).strip().lower() for o in v if isinstance(o, str)]
             elif not args.quarantine_only and k.startswith("blob:") and isinstance(v, dict):
                 entries.append((k, v))
     elif args.kv_store_id:
@@ -474,6 +540,13 @@ def main(argv: list[str] | None = None) -> int:
                 page_size=args.page_size,
                 allow_truncated=args.allow_truncated,
             )
+            refs_by_hash = fetch_fastly_kv_refs(
+                args.kv_store_id,
+                token,
+                max_pages=args.max_pages,
+                page_size=args.page_size,
+                allow_truncated=args.allow_truncated,
+            )
             entries = fetch_fastly_kv_entries(
                 args.kv_store_id,
                 token,
@@ -488,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = migrate_entries(
         entries,
         tombstones=tombstones,
+        refs_by_hash=refs_by_hash,
         quarantine_holds=quarantine_holds,
         sqlite_path=args.sqlite_path,
         sql_url=args.sql_url,
