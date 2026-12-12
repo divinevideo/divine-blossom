@@ -2446,6 +2446,44 @@ Deno.test("production parity: allowedHosts, variant fallback (#429), thumbnail t
       }),
     );
     equal(await afterBanStatus.json(), { sha256: vineHash, status: "banned", quarantined: false });
+
+    // 8. cachePendingPublic: true caches unauthenticated, unquarantined pending media at the CDN edge
+    // while keeping age-restricted, authenticated, and quarantined pending blobs strictly no-store.
+    const pendingCachedApp = createApp({
+      origin: ctx.origin,
+      catalog: ctx.catalog,
+      blobs: ctx.blobs,
+      purger: ctx.purger,
+      secrets: { adminToken: "admin-secret" },
+      cache: {
+        publicMediaCaching: true,
+        cachePendingPublic: true,
+        browserMaxAgeSecs: 300,
+        edgeMaxAgeSecs: 86400,
+      },
+      now: () => ctx.now,
+    });
+    const cachedPending = await pendingCachedApp(new Request(`${ctx.origin}/${pendingHash}`));
+    equal(cachedPending.status, 200);
+    equal(cachedPending.headers.get("cache-control"), "public, max-age=300, s-maxage=86400");
+    equal(cachedPending.headers.get("cdn-cache-control"), "public, max-age=86400");
+    await cachedPending.body?.cancel();
+
+    // Authenticated request on a pending blob stays uncached.
+    const authPending = await pendingCachedApp(
+      new Request(`${ctx.origin}/${pendingHash}`, {
+        headers: { authorization: "Bearer admin-secret" },
+      }),
+    );
+    equal(authPending.status, 200);
+    equal(authPending.headers.get("cache-control"), "private, no-store");
+    equal(authPending.headers.get("cdn-cache-control"), "no-store");
+    await authPending.body?.cancel();
+
+    // Age-restricted blob stays uncached even when cachePendingPublic is enabled.
+    const gatedPendingApp = await pendingCachedApp(new Request(`${ctx.origin}/${gatedHash}`));
+    equal(gatedPendingApp.status, 401);
+    equal(gatedPendingApp.headers.get("cdn-cache-control"), "no-store");
   } finally {
     ctx.db.close();
   }

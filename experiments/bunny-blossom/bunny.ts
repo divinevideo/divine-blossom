@@ -109,6 +109,7 @@ const handler = createApp({
   },
   cache: {
     publicMediaCaching: env("BLOSSOM_PUBLIC_CACHING") === "true",
+    cachePendingPublic: env("BLOSSOM_CACHE_PENDING_PUBLIC") === "true",
     browserMaxAgeSecs: Number(env("BLOSSOM_BROWSER_MAX_AGE") ?? "300"),
     edgeMaxAgeSecs: Number(env("BLOSSOM_EDGE_MAX_AGE") ?? "86400"),
   },

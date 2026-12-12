@@ -194,6 +194,8 @@ export interface AuthSecrets {
 export interface CacheConfig {
   /** Enable public CDN caching on unrestricted Active media responses. */
   publicMediaCaching?: boolean;
+  /** Also cache unauthenticated, unquarantined Pending media at the CDN edge (parity with src/main.rs). */
+  cachePendingPublic?: boolean;
   /** Browser max-age in seconds for public immutable media (default 300). */
   browserMaxAgeSecs?: number;
   /** CDN edge s-maxage in seconds for public media (default 86400). */

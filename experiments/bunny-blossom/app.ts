@@ -428,6 +428,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     DEFAULT_MAX_DIRECT_UPLOAD;
   const maxUpload = config.maxUploadBytes ?? DEFAULT_MAX_UPLOAD;
   const publicCaching = Boolean(config.cache?.publicMediaCaching);
+  const cachePendingPublic = Boolean(config.cache?.cachePendingPublic);
   const browserMaxAge = config.cache?.browserMaxAgeSecs ?? 300;
   const edgeMaxAge = config.cache?.edgeMaxAgeSecs ?? 86400;
 
@@ -448,10 +449,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     forceAdminBypass = false,
   ): Promise<Response> {
     const isAdmin = forceAdminBypass || isAdminRequest(req, config.secrets);
-    const row = await config.catalog.get(media.hash);
+    const [row, holds] = await Promise.all([
+      config.catalog.get(media.hash),
+      config.catalog.getQuarantineHolds(media.hash),
+    ]);
     if (!row) return jsonResp(404, { error: "not found" });
 
-    const holds = await config.catalog.getQuarantineHolds(media.hash);
     const viewer = isAdmin ? null : optionalViewerPubkey(req, now(), media.hash, origin);
     const access = evaluateAccess(row, holds, viewer, isAdmin);
 
@@ -616,11 +619,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       headers.set("content-language", media.lang);
     }
 
+    const statusCacheable = latest.status === "active" ||
+      (cachePendingPublic && latest.status === "pending");
     const isPubliclyCacheable = publicCaching &&
       !isAdmin &&
       viewer === null &&
       !req.headers.has("authorization") &&
-      latest.status === "active" &&
+      statusCacheable &&
       !latest.ageRestricted &&
       !latest.held &&
       latestHolds.length === 0 &&
