@@ -158,10 +158,17 @@ def configure_blossom_pull_zone(
     *,
     middleware_script_id: int | None = None,
 ) -> None:
-    """Configure Pull Zone caching + pre-cache bypass Edge Rules for Blossom."""
+    """Configure Pull Zone caching + pre-cache bypass Edge Rules for Blossom.
+
+    Never applies a blanket CacheControlMaxAgeOverride: origin responses control caching
+    per-object so pending, restricted, age-gated, and error responses are never cached.
+    """
     update: dict[str, Any] = {
         "EnableCacheSlice": True,
         "EnableOriginShield": False,
+        "VerifyOriginSSL": True,
+        "CacheControlMaxAgeOverride": -1,
+        "CacheControlPublicMaxAgeOverride": -1,
         "CacheErrorResponses": False,
         "UseStaleWhileUpdating": False,
         "UseStaleWhileOffline": False,
@@ -169,6 +176,29 @@ def configure_blossom_pull_zone(
         "FollowRedirects": False,
         "EnableSmartCache": False,
         "IgnoreQueryStrings": False,
+        "EnableAccessControlOriginHeader": True,
+        "AccessControlOriginHeaderExtensions": [
+            "eot",
+            "ttf",
+            "woff",
+            "woff2",
+            "css",
+            "js",
+            "jpg",
+            "jpeg",
+            "png",
+            "webp",
+            "gif",
+            "mp3",
+            "mp4",
+            "m4a",
+            "mpeg",
+            "svg",
+            "webm",
+            "m3u8",
+            "ts",
+            "vtt",
+        ],
         "LogAnonymizationType": 1,
     }
     if middleware_script_id is not None:
@@ -179,45 +209,20 @@ def configure_blossom_pull_zone(
         if str(rule.get("Description", "")).startswith("blossom:"):
             client.req("DELETE", f"/pullzone/{pull_zone_id}/edgerules/{rule['Guid']}")
 
-    bypass_rules = [
-        {
-            "Description": "blossom: bypass cache when Authorization header is present",
-            "Enabled": True,
-            "ActionType": 3,  # OverrideCacheTime
-            "ActionParameter1": "0",
-            "TriggerMatchingType": 0,
-            "Triggers": [
-                {"Type": 1, "PatternMatches": ["*"], "PatternMatchingType": 0, "Parameter1": "Authorization"}
-            ],
-        },
-        {
-            "Description": "blossom: mark Authorization responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
-            "TriggerMatchingType": 0,
-            "Triggers": [
-                {"Type": 1, "PatternMatches": ["*"], "PatternMatchingType": 0, "Parameter1": "Authorization"}
-            ],
-        },
-        {
-            "Description": "blossom: bypass cache for non-GET/HEAD methods",
-            "Enabled": True,
-            "ActionType": 3,
-            "ActionParameter1": "0",
-            "TriggerMatchingType": 0,
-            "Triggers": [
-                {"Type": 9, "PatternMatches": ["GET", "HEAD"], "PatternMatchingType": 2, "Parameter1": ""}
-            ],
-        },
-        {
-            "Description": "blossom: bypass cache for control plane and API paths (1)",
-            "Enabled": True,
-            "ActionType": 3,
-            "ActionParameter1": "0",
-            "TriggerMatchingType": 0,
-            "Triggers": [
+    # Pair every OverrideCacheTime=0 rule with a SetResponseHeader Cache-Control: private, no-store
+    # rule so Bunny never normalizes origin no-store responses into `public, max-age=0`.
+    bypass_specs = [
+        (
+            "when Authorization header is present",
+            [{"Type": 1, "PatternMatches": ["*"], "PatternMatchingType": 0, "Parameter1": "Authorization"}],
+        ),
+        (
+            "for non-GET/HEAD methods",
+            [{"Type": 9, "PatternMatches": ["GET", "HEAD"], "PatternMatchingType": 2, "Parameter1": ""}],
+        ),
+        (
+            "for control plane and API paths (1)",
+            [
                 {
                     "Type": 0,
                     "PatternMatches": [
@@ -229,52 +234,83 @@ def configure_blossom_pull_zone(
                     ],
                     "PatternMatchingType": 0,
                     "Parameter1": "",
-                },
+                }
             ],
-        },
-        {
-            "Description": "blossom: bypass cache for control plane and API paths (2)",
-            "Enabled": True,
-            "ActionType": 3,
-            "ActionParameter1": "0",
-            "TriggerMatchingType": 0,
-            "Triggers": [
+        ),
+        (
+            "for control plane and API paths (2)",
+            [
                 {
                     "Type": 0,
                     "PatternMatches": [
                         "*://*/internal/*",
-                        "*://*/vanish",
-                        "*://*/report",
-                        "*://*/mirror",
-                        "*://*/health",
+                        "*://*/vanish*",
+                        "*://*/report*",
+                        "*://*/mirror*",
+                        "*://*/health*",
                     ],
                     "PatternMatchingType": 0,
                     "Parameter1": "",
-                },
+                }
             ],
-        },
-        {
-            "Description": "blossom: bypass cache for transcribe, version, and provenance paths",
-            "Enabled": True,
-            "ActionType": 3,
-            "ActionParameter1": "0",
-            "TriggerMatchingType": 0,
-            "Triggers": [
+        ),
+        (
+            "for transcribe, version, recent, and provenance paths",
+            [
                 {
                     "Type": 0,
                     "PatternMatches": [
                         "*://*/transcribe*",
                         "*://*/version*",
                         "*://*/*/provenance*",
+                        "*://*/recent*",
                     ],
                     "PatternMatchingType": 0,
                     "Parameter1": "",
-                },
+                }
             ],
-        },
+        ),
+        (
+            "for non-canonical uppercase or percent-encoded paths",
+            [
+                {
+                    "Type": 0,
+                    "PatternMatches": [
+                        "pattern:^https://[^/]+/.*[A-Z].*$",
+                        "pattern:^https://[^/]+/.*%%.*$",
+                    ],
+                    "PatternMatchingType": 0,
+                    "Parameter1": "",
+                }
+            ],
+        ),
     ]
-    for rule in bypass_rules:
-        client.req("POST", f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate", rule)
+    for label, triggers in bypass_specs:
+        client.req(
+            "POST",
+            f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate",
+            {
+                "Description": f"blossom: bypass cache {label}",
+                "Enabled": True,
+                "ActionType": 3,  # OverrideCacheTime
+                "ActionParameter1": "0",
+                "TriggerMatchingType": 0,
+                "Triggers": triggers,
+            },
+        )
+        client.req(
+            "POST",
+            f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate",
+            {
+                "Description": f"blossom: mark responses private no-store {label}",
+                "Enabled": True,
+                "ActionType": 5,  # SetResponseHeader
+                "ActionParameter1": "Cache-Control",
+                "ActionParameter2": "private, no-store",
+                "TriggerMatchingType": 0,
+                "Triggers": triggers,
+            },
+        )
 
 
 def main() -> int:

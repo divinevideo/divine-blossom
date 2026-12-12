@@ -49,8 +49,14 @@ const writesEnabled = env("BLOSSOM_WRITES_ENABLED") === "true" ||
 const fixtureHash = env("SPIKE_FIXTURE_SHA256");
 const fixtureOwners = env("SPIKE_FIXTURE_OWNERS");
 
+const allowedHosts = (env("BLOSSOM_ALLOWED_HOSTS") ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const handler = createApp({
   origin,
+  allowedHosts: allowedHosts.length > 0 ? allowedHosts : undefined,
   catalog: new SqlCatalog(sqlUrl, sqlToken),
   blobs: new B2Blobs({
     region: b2Region,
@@ -72,6 +78,8 @@ const handler = createApp({
   upstreams: {
     uploadServiceUrl: env("BLOSSOM_UPLOAD_SERVICE_URL"),
     transcoderUrl: env("BLOSSOM_TRANSCODER_URL"),
+    hetznerTranscodeAdmissionUrl: env("BLOSSOM_HETZNER_TRANSCODE_URL"),
+    hetznerTranscodeAdmissionEnabled: env("BLOSSOM_HETZNER_TRANSCODE_ENABLED") === "true",
     moderationApiUrl: env("BLOSSOM_MODERATION_API_URL"),
     moderationApiToken: env("BLOSSOM_MODERATION_API_TOKEN"),
   },
@@ -81,6 +89,9 @@ const handler = createApp({
     transcoderWebhookSecret: env("BLOSSOM_TRANSCODER_WEBHOOK_SECRET"),
     archiveImportToken: env("BLOSSOM_ARCHIVE_IMPORT_TOKEN"),
     purgeDrainToken: env("BLOSSOM_PURGE_DRAIN_TOKEN"),
+    thumbnailServiceToken: env("BLOSSOM_THUMBNAIL_TOKEN"),
+    mediaStatusReadToken: env("BLOSSOM_MEDIA_STATUS_TOKEN"),
+    transcodeAdmissionSecret: env("BLOSSOM_TRANSCODE_ADMISSION_SECRET"),
   },
   cache: {
     publicMediaCaching: env("BLOSSOM_PUBLIC_CACHING") === "true",

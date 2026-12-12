@@ -53,6 +53,36 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/pullzone/42"))
         self.assertEqual(config["MiddlewareScriptId"], 17)
         self.assertNotIn("EdgeScriptId", config)
+        # Never apply a blanket cache override; preserve origin per-object Cache-Control.
+        self.assertEqual(config["CacheControlMaxAgeOverride"], -1)
+        self.assertEqual(config["CacheControlPublicMaxAgeOverride"], -1)
+        self.assertTrue(config["VerifyOriginSSL"])
+        self.assertTrue(config["EnableCacheSlice"])
+        self.assertFalse(config["CacheErrorResponses"])
+        for ext in ("mp4", "m3u8", "ts", "vtt", "m4a"):
+            self.assertIn(ext, config["AccessControlOriginHeaderExtensions"])
+
+        # Every OverrideCacheTime=0 rule must have a paired SetResponseHeader private, no-store rule
+        # so Bunny never normalizes origin no-store into `public, max-age=0`.
+        added_rules = [
+            call.args[2]
+            for call in client.req.call_args_list
+            if call.args[:2] == ("POST", "/pullzone/42/edgerules/addOrUpdate")
+        ]
+        bypass_rules = [r for r in added_rules if r["ActionType"] == 3 and r["ActionParameter1"] == "0"]
+        nostore_rules = [
+            r
+            for r in added_rules
+            if r["ActionType"] == 5
+            and r["ActionParameter1"] == "Cache-Control"
+            and r["ActionParameter2"] == "private, no-store"
+        ]
+        self.assertEqual(len(bypass_rules), 6)
+        self.assertEqual(len(nostore_rules), 6)
+        self.assertEqual(
+            [r["Triggers"] for r in bypass_rules],
+            [r["Triggers"] for r in nostore_rules],
+        )
 
     @staticmethod
     def client(**overrides):
