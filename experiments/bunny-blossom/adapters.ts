@@ -768,6 +768,7 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
     typeof parsed !== "object" ||
     parsed === null ||
     Array.isArray(parsed) ||
+    Object.keys(parsed).length !== 2 ||
     parsed.version !== 1 ||
     typeof parsed.holds !== "object" ||
     parsed.holds === null ||
@@ -776,17 +777,24 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
     throw new Error("corrupt quarantine state");
   }
   const active: string[] = [];
-  for (const [holdId, entry] of Object.entries(parsed.holds as Record<string, unknown>)) {
+  const entries = Object.entries(parsed.holds as Record<string, unknown>);
+  if (entries.length > 128) throw new Error("corrupt quarantine state");
+  for (const [holdId, entry] of entries) {
+    const hold = entry as { active?: unknown; version?: number };
     if (
-      !holdId ||
+      !/^[a-zA-Z0-9:_-]{1,128}$/.test(holdId) ||
       typeof entry !== "object" ||
       entry === null ||
       Array.isArray(entry) ||
-      typeof (entry as Record<string, unknown>).active !== "boolean"
+      Object.keys(entry).length !== 2 ||
+      typeof hold.active !== "boolean" ||
+      typeof hold.version !== "number" ||
+      !Number.isSafeInteger(hold.version) ||
+      hold.version < 1
     ) {
       throw new Error("corrupt quarantine state");
     }
-    if ((entry as Record<string, unknown>).active === true) {
+    if (hold.active) {
       active.push(holdId);
     }
   }
@@ -964,11 +972,21 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
     let localItems: BlobRecord[] = [];
     if (kvOffset === null) {
-      const localPage = await this.primary.list(normalizedOwner, bounded, cursor, options);
-      if (localPage.nextCursor !== null || localPage.items.length >= bounded) {
-        return localPage;
-      }
+      // The SQL query filters SQL holds only. Keep the additional Fastly
+      // lookups bounded and preserve the cursor of the unfiltered SQL page.
+      const checkKvHolds = this.readQuarantineFallback && !options?.includeQuarantined;
+      const sqlLimit = checkKvHolds ? Math.min(bounded, 10) : bounded;
+      const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
       localItems = localPage.items;
+      if (checkKvHolds) {
+        const holds = await Promise.all(
+          localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
+        );
+        localItems = localItems.filter((_, index) => holds[index].length === 0);
+      }
+      if (localPage.nextCursor !== null) {
+        return { items: localItems, nextCursor: localPage.nextCursor };
+      }
     }
 
     const kvList = await this.fetchKvKey(`list:${normalizedOwner}`);
@@ -1005,20 +1023,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
       if (!HASH.test(h) || seen.has(h)) continue;
       seen.add(h);
 
-      // Check Bunny SQL first: rows already promoted/deleted/unlinked in SQL cost 0 Fastly KV calls.
-      const localRec = await this.primary.get(h);
-      let rec: BlobRecord | null;
-      let holds: string[];
-      if (localRec !== null) {
-        rec = localRec;
-        holds = options?.includeQuarantined ? [] : await this.getQuarantineHolds(h);
-      } else {
-        kvFetches++;
-        [rec, holds] = await Promise.all([
-          this.get(h),
-          options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
-        ]);
-      }
+      // SQL already had its own pages. A promoted or deleted row must not
+      // reappear from the legacy owner index on a later page.
+      const rec = await this.get(h);
+      if (rec !== null && rec.revision !== 0) continue;
+      kvFetches++;
 
       if (!rec) continue;
       if (!rec.owners.includes(normalizedOwner)) continue;
@@ -1028,7 +1037,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       if (!options?.includeRestricted && rec.status === "restricted") {
         continue;
       }
-      if (!options?.includeQuarantined && holds.length > 0) {
+      if (!options?.includeQuarantined && (await this.getQuarantineHolds(h)).length > 0) {
         continue;
       }
       merged.push(rec);

@@ -320,17 +320,19 @@ def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tu
     hash_val = kv_key[len("quarantine:v1:"):].strip().lower()
     if not HASH_RE.fullmatch(hash_val):
         raise ValueError("invalid quarantine hash key")
-    if raw.get("version") != 1:
+    if set(raw) != {"version", "holds"} or type(raw["version"]) is not int or raw["version"] != 1:
         raise ValueError("unsupported quarantine state version")
     holds = raw.get("holds")
-    if not isinstance(holds, dict):
+    if not isinstance(holds, dict) or len(holds) > 128:
         raise ValueError("corrupt quarantine holds map")
     out: list[tuple[str, str]] = []
     for hold_id, entry in sorted(holds.items()):
         if (
-            not isinstance(hold_id, str)
-            or not hold_id
+            not re.fullmatch(r"[a-zA-Z0-9:_-]{1,128}", hold_id)
             or not isinstance(entry, dict)
+            or set(entry) != {"version", "active"}
+            or type(entry["version"]) is not int
+            or not 1 <= entry["version"] <= 9_007_199_254_740_991
             or not isinstance(entry.get("active"), bool)
         ):
             raise ValueError("corrupt quarantine hold entry")

@@ -222,6 +222,11 @@ class MigrateKvToSqlTests(unittest.TestCase):
             extract_active_quarantine_holds(f"quarantine:v1:{H1}", {"version": 2, "holds": {}})
         with self.assertRaises(ValueError):
             extract_active_quarantine_holds(f"quarantine:v1:{H1}", {"version": 1, "holds": {"h": {"active": "yes"}}})
+        with self.assertRaises(ValueError):
+            extract_active_quarantine_holds(
+                f"quarantine:v1:{H1}",
+                {"version": 1, "holds": {"review": {"active": False}}},
+            )
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "blossom.db"
             backup_path = Path(tmp) / "backup.json"

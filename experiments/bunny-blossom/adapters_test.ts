@@ -546,6 +546,22 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(finalList.items, []);
     equal(finalList.nextCursor, null);
 
+    // A full final SQL page still has a continuation into KV. Promoted rows
+    // appear on the SQL side only and respect legacy holds there too.
+    const activeRec = { ...(await overlay.get(quarHash))!, revision: 1 };
+    equal(await overlay.cas(quarHash, 0, activeRec), true);
+    const sqlPage = await overlay.list(OWNER, 1, null, { includeQuarantined: true });
+    equal(sqlPage.items.map((item) => item.hash), [quarHash]);
+    equal(sqlPage.nextCursor, "kv:0");
+    const kvPage = await overlay.list(OWNER, 100, sqlPage.nextCursor, {
+      includeQuarantined: true,
+    });
+    equal(kvPage.items, []);
+    equal(kvPage.nextCursor, null);
+    const visible = await overlay.list(OWNER, 100);
+    equal(visible.items, []);
+    equal(visible.nextCursor, null);
+
     // 9. Fastly KV 5xx fails closed instead of pretending the blob does not exist.
     await rejects(() => overlay.get(brokenHash));
   } finally {
