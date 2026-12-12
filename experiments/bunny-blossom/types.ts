@@ -220,6 +220,8 @@ export interface Config {
   bunnyDeliveryHost?: string;
   /** Version banner returned by GET /version. */
   versionBanner?: string;
+  /** Whether a read-through Fastly KV metadata overlay is enabled. */
+  fastlyKvFallback?: boolean;
 }
 
 /**

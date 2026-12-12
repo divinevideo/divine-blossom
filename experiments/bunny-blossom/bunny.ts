@@ -2,7 +2,7 @@
 // Handles all Blossom media, upload delegation, auth, webhooks, and admin routes natively on Bunny.
 
 import * as BunnySDK from "@bunny.net/edgescript-sdk";
-import { B2Blobs, BunnyPurger, SqlCatalog } from "./adapters.ts";
+import { B2Blobs, BunnyPurger, FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
 import { createApp } from "./app.ts";
 
 function env(name: string, fallback?: string): string | undefined {
@@ -54,10 +54,24 @@ const allowedHosts = (env("BLOSSOM_ALLOWED_HOSTS") ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
+const fastlyKvStoreId = env("BLOSSOM_FASTLY_KV_STORE_ID");
+const fastlyApiToken = env("BLOSSOM_FASTLY_API_TOKEN");
+const fastlyKvReadQuarantine = env("BLOSSOM_FASTLY_KV_READ_QUARANTINE") !== "false";
+
+const sqlCatalog = new SqlCatalog(sqlUrl, sqlToken);
+const catalog = fastlyKvStoreId && fastlyApiToken
+  ? new FastlyKvOverlayCatalog(sqlCatalog, {
+    storeId: fastlyKvStoreId,
+    apiToken: fastlyApiToken,
+    readQuarantineFallback: fastlyKvReadQuarantine,
+  })
+  : sqlCatalog;
+
 const handler = createApp({
   origin,
   allowedHosts: allowedHosts.length > 0 ? allowedHosts : undefined,
-  catalog: new SqlCatalog(sqlUrl, sqlToken),
+  catalog,
+  fastlyKvFallback: Boolean(fastlyKvStoreId && fastlyApiToken),
   blobs: new B2Blobs({
     region: b2Region,
     bucket: b2Bucket,

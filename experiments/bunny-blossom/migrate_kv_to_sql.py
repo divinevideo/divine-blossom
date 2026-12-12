@@ -100,8 +100,10 @@ def transform_kv_blob(
     for src, dst in (
         ("thumbnail", "thumbnail"),
         ("dim", "dim"),
+        ("c2pa_manifest_id", "c2paManifestId"),
         ("moderation", "moderation"),
         ("archive_storage", "archiveStorage"),
+        ("video_encoding_allowed", "videoEncodingAllowed"),
         ("transcode_status", "transcodeStatus"),
         ("transcode_generation", "transcodeGeneration"),
         ("transcode_error_code", "transcodeErrorCode"),
@@ -221,7 +223,12 @@ def list_fastly_kv_keys(
     page_size: int = 100,
     allow_truncated: bool = False,
 ) -> list[str]:
-    """List Fastly KV keys for a prefix. `max_pages=0` paginates until exhausted."""
+    """List Fastly KV keys for a prefix. `max_pages=0` paginates until exhausted.
+
+    Fastly's KV store `prefix` query parameter rejects colons (`:`) with HTTP 400, so send the
+    colon-free prefix upstream and filter returned keys client-side by the full `prefix`.
+    """
+    api_prefix = prefix.split(":", 1)[0]
     keys: list[str] = []
     cursor: str | None = None
     pages = 0
@@ -233,7 +240,7 @@ def list_fastly_kv_keys(
                     "(pass --max-pages 0 for full scan or --allow-truncated for bounded sample)"
                 )
             break
-        params = {"prefix": prefix, "limit": str(page_size)}
+        params = {"prefix": api_prefix, "limit": str(page_size)}
         if cursor:
             params["cursor"] = cursor
         qs = urllib.parse.urlencode(params)
@@ -243,7 +250,9 @@ def list_fastly_kv_keys(
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             page = json.loads(resp.read().decode())
-        keys.extend(page.get("data", []))
+        for key in page.get("data", []):
+            if isinstance(key, str) and key.startswith(prefix):
+                keys.append(key)
         pages += 1
         cursor = page.get("meta", {}).get("next_cursor")
         if not cursor:
@@ -306,16 +315,57 @@ def fetch_fastly_kv_tombstones(
     }
 
 
+def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract active `(hash, hold_id)` rows from a `quarantine:v1:<hash>` KV entry."""
+    if not kv_key.startswith("quarantine:v1:"):
+        return []
+    hash_val = kv_key[len("quarantine:v1:"):].strip().lower()
+    if not HASH_RE.fullmatch(hash_val):
+        return []
+    holds = raw.get("holds")
+    if not isinstance(holds, dict):
+        return []
+    out: list[tuple[str, str]] = []
+    for hold_id, entry in sorted(holds.items()):
+        if isinstance(hold_id, str) and hold_id and isinstance(entry, dict) and entry.get("active") is True:
+            out.append((hash_val, hold_id))
+    return out
+
+
+def fetch_fastly_kv_quarantine_holds(
+    store_id: str,
+    token: str,
+    *,
+    max_pages: int = 0,
+    page_size: int = 100,
+    allow_truncated: bool = False,
+) -> list[tuple[str, str]]:
+    entries = fetch_fastly_kv_entries(
+        store_id,
+        token,
+        prefix="quarantine:v1:",
+        max_pages=max_pages,
+        page_size=page_size,
+        allow_truncated=allow_truncated,
+    )
+    rows: list[tuple[str, str]] = []
+    for key, raw in entries:
+        rows.extend(extract_active_quarantine_holds(key, raw))
+    return rows
+
+
 def migrate_entries(
     entries: list[tuple[str, dict[str, Any]]],
     *,
     tombstones: set[str] | None = None,
+    quarantine_holds: list[tuple[str, str]] | None = None,
     sqlite_path: Path | None = None,
     sql_url: str | None = None,
     sql_token: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, int]:
     tombstones = tombstones or set()
+    quarantine_holds = quarantine_holds or []
     records: list[dict[str, Any]] = []
     skipped = 0
     for key, meta in entries:
@@ -326,7 +376,17 @@ def migrate_entries(
         else:
             records.append(rec)
 
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    hold_stmts: list[tuple[str, list[Any]]] = [
+        (
+            "INSERT OR IGNORE INTO quarantine_holds(hash, hold_id, created_at) VALUES (?, ?, ?)",
+            [h, hold_id, now_ts],
+        )
+        for h, hold_id in quarantine_holds
+    ]
+
     written = 0
+    holds_written = 0
     if not dry_run:
         if sqlite_path is not None:
             schema = (Path(__file__).parent / "schema.sql").read_text()
@@ -338,6 +398,9 @@ def migrate_entries(
                         for sql, args in build_upsert_statements(rec):
                             conn.execute(sql, args)
                         written += 1
+                    for sql, args in hold_stmts:
+                        conn.execute(sql, args)
+                        holds_written += 1
             finally:
                 conn.close()
         elif sql_url and sql_token:
@@ -348,12 +411,22 @@ def migrate_entries(
                 if len(batch) >= 50:
                     execute_libsql_batch(sql_url, sql_token, batch)
                     batch.clear()
+            for stmt in hold_stmts:
+                batch.append(stmt)
+                holds_written += 1
+                if len(batch) >= 50:
+                    execute_libsql_batch(sql_url, sql_token, batch)
+                    batch.clear()
             if batch:
                 execute_libsql_batch(sql_url, sql_token, batch)
         else:
             raise ValueError("Specify --sqlite-path or --sql-url (with BLOSSOM_SQL_TOKEN) unless --dry-run")
 
-    return {"transformed": len(records), "written": written, "skipped": skipped}
+    summary: dict[str, int] = {"transformed": len(records), "written": written, "skipped": skipped}
+    if quarantine_holds:
+        summary["quarantine_holds"] = len(quarantine_holds)
+        summary["quarantine_holds_written"] = holds_written
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -363,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-pages", type=int, default=0, help="Max Fastly KV list pages (0 = full scan)")
     parser.add_argument("--allow-truncated", action="store_true", help="Allow stopping early when --max-pages is reached")
     parser.add_argument("--page-size", type=int, default=100, help="Fastly KV keys per page")
+    parser.add_argument("--quarantine-only", action="store_true", help="Migrate only quarantine:v1:* holds (skip blob:* scan)")
     parser.add_argument("--sqlite-path", type=Path, help="Target local SQLite database path")
     parser.add_argument("--sql-url", help="Target libSQL/Bunny DB HTTPS/libsql URL")
     parser.add_argument("--dry-run", action="store_true", help="Transform and validate without writing")
@@ -370,32 +444,43 @@ def main(argv: list[str] | None = None) -> int:
 
     entries: list[tuple[str, dict[str, Any]]] = []
     tombstones: set[str] = set()
+    quarantine_holds: list[tuple[str, str]] = []
     if args.from_backup:
         raw = json.loads(args.from_backup.read_text())
         for k, v in raw.items():
             if k.startswith("tombstone:"):
                 tombstones.add(k[len("tombstone:"):].strip().lower())
-            elif k.startswith("blob:") and isinstance(v, dict):
+            elif k.startswith("quarantine:v1:") and isinstance(v, dict):
+                quarantine_holds.extend(extract_active_quarantine_holds(k, v))
+            elif not args.quarantine_only and k.startswith("blob:") and isinstance(v, dict):
                 entries.append((k, v))
     elif args.kv_store_id:
         token = os.environ.get("FASTLY_API_TOKEN", "").strip()
         if not token:
             print("FASTLY_API_TOKEN environment variable required", file=sys.stderr)
             return 2
-        tombstones = fetch_fastly_kv_tombstones(
+        quarantine_holds = fetch_fastly_kv_quarantine_holds(
             args.kv_store_id,
             token,
             max_pages=args.max_pages,
             page_size=args.page_size,
             allow_truncated=args.allow_truncated,
         )
-        entries = fetch_fastly_kv_entries(
-            args.kv_store_id,
-            token,
-            max_pages=args.max_pages,
-            page_size=args.page_size,
-            allow_truncated=args.allow_truncated,
-        )
+        if not args.quarantine_only:
+            tombstones = fetch_fastly_kv_tombstones(
+                args.kv_store_id,
+                token,
+                max_pages=args.max_pages,
+                page_size=args.page_size,
+                allow_truncated=args.allow_truncated,
+            )
+            entries = fetch_fastly_kv_entries(
+                args.kv_store_id,
+                token,
+                max_pages=args.max_pages,
+                page_size=args.page_size,
+                allow_truncated=args.allow_truncated,
+            )
     else:
         parser.error("Provide --from-backup or --kv-store-id")
 
@@ -403,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = migrate_entries(
         entries,
         tombstones=tombstones,
+        quarantine_holds=quarantine_holds,
         sqlite_path=args.sqlite_path,
         sql_url=args.sql_url,
         sql_token=sql_token or None,

@@ -1146,6 +1146,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         status: "ok",
         cachingEnabled: publicCaching,
         uploadDelegation: Boolean(config.upstreams?.uploadServiceUrl),
+        fastlyKvFallback: Boolean(config.fastlyKvFallback),
       });
     }
 

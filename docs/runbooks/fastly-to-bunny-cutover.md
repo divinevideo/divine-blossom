@@ -40,13 +40,16 @@ Eliminates Fastly Compute (`fastly-blossom`) and Fastly KV (`blossom_metadata`) 
 
 #### Prerequisites before any canonical DNS cutover
 
-1. **Durable SQL primary**: Provision a production-grade libSQL/Turso or Postgres-backed HTTP primary (do not cut over canonical DNS onto a preview database without failover write-durability guarantees).
-2. **Catalog migration and sync**: Run `experiments/bunny-blossom/migrate_kv_to_sql.py` from Fastly KV (`blossom_metadata`), then operate dual-write or a bounded cutover freeze window so metadata revisions do not diverge.
+1. **SQL primary**: Provision a Bunny Database (`blossom-prod`) or durable libSQL/Postgres primary and apply `experiments/bunny-blossom/schema.sql`. Note that Bunny Database preview caps individual databases at 1 GB; do not bulk-load the entire 33M+ cold archive catalog into a 1 GB database.
+2. **Zero-downtime catalog cutover (`FastlyKvOverlayCatalog`)**:
+   - Run `experiments/bunny-blossom/migrate_kv_to_sql.py --quarantine-only --kv-store-id <store-id> --sql-url <url>` to seed all active `quarantine:v1:*` holds into Bunny DB first.
+   - Bind `BLOSSOM_FASTLY_KV_STORE_ID` and `BLOSSOM_FASTLY_API_TOKEN` (with `BLOSSOM_FASTLY_KV_READ_QUARANTINE=true` during shadow/cutover, then `false` once Fastly Compute stops taking admin writes). Read misses fall through to Fastly KV without writing cold archive rows into SQL, while any mutation (upload, moderation, transcode, delete, vanish) atomically promotes the blob to Bunny DB as `revision = 1` so Bunny DB is authoritative from the moment of cutover with zero write-freeze.
 3. **Internal archive traffic**: Coordinate `archive-publisher` (`divine-resurrection-publisher`) cutover or completion before switching canonical `media.divine.video` so `/internal/archive/v1/*` routes have full parity or are already drained.
 4. **Streaming uploads**: Verify `PUT /upload` and resumable `/upload/init` + `/upload/<id>/complete` in staging via both `nak blossom upload` and `blossom-client-sdk`. Note that Bunny Pull Zone Origin Middleware exhibited 502s on streamed `PUT` uploads in earlier probes (`divine-blossom#405`); validate Standalone vs direct `upload.divine.video` upload delegation before cutting over canonical `PUT /upload`.
 5. **Required secret bindings**:
    - `BLOSSOM_PUBLIC_ORIGIN`, `BLOSSOM_ALLOWED_HOSTS`
    - `BLOSSOM_SQL_URL`, `BLOSSOM_SQL_TOKEN`
+   - Optional read-through overlay: `BLOSSOM_FASTLY_KV_STORE_ID`, `BLOSSOM_FASTLY_API_TOKEN`, `BLOSSOM_FASTLY_KV_READ_QUARANTINE`
    - `BLOSSOM_B2_REGION`, `BLOSSOM_B2_BUCKET`, `BLOSSOM_B2_BUCKET_ID`, `BLOSSOM_B2_KEY_ID`, `BLOSSOM_B2_KEY`, `BLOSSOM_B2_ERASER_ID`, `BLOSSOM_B2_ERASER_KEY`
    - Optional `BLOSSOM_GCS_BUCKET`, `BLOSSOM_GCS_ACCESS_KEY`, `BLOSSOM_GCS_SECRET_KEY` (until GCS fallback is retired)
    - `BLOSSOM_BUNNY_API_KEY`, `BLOSSOM_PURGE_HOSTS`

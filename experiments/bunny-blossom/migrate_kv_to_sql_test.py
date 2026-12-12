@@ -7,7 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from migrate_kv_to_sql import migrate_entries, parse_unix_ts, transform_kv_blob
+from migrate_kv_to_sql import (
+    extract_active_quarantine_holds,
+    migrate_entries,
+    parse_unix_ts,
+    transform_kv_blob,
+)
 
 H1 = "a" * 64
 H2 = "b" * 64
@@ -110,6 +115,38 @@ class MigrateKvToSqlTests(unittest.TestCase):
 
     def test_transform_rejects_bad_hash(self) -> None:
         self.assertIsNone(transform_kv_blob("blob:notahash", {"status": "active"}))
+
+    def test_quarantine_hold_extraction_and_migration(self) -> None:
+        holds = extract_active_quarantine_holds(
+            f"quarantine:v1:{H1}",
+            {
+                "version": 1,
+                "holds": {
+                    "review:active": {"version": 1, "active": True},
+                    "review:cleared": {"version": 1, "active": False},
+                },
+            },
+        )
+        self.assertEqual(holds, [(H1, "review:active")])
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "blossom.db"
+            summary = migrate_entries([], quarantine_holds=holds, sqlite_path=db_path)
+            self.assertEqual(
+                summary,
+                {
+                    "transformed": 0,
+                    "written": 0,
+                    "skipped": 0,
+                    "quarantine_holds": 1,
+                    "quarantine_holds_written": 1,
+                },
+            )
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute("SELECT hash, hold_id FROM quarantine_holds").fetchall()
+                self.assertEqual(rows, [(H1, "review:active")])
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
