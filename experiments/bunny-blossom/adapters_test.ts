@@ -1,7 +1,7 @@
 // Real SQLite + SigV4 + B2 erasure + Bunny purge adapter tests.
 
 import { DatabaseSync } from "node:sqlite";
-import { B2Blobs, BunnyPurger, SqlCatalog } from "./adapters.ts";
+import { B2Blobs, BunnyPurger, normalizeCachedMediaRange, SqlCatalog } from "./adapters.ts";
 import type { BlobRecord } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
@@ -282,4 +282,43 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
   equal(purgedUrls.length, 2);
   equal(purgedUrls[0].includes(encodeURIComponent(`https://media.divine.video/${HASH}`)), true);
   equal(purgedUrls[1].includes(encodeURIComponent(`https://media.divine.video/${HASH}*`)), true);
+});
+
+Deno.test("normalizeCachedMediaRange clamps oversized closed and suffix ranges and preserves safe ranges", async () => {
+  // Oversized 5 MiB CDN cache slice against a smaller video clamps end to size - 1.
+  equal(normalizeCachedMediaRange("bytes=0-5242879", 5_017_179), "bytes=0-5017178");
+  equal(normalizeCachedMediaRange("bytes=1000-5242879", 5_017_179), "bytes=1000-5017178");
+  // Oversized suffix range clamps to full object.
+  equal(normalizeCachedMediaRange("bytes=-9999999", 5_017_179), "bytes=0-5017178");
+  // Open-ended, in-bounds, start >= size, unknown/zero size, and multi-range stay untouched.
+  equal(normalizeCachedMediaRange("bytes=1000-", 5_017_179), "bytes=1000-");
+  equal(normalizeCachedMediaRange("bytes=0-1023", 5_017_179), "bytes=0-1023");
+  equal(normalizeCachedMediaRange("bytes=-500", 5_017_179), "bytes=-500");
+  equal(normalizeCachedMediaRange("bytes=-5017179", 5_017_179), "bytes=-5017179");
+  equal(normalizeCachedMediaRange("bytes=5017179-5242879", 5_017_179), "bytes=5017179-5242879");
+  equal(normalizeCachedMediaRange("bytes=0-5242879", undefined), "bytes=0-5242879");
+  equal(normalizeCachedMediaRange("bytes=0-5242879", 0), "bytes=0-5242879");
+  equal(normalizeCachedMediaRange("bytes=0-10, 20-30", 5_017_179), "bytes=0-10, 20-30");
+  equal(normalizeCachedMediaRange(null, 5_017_179), null);
+
+  // Verify B2Blobs.read actually signs the clamped Range header when expectedSize is passed.
+  let seenRange: string | null = null;
+  const blobs = new B2Blobs(B2_CONFIG, (input) => {
+    const req = input as Request;
+    seenRange = req.headers.get("range");
+    return Promise.resolve(
+      new Response(new Uint8Array(10), {
+        status: 206,
+        headers: { "content-range": "bytes 0-9/10", "content-type": "video/mp4" },
+      }),
+    );
+  });
+  const res = await blobs.read(
+    HASH,
+    new Request("https://media.invalid", { headers: { range: "bytes=0-5242879" } }),
+    { expectedSize: 10 },
+  );
+  equal(res.status, 206);
+  equal(seenRange, "bytes=0-9");
+  await res.body?.cancel();
 });

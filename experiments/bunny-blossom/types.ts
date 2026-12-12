@@ -157,7 +157,7 @@ export interface Catalog {
 }
 
 export interface Blobs {
-  read(key: string, request: Request): Promise<Response>;
+  read(key: string, request: Request, options?: { expectedSize?: number }): Promise<Response>;
   write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void>;
   deletePrefix?(
     prefix: string,
@@ -172,6 +172,8 @@ export interface CdnPurger {
 export interface UpstreamServices {
   uploadServiceUrl?: string;
   transcoderUrl?: string;
+  hetznerTranscodeAdmissionUrl?: string;
+  hetznerTranscodeAdmissionEnabled?: boolean;
   moderationApiUrl?: string;
   moderationApiToken?: string;
   fallbackCdnHosts?: string[];
@@ -184,6 +186,9 @@ export interface AuthSecrets {
   transcoderWebhookSecret?: string;
   archiveImportToken?: string;
   purgeDrainToken?: string;
+  thumbnailServiceToken?: string;
+  mediaStatusReadToken?: string;
+  transcodeAdmissionSecret?: string;
 }
 
 export interface CacheConfig {
@@ -197,6 +202,8 @@ export interface CacheConfig {
 
 export interface Config {
   origin: string;
+  /** Additional exact HTTPS hostnames accepted by this deployment (staging/legacy aliases). */
+  allowedHosts?: string[];
   catalog: Catalog;
   blobs: Blobs;
   purger?: CdnPurger;

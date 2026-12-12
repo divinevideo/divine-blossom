@@ -2223,3 +2223,230 @@ Deno.test("video thumbnail requests never leak MP4 bytes and fall back to on-dem
     ctx.db.close();
   }
 });
+
+Deno.test("production parity: allowedHosts, variant fallback (#429), thumbnail token (#417), media-status (#428), pending bunny-playback (#440), and CDN-Cache-Control", async () => {
+  const ctx = await setup();
+  try {
+    const ownerPub = getPublicKey(generateSecretKey());
+    const vineBytes = new TextEncoder().encode("classic-vine-copy-only-mp4-bytes");
+    const vineHash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", vineBytes)));
+    const pendingBytes = new TextEncoder().encode("pending-public-upload-mp4-bytes");
+    const pendingHash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", pendingBytes)));
+    const gatedBytes = new TextEncoder().encode("age-gated-upload-mp4-bytes");
+    const gatedHash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", gatedBytes)));
+
+    await ctx.catalog.cas(vineHash, null, {
+      revision: 1,
+      hash: vineHash,
+      size: vineBytes.byteLength,
+      type: "video/mp4",
+      uploaded: ctx.now,
+      owners: [ownerPub],
+      status: "active",
+      ageRestricted: false,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+      videoEncodingAllowed: false,
+    });
+    await ctx.blobs.write(vineHash, vineBytes, "video/mp4");
+
+    await ctx.catalog.cas(pendingHash, null, {
+      revision: 1,
+      hash: pendingHash,
+      size: pendingBytes.byteLength,
+      type: "video/mp4",
+      uploaded: ctx.now,
+      owners: [ownerPub],
+      status: "pending",
+      ageRestricted: false,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+    });
+    await ctx.blobs.write(pendingHash, pendingBytes, "video/mp4");
+
+    await ctx.catalog.cas(gatedHash, null, {
+      revision: 1,
+      hash: gatedHash,
+      size: gatedBytes.byteLength,
+      type: "video/mp4",
+      uploaded: ctx.now,
+      owners: [ownerPub],
+      status: "age_restricted",
+      ageRestricted: true,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+    });
+    await ctx.blobs.write(gatedHash, gatedBytes, "video/mp4");
+
+    let capturedThumbHeaders: Headers | null = null;
+    const parityApp = createApp({
+      origin: ctx.origin,
+      allowedHosts: ["staging-alias.bunny.run"],
+      catalog: ctx.catalog,
+      blobs: ctx.blobs,
+      purger: ctx.purger,
+      secrets: {
+        adminToken: "admin-secret-token",
+        webhookSecret: "webhook-secret-token",
+        archiveImportToken: "archive-secret-token",
+        thumbnailServiceToken: "thumb-secret-xyz",
+        mediaStatusReadToken: "media-status-secret-only",
+      },
+      upstreams: {
+        uploadServiceUrl: "https://upload-service.invalid",
+        fetcher: (_input, init) => {
+          capturedThumbHeaders = new Headers(init?.headers);
+          return Promise.resolve(
+            new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+              status: 200,
+              headers: {
+                "content-type": "image/jpeg",
+                "cache-control": "private, no-store",
+                "vary": "X-Divine-Thumbnail-Token",
+              },
+            }),
+          );
+        },
+      },
+      cache: { publicMediaCaching: true, browserMaxAgeSecs: 300, edgeMaxAgeSecs: 86400 },
+      bunnyDeliveryHost: "media-bunny.divine.video",
+      now: () => ctx.now,
+    });
+
+    // 1. Host allowlist accepts canonical + allowed alias HTTPS hosts, rejects unknown/HTTP hosts.
+    const aliasHealth = await parityApp(new Request("https://staging-alias.bunny.run/health"));
+    equal(aliasHealth.status, 200);
+    equal(aliasHealth.headers.get("cdn-cache-control"), "no-store");
+    const badHost = await parityApp(new Request("https://evil.example.com/health"));
+    equal(badHost.status, 421);
+    equal(badHost.headers.get("cdn-cache-control"), "no-store");
+    const httpReq = await parityApp(new Request("http://staging-alias.bunny.run/health"));
+    equal(httpReq.status, 421);
+
+    // 2. Classic Vine copy-only fallback (#429): missing /720p.mp4 serves original MP4 with X-Blossom-Fallback: original.
+    const fallbackGet = await parityApp(new Request(`${ctx.origin}/${vineHash}/720p.mp4`));
+    equal(fallbackGet.status, 200);
+    equal(fallbackGet.headers.get("x-blossom-fallback"), "original");
+    equal(fallbackGet.headers.get("content-type"), "video/mp4");
+    equal(fallbackGet.headers.get("x-content-length"), String(vineBytes.byteLength));
+    equal(fallbackGet.headers.get("cache-control"), "public, max-age=300, s-maxage=86400");
+    equal(fallbackGet.headers.get("cdn-cache-control"), "public, max-age=86400");
+    equal(new Uint8Array(await fallbackGet.arrayBuffer()), vineBytes);
+
+    const fallbackHead = await parityApp(
+      new Request(`${ctx.origin}/${vineHash}/480p.mp4`, { method: "HEAD" }),
+    );
+    equal(fallbackHead.status, 200);
+    equal(fallbackHead.headers.get("x-blossom-fallback"), "original");
+
+    // 3. Pending public media never gets public CDN caching, even on fallback.
+    const pendingGet = await parityApp(new Request(`${ctx.origin}/${pendingHash}/720p.mp4`));
+    equal(pendingGet.status, 200);
+    equal(pendingGet.headers.get("x-blossom-fallback"), "original");
+    equal(pendingGet.headers.get("cache-control"), "private, no-store");
+    equal(pendingGet.headers.get("cdn-cache-control"), "no-store");
+
+    // 4. Thumbnail service token (#417) sent from secret, never viewer header; upstream Vary/private dropped.
+    const thumbRes = await parityApp(
+      new Request(`${ctx.origin}/${vineHash}.jpg`, {
+        headers: {
+          "x-divine-thumbnail-token": "viewer-spoofed-token",
+          "x-request-id": "req_123!@#abc",
+        },
+      }),
+    );
+    equal(thumbRes.status, 200);
+    equal(thumbRes.headers.get("vary"), null);
+    equal(thumbRes.headers.get("cdn-cache-control"), "public, max-age=86400");
+    equal(capturedThumbHeaders!.get("x-divine-thumbnail-token"), "thumb-secret-xyz");
+    equal(capturedThumbHeaders!.get("x-request-id"), "blossom-thumbnail-req_123abc");
+
+    // 5. Offline public-media status route (#428): dedicated token only.
+    const noToken = await parityApp(new Request(`${ctx.origin}/internal/media-status/${vineHash}`));
+    equal(noToken.status, 401);
+    const adminRejected = await parityApp(
+      new Request(`${ctx.origin}/internal/media-status/${vineHash}`, {
+        headers: { authorization: "Bearer admin-secret-token" },
+      }),
+    );
+    equal(adminRejected.status, 401);
+    const webhookRejected = await parityApp(
+      new Request(`${ctx.origin}/internal/media-status/${vineHash}`, {
+        headers: { authorization: "Bearer webhook-secret-token" },
+      }),
+    );
+    equal(webhookRejected.status, 401);
+    const statusOk = await parityApp(
+      new Request(`${ctx.origin}/internal/media-status/${vineHash}`, {
+        headers: { authorization: "Bearer media-status-secret-only" },
+      }),
+    );
+    equal(statusOk.status, 200);
+    equal(statusOk.headers.get("cache-control"), "private, no-store");
+    equal(statusOk.headers.get("cdn-cache-control"), "no-store");
+    equal(await statusOk.json(), { sha256: vineHash, status: "active", quarantined: false });
+
+    // Unconfigured mediaStatusReadToken fails closed with 503 Retry-After: 5.
+    const unconfiguredStatus = await ctx.app(
+      new Request(`${ctx.origin}/internal/media-status/${vineHash}`, {
+        headers: { authorization: "Bearer media-status-secret-only" },
+      }),
+    );
+    equal(unconfiguredStatus.status, 503);
+    equal(unconfiguredStatus.headers.get("retry-after"), "5");
+
+    // 6. /api/bunny-playback/<parent> (#440): allows active AND pending public videos, denies age-gated.
+    const selActive = await parityApp(new Request(`${ctx.origin}/api/bunny-playback/${vineHash}`));
+    equal(selActive.status, 200);
+    equal(await selActive.json(), {
+      version: 1,
+      host: "media-bunny.divine.video",
+      paths: [`/${vineHash}`],
+    });
+    const selPending = await parityApp(
+      new Request(`${ctx.origin}/api/bunny-playback/${pendingHash}`),
+    );
+    equal(selPending.status, 200);
+    equal(await selPending.json(), {
+      version: 1,
+      host: "media-bunny.divine.video",
+      paths: [`/${pendingHash}`],
+    });
+    const selGated = await parityApp(new Request(`${ctx.origin}/api/bunny-playback/${gatedHash}`));
+    equal(selGated.status, 404);
+
+    // 7. End-to-end takedown of an already-cached active blob: purge triggered, immediate 401/404 uncached.
+    const purgesBefore = ctx.purger.purged.length;
+    const modResp = await parityApp(
+      new Request(`${ctx.origin}/admin/moderate`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer webhook-secret-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ sha256: vineHash, action: "BAN" }),
+      }),
+    );
+    equal(modResp.status, 200);
+    equal(ctx.purger.purged.length > purgesBefore, true);
+    equal(ctx.purger.purged[ctx.purger.purged.length - 1], vineHash);
+    const afterBanGet = await parityApp(new Request(`${ctx.origin}/${vineHash}/720p.mp4`));
+    equal(afterBanGet.status, 404);
+    equal(afterBanGet.headers.get("cdn-cache-control"), "no-store");
+    const afterBanSel = await parityApp(
+      new Request(`${ctx.origin}/api/bunny-playback/${vineHash}`),
+    );
+    equal(afterBanSel.status, 404);
+    const afterBanStatus = await parityApp(
+      new Request(`${ctx.origin}/internal/media-status/${vineHash}`, {
+        headers: { authorization: "Bearer media-status-secret-only" },
+      }),
+    );
+    equal(await afterBanStatus.json(), { sha256: vineHash, status: "banned", quarantined: false });
+  } finally {
+    ctx.db.close();
+  }
+});

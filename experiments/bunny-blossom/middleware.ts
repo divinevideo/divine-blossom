@@ -43,8 +43,16 @@ const purgeHosts = (env("BLOSSOM_PURGE_HOSTS") ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
+const originHost = new URL(origin).host.toLowerCase();
+const allowedHostsList = (env("BLOSSOM_ALLOWED_HOSTS") ?? "")
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const allowedHostSet = new Set<string>([originHost, ...allowedHostsList]);
+
 const handler = createApp({
   origin,
+  allowedHosts: Array.from(allowedHostSet),
   catalog: new SqlCatalog(sqlUrl, sqlToken),
   blobs: new B2Blobs({
     region: b2Region,
@@ -66,6 +74,8 @@ const handler = createApp({
   upstreams: {
     uploadServiceUrl: env("BLOSSOM_UPLOAD_SERVICE_URL"),
     transcoderUrl: env("BLOSSOM_TRANSCODER_URL"),
+    hetznerTranscodeAdmissionUrl: env("BLOSSOM_HETZNER_TRANSCODE_URL"),
+    hetznerTranscodeAdmissionEnabled: env("BLOSSOM_HETZNER_TRANSCODE_ENABLED") === "true",
     moderationApiUrl: env("BLOSSOM_MODERATION_API_URL"),
     moderationApiToken: env("BLOSSOM_MODERATION_API_TOKEN"),
   },
@@ -75,6 +85,9 @@ const handler = createApp({
     transcoderWebhookSecret: env("BLOSSOM_TRANSCODER_WEBHOOK_SECRET"),
     archiveImportToken: env("BLOSSOM_ARCHIVE_IMPORT_TOKEN"),
     purgeDrainToken: env("BLOSSOM_PURGE_DRAIN_TOKEN"),
+    thumbnailServiceToken: env("BLOSSOM_THUMBNAIL_TOKEN"),
+    mediaStatusReadToken: env("BLOSSOM_MEDIA_STATUS_TOKEN"),
+    transcodeAdmissionSecret: env("BLOSSOM_TRANSCODE_ADMISSION_SECRET"),
   },
   cache: {
     publicMediaCaching: env("BLOSSOM_PUBLIC_CACHING") !== "false",
@@ -87,8 +100,19 @@ const handler = createApp({
 
 BunnySDK.net.http.servePullZone({ url: origin })
   .onOriginRequest(async (context: { request: Request }) => {
-    // Re-target incoming pull-zone request URL to canonical public origin before invoking Blossom.
     const incoming = new URL(context.request.url);
+    const reqHost = (context.request.headers.get("host") ?? incoming.host).trim().toLowerCase();
+    if (!allowedHostSet.has(reqHost)) {
+      return new Response(JSON.stringify({ error: "unrecognized host" }), {
+        status: 421,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "private, no-store",
+          "cdn-cache-control": "no-store",
+        },
+      });
+    }
+    // Re-target validated incoming pull-zone request URL to canonical public origin before invoking Blossom.
     const rewrittenUrl = `${origin}${incoming.pathname}${incoming.search}`;
     const forwarded = new Request(rewrittenUrl, {
       method: context.request.method,

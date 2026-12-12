@@ -80,6 +80,25 @@ export function isArchiveImportAuthorized(req: Request, secrets?: AuthSecrets): 
   return hasValidBearer(req, [secrets?.archiveImportToken]);
 }
 
+/**
+ * Offline public-media status read (/internal/media-status/<sha256>) accepts ONLY the dedicated
+ * mediaStatusReadToken — never the admin token, moderation webhook secret, or archive token.
+ */
+export function isMediaStatusAuthorized(req: Request, secrets?: AuthSecrets): boolean {
+  return hasValidBearer(req, [secrets?.mediaStatusReadToken]);
+}
+
+/** Validate a service-to-service header token contains only visible ASCII (0x21..=0x7E). */
+export function validVisibleAsciiToken(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed.length === 0) return null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return null;
+  }
+  return trimmed;
+}
+
 export function verifySignedNostrEvent(event: unknown): event is ParsedNostrEvent {
   if (!event || typeof event !== "object") return false;
   const candidate = event as Partial<ParsedNostrEvent>;

@@ -5,11 +5,13 @@
 import {
   isAdminRequest,
   isArchiveImportAuthorized,
+  isMediaStatusAuthorized,
   isPurgeDrainAuthorized,
   isTranscodeWebhook,
   optionalViewerPubkey,
   requireNostrAuth,
   requireNostrAuthEvent,
+  validVisibleAsciiToken,
   verifySignedNostrEvent,
 } from "./auth.ts";
 import { LANDING_HTML } from "./landing.ts";
@@ -38,6 +40,7 @@ function jsonResp(status: number, value: unknown, extraHeaders?: Record<string, 
   const headers = new Headers({
     "content-type": "application/json",
     "cache-control": "private, no-store",
+    "cdn-cache-control": "no-store",
     "surrogate-control": "no-store",
   });
   if (extraHeaders) {
@@ -61,7 +64,7 @@ function corsHeaders(existing?: Headers): Headers {
   );
   headers.set(
     "access-control-expose-headers",
-    "Content-Length, Content-Range, Accept-Ranges, X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Reason, X-Exists, Retry-After, Content-Language, X-Divine-Machine-Translated",
+    "Content-Length, Content-Range, Accept-Ranges, X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Blossom-Fallback, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Reason, X-Exists, Retry-After, Content-Language, X-Divine-Machine-Translated",
   );
   return headers;
 }
@@ -144,6 +147,12 @@ function trustedUploadServiceTerminalError(
   uploadServiceTerminal: boolean,
 ): boolean {
   return uploadServiceTerminal && errorCode === "unsupported_media_type";
+}
+
+function sanitizeThumbnailRequestId(raw: string | null): string {
+  if (!raw) return "blossom-thumbnail";
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  return cleaned ? `blossom-thumbnail-${cleaned}` : "blossom-thumbnail";
 }
 
 function isValidRetryAfter(value: string): boolean {
@@ -400,6 +409,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   const origin = new URL(config.origin).origin;
   if (!origin.startsWith("https://")) throw new Error("HTTPS public origin required");
   const originHost = new URL(origin).host;
+  const allowedHosts = new Set<string>([
+    originHost.toLowerCase(),
+    ...(config.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
+  ]);
   const fixture = config.fixture;
   if (
     fixture &&
@@ -456,10 +469,28 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         isVideoMimeType(row.type) &&
         /^\/[0-9a-fA-F]{64}\.(jpg|jpeg)$/i.test(new URL(req.url).pathname));
     const targetKey = isVideoThumbnail ? `${media.hash}.jpg` : media.storageKey;
-    let storageResp = await config.blobs.read(targetKey, req);
+    const primaryReadOpts = media.kind === "original" && !isVideoThumbnail && row.size > 0
+      ? { expectedSize: row.size }
+      : undefined;
+    let storageResp = await config.blobs.read(targetKey, req, primaryReadOpts);
+    let usedOriginalFallback = false;
     if (storageResp.status === 404 && media.kind === "quality") {
       const altKey = media.storageKey.replace("/hls/stream_", "/");
       storageResp = await config.blobs.read(altKey, req);
+      // Parity with #429: serve original MP4 for copy-only videos (e.g. classic Vines) or failed transcodes.
+      if (storageResp.status === 404 && row.type.trim().toLowerCase() === "video/mp4") {
+        const fallbackResp = await config.blobs.read(
+          media.hash,
+          req,
+          row.size > 0 ? { expectedSize: row.size } : undefined,
+        );
+        if (fallbackResp.status === 200 || fallbackResp.status === 206) {
+          storageResp = fallbackResp;
+          usedOriginalFallback = true;
+        } else {
+          await fallbackResp.body?.cancel().catch(() => {});
+        }
+      }
     }
     if (storageResp.status === 404 && media.kind === "vtt") {
       const legacyVtt = media.lang ? `${media.hash}.${media.lang}.vtt` : `${media.hash}.vtt`;
@@ -477,10 +508,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const thumbUrl = `${
         config.upstreams.uploadServiceUrl.replace(/\/+$/, "")
       }/thumbnail/${media.hash}`;
+      const thumbReqHeaders = new Headers({
+        "x-request-id": sanitizeThumbnailRequestId(req.headers.get("x-request-id")),
+      });
+      const thumbToken = validVisibleAsciiToken(config.secrets?.thumbnailServiceToken);
+      if (thumbToken) {
+        thumbReqHeaders.set("x-divine-thumbnail-token", thumbToken);
+      }
       let thumbRes: Response | null = null;
       try {
         thumbRes = await fetcher(thumbUrl, {
           method: "GET",
+          headers: thumbReqHeaders,
           redirect: "error",
           signal: AbortSignal.timeout(25_000),
         });
@@ -507,7 +546,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           } else if (thumbRes.status === 422) {
             thumbError = { status: 422, message: "Thumbnail cannot be generated for this video" };
           } else if (thumbRes.status === 503) {
-            const retryAfter = thumbRes.headers.get("retry-after")?.trim() || "5";
+            const rawRetry = thumbRes.headers.get("retry-after")?.trim() ?? "";
+            const retryAfter = isValidRetryAfter(rawRetry) ? rawRetry : "5";
             thumbError = {
               status: 503,
               message: "Thumbnail generation is busy",
@@ -556,6 +596,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     const headers = new Headers(storageResp.headers);
     if (isVideoThumbnail) {
       headers.set("content-type", "image/jpeg");
+    } else if (usedOriginalFallback) {
+      headers.set("content-type", latest.type);
+      headers.set("x-blossom-fallback", "original");
+      if (latest.size > 0) {
+        headers.set("x-content-length", String(latest.size));
+      }
     } else if (!headers.has("content-type") && media.defaultContentType) {
       headers.set("content-type", media.defaultContentType);
     }
@@ -582,9 +628,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
     if (isPubliclyCacheable) {
       headers.set("cache-control", `public, max-age=${browserMaxAge}, s-maxage=${edgeMaxAge}`);
+      headers.set("cdn-cache-control", `public, max-age=${edgeMaxAge}`);
       headers.delete("surrogate-control");
     } else {
       headers.set("cache-control", "private, no-store");
+      headers.set("cdn-cache-control", "no-store");
       headers.set("surrogate-control", "no-store");
     }
 
@@ -603,6 +651,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       "x-content-length": String(effectiveMaxUploadBytes()),
       "x-divine-upload-control-host": originHost,
       "cache-control": "private, no-store",
+      "cdn-cache-control": "no-store",
       "surrogate-control": "no-store",
     };
     if (config.upstreams?.uploadServiceUrl) {
@@ -1061,7 +1110,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
   async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    if (url.origin !== origin) {
+    if (url.protocol !== "https:" || !allowedHosts.has(url.host.toLowerCase())) {
       return jsonResp(421, { error: "unrecognized host" });
     }
     const method = req.method.toUpperCase();
@@ -1087,6 +1136,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         headers: {
           "content-type": "text/plain; charset=utf-8",
           "cache-control": "private, no-store",
+          "cdn-cache-control": "no-store",
         },
       });
     }
@@ -1099,7 +1149,38 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       });
     }
 
-    // Bunny playback selection endpoint (compatible with divine-mobile bunnyPlayback flag)
+    // Offline public-media status check (parity with #428): dedicated mediaStatusReadToken only.
+    if (path.startsWith("/internal/media-status/") && method === "GET") {
+      if (!validVisibleAsciiToken(config.secrets?.mediaStatusReadToken)) {
+        return jsonResp(
+          503,
+          { error: "Media status is not available" },
+          { "retry-after": "5" },
+        );
+      }
+      if (!isMediaStatusAuthorized(req, config.secrets)) {
+        return jsonResp(401, { error: "Media status token required" });
+      }
+      const rawHash = path.slice("/internal/media-status/".length);
+      if (!/^[0-9a-fA-F]{64}$/.test(rawHash) || url.search) {
+        return jsonResp(400, { error: "Invalid media hash" });
+      }
+      const hash = rawHash.toLowerCase();
+      const [row, holds] = await Promise.all([
+        config.catalog.get(hash),
+        config.catalog.getQuarantineHolds(hash),
+      ]);
+      if (!row) {
+        return jsonResp(404, { error: "Blob not found" });
+      }
+      return jsonResp(200, {
+        sha256: hash,
+        status: row.status,
+        quarantined: holds.length > 0,
+      });
+    }
+
+    // Bunny playback selection endpoint (parity with #440 and divine-mobile/divine-web selectors).
     if (path.startsWith("/api/bunny-playback/") && method === "GET") {
       const parent = path.slice("/api/bunny-playback/".length).toLowerCase();
       if (!HASH.test(parent) || url.search) return jsonResp(404, { error: "Not found" });
@@ -1115,7 +1196,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!row || evaluateAccess(row, holds, null, false) !== "allowed") {
         return jsonResp(404, { error: "Not found" });
       }
-      if (row.status !== "active") {
+      // Reactive moderation serves Active and Pending public videos; age-gated, restricted,
+      // banned, deleted, held, and quarantined blobs stay off Bunny.
+      if (
+        (row.status !== "active" && row.status !== "pending") ||
+        !isVideoMimeType(row.type) ||
+        row.size <= 0
+      ) {
         return jsonResp(200, {
           version: 1,
           host: config.bunnyDeliveryHost ?? originHost,
@@ -1123,7 +1210,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         });
       }
       const paths: string[] = [];
-      if (row.type === "video/mp4") paths.push(`/${parent}`);
+      if (row.type.trim().toLowerCase() === "video/mp4") paths.push(`/${parent}`);
       if (row.transcodeStatus === "complete") {
         paths.push(`/${parent}/720p.mp4`, `/${parent}/480p.mp4`, `/${parent}/hls/master.m3u8`);
       }

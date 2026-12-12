@@ -31,6 +31,62 @@ const SAFE_READ_HEADERS = [
   "last-modified",
 ];
 
+/**
+ * Clamp oversized single byte Range requests against a known non-zero blob size
+ * (parity with blossom-core::canary::normalize_cached_media_range):
+ * - Closed range with `start < size && end >= size` (e.g. Bunny 5 MiB cache slice
+ *   `bytes=0-5242879` against a smaller classic Vine) clamps `end` to `size - 1`.
+ * - Suffix range with `suffix > size` (`bytes=-9999999`) clamps to `bytes=0-(size - 1)`.
+ * Open-ended, in-bounds, `start >= size`, unknown/zero size, multi-range, and malformed
+ * ranges are preserved untouched.
+ */
+export function normalizeCachedMediaRange(
+  range: string | null,
+  expectedSize?: number,
+): string | null {
+  if (!range) return null;
+  if (typeof expectedSize !== "number" || !Number.isInteger(expectedSize) || expectedSize <= 0) {
+    return range;
+  }
+  const trimmed = range.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=") || trimmed.includes(",")) {
+    return range;
+  }
+  const spec = trimmed.slice(6).trim();
+  const dash = spec.indexOf("-");
+  if (dash === -1 || spec.indexOf("-", dash + 1) !== -1) {
+    return range;
+  }
+  const startStr = spec.slice(0, dash).trim();
+  const endStr = spec.slice(dash + 1).trim();
+  if (startStr === "") {
+    if (/^\d+$/.test(endStr)) {
+      const suffix = Number(endStr);
+      if (Number.isSafeInteger(suffix) && suffix > expectedSize) {
+        return `bytes=0-${expectedSize - 1}`;
+      }
+    }
+    return range;
+  }
+  if (endStr === "") {
+    return range;
+  }
+  if (/^\d+$/.test(startStr) && /^\d+$/.test(endStr)) {
+    const start = Number(startStr);
+    const end = Number(endStr);
+    if (
+      Number.isSafeInteger(start) &&
+      Number.isSafeInteger(end) &&
+      start <= end &&
+      start < expectedSize &&
+      end >= expectedSize
+    ) {
+      return `bytes=${start}-${expectedSize - 1}`;
+    }
+  }
+  return range;
+}
+
 function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
   if (typeof raw !== "string") throw new Error("corrupt metadata row");
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -619,9 +675,10 @@ export class B2Blobs implements Blobs {
     aws: AwsClient,
     url: string,
     request: Request,
+    options?: { expectedSize?: number },
   ): Promise<Response> {
     const headers = new Headers();
-    const range = request.headers.get("range");
+    const range = normalizeCachedMediaRange(request.headers.get("range"), options?.expectedSize);
     if (range) headers.set("range", range);
     const signed = await aws.sign(url, { method: request.method, headers });
     const result = await this.fetcher(signed, {
@@ -649,13 +706,17 @@ export class B2Blobs implements Blobs {
     return new Response(result.body, { status, headers: safe });
   }
 
-  async read(key: string, request: Request): Promise<Response> {
+  async read(
+    key: string,
+    request: Request,
+    options?: { expectedSize?: number },
+  ): Promise<Response> {
     const valid = this.validateKey(key);
-    const primary = await this.signedRead(this.aws, this.endpoint + valid, request);
+    const primary = await this.signedRead(this.aws, this.endpoint + valid, request, options);
     if (primary.status !== 404 || !this.gcsAws || !this.gcsEndpoint) {
       return primary;
     }
-    return await this.signedRead(this.gcsAws, this.gcsEndpoint + valid, request);
+    return await this.signedRead(this.gcsAws, this.gcsEndpoint + valid, request, options);
   }
 
   async write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void> {
