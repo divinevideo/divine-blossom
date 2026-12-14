@@ -96,12 +96,27 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 conn.execute("INSERT INTO purge_outbox(hash,reason) VALUES (?, 'delete')", (H1,))
                 conn.execute("INSERT INTO blobs(hash, revision, status, held, body) VALUES (?,1,'deleted',1,?)",
                              (H2, json.dumps({"owners": [OWNER]})))
+                legacy_owner = "d" * 64
+                detached_owner = "e" * 64
+                h3 = "3" * 64
+                h4 = "4" * 64
+                conn.execute(
+                    "INSERT INTO blobs(hash, revision, status, held, body) VALUES (?,1,'deleted',1,?)",
+                    (h3, json.dumps({"owner": legacy_owner.upper()})),
+                )
+                conn.execute(
+                    "INSERT INTO blobs(hash, revision, status, held, body) VALUES (?,1,'deleted',0,?)",
+                    (h4, json.dumps({"owners": [], "owner": detached_owner})),
+                )
             conn.close()
             migrate_entries([], sqlite_path=path)
             conn = sqlite3.connect(path)
             try:
                 self.assertEqual(conn.execute("SELECT hash, vanish_owner, deletion_revision FROM purge_outbox").fetchall(), [(H1, None, None)])
-                self.assertEqual(conn.execute("SELECT owner, hash FROM blob_owners").fetchall(), [(OWNER, H2)])
+                self.assertEqual(
+                    conn.execute("SELECT owner, hash FROM blob_owners ORDER BY owner, hash").fetchall(),
+                    [(OWNER, H2), (legacy_owner, h3)],
+                )
             finally:
                 conn.close()
 

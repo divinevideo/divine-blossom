@@ -4064,3 +4064,108 @@ Deno.test("admin vanish retries a bucket mismatch before crediting an empty B2 l
     ctx.db.close();
   }
 });
+
+Deno.test("SQL upgrade backfills singular-owner held rows without re-indexing explicit empty owners", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const schema = await Deno.readTextFile("schema.sql");
+    const upgradeSql = await Deno.readTextFile("upgrade_vanish.sql");
+    db.exec(schema.split("CREATE TABLE IF NOT EXISTS purge_outbox")[0]);
+    db.exec(`
+      CREATE TABLE purge_outbox(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        hash TEXT NOT NULL CHECK(length(hash) = 64),
+        reason TEXT NOT NULL,
+        delete_b2 INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    const heldOwner = "a".repeat(64);
+    const detachedOwner = "b".repeat(64);
+    const heldHash = "1".repeat(64);
+    const detachedHash = "2".repeat(64);
+    const now = 1800000000;
+    db.prepare(
+      "INSERT INTO blobs(hash, revision, status, held, uploaded, owner, body) VALUES (?, 1, 'deleted', 1, ?, ?, ?)",
+    ).run(
+      heldHash,
+      now,
+      heldOwner,
+      JSON.stringify({
+        hash: heldHash,
+        revision: 1,
+        size: 10,
+        type: "video/mp4",
+        uploaded: now,
+        owner: heldOwner,
+        status: "deleted",
+        ageRestricted: false,
+        held: true,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+    db.prepare(
+      "INSERT INTO blobs(hash, revision, status, held, uploaded, owner, body) VALUES (?, 2, 'deleted', 0, ?, '', ?)",
+    ).run(
+      detachedHash,
+      now,
+      JSON.stringify({
+        hash: detachedHash,
+        revision: 2,
+        size: 10,
+        type: "video/mp4",
+        uploaded: now,
+        owners: [],
+        owner: detachedOwner,
+        status: "deleted",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+
+    db.exec(upgradeSql);
+    db.exec(schema);
+
+    const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+    const app = createApp({
+      origin: "https://media.divine.video",
+      catalog,
+      blobs: new FakeBlobs(),
+      purger: new FakePurger(),
+      secrets: { adminToken: "synthetic-admin-token" },
+      writesEnabled: true,
+      now: () => now,
+    });
+    const vanish = (pubkey: string) =>
+      app(
+        new Request("https://media.divine.video/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer synthetic-admin-token" },
+          body: JSON.stringify({ pubkey, reason: "gdpr" }),
+        }),
+      );
+
+    const heldRes = await vanish(heldOwner);
+    equal(heldRes.status, 202);
+    const heldBody = await heldRes.json();
+    equal(heldBody.vanished, false);
+    equal(heldBody.pending, 1);
+    equal(heldBody.skipped_held, 1);
+    equal(heldBody.errors, 0);
+
+    const detachedRes = await vanish(detachedOwner);
+    equal(detachedRes.status, 200);
+    const detachedBody = await detachedRes.json();
+    equal(detachedBody.vanished, true);
+    equal(detachedBody.pending, 0);
+    equal(detachedBody.errors, 0);
+  } finally {
+    db.close();
+  }
+});
