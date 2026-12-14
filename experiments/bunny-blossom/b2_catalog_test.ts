@@ -846,3 +846,91 @@ Deno.test("a lost B2 write reply retains the claim while a late PUT settles", as
   equal(await catalog.cas(HASH, 1, { ...ROW, revision: 2, owners: [OWNER] }), false);
   equal(await catalog.cas(HASH, 2, { ...ROW, revision: 3, owners: [] }), true);
 });
+
+Deno.test("an interrupted B2 vanish retires after owner deletion and a gated repost", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const catalog = new B2Catalog(config, fetcher);
+  await catalog.cas(HASH, null, ROW);
+  const failed = new B2Catalog(config, (input, init) => {
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      return Promise.reject(new Error("tombstone failed"));
+    }
+    return fetcher(input, init);
+  });
+  const deletion: BlobRecord = {
+    ...ROW,
+    revision: 2,
+    owners: [],
+    status: "deleted",
+    cleanupPending: true,
+  };
+  const purge = {
+    reason: "admin_vanish",
+    deleteB2: true,
+    createdAt: ROW.uploaded,
+    vanishOwner: OWNER,
+  };
+  equal(await failed.cas(HASH, 1, deletion, { purge }).catch((e) => e.message), "tombstone failed");
+  const [interrupted] = await catalog.listPendingVanishPurges(OWNER, 1);
+  await catalog.deferPurge(interrupted.id, 1, ROW.uploaded + 60);
+  // The failed writer's lease expires before the owner tries DELETE.
+  for (const key of objects.keys()) {
+    if (key.startsWith("writers/")) objects.delete(key);
+  }
+  equal(
+    await catalog.cas(HASH, 1, { ...deletion, ownerDeleted: true }, {
+      purge: { ...purge, reason: "owner_delete" },
+    }),
+    true,
+  );
+  let bytes = "original";
+  let purges = 0;
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => ROW.uploaded,
+    blobs: {
+      read: () => Promise.resolve(new Response(bytes)),
+      write: () => Promise.resolve(),
+      deletePrefix: () => {
+        bytes = "";
+        return Promise.resolve({ deleted: 1, remaining: false });
+      },
+    },
+    purger: {
+      purgeHash: () => {
+        purges++;
+        return Promise.resolve();
+      },
+    },
+  });
+  const post = (path: string) =>
+    app(
+      new Request("https://media.invalid/admin/api/" + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+  equal((await (await post("b2-cdn-purge/drain")).json()).result, 1);
+  equal(bytes, "");
+  equal(purges, 1);
+  equal(await catalog.countPendingVanish(OWNER), 1);
+  equal(await catalog.cas(HASH, 3, { ...ROW, revision: 4, owners: [], gate: "unpublished" }), true);
+  bytes = "repost";
+  const result = await post("vanish");
+  equal(result.status, 200);
+  equal((await result.json()).fully_deleted, 0);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+  equal(bytes, "repost");
+  equal(purges, 1);
+});

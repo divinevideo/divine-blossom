@@ -461,14 +461,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // A B2 vanish job is visible before the metadata write. It is not
       // safe to consume it until the last owner has actually been detached.
       if (item.vanishOwner) {
-        const repost = item.reason === "owner_delete" &&
-          (item.deletionRevision === undefined ||
-            (currentRow?.revision ?? 0) > item.deletionRevision);
-        // A new upload can reserve the hash only after owner cleanup. A
-        // lost storage reply leaves this new generation gated and ownerless.
-        // Earlier runtimes could moderate a reservation without clearing
-        // its gate. Its moderation status does not identify the generation.
-        const reserved = repost && currentRow?.gate && !currentRow.cleanupPending;
+        const newer = item.deletionRevision === undefined ||
+          (currentRow?.revision ?? 0) > item.deletionRevision;
+        const repost = item.reason === "owner_delete" && newer;
+        // A new upload can reserve the hash only after owner cleanup.
+        // This supersedes every earlier deletion attempt, including B2
+        // vanish jobs persisted before an interrupted tombstone write.
+        // Moderation status can change while the upload remains gated.
+        const reserved = newer && currentRow?.gate && !currentRow.owners.length &&
+          !currentRow.cleanupPending;
         if (
           reserved ||
           (currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner)))
