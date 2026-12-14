@@ -123,6 +123,12 @@ function encodeSegment(raw: string): string {
  */
 export class B2Catalog implements Catalog {
   private readonly aws: AwsClient;
+  private readonly reservations = new WeakMap<object, {
+    hash: string;
+    revision: number;
+    claim: string;
+    deadline: number;
+  }>();
   private readonly baseUrl: string;
   private readonly prefix: string;
   private readonly maxListPageSize: number;
@@ -305,32 +311,58 @@ export class B2Catalog implements Catalog {
       throw new Error("invalid revision");
     }
 
-    // A revision check followed by an unconditional PUT can let two writers
-    // detach different owners from the same snapshot. Advertise this writer
-    // under a unique key before reading the revision. Only a sole contender
-    // may proceed. A crashed worker's claim ages out without a shared unlock.
-    const prefix = `writers/${normalizedHash}/`;
-    const deadline = Date.now() + 120_000;
-    const claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
-    await this.putBytes(claim, "", "application/octet-stream");
-    const active = await this.listObjects(prefix, {
-      startAfter: `${prefix}${Date.now()}_~`,
-      maxKeys: 8,
-    });
-    // A successful reservation can lose its release reply. Ignore only
-    // claims explicitly marked complete by their own writer, never a claim
-    // retained after an ambiguous canonical write.
-    let exclusive = !active.isTruncated && active.keys.includes(claim);
-    for (const key of active.keys) {
-      if (key !== claim && await this.getText(key) !== "released") {
-        exclusive = false;
-        break;
+    // Retain the sole writer's claim while a direct upload stores its
+    // bytes. A stale creation attempt cannot obstruct the final CAS.
+    const token = options?.publication;
+    const reservation = token && this.reservations.get(token);
+    let claim: string;
+    let deadline: number;
+    let exclusive: boolean;
+    if (reservation && token) {
+      this.reservations.delete(token);
+      if (
+        reservation.hash !== normalizedHash || reservation.revision !== expectedRevision ||
+        decoded.gate !== null || Date.now() + this.timeoutMs >= reservation.deadline
+      ) return false;
+      ({ claim, deadline } = reservation);
+      exclusive = true;
+    } else {
+      // A revision check followed by an unconditional PUT can let two writers
+      // detach different owners from the same snapshot. Advertise this writer
+      // under a unique key before reading the revision. Only a sole contender
+      // may proceed. A crashed worker's claim ages out without a shared unlock.
+      const prefix = `writers/${normalizedHash}/`;
+      deadline = Date.now() + 120_000;
+      claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
+      await this.putBytes(claim, "", "application/octet-stream");
+      const active = await this.listObjects(prefix, {
+        startAfter: `${prefix}${Date.now()}_~`,
+        maxKeys: 8,
+      });
+      // A successful reservation can lose its release reply. Ignore only
+      // claims explicitly marked complete by their own writer, never a claim
+      // retained after an ambiguous canonical write.
+      exclusive = !active.isTruncated && active.keys.includes(claim);
+      for (const key of active.keys) {
+        if (key !== claim && await this.getText(key) !== "released") {
+          exclusive = false;
+          break;
+        }
       }
     }
     // Release only on a known outcome. A timed-out PUT can still land,
     // so an ambiguous write retains the claim for the rest of its lease.
     const written = exclusive &&
       await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
+    if (written === true && token && decoded.gate === token.gate && !decoded.owners.length) {
+      this.reservations.set(token, {
+        hash: normalizedHash,
+        revision: decoded.revision,
+        claim,
+        deadline,
+      });
+      return true;
+    }
     // An obsolete key deletion can still land after its reply is lost.
     // Keep the lease in that case. A failed release also expires naturally.
     if (written === "committed-with-lease") return true;
@@ -362,6 +394,10 @@ export class B2Catalog implements Catalog {
       if (current !== null) return false;
     } else {
       if (current === null || current.revision !== expectedRevision) return false;
+      if (
+        options?.publication && decoded.gate === null &&
+        current.gate !== options.publication.gate
+      ) return false;
     }
 
     // Write durable purge + vanish markers BEFORE mutating blob metadata so an

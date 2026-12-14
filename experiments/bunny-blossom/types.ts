@@ -133,6 +133,8 @@ export interface ListOptions {
 }
 
 export interface CasOptions {
+  /** Request-local token shared only by the reservation and publication CAS. */
+  publication?: { gate: string };
   requireUnquarantined?: boolean;
   purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
 }

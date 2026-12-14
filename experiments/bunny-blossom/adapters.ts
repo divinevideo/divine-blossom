@@ -1113,6 +1113,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     }
 
     let localItems: BlobRecord[] = [];
+    let malformedHashExceptions = 0;
     if (kvOffset === null) {
       // The SQL query filters SQL holds only. Keep the additional Fastly
       // lookups bounded and preserve the cursor of the unfiltered SQL page.
@@ -1120,6 +1121,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       const sqlLimit = checkKvHolds ? Math.min(bounded, 10) : bounded;
       const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
       localItems = localPage.items;
+      malformedHashExceptions = localPage.malformedHashExceptions ?? 0;
       if (checkKvHolds) {
         const holds = await Promise.all(
           localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
@@ -1127,13 +1129,17 @@ export class FastlyKvOverlayCatalog implements Catalog {
         localItems = localItems.filter((_, index) => holds[index].length === 0);
       }
       if (localPage.nextCursor !== null) {
-        return { items: localItems, nextCursor: localPage.nextCursor };
+        return { ...localPage, items: localItems };
       }
     }
 
     const kvList = await this.fetchKvKey(`list:${normalizedOwner}`);
     if (!kvList.found) {
-      return { items: localItems, nextCursor: null };
+      return {
+        items: localItems,
+        nextCursor: null,
+        ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+      };
     }
 
     let rawHashes: unknown;
@@ -1143,7 +1149,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
       throw new Error("corrupt Fastly KV user list");
     }
     if (rawHashes === null) {
-      return { items: localItems, nextCursor: null };
+      return {
+        items: localItems,
+        nextCursor: null,
+        ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+      };
     }
     if (!Array.isArray(rawHashes)) {
       throw new Error("corrupt Fastly KV user list");
@@ -1155,7 +1165,6 @@ export class FastlyKvOverlayCatalog implements Catalog {
     // page contains no visible or actionable records.
     const maxKvFetches = Math.min(bounded, 10);
     let kvFetches = 0;
-    let malformedHashExceptions = 0;
     let idx = kvOffset ?? 0;
     // Promoted, malformed, or duplicate entries must not permit an unbounded
     // scan even when they don't consume the Fastly fetch budget.

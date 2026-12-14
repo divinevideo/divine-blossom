@@ -1178,6 +1178,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     const isVideo = isVideoMimeType(contentType);
     const isTranscribable = isTranscribableMimeType(contentType);
     const gate = crypto.randomUUID();
+    const publication = { gate };
     const row: BlobRecord = {
       revision: (old?.revision ?? 0) + 1,
       hash,
@@ -1196,7 +1197,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     };
 
     if (
-      !await config.catalog.cas(hash, old?.revision ?? null, row, { requireUnquarantined: true })
+      !await config.catalog.cas(hash, old?.revision ?? null, row, {
+        requireUnquarantined: true,
+        publication,
+      })
     ) {
       return uploadUnavailable("concurrent parent change");
     }
@@ -1218,7 +1222,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       gate: null,
       owners: [...new Set([...current.owners, owner])],
     };
-    if (!await config.catalog.cas(hash, current.revision, ready, { requireUnquarantined: true })) {
+    if (
+      !await config.catalog.cas(hash, current.revision, ready, {
+        requireUnquarantined: true,
+        publication,
+      })
+    ) {
       return uploadUnavailable("publication changed");
     }
     if (isVideo) {

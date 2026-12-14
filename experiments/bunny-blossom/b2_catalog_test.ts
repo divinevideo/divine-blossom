@@ -755,7 +755,7 @@ Deno.test("B2 user summaries share the configured read concurrency", async () =>
   equal(peak <= 2, true);
 });
 
-function requestAdminVanish(catalog: B2Catalog) {
+function requestAdminVanish(catalog: B2Catalog | FastlyKvOverlayCatalog) {
   const adminToken = "synthetic-admin-token-1234567890";
   const app = createApp({
     origin: "https://media.invalid",
@@ -1060,7 +1060,7 @@ Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async
   equal(await catalog.ownerGeneration(OWNER) !== before, true);
 });
 
-Deno.test("a lost B2 reservation release does not strand direct publication", async () => {
+Deno.test("direct B2 publication survives a competing stale claim and a lost release", async () => {
   const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
   let lost = false;
   const catalog = new B2Catalog({
@@ -1086,6 +1086,24 @@ Deno.test("a lost B2 reservation release does not strand direct publication", as
     content: "upload",
     tags: [["t", "upload"], ["expiration", String(ROW.uploaded + 60)], ["x", hash]],
   }, generateSecretKey());
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const contender = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, async (input, init) => {
+    if (
+      input instanceof Request && input.method === "GET" &&
+      new URL(input.url).searchParams.get("prefix")?.startsWith("writers/")
+    ) {
+      paused.resolve();
+      await resume.promise;
+    }
+    return fetcher(input, init);
+  });
+  let stale!: Promise<boolean>;
   let writes = 0;
   const app = createApp({
     origin: "https://media.invalid",
@@ -1097,7 +1115,8 @@ Deno.test("a lost B2 reservation release does not strand direct publication", as
       read: () => Promise.resolve(new Response(body)),
       write: () => {
         writes++;
-        return Promise.resolve();
+        stale = contender.cas(hash, null, { ...ROW, hash });
+        return paused.promise;
       },
     },
   });
@@ -1112,7 +1131,10 @@ Deno.test("a lost B2 reservation release does not strand direct publication", as
         },
       }),
     );
-  equal((await post()).status, 201);
+  const first = await post();
+  resume.resolve();
+  equal(await stale, false);
+  equal(first.status, 201);
   equal(lost, true);
   equal((await catalog.get(hash))?.gate, null);
   equal((await post()).status, 200);
@@ -1136,4 +1158,25 @@ Deno.test("malformed B2 owner entries inside and at the page boundary do not hid
   const body = await result.json();
   equal(body.malformed_hash_exceptions, 2);
   equal(body.skipped_held, 1);
+});
+
+Deno.test("a verified overlay combines malformed primary and legacy entries across pages", async () => {
+  const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const primary = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 1,
+  }, fetcher);
+  objects.set(`owners/${OWNER}/8199999997_invalid`, "");
+  objects.set(`owners/${OWNER}/8199999998_invalid`, "");
+  const overlay = new FastlyKvOverlayCatalog(primary, {
+    storeId: "synthetic-store",
+    apiToken: "synthetic",
+    vanishImportVerified: true,
+  }, () => Promise.resolve(Response.json(["invalid"])));
+  const result = await requestAdminVanish(overlay);
+  equal(result.status, 200);
+  equal((await result.json()).malformed_hash_exceptions, 3);
 });
