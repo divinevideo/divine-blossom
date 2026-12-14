@@ -942,12 +942,17 @@ fn demand_delivery(
         }
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        delivery.set_header("Content-Length", "0");
-        delivery.set_header("Content-Range", format!("bytes */{size}"));
+        set_unsatisfied_range_headers(&mut delivery, size);
     } else if *method != Method::HEAD {
         delivery.set_body(response.take_body());
     }
     Ok(CanaryOrigin::Delivered(delivery))
+}
+
+// Use only on an empty response after validating the request and origin total.
+fn set_unsatisfied_range_headers(response: &mut Response, size: u64) {
+    response.set_header("Content-Length", "0");
+    response.set_header("Content-Range", format!("bytes */{size}"));
 }
 
 /// Upload a blob to GCS (simple PUT for small files)
@@ -6095,6 +6100,35 @@ pub fn trigger_audio_extraction(hash: &str, owner: &str) -> Result<AudioExtracti
 #[cfg(test)]
 mod tests {
     #[test]
+    fn archive_read_bypasses_a_primed_older_generation_once() {
+        let mut reads = Vec::new();
+        let response = super::archive_gcs_response("7", 9, Some("bytes=1-3"), |uncached| {
+            reads.push(uncached);
+            let (generation, bytes) = if uncached { ("7", "new") } else { ("6", "old") };
+            Ok(fastly::Response::from_status(206)
+                .with_header("x-goog-generation", generation)
+                .with_header("Content-Length", "3")
+                .with_header("Content-Range", "bytes 1-3/9")
+                .with_body(bytes))
+        })
+        .unwrap();
+        assert_eq!(reads, [false, true]);
+        assert_eq!(response.into_body().into_string(), "new");
+    }
+
+    #[test]
+    fn archive_retry_revalidates_the_returned_span() {
+        let result = super::archive_gcs_response("7", 9, Some("bytes=1-3"), |uncached| {
+            Ok(fastly::Response::from_status(206)
+                .with_header("x-goog-generation", if uncached { "7" } else { "6" })
+                .with_header("Content-Length", "3")
+                .with_header("Content-Range", "bytes 2-4/9")
+                .with_body("bad"))
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn cdn_invalidation_rejects_unbounded_or_ambiguous_batches_before_dispatch() {
         let hashes: Vec<String> = (0..5).map(|n| format!("{n:064x}")).collect();
         assert!(super::validate_b2_cdn_purge_batch(&hashes[..4]).is_ok());
@@ -8491,6 +8525,51 @@ fn archive_replica(
     demand_delivery(response, size, &Method::GET, range, Some(version))
 }
 
+fn archive_gcs_response(
+    generation: &str,
+    size: u64,
+    range: Option<&str>,
+    mut fetch: impl FnMut(bool) -> Result<Response>,
+) -> Result<Response> {
+    let mut response = fetch(false)?;
+    // The immutable cache key predates archive registration and omits the GCS
+    // generation. Bypass it once if it returns an older representation.
+    if response.get_status().is_success()
+        && response.get_header_str("x-goog-generation") != Some(generation)
+    {
+        drop(response);
+        response = fetch(true)?;
+    }
+    let unsatisfied = response.get_status() == StatusCode::RANGE_NOT_SATISFIABLE;
+    if !unsatisfied {
+        response = blob_download_response(response)?;
+    }
+    // GCS may omit generation on an error. Only a validated empty 416 can
+    // omit it. All successful bytes must match the registered generation.
+    let generation_matches = match response.get_header_str("x-goog-generation") {
+        Some(observed) => observed == generation,
+        None => unsatisfied,
+    };
+    if !generation_matches
+        || !blossom_core::canary::demand_origin_matches(
+            response.get_status().as_u16(),
+            response.get_header_str("Content-Length"),
+            response.get_header_str("Content-Range"),
+            size,
+            range,
+        )
+    {
+        return Err(BlossomError::StorageError("Archive source mismatch".into()));
+    }
+    if unsatisfied {
+        let mut delivery = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
+        set_unsatisfied_range_headers(&mut delivery, size);
+        return Ok(delivery);
+    }
+    response.remove_header("x-goog-generation");
+    Ok(response)
+}
+
 /// Archive originals bypass legacy global origin policy; public policy ran at the caller.
 pub(crate) fn download_archive_original(
     hash: &str,
@@ -8507,7 +8586,7 @@ pub(crate) fn download_archive_original(
         let missing = match archive_replica(hash, range, size, receipt)? {
             CanaryOrigin::Delivered(response) => {
                 return Ok(FallbackDownloadResult {
-                    response: blob_download_response(response)?,
+                    response,
                     source: "b2".into(),
                     diagnostics: None,
                     b2_missing: false,
@@ -8516,27 +8595,15 @@ pub(crate) fn download_archive_original(
             CanaryOrigin::Missing => true,
             CanaryOrigin::Unavailable => false,
         };
-        let mut response = blob_download_response(
-            fetch_media_origin(StorageProvider::Gcs, hash, range, true, false)
-                .map_err(MediaFetchError::into_storage_error)?,
-        )?;
-        if response.get_header_str("x-goog-generation") != Some(receipt.file_id.as_str())
-            || !blossom_core::canary::demand_origin_matches(
-                response.get_status().as_u16(),
-                response.get_header_str("Content-Length"),
-                response.get_header_str("Content-Range"),
-                size,
-                range,
-            )
-        {
-            return Err(BlossomError::StorageError("Archive source mismatch".into()));
-        }
-        response.remove_header("x-goog-generation");
+        let response = archive_gcs_response(&receipt.file_id, size, range, |uncached| {
+            fetch_media_origin(StorageProvider::Gcs, hash, range, true, uncached)
+                .map_err(MediaFetchError::into_storage_error)
+        })?;
         return Ok(FallbackDownloadResult {
+            b2_missing: missing && response.get_status().is_success(),
             response,
             source: SOURCE_GCS.into(),
             diagnostics: None,
-            b2_missing: missing,
         });
     }
     if receipt.bucket != get_config("b2_media_bucket")? {

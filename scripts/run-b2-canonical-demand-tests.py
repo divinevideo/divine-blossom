@@ -19,17 +19,25 @@ class Origin(BaseHTTPRequestHandler):
         self.server.reads.append("b2" if is_b2 else "gcs")
         status = self.server.b2_status if is_b2 else self.server.gcs_status
         body = b"b2 bytes!" if is_b2 else b"gcsbytes!"
+        if status == 416:
+            body = b"origin range error"
         if status == 200 and self.headers.get("Range"):
             status, body = 206, body[1:4]
         self.send_response(status)
         if not is_b2:
-            self.send_header("x-goog-generation", self.server.generation)
+            generation = self.server.generation
+            if self.server.stale_first and self.server.reads.count("gcs") == 1:
+                generation, body = "6", b"old"
+            if status != 416:
+                self.send_header("x-goog-generation", generation)
             self.send_header("X-Goog-Meta-ArchiveAttempt", "synthetic-attempt")
             self.send_header("X-Amz-Meta-ArchiveAttempt", "synthetic-attempt")
             self.send_header("Authorization", "synthetic-origin")
         else:
             self.send_header("x-amz-version-id", self.server.version)
         self.send_header("Content-Length", str(len(body)))
+        if status == 416:
+            self.send_header("Content-Range", "bytes */10" if self.server.bad_total else "bytes */9")
         if status == 206: self.send_header("Content-Range", "bytes 1-3/9")
         self.end_headers(); self.wfile.write(body)
 
@@ -70,7 +78,14 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                 ("cookie_present",404,True,False,200,["b2","gcs"]),
                 ("archive_rollback",200,True,True,200,["gcs"]),
                 ("archive_outage",503,True,False,200,["b2","gcs"]),
-                ("archive_changed",404,True,False,502,["b2","gcs"]),
+                ("archive_stale_first",404,True,True,206,["b2","gcs","gcs"]),
+                ("archive_changed",404,True,False,502,["b2","gcs","gcs"]),
+                ("archive_cold_416",200,True,False,416,["gcs"]),
+                ("archive_warm_416",416,True,False,416,["b2"]),
+                ("archive_variant_cold_416",200,True,False,416,["gcs"]),
+                ("archive_variant_warm_416",416,True,False,416,["b2"]),
+                ("archive_bad_cold_416",200,True,False,502,["gcs"]),
+                ("archive_bad_warm_416",416,True,False,502,["b2"]),
                 ("archive_warm",200,True,False,200,["b2"]),
                 ("archive_missing",404,True,True,200,["b2","gcs"]),
                 ("archive_wrong_version",200,True,False,200,["b2","gcs"]),
@@ -81,16 +96,20 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
             ]
             for name, status, enabled, hint, expected, reads in cases:
                 server.b2_status, server.reads = status, []
+                server.stale_first = name == "archive_stale_first"
+                server.bad_total = name.startswith("archive_bad_")
                 server.generation = "8" if name == "archive_changed" else "7"
                 server.version = "wrong" if name == "archive_wrong_version" else "warm-1"
                 server.version_query = "?versionId=warm-1" if name.startswith("archive_") else ""
                 server.gcs_status = 503 if name == "gcs_unavailable" else 200
+                if name.endswith("cold_416"):
+                    server.gcs_status = 416
                 metadata = {"sha256":HASH,"size":9,"type":"video/mp4","uploaded":"2026-01-01T00:00:00Z","owner":OWNER,"status":"active"}
                 if name == "nonvideo": metadata['type'] = 'image/png'
                 if name.startswith("archive_"):
                     metadata["archive_storage"] = {"provider":"gcs", "bucket":"gcs-test", "file_id":"7"}
                 data = {f"blob:{HASH}":json.dumps(metadata)}
-                if name.startswith("archive_") and name != "archive_rollback":
+                if name.startswith("archive_") and name != "archive_rollback" and not name.endswith("cold_416"):
                     data[f"b2-ready:{HASH}"] = json.dumps({
                         "version":1, "sha256":HASH, "key":HASH, "verified_sha256":HASH,
                         "bucket":"private-test", "size":9, "verified_at":1,
@@ -108,7 +127,9 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     values.update(b2_replica_enabled='true', archive_import_gcs_enabled='false', media_read_primary='gcs', gcs_fallback_enabled='false')
                 if name == "archive_no_replica": values['b2_replica_enabled'] = 'false'
                 if name in ("hit", "archive_warm"):values['test_body'] = 'b2 bytes!'
-                if name == "range":values.update(test_range='bytes=1-3',test_body='csb')
+                if name.endswith("_416"): values["test_range"] = "bytes=9-"
+                if name.startswith("archive_variant_"): values["test_variant"] = "true"
+                if name in ("range", "archive_stale_first"):values.update(test_range='bytes=1-3',test_body='csb')
                 if name == "authorization_present":values['test_authorization'] = ''
                 if name == "cookie_present":values['test_cookie'] = ''
                 settings.write_text(json.dumps(values))

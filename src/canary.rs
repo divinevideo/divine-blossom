@@ -523,8 +523,23 @@ mod tests {
         if let Some(range) = config.get("test_range") { request.set_header("Range", range); }
         if let Some(value) = config.get("test_authorization") { request.set_header("Authorization", value); }
         if let Some(value) = config.get("test_cookie") { request.set_header("Cookie", value); }
-        let mut response = crate::storage::with_uncached_storage_for_test(|| handle_main(request)).unwrap();
+        let mut response = crate::storage::with_uncached_storage_for_test(|| {
+            if config.get("test_variant").is_some() {
+                let meta = crate::metadata::get_blob_metadata_uncached(&hash).unwrap().unwrap();
+                crate::serve_original_as_quality_variant(
+                    &request, &hash, &meta, request.get_header_str("Range"), false,
+                ).unwrap()
+            } else {
+                handle_main(request).unwrap()
+            }
+        });
         assert_eq!(response.get_status().as_u16(), expected);
+        if expected == 416 {
+            assert_eq!(response.get_header_str("Content-Range"), Some("bytes */9"));
+            assert_eq!(response.get_header_str("Content-Length"), Some("0"));
+            assert_eq!(response.get_header_str("Cache-Control"), Some("private, no-store"));
+            assert!(response.take_body().into_bytes().is_empty());
+        }
         if expected == 200 || expected == 206 {
             for private in ["x-goog-meta-archiveattempt", "x-amz-meta-archiveattempt", "authorization"] {
                 assert!(!response.contains_header(private), "leaked {private}");
