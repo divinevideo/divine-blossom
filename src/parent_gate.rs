@@ -653,8 +653,10 @@ pub(crate) fn archive_release(hash: &str, attempt: &str, expected: &str) -> Resu
 
 /// Only a persisted GCS registration receipt may outlive a later demand copy.
 /// A different release permits reading that receipt, never settling a writer.
-pub(crate) fn replay_archive_registration(hash: &str, attempt: &str, expected: &str) -> Result<()> {
-    let expected_generation = generation(expected).ok_or_else(stale)?;
+pub(crate) fn replay_archive_registration(
+    hash: &str,
+    admission: Option<(&str, &str)>,
+) -> Result<()> {
     let store = crate::metadata::open_store()?;
     let observed = match crate::kv_origin::lookup(&key(hash))? {
         Some(entry) => entry.map(parse_origin_entry).transpose()?,
@@ -669,16 +671,23 @@ pub(crate) fn replay_archive_registration(hash: &str, attempt: &str, expected: &
                     ..
                 },
             ..
-        }) if (settled_attempt_id == attempt && released_from_generation == expected)
-            || (settled_attempt_id != attempt && released_from_generation != expected) =>
-        {
+        }) => {
+            if let Some((attempt, expected)) = admission {
+                if (settled_attempt_id == attempt) != (released_from_generation == expected) {
+                    return Err(stale());
+                }
+            }
             Ok(())
         }
         Some(Observed {
             gate: Gate::Copying { attempt_id },
-            generation,
-        }) if attempt_id == attempt && generation == expected => {
-            write_archive_release(&store, hash, attempt, expected_generation)
+            generation: current,
+        }) => {
+            let (attempt, expected) = admission.ok_or_else(stale)?;
+            if attempt_id != attempt || current != expected {
+                return Err(stale());
+            }
+            write_archive_release(&store, hash, attempt, generation(expected).ok_or_else(stale)?)
         }
         Some(Observed {
             gate: Gate::Erasing {},

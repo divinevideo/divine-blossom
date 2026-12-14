@@ -250,16 +250,23 @@ fn admit(i: &Item) -> Result<serde_json::Value> {
 }
 
 fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
-    if let Some(a) = record.admission.as_ref().filter(|a| {
+    let matching = record.admission.as_ref().filter(|a| {
         record.copy_admission != Some(true) && a.owner == i.owner && a.attempt == i.attempt
-    }) {
+    });
+    if receipt.version == 2 {
+        // Another owner can replace the retained admission. The saved receipt
+        // still needs a gate check, but has no authority to release that writer.
+        let admission = match matching {
+            Some(a) => Some((a.attempt.as_str(), a.generation.as_deref().ok_or_else(invalid)?)),
+            None => None,
+        };
+        with_stage(Stage::ParentRelease, || {
+            parent_gate::replay_archive_registration(&i.sha256, admission)
+        })?;
+    } else if let Some(a) = matching {
         let generation = a.generation.as_deref().ok_or_else(invalid)?;
         with_stage(Stage::ParentRelease, || {
-            if receipt.version == 2 {
-                parent_gate::replay_archive_registration(&i.sha256, &a.attempt, generation)
-            } else {
-                parent_gate::archive_release(&i.sha256, &a.attempt, generation)
-            }
+            parent_gate::archive_release(&i.sha256, &a.attempt, generation)
         })?;
     }
     Ok(serde_json::json!({"receipt":receipt}))
@@ -881,10 +888,20 @@ mod tests {
         registration.file_id = Some("7".into());
         let result = call(&registration, "register-gcs");
         assert_eq!(result["items"][0]["ok"], true);
+        // A later owner replaces the admission while the first receipt stays valid.
+        let shared = sample("a", "d", "e");
+        let mut second = shared.clone();
+        second.generation = Some(admit(&shared).unwrap()["generation"].as_str().unwrap().into());
+        second.bucket = registration.bucket.clone();
+        second.file_id = registration.file_id.clone();
+        let second_result = call(&second, "register-gcs");
+        assert_eq!(second_result["items"][0]["ok"], true);
         let hash = &item.sha256;
         let gate = format!("b2-sync:v1:{hash}");
         let worker = "demand-worker";
         let generation = parent_gate::archive_claim(hash, worker).unwrap();
+        assert_eq!(call(&shared, "admit")["items"][0]["error"], "retry");
+        assert_eq!(call(&second, "register-gcs")["items"][0]["error"], "retry");
         assert_eq!(
             call(&registration, "register-gcs")["items"][0]["error"],
             "retry"
@@ -894,6 +911,8 @@ mod tests {
         parent_gate::archive_check(hash, worker, &generation).unwrap();
         parent_gate::archive_release(hash, worker, &generation).unwrap();
         let released = fixture_origin(&gate).unwrap();
+        assert_eq!(call(&shared, "admit"), second_result);
+        assert_eq!(call(&second, "register-gcs"), second_result);
         assert_eq!(call(&registration, "register-gcs"), result);
         assert_eq!(call(&item, "admit"), result);
         assert_eq!(fixture_origin(&gate).unwrap(), released);
@@ -921,6 +940,8 @@ mod tests {
         .is_err());
         parent_gate::claim_erasure(&metadata::open_store().unwrap(), hash).unwrap();
         let erasing = fixture_origin(&gate).unwrap();
+        assert_eq!(call(&shared, "admit")["items"][0]["error"], "policy_denied");
+        assert_eq!(call(&second, "register-gcs")["items"][0]["error"], "policy_denied");
         assert_eq!(
             call(&registration, "register-gcs")["items"][0]["error"],
             "policy_denied"
@@ -932,7 +953,7 @@ mod tests {
         // complete its own exact CAS and leave a normal release sentinel.
         let interrupted = "f".repeat(64);
         let original = parent_gate::archive_claim(&interrupted, &item.attempt).unwrap();
-        parent_gate::replay_archive_registration(&interrupted, &item.attempt, &original).unwrap();
+        parent_gate::replay_archive_registration(&interrupted, Some((&item.attempt, &original))).unwrap();
         assert!(!parent_gate::archive_owned(&interrupted, &item.attempt).unwrap());
         parent_gate::archive_release(&interrupted, &item.attempt, &original).unwrap();
     }
@@ -996,7 +1017,7 @@ mod tests {
         copy.bucket = i.bucket.clone();
         copy.file_id = i.file_id.clone();
         assert_eq!(call(&copy, "register-gcs")["items"][0]["error"], "invalid");
-        assert_eq!(call(&copy, "admit")["items"][0]["ok"], true);
+        assert_eq!(call(&copy, "admit")["items"][0]["error"], "retry");
         assert!(parent_gate::archive_owned(&copy.sha256, &copy.attempt).unwrap());
         assert_eq!(call(&copy, "settle")["items"][0]["ok"], true);
 

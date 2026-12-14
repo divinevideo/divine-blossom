@@ -374,8 +374,9 @@ handlers separately for processing and moderation side effects.
 
 Tagged originals use this policy independently of global media origin flags.
 An absent readiness record or a missing pinned version can trigger demand.
-Stale readiness, an incorrect B2 version response, or an outage falls back to
-GCS without requesting a copy. A mismatched GCS generation fails closed.
+Canonical playback falls back to GCS without requesting a copy on stale
+readiness, an incorrect B2 version response or an outage. The CDN and demand
+canary reject an incorrect B2 version. A mismatched GCS generation fails closed.
 The direct canary and CDN also check the registered source bucket and
 generation. A B2-only canary returns unavailable for stale readiness.
 GCS demand-cache entries include the registered generation in their identity.
