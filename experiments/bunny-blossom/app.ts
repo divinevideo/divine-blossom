@@ -2712,6 +2712,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unlinked = 0;
       let skippedHeld = 0;
       let malformed = 0;
+      let activeIntent: PurgeItem["id"] | undefined;
       const failedHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
@@ -2810,6 +2811,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                 },
                 {
                   requireUnquarantined: true,
+                  onPurgeIntent: (id) => {
+                    activeIntent = id;
+                  },
                   purge: last
                     ? {
                       reason: "admin_vanish",
@@ -2828,6 +2832,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               outstanding.add(row.hash);
               casSkipped = true;
             }
+            activeIntent = undefined;
           }
           if (casSkipped) {
             break;
@@ -2913,6 +2918,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       } catch {
         // Ownership and the outbox are independently readable. A scan
         // outage must not hide jobs detached by a previous request.
+        // The marker for a failed B2 tombstone belongs to the failed
+        // attempt. It remains durable for retry, but is not deferred work.
+        if (activeIntent !== undefined) failedIds.push(activeIntent);
         let queued = 0;
         try {
           queued = await config.catalog.countPendingVanish?.(pubkey, false, failedIds) ?? 0;

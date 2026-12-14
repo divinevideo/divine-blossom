@@ -1300,3 +1300,66 @@ Deno.test("duplicate B2 intents share a single version batch per request", async
   equal(batches, 2);
   equal(await catalog.countPendingVanish(OWNER), 0);
 });
+
+Deno.test("failed tombstone PUTs count as errors only and remain retryable with or without holds", async () => {
+  for (const held of [false, true]) {
+    const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+    let fail = false;
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (
+        fail && input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")
+      ) {
+        return Promise.reject(new Error("canonical PUT failed"));
+      }
+      return fetcher(input, init);
+    });
+    await catalog.cas(HASH, null, ROW);
+    if (held) {
+      await catalog.cas(HASH2, null, {
+        ...ROW,
+        hash: HASH2,
+        uploaded: ROW.uploaded + 1,
+        held: true,
+      });
+    }
+    const adminToken = "synthetic-admin-token-1234567890";
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken },
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const post = () =>
+      app(
+        new Request("https://media.invalid/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ pubkey: OWNER }),
+        }),
+      );
+    fail = true;
+    const attempt = await post();
+    equal(attempt.status, held ? 202 : 503);
+    const body = await attempt.json();
+    equal(body.errors, 1);
+    equal(body.pending, held ? 1 : 0);
+    equal(await catalog.countPendingVanish(OWNER), 1);
+    fail = false;
+    for (const key of objects.keys()) if (key.startsWith("writers/")) objects.delete(key);
+    const retry = await post();
+    equal(retry.status, held ? 202 : 200);
+    equal((await retry.json()).fully_deleted, 1);
+    equal(await catalog.countPendingVanish(OWNER), 0);
+  }
+});

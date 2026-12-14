@@ -411,6 +411,7 @@ export class B2Catalog implements Catalog {
         createdAt,
         vanishOwner,
         decoded.revision,
+        options.onPurgeIntent,
       );
     }
 
@@ -732,10 +733,12 @@ export class B2Catalog implements Catalog {
     now: number,
     vanishOwner?: string | null,
     deletionRevision?: number,
+    onPurgeIntent?: CasOptions["onPurgeIntent"],
   ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
     const id = `${Date.now()}-${crypto.randomUUID()}`;
+    onPurgeIntent?.(id);
     const item: PurgeItem = {
       id,
       hash: normalizedHash,
