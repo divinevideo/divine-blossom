@@ -62,6 +62,17 @@ pub(crate) fn enabled() -> bool {
     matches!(settings(), Ok(Some(_)))
 }
 
+/// Whether the current request can perform a KV origin read without exceeding the
+/// Fastly secret-store budget (returns `true` when KV origin is not configured,
+/// since no secret read is required).
+pub(crate) fn can_read_origin() -> bool {
+    let store_configured = crate::storage::optional_config(STORE_ID_CONFIG)
+        .ok()
+        .flatten()
+        .is_some_and(|value| !value.trim().is_empty());
+    !store_configured || crate::request_bindings::can_read_secret(TOKEN_SECRET)
+}
+
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {

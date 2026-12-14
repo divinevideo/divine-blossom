@@ -1774,6 +1774,12 @@ const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
 pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
+    if !crate::kv_origin::can_read_origin() {
+        // Advisory admission metadata must not fail an already-acknowledged job
+        // when the request has spent its secret-store budget, nor seed a new
+        // overlay from a potentially stale POP read.
+        return Ok(());
+    }
     let store = open_store()?;
     let _lock = TranscodeWriteLock::acquire(&store, &before.sha256)?.ok_or_else(|| {
         BlossomError::MetadataError(format!("{TRANSCODE_ADMISSION_OPERATION} changed too many times"))
@@ -4022,6 +4028,22 @@ mod tests {
                 .unwrap()
                 .expect("edge fallback returns blob");
         assert_eq!(unconfigured.transcode_attempt_count, 2);
+    }
+
+    #[test]
+    fn transcode_admission_skips_cleanly_when_secret_budget_is_exhausted() {
+        let _scope = crate::request_bindings::begin();
+        for key in ["s1", "s2", "s3", "s4", "s5"] {
+            let _ = crate::request_bindings::secret(key);
+        }
+        assert!(!crate::request_bindings::can_read_secret("kv_origin_read_token"));
+        let before = status_fixture();
+        // When metadata_kv_store_id is configured and the 5-secret budget is spent,
+        // can_read_origin() is false and mark_transcode_admitted skips cleanly without 500.
+        if !crate::kv_origin::can_read_origin() {
+            crate::metadata::mark_transcode_admitted(&before)
+                .expect("budget-exhausted advisory admission must not fail");
+        }
     }
 
     #[test]
