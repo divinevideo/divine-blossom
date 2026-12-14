@@ -1253,3 +1253,50 @@ Deno.test("ownership added behind a stale key during a failed purge keeps B2 pen
   equal(result.errors, 1);
   equal(result.pending, 1);
 });
+
+Deno.test("duplicate B2 intents share a single version batch per request", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  await catalog.cas(HASH, null, ROW);
+  // Simulate the first writer persisting its intent but losing its metadata PUT.
+  await catalog.enqueuePurge(HASH, "admin_vanish", true, ROW.uploaded, OWNER, 2);
+  let batches = 0;
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () =>
+        Promise.resolve(
+          ++batches === 1 ? { deleted: 20, remaining: true } : { deleted: 1, remaining: false },
+        ),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+  const post = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+  const first = await post();
+  equal(first.status, 202);
+  equal((await first.json()).fully_deleted, 0);
+  equal(batches, 1);
+  const done = await post();
+  equal(done.status, 200);
+  equal((await done.json()).fully_deleted, 1);
+  equal(batches, 2);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+});

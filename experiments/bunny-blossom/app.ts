@@ -549,6 +549,33 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
   }
 
+  // An interrupted B2 tombstone PUT can leave several durable jobs for
+  // one deletion revision. Never spend a second physical batch on it in
+  // the same request. Each job still needs its own acknowledgement.
+  function purgeBatch() {
+    const outcomes = new Map<string, Awaited<ReturnType<typeof executePurgeItem>>>();
+    return async (item: PurgeItem) => {
+      if (!item.vanishOwner || item.deletionRevision === undefined) return executePurgeItem(item);
+      const key = `${item.hash}:${item.deletionRevision}`;
+      const prior = outcomes.get(key);
+      if (!prior) {
+        const result = await executePurgeItem(item);
+        outcomes.set(key, result);
+        return result;
+      }
+      try {
+        if (prior === "completed" || prior === "superseded") {
+          await config.catalog.completePurge(item.id);
+          return "superseded";
+        }
+        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+        return prior;
+      } catch {
+        return "error";
+      }
+    };
+  }
+
   async function bestEffortPurge(hash: string, reason: string, deleteB2 = false): Promise<void> {
     await config.catalog.enqueuePurge(hash, reason, deleteB2, now());
     if (config.purger && !deleteB2) {
@@ -2415,8 +2442,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let completed = 0;
       let deferred = 0;
       let errors = 0;
+      const run = purgeBatch();
       for (const item of due) {
-        const outcome = await executePurgeItem(item);
+        const outcome = await run(item);
         if (outcome === "completed" || outcome === "superseded") {
           completed++;
         } else if (outcome === "error") {
@@ -2677,6 +2705,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let skippedHeld = 0;
       let malformed = 0;
       const failedHashes = new Set<string>();
+      const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
       // and the queue without counting the failed attempt as deferred.
       const outstanding = new Set<string>();
@@ -2811,11 +2840,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
         const queued = await config.catalog.listPendingVanishPurges(pubkey, maxMutations);
-        const failedIds: PurgeItem["id"][] = [];
+        const run = purgeBatch();
         for (const item of queued) outstanding.add(item.hash);
         for (const item of queued) {
           outstanding.delete(item.hash);
-          const outcome = await executePurgeItem(item);
+          const outcome = await run(item);
           if (outcome === "deferred") outstanding.add(item.hash);
           if (outcome === "completed") completedHashes.add(item.hash);
           else if (outcome === "error") {
@@ -2875,8 +2904,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           next_cursor: casSkipped ? startCursor : scanCursor,
         });
       } catch {
-        const pending = skippedHeld + remainingOwned + outstanding.size + Number(anotherPage) +
-          Number(unresolvedPrefix);
+        // Ownership and the outbox are independently readable. A scan
+        // outage must not hide jobs detached by a previous request.
+        let queued = 0;
+        try {
+          queued = await config.catalog.countPendingVanish?.(pubkey, false, failedIds) ?? 0;
+        } catch {
+          // Retain the lower bound observed locally if both reads fail.
+        }
+        const pending = skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
+          Number(anotherPage) + Number(unresolvedPrefix);
         return jsonResp(pending ? 202 : 503, {
           ...initial,
           fully_deleted: completedHashes.size,

@@ -3529,7 +3529,13 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
     equal(result.errors, 1);
     equal(result.skipped_held, 1);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
+    // A second request can still discover the deferred job even when
+    // discovering the remaining ownership fails.
     ctx.catalog.list = () => Promise.reject(new Error("unavailable"));
+    const retry = await post();
+    equal(retry.status, 202);
+    equal((await retry.json()).pending, 1);
+    ctx.catalog.countPendingVanish = () => Promise.reject(new Error("unavailable"));
     const failed = await post();
     const failure = await failed.json();
     equal(failed.status, 503);
