@@ -120,6 +120,80 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_remote_sql_batch_rolls_back_partial_owner_writes_and_checks_tombstones(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        db.executescript(Path(__file__).with_name("schema.sql").read_text())
+
+        def pipeline(req, timeout):
+            batch, close = json.loads(req.data)["requests"]
+            self.assertEqual((batch["type"], close["type"]), ("batch", "close"))
+            results, errors = [], []
+            for step in batch["batch"]["steps"]:
+                cond = step.get("condition")
+                if cond:
+                    check = cond.get("cond", cond)
+                    self.assertEqual(check["type"], "ok")
+                    ok = results[check["step"]] is not None
+                    if ok == (cond["type"] == "not"):
+                        results.append(None)
+                        errors.append(None)
+                        continue
+                stmt = step["stmt"]
+                args = [arg.get("value") for arg in stmt.get("args", [])]
+                try:
+                    rows = db.execute(stmt["sql"], args).fetchall()
+                    results.append({"rows": rows})
+                    errors.append(None)
+                except sqlite3.Error:
+                    results.append(None)
+                    errors.append({"message": "synthetic failure"})
+            result = {"step_results": results, "step_errors": errors}
+            return io.BytesIO(json.dumps({"results": [
+                {"type": "ok", "response": {"type": "batch", "result": result}},
+                {"type": "ok", "response": {"type": "close"}},
+            ]}).encode())
+
+        options = dict(sql_url="https://catalog.invalid", sql_token="synthetic",
+                       tombstones={H1}, refs_by_hash={H1: [OWNER, "d" * 64]})
+        db.execute("""CREATE TRIGGER interrupt_owner BEFORE INSERT ON blob_owners
+                      WHEN NEW.owner LIKE 'd%' BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+        with mock.patch("urllib.request.urlopen", side_effect=pipeline):
+            with self.assertRaisesRegex(RuntimeError, "libSQL"):
+                migrate_entries([], **options)
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(db.execute("SELECT * FROM blob_owners").fetchall(), [])
+            self.assertEqual(db.execute("SELECT * FROM blobs").fetchall(), [])
+            db.execute("DROP TRIGGER interrupt_owner")
+            migrate_entries([], **options)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM blob_owners").fetchone(), (2,))
+            db.execute("DELETE FROM blob_owners")
+            with self.assertRaisesRegex(RuntimeError, "reconcile"):
+                migrate_entries([], **options)
+
+    def test_reconcile_older_sql_import_missing_tombstone_owners_without_reattaching(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.db"
+            # Previous importer emitted held, deleted rows with an empty owners array.
+            migrate_entries([], tombstones={H1}, sqlite_path=path)
+            source = dict(tombstones={H1}, refs_by_hash={H1: [OWNER]})
+            with self.assertRaisesRegex(RuntimeError, "reconcile"):
+                migrate_entries([], sqlite_path=path, **source)
+            conn = sqlite3.connect(path)
+            try:
+                self.assertEqual(conn.execute("SELECT owner FROM blob_owners").fetchall(), [])
+                self.assertEqual(json.loads(conn.execute("SELECT body FROM blobs").fetchone()[0])["owners"], [])
+            finally:
+                conn.close()
+            fresh = Path(folder) / "rebuilt.db"
+            migrate_entries([], sqlite_path=fresh, **source)
+            migrate_entries([], sqlite_path=fresh, **source)
+            conn = sqlite3.connect(fresh)
+            try:
+                self.assertEqual(conn.execute("SELECT owner FROM blob_owners").fetchall(), [(OWNER,)])
+            finally:
+                conn.close()
+
     def test_preview_and_already_upgraded_catalogs_repair_missing_owner_indexes(self):
         schema = Path(__file__).with_name("schema.sql").read_text().split("-- Repair pre-vanish")[0]
         for preview in (True, False):

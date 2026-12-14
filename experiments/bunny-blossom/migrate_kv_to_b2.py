@@ -504,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.from_backup) == bool(args.kv_store_id):
         parser.error("Provide exactly one of --from-backup or --kv-store-id")
 
+    if args.skip_existing and (args.from_backup or args.quarantine_only):
+        parser.error("--skip-existing requires live blob import with --kv-store-id")
+
     b2: B2S3Client | None = None
     if not args.dry_run:
         cfg = load_b2_config(args.b2_key_file)

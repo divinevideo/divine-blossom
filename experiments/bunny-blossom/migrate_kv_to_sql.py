@@ -125,6 +125,29 @@ def transform_kv_blob(
     return record
 
 
+# Previously imported rows may be missing source owners. Detect conflicts
+# without restoring a reference that the runtime intentionally detached.
+TOMBSTONE_CONFLICT = """
+SELECT 1 WHERE NOT EXISTS (
+    SELECT 1 FROM blobs b WHERE b.hash = ? AND b.held = 1 AND b.status = 'deleted'
+      AND json_extract(b.body, '$.held') = 1 AND json_extract(b.body, '$.status') = 'deleted'
+      AND NOT EXISTS (
+          SELECT 1 FROM json_each(?) src
+          WHERE NOT EXISTS (
+              SELECT 1 FROM blob_owners o WHERE o.hash = b.hash AND o.owner = src.value
+          ) OR NOT EXISTS (
+              SELECT 1 FROM json_each(
+                  CASE WHEN json_type(b.body, '$.owners') = 'array'
+                       THEN json_extract(b.body, '$.owners')
+                       ELSE json_array(json_extract(b.body, '$.owner')) END
+              ) canonical WHERE lower(canonical.value) = src.value
+          )
+      )
+)
+"""
+RECONCILE_ERROR = "SQL tombstone differs from source, reconcile ownership and holds before enabling deletes"
+
+
 def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]]]:
     """Produce parameterized SQL statements to idempotently seed a missing blob and its owners.
 
@@ -168,6 +191,8 @@ def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]
             encoded,
         ],
     ))
+    if record["held"]:
+        stmts.append((TOMBSTONE_CONFLICT, [record["hash"], json.dumps(record["owners"])]))
     return stmts
 
 
@@ -181,11 +206,20 @@ def _libsql_arg(val: Any) -> dict[str, Any]:
 
 def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[Any]]]) -> None:
     http_url = sql_url.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
-    requests_list = [
-        {"type": "execute", "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args]}}
-        for sql, args in stmts
-    ]
-    requests_list.append({"type": "close"})
+    # A pipeline alone does not stop later requests on error. Chain Hrana
+    # steps so a failed owner insert cannot commit a blob without its index.
+    steps = [{"stmt": {"sql": "BEGIN IMMEDIATE"}}]
+    for sql, args in [*stmts, ("COMMIT", [])]:
+        steps.append({
+            "condition": {"type": "ok", "step": len(steps) - 1},
+            "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args], "want_rows": sql == TOMBSTONE_CONFLICT},
+        })
+    commit = len(steps) - 1
+    steps.append({
+        "condition": {"type": "not", "cond": {"type": "ok", "step": commit}},
+        "stmt": {"sql": "ROLLBACK"},
+    })
+    requests_list = [{"type": "batch", "batch": {"steps": steps}}, {"type": "close"}]
     req = urllib.request.Request(
         http_url,
         data=json.dumps({"requests": requests_list}).encode(),
@@ -194,9 +228,16 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         result = json.loads(resp.read().decode())
-    for item in result.get("results", []):
-        if item.get("type") == "error":
-            raise RuntimeError(f"libSQL batch error: {item.get('error')}")
+    results = result.get("results", [])
+    if len(results) != 2 or any(item.get("type") != "ok" for item in results):
+        raise RuntimeError("libSQL pipeline failed or returned an incomplete response")
+    batch = results[0]["response"]["result"]
+    rows = batch["step_results"]
+    if any(batch["step_errors"]) or len(rows) <= commit or any(r is None for r in rows[:commit + 1]):
+        raise RuntimeError("libSQL import batch failed, verify the catalog before retrying")
+    for i, (sql, _) in enumerate(stmts, start=1):
+        if sql == TOMBSTONE_CONFLICT and rows[i].get("rows") != []:
+            raise RuntimeError(RECONCILE_ERROR)
 
 
 def list_fastly_kv_keys(
@@ -489,7 +530,9 @@ def migrate_entries(
                 with conn:
                     for rec in records:
                         for sql, args in build_upsert_statements(rec):
-                            conn.execute(sql, args)
+                            cursor = conn.execute(sql, args)
+                            if sql == TOMBSTONE_CONFLICT and cursor.fetchone() is not None:
+                                raise RuntimeError(RECONCILE_ERROR)
                         written += 1
                     for sql, args in hold_stmts:
                         conn.execute(sql, args)

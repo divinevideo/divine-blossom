@@ -159,6 +159,11 @@ class MigrateKvToB2Test(unittest.TestCase):
                 self.assertNotIn(f"quarantine/{h}/released", objects)
                 self.assertEqual(list(self.import_backup(backup, "--quarantine-only")), [hold])
 
+    def test_backup_rejects_unsupported_skip_existing_before_writing(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit):
+            self.import_backup({"blob:" + "a" * 64: {"status": "active"}}, "--skip-existing")
+        self.assertIn("--skip-existing", stderr.getvalue())
+
     def test_incomplete_or_malformed_backups_are_rejected(self):
         h = "a" * 64
         for bad in ({"data": {}, "count": 1}, {f"refs:{h}": {}}, {f"quarantine:v1:{h}": []}):

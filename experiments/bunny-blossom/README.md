@@ -118,10 +118,18 @@ blob absent from its owner's list. Resolve skipped records and mismatches before
 unlisted legacy holds. Keep legacy owner lists read-only while the overlay is in use because its
 cursors are offsets. Clear the verification flag before changing the import or fallback source.
 
-Both importers accept a flat KV map or the JSON envelope from `scripts/backup_kv_store.py`. When
-upgrading a catalog previously built from a B2 backup import, verify all owners and holds against
-the original inventory before enabling deletes. Rebuild incomplete records from a complete backup in
-a fresh catalog. Backfilling indexes alone cannot restore missing references.
+For **every SQL or B2 catalog previously imported from KV**, including standalone catalogs without
+fallback, compare every owner, owner index and hold with the frozen source before enabling deletes.
+Check tombstone-only hashes against `refs:*`. Earlier importers could write an empty owner array
+even when references existed. A schema upgrade cannot distinguish this case from a deliberate
+detach. Replaying a SQL import checks source tombstones against stored holds, owners and indexes. If
+they conflict, keep deletes off and reconcile any subsequent changes before rebuilding in a fresh
+catalog from a complete source. After a failed remote import, also check for partial records from
+earlier tools. A successful retry alone cannot verify the inventory.
+
+Both importers accept a flat KV map or the JSON envelope from `scripts/backup_kv_store.py`. Restore
+B2 backups into a fresh bucket or prefix. The B2 importer rejects `--skip-existing` with a backup or
+a quarantine-only scan. The option applies only to live blob imports.
 
 Use lowercase hash keys for live blobs and references. Start a fresh scan when upgrading the live B2
 importer. Discard checkpoints from older versions. The live B2 importer processes all tombstones
