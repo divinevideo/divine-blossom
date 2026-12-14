@@ -22,6 +22,7 @@ import {
   type Config,
   evaluateAccess,
   normalizeStatus,
+  type PurgeItem,
   type SubtitleJob,
 } from "./types.ts";
 
@@ -432,15 +433,72 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   const browserMaxAge = config.cache?.browserMaxAgeSecs ?? 300;
   const edgeMaxAge = config.cache?.edgeMaxAgeSecs ?? 86400;
 
-  async function listForVanish(owner: string, cursor: string | null) {
+  async function listForVanish(owner: string, cursor: string | null, limit = 100) {
     try {
-      return await config.catalog.list(owner, 100, cursor, {
+      return await config.catalog.list(owner, limit, cursor, {
         includeRestricted: true,
         includeQuarantined: true,
+        includeAllOwned: true,
       });
     } catch (err) {
       if (err instanceof Error && err.message === "invalid cursor") return null;
       throw err;
+    }
+  }
+
+  async function executePurgeItem(item: PurgeItem): Promise<"completed" | "deferred" | "error"> {
+    try {
+      const currentRow = await config.catalog.get(item.hash);
+      const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
+      const waitingForHoldRelease = item.deleteB2 &&
+        ((!currentRow && currentHolds.length > 0) ||
+          (currentRow?.status === "deleted" &&
+            currentRow.cleanupPending &&
+            (currentRow.held || currentHolds.length > 0)));
+      const allowB2Delete = item.deleteB2 &&
+        currentHolds.length === 0 &&
+        (!currentRow ||
+          (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
+      if (allowB2Delete) {
+        if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
+        const res = await config.blobs.deletePrefix(item.hash, async () => {
+          const [latest, holds] = await Promise.all([
+            config.catalog.get(item.hash),
+            config.catalog.getQuarantineHolds(item.hash),
+          ]);
+          return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
+            holds.length === 0;
+        });
+        if (res.remaining) {
+          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+          return "deferred";
+        }
+      }
+      if (config.purger) {
+        await config.purger.purgeHash(item.hash);
+      }
+      if (waitingForHoldRelease) {
+        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+        return "deferred";
+      }
+      if (allowB2Delete && currentRow) {
+        if (
+          !await config.catalog.cas(item.hash, currentRow.revision, {
+            ...currentRow,
+            revision: currentRow.revision + 1,
+            cleanupPending: false,
+          })
+        ) {
+          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+          return "deferred";
+        }
+      }
+      await config.catalog.completePurge(item.id);
+      return "completed";
+    } catch {
+      const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
+      await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+      return "error";
     }
   }
 
@@ -1969,7 +2027,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let casSkipped = false;
       for (const row of page.items) {
         const holds = await config.catalog.getQuarantineHolds(row.hash);
-        if (row.held || holds.length > 0) {
+        if (row.held || holds.length > 0 || row.gate !== null) {
           skippedHeld++;
           continue;
         }
@@ -1987,7 +2045,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (
           await config.catalog.cas(row.hash, row.revision, next, {
             requireUnquarantined: true,
-            purge: last ? { reason: "user_vanish", deleteB2: true, createdAt: now() } : undefined,
+            purge: last
+              ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
+              : undefined,
           })
         ) {
           if (last) {
@@ -2289,61 +2349,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let deferred = 0;
       let errors = 0;
       for (const item of due) {
-        try {
-          const currentRow = await config.catalog.get(item.hash);
-          const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
-          const waitingForHoldRelease = item.deleteB2 &&
-            ((!currentRow && currentHolds.length > 0) ||
-              (currentRow?.status === "deleted" &&
-                currentRow.cleanupPending &&
-                (currentRow.held || currentHolds.length > 0)));
-          const allowB2Delete = item.deleteB2 &&
-            currentHolds.length === 0 &&
-            (!currentRow ||
-              (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
-          if (allowB2Delete) {
-            if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
-            const res = await config.blobs.deletePrefix(item.hash, async () => {
-              const [latest, holds] = await Promise.all([
-                config.catalog.get(item.hash),
-                config.catalog.getQuarantineHolds(item.hash),
-              ]);
-              return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
-                holds.length === 0;
-            });
-            if (res.remaining) {
-              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-              deferred++;
-              continue;
-            }
-          }
-          if (config.purger) {
-            await config.purger.purgeHash(item.hash);
-          }
-          if (waitingForHoldRelease) {
-            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
-            deferred++;
-            continue;
-          }
-          if (allowB2Delete && currentRow) {
-            if (
-              !await config.catalog.cas(item.hash, currentRow.revision, {
-                ...currentRow,
-                revision: currentRow.revision + 1,
-                cleanupPending: false,
-              })
-            ) {
-              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-              deferred++;
-              continue;
-            }
-          }
-          await config.catalog.completePurge(item.id);
+        const outcome = await executePurgeItem(item);
+        if (outcome === "completed") {
           completed++;
-        } catch {
-          const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
-          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+        } else if (outcome === "error") {
           errors++;
+          deferred++;
+        } else {
           deferred++;
         }
       }
@@ -2539,68 +2551,178 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!isAdminRequest(req, config.secrets)) {
         return jsonResp(401, { error: "Admin authentication required" });
       }
-      const body = await readJson<{ pubkey?: string }>(req);
+      const body = await readJson<{ pubkey?: string; reason?: string }>(req);
       const pubkey = body.pubkey?.toLowerCase() ?? "";
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
-      const cursor = url.searchParams.get("cursor");
-      const page = await listForVanish(pubkey, cursor);
-      if (!page) return jsonResp(400, { error: "invalid cursor" });
-      let erased = 0;
+      const explicitCursor = url.searchParams.get("cursor");
+      const cursorless = explicitCursor === null;
+      let startCursor = explicitCursor;
+      if (cursorless && config.catalog.getVanishCursor) {
+        startCursor = await config.catalog.getVanishCursor(pubkey);
+      }
+
+      let fullyDeleted = 0;
       let unlinked = 0;
       let skippedHeld = 0;
+      let errors = 0;
+      let queuedWithoutInlineDrain = 0;
       let casSkipped = false;
-      for (const row of page.items) {
-        const holds = await config.catalog.getQuarantineHolds(row.hash);
-        if (row.held || holds.length > 0) {
-          skippedHeld++;
-          continue;
-        }
-        const owners = row.owners.filter((k) => k !== pubkey);
-        const last = owners.length === 0;
-        if (
-          await config.catalog.cas(
-            row.hash,
-            row.revision,
-            {
-              ...row,
-              owners,
-              revision: row.revision + 1,
-              status: last ? "deleted" : row.status,
-              cleanupPending: last || row.cleanupPending,
-              deletedAt: last ? now() : row.deletedAt,
-              ownerDeleted: undefined,
-            },
-            {
-              requireUnquarantined: true,
-              purge: last
-                ? { reason: "admin_vanish", deleteB2: true, createdAt: now() }
-                : undefined,
-            },
-          )
-        ) {
-          if (last) {
-            erased++;
-          } else {
-            unlinked++;
+      let scanCursor: string | null = startCursor;
+      const attemptedPurgeIds = new Set<number>();
+
+      // 1. Drain any previously queued vanish erasures for this account before
+      // scanning more owned blobs.
+      if (config.catalog.listPendingVanishPurges) {
+        const existingPending = await config.catalog.listPendingVanishPurges(pubkey, 20);
+        for (const item of existingPending) {
+          attemptedPurgeIds.add(item.id);
+          const outcome = await executePurgeItem(item);
+          if (outcome === "completed") {
+            fullyDeleted++;
+          } else if (outcome === "error") {
+            errors++;
           }
-        } else {
-          casSkipped = true;
         }
       }
-      const remaining = page.nextCursor !== null || casSkipped;
-      const pending = skippedHeld + (remaining ? 1 : 0);
-      const vanished = !remaining && skippedHeld === 0;
+
+      // 2. Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
+      // Explicit-cursor callers advance one page; cursorless callers (like funnelcake-janitor)
+      // advance across leading empty pages within a bounded per-call budget and persist the
+      // resume cursor so retries never stall on empty or held prefix pages.
+      const maxSteps = cursorless ? 10 : 1;
+      const maxMutations = cursorless ? 20 : 100;
+      let mutations = 0;
+      let steps = 0;
+      while (steps < maxSteps) {
+        const pageLimit = cursorless ? Math.max(1, maxMutations - mutations) : 100;
+        const page = await listForVanish(pubkey, scanCursor, pageLimit);
+        if (!page) {
+          if (cursorless && scanCursor !== null && config.catalog.setVanishCursor) {
+            await config.catalog.setVanishCursor(pubkey, null, now());
+            scanCursor = null;
+            continue;
+          }
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        steps++;
+        for (const row of page.items) {
+          const holds = await config.catalog.getQuarantineHolds(row.hash);
+          if (row.held || holds.length > 0 || row.gate !== null) {
+            skippedHeld++;
+            continue;
+          }
+          const owners = row.owners.filter((k) => k !== pubkey);
+          const last = owners.length === 0;
+          if (
+            await config.catalog.cas(
+              row.hash,
+              row.revision,
+              {
+                ...row,
+                owners,
+                revision: row.revision + 1,
+                status: last ? "deleted" : row.status,
+                cleanupPending: last || row.cleanupPending,
+                deletedAt: last ? now() : row.deletedAt,
+                ownerDeleted: undefined,
+              },
+              {
+                requireUnquarantined: true,
+                purge: last
+                  ? {
+                    reason: "admin_vanish",
+                    deleteB2: true,
+                    createdAt: now(),
+                    vanishOwner: pubkey,
+                  }
+                  : undefined,
+              },
+            )
+          ) {
+            mutations++;
+            if (last) {
+              if (!config.catalog.listPendingVanishPurges) {
+                queuedWithoutInlineDrain++;
+              }
+            } else {
+              unlinked++;
+            }
+          } else {
+            casSkipped = true;
+          }
+        }
+        if (casSkipped) {
+          break;
+        }
+        scanCursor = page.nextCursor;
+        if (scanCursor === null || mutations >= maxMutations) {
+          break;
+        }
+      }
+
+      if (cursorless && config.catalog.setVanishCursor) {
+        await config.catalog.setVanishCursor(pubkey, casSkipped ? startCursor : scanCursor, now());
+      }
+
+      // 3. Attempt inline B2 erasure + CDN purge for newly queued vanish items
+      // so healthy accounts complete cleanly while failures remain durably pending.
+      if (config.catalog.listPendingVanishPurges) {
+        const queuedNow = await config.catalog.listPendingVanishPurges(pubkey, 20);
+        for (const item of queuedNow) {
+          if (attemptedPurgeIds.has(item.id)) continue;
+          attemptedPurgeIds.add(item.id);
+          const outcome = await executePurgeItem(item);
+          if (outcome === "completed") {
+            fullyDeleted++;
+          } else if (outcome === "error") {
+            errors++;
+          }
+        }
+      }
+
+      // 4. Account-wide completion verification: never report vanished: true / 200
+      // while any durable purge marker, held/gated blob, or earlier-page owned blob remains.
+      const pendingOutbox = config.catalog.countPendingVanish
+        ? await config.catalog.countPendingVanish(pubkey)
+        : queuedWithoutInlineDrain;
+      const hasMorePages = scanCursor !== null || casSkipped;
+      let remainingOwned = 0;
+      if (
+        !hasMorePages &&
+        skippedHeld === 0 &&
+        pendingOutbox === 0 &&
+        errors === 0 &&
+        startCursor !== null
+      ) {
+        let verifyCursor: string | null = null;
+        for (let vStep = 0; vStep < 100; vStep++) {
+          const verifyPage = await listForVanish(pubkey, verifyCursor, 100);
+          if (!verifyPage) break;
+          if (verifyPage.items.length > 0) {
+            remainingOwned += verifyPage.items.length;
+            break;
+          }
+          if (verifyPage.nextCursor === null || verifyPage.nextCursor === startCursor) break;
+          verifyCursor = verifyPage.nextCursor;
+          if (vStep === 99) {
+            remainingOwned++;
+          }
+        }
+      }
+
+      const pending = pendingOutbox + skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
+      const vanished = pending === 0 && errors === 0;
       return jsonResp(vanished ? 200 : 202, {
         pubkey,
         vanished,
-        fully_deleted: erased,
+        fully_deleted: fullyDeleted,
         unlinked,
         pending,
-        errors: 0,
-        erased,
+        errors,
+        erased: fullyDeleted,
         skipped_held: skippedHeld,
-        remaining,
-        next_cursor: casSkipped ? cursor : page.nextCursor,
+        remaining: hasMorePages,
+        next_cursor: casSkipped ? startCursor : scanCursor,
       });
     }
 

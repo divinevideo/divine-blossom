@@ -97,6 +97,7 @@ export interface PurgeItem {
   attempts: number;
   nextRetryAt: number;
   createdAt: number;
+  vanishOwner?: string | null;
 }
 
 export interface ListPage {
@@ -122,11 +123,13 @@ export interface ListOptions {
   includeRestricted?: boolean;
   /** Include quarantined rows for admin and vanish, never for public or owner listings. */
   includeQuarantined?: boolean;
+  /** Include every owned row (banned, held, gated, legal-hold soft-deleted) for vanish accounting. */
+  includeAllOwned?: boolean;
 }
 
 export interface CasOptions {
   requireUnquarantined?: boolean;
-  purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt">;
+  purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
 }
 
 export interface Catalog {
@@ -152,8 +155,18 @@ export interface Catalog {
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;
   getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null>;
   upsertSubtitleJob(job: SubtitleJob): Promise<void>;
-  enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void>;
+  enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
+  listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
+  countPendingVanish?(owner: string): Promise<number>;
+  getVanishCursor?(owner: string): Promise<string | null>;
+  setVanishCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
   completePurge(id: number): Promise<void>;
   deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void>;
 }

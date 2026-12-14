@@ -621,22 +621,32 @@ Deno.test("archive import and GDPR vanish work end-to-end", async () => {
 Deno.test("both vanish routes continue across empty legacy pages", async () => {
   const ctx = await setup();
   try {
-    for (const isAdmin of [false, true]) {
+    // 1. User DELETE /vanish with explicit cursor paging across empty legacy pages.
+    {
       const sk = generateSecretKey();
       const owner = getPublicKey(sk);
       const hashes = Array.from(
         { length: 31 },
-        (_, i) => `${isAdmin ? "a" : "b"}${i.toString(16).padStart(63, "0")}`,
+        (_, i) => `b${i.toString(16).padStart(63, "0")}`,
       );
-      const rows = new Map(hashes.map((hash, index) => [
-        `blob:${hash}`,
-        JSON.stringify({
-          owner,
-          status: index < 30 ? "banned" : "active",
-          uploaded: ctx.now,
-          size: 10,
-        }),
-      ]));
+      const rows = new Map<string, string>();
+      for (let index = 0; index < hashes.length; index++) {
+        const hash = hashes[index];
+        if (index < 20) {
+          rows.set(
+            `blob:${hash}`,
+            JSON.stringify({ owner, status: "active", uploaded: ctx.now, size: 10 }),
+          );
+        } else if (index < 30) {
+          // Tombstoned unowned legacy entries (no owner reference left).
+          rows.set(`tombstone:${hash}`, JSON.stringify({ deleted_at: ctx.now }));
+        } else {
+          rows.set(
+            `blob:${hash}`,
+            JSON.stringify({ owner, status: "active", uploaded: ctx.now, size: 10 }),
+          );
+        }
+      }
       rows.set(`list:${owner}`, JSON.stringify(hashes));
       const catalog = new FastlyKvOverlayCatalog(
         ctx.catalog,
@@ -649,7 +659,10 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
       );
       for (const hash of hashes.slice(0, 20)) {
         const row = (await catalog.get(hash))!;
-        equal(await catalog.cas(hash, 0, { ...row, revision: 1, status: "deleted" }), true);
+        equal(
+          await catalog.cas(hash, 0, { ...row, revision: 1, status: "deleted", owners: [] }),
+          true,
+        );
       }
       const app = createApp({
         origin: ctx.origin,
@@ -660,30 +673,16 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
         now: () => ctx.now,
       });
       const vanish = async (cursor?: string) => {
-        const url = new URL(isAdmin ? "/admin/api/vanish" : "/vanish", ctx.origin);
+        const url = new URL("/vanish", ctx.origin);
         if (cursor) url.searchParams.set("cursor", cursor);
         const res = await app(
           new Request(url, {
-            method: isAdmin ? "POST" : "DELETE",
-            headers: {
-              authorization: isAdmin
-                ? `Bearer ${ctx.adminToken}`
-                : blossomAuth(sk, "vanish", ctx.now),
-            },
-            body: isAdmin ? JSON.stringify({ pubkey: owner }) : undefined,
+            method: "DELETE",
+            headers: { authorization: blossomAuth(sk, "vanish", ctx.now) },
           }),
         );
-        const body = await res.json();
-        const { erased, remaining, next_cursor } = body;
-        if (isAdmin) {
-          equal(res.status, remaining ? 202 : 200);
-          equal(body.vanished, !remaining);
-          equal(body.fully_deleted, erased);
-          equal(body.pending, remaining ? 1 : 0);
-          equal(body.errors, 0);
-        } else {
-          equal(res.status, 202);
-        }
+        equal(res.status, 202);
+        const { erased, remaining, next_cursor } = await res.json();
         return { erased, remaining, next_cursor };
       };
       const first = await vanish();
@@ -693,6 +692,350 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
       equal(await vanish(second.next_cursor), { erased: 1, remaining: false, next_cursor: null });
       equal((await ctx.catalog.get(hashes[30]))?.status, "deleted");
     }
+
+    // 2. Admin POST /admin/api/vanish called WITHOUT a cursor (matching funnelcake-janitor's
+    //    BlossomClient) advances past empty legacy prefix pages and converges to 200 vanished=true.
+    {
+      const sk = generateSecretKey();
+      const owner = getPublicKey(sk);
+      const hashes = Array.from(
+        { length: 241 },
+        (_, i) => `a${i.toString(16).padStart(63, "0")}`,
+      );
+      const rows = new Map<string, string>();
+      for (let index = 0; index < hashes.length; index++) {
+        const hash = hashes[index];
+        if (index < 240) {
+          rows.set(`tombstone:${hash}`, JSON.stringify({ deleted_at: ctx.now }));
+        } else {
+          rows.set(
+            `blob:${hash}`,
+            JSON.stringify({ owner, status: "active", uploaded: ctx.now, size: 10 }),
+          );
+        }
+      }
+      rows.set(`list:${owner}`, JSON.stringify(hashes));
+      await ctx.blobs.write(hashes[240], new Uint8Array([1, 2, 3]), "video/mp4");
+      const catalog = new FastlyKvOverlayCatalog(
+        ctx.catalog,
+        { storeId: "synthetic-store", apiToken: "synthetic" },
+        (input) => {
+          const key = decodeURIComponent(String(input).split("/keys/")[1]);
+          const value = rows.get(key);
+          return Promise.resolve(new Response(value ?? null, { status: value ? 200 : 404 }));
+        },
+      );
+      const app = createApp({
+        origin: ctx.origin,
+        catalog,
+        blobs: ctx.blobs,
+        secrets: { adminToken: ctx.adminToken },
+        writesEnabled: true,
+        now: () => ctx.now,
+      });
+      // Repeated identical cursorless POSTs (240 empty legacy entries > 10 steps * 10 KV fetches = 100/call).
+      let lastStatus = 0;
+      let lastBody: Record<string, unknown> = {};
+      let calls = 0;
+      while (calls < 5) {
+        calls++;
+        const res = await app(
+          new Request(`${ctx.origin}/admin/api/vanish`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${ctx.adminToken}` },
+            body: JSON.stringify({ pubkey: owner, reason: "NIP-62 vanish sweep" }),
+          }),
+        );
+        lastStatus = res.status;
+        lastBody = await res.json();
+        if (lastStatus === 200) break;
+        equal(lastStatus, 202);
+        equal(lastBody.vanished, false);
+        equal(Number(lastBody.pending) >= 1, true);
+      }
+      equal(calls > 1 && calls <= 4, true);
+      equal(lastStatus, 200);
+      equal(lastBody.vanished, true);
+      equal(lastBody.fully_deleted, 1);
+      equal(lastBody.unlinked, 0);
+      equal(lastBody.pending, 0);
+      equal(lastBody.errors, 0);
+      equal(ctx.blobs.store.has(hashes[240]), false);
+      equal((await ctx.catalog.get(hashes[240]))?.status, "deleted");
+      equal((await ctx.catalog.get(hashes[240]))?.cleanupPending, false);
+    }
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility, and cross-page holds", async () => {
+  const ctx = await setup();
+  try {
+    let failDelete = false;
+    let failPurge = false;
+    const purgedHashes: string[] = [];
+    const blobs: typeof ctx.blobs = {
+      ...ctx.blobs,
+      read: ctx.blobs.read.bind(ctx.blobs),
+      write: ctx.blobs.write.bind(ctx.blobs),
+      deletePrefix(prefix: string) {
+        if (failDelete) return Promise.reject(new Error("simulated B2 erase error"));
+        return ctx.blobs.deletePrefix(prefix);
+      },
+    };
+    const app = createApp({
+      origin: ctx.origin,
+      catalog: ctx.catalog,
+      blobs,
+      purger: {
+        purgeHash(hash) {
+          if (failPurge) return Promise.reject(new Error("simulated CDN purge error"));
+          purgedHashes.push(hash);
+          return Promise.resolve();
+        },
+      },
+      secrets: { adminToken: ctx.adminToken, purgeDrainToken: ctx.drainToken },
+      writesEnabled: true,
+      now: () => ctx.now,
+    });
+
+    const postVanish = (pubkey: string, cursor?: string) => {
+      const url = new URL("/admin/api/vanish", ctx.origin);
+      if (cursor) url.searchParams.set("cursor", cursor);
+      return app(
+        new Request(url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey, reason: "NIP-62 vanish sweep" }),
+        }),
+      );
+    };
+
+    // 1. Sole-owner vanish fails closed (202, vanished=false, pending=1, errors=1) while B2 erase or CDN purge fails,
+    //    stays pending on retries, and reports 200 vanished=true only after drain/erasure completes.
+    const owner1 = getPublicKey(generateSecretKey());
+    const h1 = "1".repeat(64);
+    await blobs.write(h1, new Uint8Array([9, 8, 7]), "video/mp4");
+    equal(
+      await ctx.catalog.cas(h1, null, {
+        revision: 1,
+        hash: h1,
+        size: 3,
+        type: "video/mp4",
+        uploaded: ctx.now,
+        owners: [owner1],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+
+    failDelete = true;
+    const v1Fail = await postVanish(owner1);
+    equal(v1Fail.status, 202);
+    const v1FailBody = await v1Fail.json();
+    equal(v1FailBody.vanished, false);
+    equal(v1FailBody.fully_deleted, 0);
+    equal(v1FailBody.pending, 1);
+    equal(v1FailBody.errors, 1);
+    equal(ctx.blobs.store.has(h1), true);
+
+    // Retry while B2 delete still fails must still report 202 pending=1 (never vanished=true).
+    const v1Retry = await postVanish(owner1);
+    equal(v1Retry.status, 202);
+    const v1RetryBody = await v1Retry.json();
+    equal(v1RetryBody.vanished, false);
+    equal(v1RetryBody.pending, 1);
+    equal(v1RetryBody.errors, 1);
+
+    // Purge drain with throwing purger returns exact 4-key contract {result:0, pending:1, errors:1, unknown:0}.
+    failDelete = false;
+    failPurge = true;
+    ctx.now += 600;
+    const drainErr = await app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain?max=2`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.drainToken}` },
+      }),
+    );
+    equal(drainErr.status, 200);
+    equal(await drainErr.json(), { result: 0, pending: 1, errors: 1, unknown: 0 });
+
+    // Once purger recovers, drain completes erasure + purge and vanish returns 200 vanished=true.
+    failPurge = false;
+    ctx.now += 600;
+    const drainOk = await app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain?max=2`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.drainToken}` },
+      }),
+    );
+    equal(drainOk.status, 200);
+    equal(await drainOk.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(ctx.blobs.store.has(h1), false);
+    equal(purgedHashes.includes(h1), true);
+
+    const v1Done = await postVanish(owner1);
+    equal(v1Done.status, 200);
+    const v1DoneBody = await v1Done.json();
+    equal(v1DoneBody.vanished, true);
+    equal(v1DoneBody.pending, 0);
+    equal(v1DoneBody.errors, 0);
+
+    // 2. Shared blob unlinks without erasing bytes; banned unheld blob is discovered and erased.
+    const owner2 = getPublicKey(generateSecretKey());
+    const coOwner = getPublicKey(generateSecretKey());
+    const hShared = "2".repeat(64);
+    const hBanned = "3".repeat(64);
+    await blobs.write(hShared, new Uint8Array([1, 2]), "video/mp4");
+    await blobs.write(hBanned, new Uint8Array([3, 4]), "video/mp4");
+    equal(
+      await ctx.catalog.cas(hShared, null, {
+        revision: 1,
+        hash: hShared,
+        size: 2,
+        type: "video/mp4",
+        uploaded: ctx.now,
+        owners: [owner2, coOwner],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    equal(
+      await ctx.catalog.cas(hBanned, null, {
+        revision: 1,
+        hash: hBanned,
+        size: 2,
+        type: "video/mp4",
+        uploaded: ctx.now,
+        owners: [owner2],
+        status: "banned",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    const v2 = await postVanish(owner2);
+    equal(v2.status, 200);
+    const v2Body = await v2.json();
+    equal(v2Body.vanished, true);
+    equal(v2Body.unlinked, 1);
+    equal(v2Body.fully_deleted, 1);
+    equal(v2Body.pending, 0);
+    equal(v2Body.errors, 0);
+    equal(ctx.blobs.store.has(hShared), true);
+    equal((await ctx.catalog.get(hShared))?.owners, [coOwner]);
+    equal(ctx.blobs.store.has(hBanned), false);
+
+    // 3. Legal-hold soft-deleted (held=true) and gated (gate!=null) owned blobs must keep vanished=false (202).
+    const ownerHeld = getPublicKey(generateSecretKey());
+    const hHeld = "4".repeat(64);
+    await blobs.write(hHeld, new Uint8Array([5, 6]), "video/mp4");
+    equal(
+      await ctx.catalog.cas(hHeld, null, {
+        revision: 1,
+        hash: hHeld,
+        size: 2,
+        type: "video/mp4",
+        uploaded: ctx.now,
+        owners: [ownerHeld],
+        status: "deleted",
+        ageRestricted: false,
+        held: true,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    const vHeld = await postVanish(ownerHeld);
+    equal(vHeld.status, 202);
+    const vHeldBody = await vHeld.json();
+    equal(vHeldBody.vanished, false);
+    equal(vHeldBody.pending, 1);
+    equal(vHeldBody.skipped_held, 1);
+    equal(ctx.blobs.store.has(hHeld), true);
+
+    const ownerGated = getPublicKey(generateSecretKey());
+    const hGated = "5".repeat(64);
+    await blobs.write(hGated, new Uint8Array([7, 8]), "video/mp4");
+    equal(
+      await ctx.catalog.cas(hGated, null, {
+        revision: 1,
+        hash: hGated,
+        size: 2,
+        type: "video/mp4",
+        uploaded: ctx.now,
+        owners: [ownerGated],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "copying",
+        cleanupPending: false,
+      }),
+      true,
+    );
+    const vGated = await postVanish(ownerGated);
+    equal(vGated.status, 202);
+    const vGatedBody = await vGated.json();
+    equal(vGatedBody.vanished, false);
+    equal(vGatedBody.pending, 1);
+    equal(ctx.blobs.store.has(hGated), true);
+
+    // 4. Cross-page quarantine hold: 101 blobs with a hold on blob #1.
+    //    Page 2 (with skipped_held=0 and next_cursor=null) must STILL return 202 vanished=false.
+    const ownerMulti = getPublicKey(generateSecretKey());
+    const multiHashes = Array.from(
+      { length: 101 },
+      (_, i) => `9${i.toString(16).padStart(63, "0")}`,
+    );
+    for (let i = 0; i < multiHashes.length; i++) {
+      const mh = multiHashes[i];
+      await blobs.write(mh, new Uint8Array([1]), "video/mp4");
+      equal(
+        await ctx.catalog.cas(mh, null, {
+          revision: 1,
+          hash: mh,
+          size: 1,
+          type: "video/mp4",
+          uploaded: ctx.now + (101 - i),
+          owners: [ownerMulti],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+    await ctx.catalog.addQuarantineHold(multiHashes[0], "q-page1", ctx.now);
+    const badCursor = await postVanish(ownerMulti, "not-a-valid-cursor");
+    equal(badCursor.status, 400);
+    // Explicit-cursor page 1 -> page 2 check
+    const firstPage = await ctx.catalog.list(ownerMulti, 100, null, {
+      includeRestricted: true,
+      includeQuarantined: true,
+      includeAllOwned: true,
+    });
+    equal(firstPage.items.length, 100);
+    equal(firstPage.nextCursor !== null, true);
+    const page2Res = await postVanish(ownerMulti, firstPage.nextCursor!);
+    equal(page2Res.status, 202);
+    const page2Body = await page2Res.json();
+    equal(page2Body.vanished, false);
+    equal(page2Body.pending >= 1, true);
+    equal(page2Body.next_cursor, null);
+    equal(ctx.blobs.store.has(multiHashes[0]), true);
   } finally {
     ctx.db.close();
   }

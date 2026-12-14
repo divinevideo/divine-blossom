@@ -60,7 +60,15 @@ CREATE TABLE IF NOT EXISTS purge_outbox (
   delete_b2 INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  vanish_owner TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_purge_outbox_due ON purge_outbox(next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_purge_outbox_vanish ON purge_outbox(vanish_owner) WHERE vanish_owner IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS vanish_cursors (
+  owner TEXT PRIMARY KEY CHECK(length(owner) = 64),
+  cursor TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);

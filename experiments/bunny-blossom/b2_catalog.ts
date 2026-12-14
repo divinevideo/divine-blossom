@@ -99,10 +99,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function isOwnerIndexed(rec: BlobRecord | null): rec is BlobRecord {
-  return rec !== null && rec.status !== "deleted" && !rec.held && rec.gate === null;
-}
-
 function encodeSegment(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) throw new Error("invalid key segment");
@@ -323,19 +319,26 @@ export class B2Catalog implements Catalog {
       if (current === null || current.revision !== expectedRevision) return false;
     }
 
-    // Write the canonical metadata object first.
+    // Write durable purge + vanish markers BEFORE mutating blob metadata so an
+    // interrupted CAS never loses pending erasure/purge accountability.
+    if (options?.purge) {
+      const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
+      await this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt, vanishOwner);
+    }
+
+    // Write the canonical metadata object.
     await this.putBytes(this.blobKey(normalizedHash), encoded);
 
-    // Sync owner index keys and recent index keys.
+    // Sync owner index keys and recent index keys. Retain every active owner
+    // reference (including banned, held, gated, and legal-hold soft-deleted
+    // rows) so vanish accounting sees all owned media; list() filters visibility.
     const oldOwnerKeys = new Set<string>(
-      isOwnerIndexed(current)
+      current
         ? current.owners.map((owner) => this.ownerKey(owner, current.uploaded, normalizedHash))
         : [],
     );
     const newOwnerKeys = new Set<string>(
-      isOwnerIndexed(decoded)
-        ? decoded.owners.map((owner) => this.ownerKey(owner, decoded.uploaded, normalizedHash))
-        : [],
+      decoded.owners.map((owner) => this.ownerKey(owner, decoded.uploaded, normalizedHash)),
     );
 
     const ops: (() => Promise<void>)[] = [];
@@ -353,11 +356,6 @@ export class B2Catalog implements Catalog {
     }
     if (oldRecent !== newRecent) {
       ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
-    }
-
-    if (options?.purge) {
-      const { reason, deleteB2, createdAt } = options.purge;
-      ops.push(() => this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt));
     }
 
     await mapWithConcurrency(ops, this.concurrency, (op) => op());
@@ -422,11 +420,13 @@ export class B2Catalog implements Catalog {
     for (const { rec, holds } of fetched) {
       if (!rec) continue;
       if (!rec.owners.includes(normalizedOwner)) continue;
-      if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
-        continue;
+      if (!options?.includeAllOwned) {
+        if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
+          continue;
+        }
+        if (!options?.includeRestricted && rec.status === "restricted") continue;
+        if (!options?.includeQuarantined && holds.length > 0) continue;
       }
-      if (!options?.includeRestricted && rec.status === "restricted") continue;
-      if (!options?.includeQuarantined && holds.length > 0) continue;
       items.push(rec);
     }
 
@@ -563,8 +563,23 @@ export class B2Catalog implements Catalog {
     ]);
   }
 
-  async enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
+  private vanishMarkerKey(owner: string, id: number): string {
+    return `vanish/${owner.toLowerCase()}/${String(id).padStart(18, "0")}`;
+  }
+
+  private vanishCursorKey(owner: string): string {
+    return `vanish_cursor/${owner.toLowerCase()}.json`;
+  }
+
+  async enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
+    const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
     const id = this.nextPurgeId(now);
     const item: PurgeItem = {
       id,
@@ -574,8 +589,16 @@ export class B2Catalog implements Catalog {
       attempts: 0,
       nextRetryAt: now,
       createdAt: now,
+      vanishOwner: normalizedOwner,
     };
     await this.putBytes(this.purgeKey(id), JSON.stringify(item));
+    if (normalizedOwner) {
+      await this.putBytes(
+        this.vanishMarkerKey(normalizedOwner, id),
+        "",
+        "application/octet-stream",
+      );
+    }
   }
 
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
@@ -590,8 +613,48 @@ export class B2Catalog implements Catalog {
     return items.slice(0, bounded);
   }
 
+  async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const prefix = `vanish/${owner.toLowerCase()}/`;
+    const listed = await this.listObjects(prefix, { maxKeys: bounded });
+    const ids = listed.keys
+      .map((k) => Number(k.slice(prefix.length)))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+    const items = (await mapWithConcurrency(
+      ids,
+      this.concurrency,
+      (id) => this.getJson<PurgeItem>(this.purgeKey(id)),
+    )).filter((p): p is PurgeItem => p !== null);
+    items.sort((a, b) => a.id - b.id);
+    return items.slice(0, bounded);
+  }
+
+  async countPendingVanish(owner: string): Promise<number> {
+    const listed = await this.listObjects(`vanish/${owner.toLowerCase()}/`, { maxKeys: 100 });
+    return listed.keys.length;
+  }
+
+  async getVanishCursor(owner: string): Promise<string | null> {
+    const doc = await this.getJson<{ cursor?: string }>(this.vanishCursorKey(owner));
+    return doc && typeof doc.cursor === "string" && doc.cursor.length > 0 ? doc.cursor : null;
+  }
+
+  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    const key = this.vanishCursorKey(owner);
+    if (cursor === null) {
+      await this.deleteObject(key);
+      return;
+    }
+    await this.putBytes(key, JSON.stringify({ cursor, updated_at: now }));
+  }
+
   async completePurge(id: number): Promise<void> {
-    await this.deleteObject(this.purgeKey(id));
+    const key = this.purgeKey(id);
+    const existing = await this.getJson<PurgeItem>(key);
+    await this.deleteObject(key);
+    if (existing?.vanishOwner) {
+      await this.deleteObject(this.vanishMarkerKey(existing.vanishOwner, id));
+    }
   }
 
   async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {

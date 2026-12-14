@@ -351,3 +351,109 @@ Deno.test("FastlyKvOverlayCatalog backfillOnRead auto-copies Fastly KV hits into
   equal(second?.revision, 1);
   equal(kvCalls, callsAfterFirst);
 });
+
+Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers, and vanish cursors", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog(
+    {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "key-id",
+      key: "secret-key",
+    },
+    fetcher,
+  );
+
+  const hBanned = "1".repeat(64);
+  const hHeld = "2".repeat(64);
+  const hGated = "3".repeat(64);
+
+  const baseBlob = (hash: string, uploaded: number): BlobRecord => ({
+    revision: 1,
+    hash,
+    size: 123,
+    type: "video/mp4",
+    uploaded,
+    owners: [OWNER],
+    status: "active",
+    ageRestricted: false,
+    held: false,
+    gate: null,
+    cleanupPending: false,
+  });
+
+  equal(
+    await catalog.cas(hBanned, null, {
+      ...baseBlob(hBanned, 1790000010),
+      status: "banned",
+    }),
+    true,
+  );
+  equal(
+    await catalog.cas(hHeld, null, {
+      ...baseBlob(hHeld, 1790000020),
+      status: "deleted",
+      held: true,
+    }),
+    true,
+  );
+  equal(
+    await catalog.cas(hGated, null, {
+      ...baseBlob(hGated, 1790000030),
+      status: "pending",
+      gate: "copying",
+    }),
+    true,
+  );
+
+  // Public list hides banned, held, and gated blobs.
+  equal((await catalog.list(OWNER, 10)).items.length, 0);
+
+  // Vanish includeAllOwned sees all three owned records.
+  const allOwned = await catalog.list(OWNER, 10, null, {
+    includeRestricted: true,
+    includeQuarantined: true,
+    includeAllOwned: true,
+  });
+  equal(allOwned.items.map((r) => r.hash).sort(), [hBanned, hHeld, hGated]);
+
+  // Vanish outbox markers track pending erasure until completePurge clears them.
+  equal(
+    await catalog.cas(
+      hBanned,
+      1,
+      {
+        ...baseBlob(hBanned, 1790000010),
+        revision: 2,
+        owners: [],
+        status: "deleted",
+        cleanupPending: true,
+      },
+      {
+        purge: {
+          reason: "admin_vanish",
+          deleteB2: true,
+          createdAt: 1790000050,
+          vanishOwner: OWNER,
+        },
+      },
+    ),
+    true,
+  );
+  equal(await catalog.countPendingVanish(OWNER), 1);
+  const pendingItems = await catalog.listPendingVanishPurges(OWNER, 10);
+  equal(pendingItems.length, 1);
+  equal(pendingItems[0].hash, hBanned);
+  equal(pendingItems[0].vanishOwner, OWNER);
+
+  await catalog.completePurge(pendingItems[0].id);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+  equal((await catalog.listPendingVanishPurges(OWNER, 10)).length, 0);
+
+  // Vanish cursor persists and clears cleanly.
+  equal(await catalog.getVanishCursor(OWNER), null);
+  await catalog.setVanishCursor(OWNER, "kv:40", 1790000060);
+  equal(await catalog.getVanishCursor(OWNER), "kv:40");
+  await catalog.setVanishCursor(OWNER, null, 1790000070);
+  equal(await catalog.getVanishCursor(OWNER), null);
+});

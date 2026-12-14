@@ -192,11 +192,25 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
   };
 }
 
-function purgeInsert(hash: string, reason: string, deleteB2: boolean, now: number) {
+function purgeInsert(
+  hash: string,
+  reason: string,
+  deleteB2: boolean,
+  now: number,
+  vanishOwner?: string | null,
+) {
   return {
-    sql: `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at)
-      VALUES (?, ?, ?, 0, ?, ?)`,
-    args: [hash.toLowerCase(), reason, deleteB2 ? 1 : 0, now, now],
+    sql:
+      `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner)
+      VALUES (?, ?, ?, 0, ?, ?, ?)`,
+    args: [
+      hash.toLowerCase(),
+      reason,
+      deleteB2 ? 1 : 0,
+      now,
+      now,
+      vanishOwner ? vanishOwner.toLowerCase() : null,
+    ],
   };
 }
 
@@ -323,21 +337,21 @@ export class SqlCatalog implements Catalog {
       if (result.rows.length !== 1) return false;
 
       // Synchronize indexed owner join table inside the same write transaction.
+      // Retain every active owner reference (including banned, held, gated, and
+      // legal-hold soft-deleted rows) so vanish accounting never misses owned media.
       await exec.execute({
         sql: "DELETE FROM blob_owners WHERE hash = ?",
         args: [normalizedHash],
       });
-      if (decoded.status !== "deleted" && !decoded.held && decoded.gate === null) {
-        for (const owner of decoded.owners) {
-          await exec.execute({
-            sql: `INSERT OR REPLACE INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, ?)`,
-            args: [owner, normalizedHash, decoded.uploaded],
-          });
-        }
+      for (const owner of decoded.owners) {
+        await exec.execute({
+          sql: `INSERT OR REPLACE INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, ?)`,
+          args: [owner, normalizedHash, decoded.uploaded],
+        });
       }
       if (options?.purge) {
-        const { reason, deleteB2, createdAt } = options.purge;
-        await exec.execute(purgeInsert(normalizedHash, reason, deleteB2, createdAt));
+        const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
+        await exec.execute(purgeInsert(normalizedHash, reason, deleteB2, createdAt, vanishOwner));
       }
       return true;
     };
@@ -374,7 +388,9 @@ export class SqlCatalog implements Catalog {
     const quarantineFilter = options?.includeQuarantined
       ? ""
       : "AND NOT EXISTS (SELECT 1 FROM quarantine_holds q WHERE q.hash = b.hash)";
-    const visibilityClause = options?.includeRestricted
+    const visibilityClause = options?.includeAllOwned
+      ? "1 = 1"
+      : options?.includeRestricted
       ? `b.status NOT IN ('deleted', 'banned')
           AND b.held = 0
           AND b.gate IS NULL
@@ -455,9 +471,13 @@ export class SqlCatalog implements Catalog {
   async users(limit: number): Promise<UserSummary[]> {
     const bounded = Math.max(1, Math.min(limit, 200));
     const result = await this.client.execute({
-      sql: `SELECT owner AS pubkey, COUNT(*) AS blob_count, MAX(uploaded) AS latest_uploaded
-        FROM blob_owners
-        GROUP BY owner
+      sql: `SELECT o.owner AS pubkey, COUNT(*) AS blob_count, MAX(o.uploaded) AS latest_uploaded
+        FROM blob_owners o
+        INNER JOIN blobs b ON b.hash = o.hash
+        WHERE b.status NOT IN ('deleted', 'banned')
+          AND b.held = 0
+          AND b.gate IS NULL
+        GROUP BY o.owner
         ORDER BY blob_count DESC, latest_uploaded DESC
         LIMIT ?`,
       args: [bounded],
@@ -560,14 +580,20 @@ export class SqlCatalog implements Catalog {
     });
   }
 
-  async enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
-    await this.client.execute(purgeInsert(hash, reason, deleteB2, now));
+  async enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void> {
+    await this.client.execute(purgeInsert(hash, reason, deleteB2, now, vanishOwner));
   }
 
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
-      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at
+      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
         FROM purge_outbox WHERE next_retry_at <= ? ORDER BY id ASC LIMIT ?`,
       args: [now, bounded],
     });
@@ -579,7 +605,63 @@ export class SqlCatalog implements Catalog {
       attempts: Number(r.attempts),
       nextRetryAt: Number(r.next_retry_at),
       createdAt: Number(r.created_at),
+      vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
+        ? null
+        : String(r.vanish_owner),
     }));
+  }
+
+  async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const result = await this.client.execute({
+      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
+        FROM purge_outbox WHERE vanish_owner = ? ORDER BY id ASC LIMIT ?`,
+      args: [owner.toLowerCase(), bounded],
+    });
+    return result.rows.map((r) => ({
+      id: Number(r.id),
+      hash: String(r.hash),
+      reason: String(r.reason),
+      deleteB2: Boolean(r.delete_b2),
+      attempts: Number(r.attempts),
+      nextRetryAt: Number(r.next_retry_at),
+      createdAt: Number(r.created_at),
+      vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
+        ? null
+        : String(r.vanish_owner),
+    }));
+  }
+
+  async countPendingVanish(owner: string): Promise<number> {
+    const result = await this.client.execute({
+      sql: "SELECT COUNT(*) AS cnt FROM purge_outbox WHERE vanish_owner = ?",
+      args: [owner.toLowerCase()],
+    });
+    return Number(result.rows[0]?.cnt ?? 0);
+  }
+
+  async getVanishCursor(owner: string): Promise<string | null> {
+    const result = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
+      args: [owner.toLowerCase()],
+    });
+    return result.rows.length ? String(result.rows[0].cursor) : null;
+  }
+
+  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    if (cursor === null) {
+      await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ?",
+        args: [normalizedOwner],
+      });
+      return;
+    }
+    await this.client.execute({
+      sql: `INSERT INTO vanish_cursors(owner, cursor, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(owner) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+      args: [normalizedOwner, cursor, now],
+    });
   }
 
   async completePurge(id: number): Promise<void> {
@@ -1055,14 +1137,16 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
       if (!rec) continue;
       if (!rec.owners.includes(normalizedOwner)) continue;
-      if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
-        continue;
-      }
-      if (!options?.includeRestricted && rec.status === "restricted") {
-        continue;
-      }
-      if (!options?.includeQuarantined && (await this.getQuarantineHolds(h)).length > 0) {
-        continue;
+      if (!options?.includeAllOwned) {
+        if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
+          continue;
+        }
+        if (!options?.includeRestricted && rec.status === "restricted") {
+          continue;
+        }
+        if (!options?.includeQuarantined && (await this.getQuarantineHolds(h)).length > 0) {
+          continue;
+        }
       }
       merged.push(rec);
     }
@@ -1116,12 +1200,42 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.upsertSubtitleJob(job);
   }
 
-  enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
-    return this.primary.enqueuePurge(hash, reason, deleteB2, now);
+  enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void> {
+    return this.primary.enqueuePurge(hash, reason, deleteB2, now, vanishOwner);
   }
 
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     return this.primary.listDuePurges(now, limit);
+  }
+
+  listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
+    return this.primary.listPendingVanishPurges
+      ? this.primary.listPendingVanishPurges(owner, limit)
+      : Promise.resolve([]);
+  }
+
+  countPendingVanish(owner: string): Promise<number> {
+    return this.primary.countPendingVanish
+      ? this.primary.countPendingVanish(owner)
+      : Promise.resolve(0);
+  }
+
+  getVanishCursor(owner: string): Promise<string | null> {
+    return this.primary.getVanishCursor
+      ? this.primary.getVanishCursor(owner)
+      : Promise.resolve(null);
+  }
+
+  setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    return this.primary.setVanishCursor
+      ? this.primary.setVanishCursor(owner, cursor, now)
+      : Promise.resolve();
   }
 
   completePurge(id: number): Promise<void> {
