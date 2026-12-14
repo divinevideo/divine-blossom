@@ -2618,6 +2618,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // processed without skipping an owner. Never trust a client cursor for this.
       const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
       const before = await generation();
+      if (before === null) {
+        return jsonResp(202, {
+          pubkey,
+          vanished: false,
+          fully_deleted: 0,
+          unlinked: 0,
+          pending: 1,
+          errors: 0,
+          erased: 0,
+          skipped_held: 0,
+          remaining: true,
+          next_cursor: explicitCursor,
+        });
+      }
       const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
       const prefix = `clean:${before}:`;
       const cleanPrefix = checkpoint?.startsWith(prefix) ?? false;

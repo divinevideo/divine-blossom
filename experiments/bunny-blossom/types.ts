@@ -168,7 +168,7 @@ export interface Catalog {
   listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
   countPendingVanish?(owner: string): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
-  ownerGeneration?(owner: string): Promise<string>;
+  ownerGeneration?(owner: string): Promise<string | null>;
   getVanishCursor?(owner: string): Promise<string | null>;
   setVanishCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
   completePurge(id: PurgeItem["id"]): Promise<void>;

@@ -370,12 +370,14 @@ export class B2Catalog implements Catalog {
     const added = decoded.owners.filter((owner) =>
       !oldOwnerKeys.has(this.ownerKey(owner, decoded.uploaded, normalizedHash))
     );
-    // Invalidate any earlier scan before an ownership addition, then also
-    // invalidate scans that started while the new record was being written.
-    const invalidate = (owner: string) =>
-      this.putBytes(`owner_generation/${owner}`, crypto.randomUUID(), "text/plain");
+    // Publish a distinct intent per writer before invalidating checkpoints.
+    // Until the canonical PUT is visible no scan can certify this generation.
+    // Interrupted intents expire with the writer and cannot hide newer ones.
+    const publication = `${deadline}_${crypto.randomUUID()}`;
+    const intent = (owner: string) => `owner_writes/${owner}/${publication}`;
     await mapWithConcurrency(added, this.concurrency, async (owner) => {
-      await invalidate(owner);
+      await this.putBytes(intent(owner), "", "application/octet-stream");
+      await this.putBytes(`owner_generation/${owner}`, publication, "text/plain");
       await this.putBytes(
         this.ownerKey(owner, decoded.uploaded, normalizedHash),
         "",
@@ -384,7 +386,9 @@ export class B2Catalog implements Catalog {
     });
     if (Date.now() + this.timeoutMs >= deadline) throw new Error("catalog writer expired");
     await this.putBytes(this.blobKey(normalizedHash), encoded);
-    const ops: (() => Promise<void>)[] = added.map((owner) => () => invalidate(owner));
+    const ops: (() => Promise<void>)[] = added.map((owner) => () =>
+      this.deleteObject(intent(owner))
+    );
     for (const k of oldOwnerKeys) {
       if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
     }
@@ -722,8 +726,14 @@ export class B2Catalog implements Catalog {
     return listed.keys.length;
   }
 
-  async ownerGeneration(owner: string): Promise<string> {
-    return await this.getText(`owner_generation/${owner.toLowerCase()}`) ?? "initial";
+  async ownerGeneration(owner: string): Promise<string | null> {
+    const generation = await this.getText(`owner_generation/${owner.toLowerCase()}`);
+    const prefix = `owner_writes/${owner.toLowerCase()}/`;
+    const active = await this.listObjects(prefix, {
+      startAfter: `${prefix}${Date.now()}_~`,
+      maxKeys: 1,
+    });
+    return active.keys.length ? null : generation ?? "initial";
   }
 
   async getVanishCursor(owner: string): Promise<string | null> {

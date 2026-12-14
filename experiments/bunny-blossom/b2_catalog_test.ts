@@ -408,7 +408,7 @@ Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers,
   );
 
   // Recreate a pre-upgrade bucket with missing owner keys for hidden rows.
-  for (const key of objects.keys()) {
+  for (const key of [...objects.keys()]) {
     if (key.startsWith("owners/")) objects.delete(key);
   }
   equal(await catalog.backfillOwnerIndex(), 3);
@@ -621,4 +621,47 @@ Deno.test("new ownership invalidates a clean checkpoint behind stale B2 owner ke
   if (response.status === 200) equal((await catalog.get(HASH))?.owners, [other]);
   for (let i = 0; i < 3 && (await catalog.get(HASH))?.owners.includes(OWNER); i++) await post();
   equal((await catalog.get(HASH))?.owners, [other]);
+});
+
+Deno.test("a partially published B2 owner cannot create a clean checkpoint", async () => {
+  const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const catalog = new B2Catalog(config, fetcher);
+  const writer = new B2Catalog(config, async (input, init) => {
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      paused.resolve();
+      await resume.promise;
+    }
+    if (
+      input instanceof Request && input.method === "DELETE" && input.url.includes("/owner_writes/")
+    ) {
+      return new Response(null, { status: 503 });
+    }
+    return await fetcher(input, init);
+  });
+  const before = await catalog.ownerGeneration(OWNER);
+  const publish = writer.cas(HASH, null, ROW);
+  await paused.promise;
+  const inFlight = await catalog.ownerGeneration(OWNER);
+  resume.resolve();
+  await publish.catch(() => {});
+  equal(inFlight, null);
+  equal((await catalog.get(HASH))?.owners, [OWNER]);
+  equal(await catalog.ownerGeneration(OWNER), null);
+  // Model the interrupted writer's claim expiring.
+  for (const key of [...objects.keys()]) {
+    if (key.startsWith("owner_writes/")) {
+      objects.delete(key);
+      objects.set(`owner_writes/${OWNER}/1000000000000_expired`, "");
+    }
+  }
+  const after = await catalog.ownerGeneration(OWNER);
+  equal(after !== null && after !== before, true);
 });

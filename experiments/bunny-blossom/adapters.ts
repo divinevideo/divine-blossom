@@ -634,7 +634,8 @@ export class SqlCatalog implements Catalog {
 
   async countPendingVanish(owner: string): Promise<number> {
     const result = await this.client.execute({
-      sql: "SELECT COUNT(*) AS cnt FROM purge_outbox WHERE vanish_owner = ?",
+      sql:
+        "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? LIMIT 100)",
       args: [owner.toLowerCase()],
     });
     return Number(result.rows[0]?.cnt ?? 0);
@@ -1226,7 +1227,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve(0);
   }
 
-  ownerGeneration(owner: string): Promise<string> {
+  ownerGeneration(owner: string): Promise<string | null> {
     return this.primary.ownerGeneration?.(owner) ?? Promise.resolve("sql");
   }
 
