@@ -1330,6 +1330,7 @@ export interface B2BlobsConfig {
 export class B2Blobs implements Blobs {
   private readonly aws: AwsClient;
   private readonly gcsAws: AwsClient | null;
+  private readonly bucket: string;
   private readonly endpoint: string;
   private readonly gcsEndpoint: string | null;
   private readonly prefix: string;
@@ -1356,6 +1357,7 @@ export class B2Blobs implements Blobs {
       throw new Error("invalid B2 object prefix");
     }
     this.prefix = config.prefix;
+    this.bucket = config.bucket;
     this.endpoint = `https://s3.${config.region}.backblazeb2.com/${config.bucket}/${config.prefix}`;
     this.aws = new AwsClient({
       accessKeyId: config.id,
@@ -1476,13 +1478,32 @@ export class B2Blobs implements Blobs {
     }
     const authJson = await authRes.json() as {
       authorizationToken: string;
-      apiInfo: { storageApi: { apiUrl: string } };
+      apiInfo: {
+        storageApi: {
+          apiUrl: string;
+          allowed?: {
+            buckets?: { id: string; name: string | null }[] | null;
+            namePrefix?: string | null;
+          };
+        };
+      };
     };
-    const apiUrl = authJson.apiInfo.storageApi.apiUrl;
+    const { apiUrl, allowed } = authJson.apiInfo.storageApi;
     const authToken = authJson.authorizationToken;
     const fullPrefix = `${this.prefix}${hashPrefix}`;
 
     const { bucketId } = this.eraser;
+    // S3 addresses the media bucket by name, while Native lists by ID.
+    // An empty listing proves nothing unless both identify the same bucket
+    // and the scoped eraser can see the entire requested prefix.
+    if (
+      !bucketId || !Array.isArray(allowed?.buckets) ||
+      !allowed.buckets.some((bucket) => bucket.id === bucketId && bucket.name === this.bucket) ||
+      (allowed.namePrefix != null && (typeof allowed.namePrefix !== "string" ||
+        !fullPrefix.startsWith(allowed.namePrefix)))
+    ) {
+      throw new Error("B2 eraser scope does not verify the media bucket and prefix");
+    }
     const listVersions = async () => {
       const listRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_list_file_versions`, {
         method: "POST",

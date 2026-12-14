@@ -240,7 +240,15 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
           new Response(
             JSON.stringify({
               authorizationToken: "tok",
-              apiInfo: { storageApi: { apiUrl: "https://api005.backblazeb2.com" } },
+              apiInfo: {
+                storageApi: {
+                  apiUrl: "https://api005.backblazeb2.com",
+                  allowed: {
+                    buckets: [{ id: "bucket-1", name: B2_CONFIG.bucket }],
+                    namePrefix: null,
+                  },
+                },
+              },
             }),
           ),
         );
@@ -561,5 +569,36 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     await rejects(() => overlay.get(brokenHash));
   } finally {
     db.close();
+  }
+});
+
+Deno.test("B2 erasure rejects unverified bucket pairs before any listing or deletion", async () => {
+  const target = { id: "bucket-1", name: B2_CONFIG.bucket };
+  for (
+    const allowed of [
+      undefined,
+      { buckets: null },
+      { buckets: [] },
+      { buckets: [{ ...target, name: null }] },
+      { buckets: [{ ...target, name: "another-bucket" }, { ...target, id: "bucket-2" }] },
+      { buckets: [target], namePrefix: B2_CONFIG.prefix + HASH + "/hls/" },
+    ]
+  ) {
+    let calls = 0;
+    const blobs = new B2Blobs({
+      ...B2_CONFIG,
+      eraser: { id: "synthetic", key: "synthetic", bucketId: target.id },
+    }, (input) => {
+      calls++;
+      if (String(input).endsWith("/b2_authorize_account")) {
+        return Promise.resolve(Response.json({
+          authorizationToken: "synthetic",
+          apiInfo: { storageApi: { apiUrl: "https://api.invalid", allowed } },
+        }));
+      }
+      return Promise.resolve(Response.json({ files: [], nextFileName: null }));
+    });
+    await rejects(() => blobs.deletePrefix(HASH));
+    equal(calls, 1);
   }
 });

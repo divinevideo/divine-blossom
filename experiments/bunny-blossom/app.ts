@@ -536,11 +536,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           return "deferred";
         }
       }
-      if (config.purger) {
-        await config.purger.purgeHash(item.hash);
-      } else if (item.vanishOwner) {
-        throw new Error("CDN purge unavailable");
-      }
+      if (!config.purger) throw new Error("CDN purge unavailable");
+      await config.purger.purgeHash(item.hash);
       if (waitingForHoldRelease) {
         await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
         return "deferred";

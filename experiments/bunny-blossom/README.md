@@ -116,7 +116,17 @@ blob absent from its owner's list. Resolve skipped records and mismatches before
 unlisted legacy holds. Keep legacy owner lists read-only while the overlay is in use because its
 cursors are offsets. Clear the verification flag before changing the import or fallback source.
 
-Configure the CDN purger before enabling deletes. Missing purge configuration leaves jobs pending.
+Both importers accept a flat KV map or the JSON envelope from `scripts/backup_kv_store.py`. When
+upgrading a catalog previously built from a B2 backup import, verify all owners and holds against
+the original inventory before enabling deletes. Rebuild incomplete records from a complete backup in
+a fresh catalog. Backfilling indexes alone cannot restore missing references.
+
+Configure the CDN purger before enabling deletes. Missing purge configuration leaves ordinary and
+account purge jobs pending. Use a bucket-scoped B2 eraser key with `listFiles` and `deleteFiles`.
+The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authorize-account) must list
+`BLOSSOM_B2_BUCKET_ID` and `BLOSSOM_B2_BUCKET` together and cover the entire media prefix.
+Unrestricted keys without a bucket mapping and mismatched configurations leave erasure pending
+without listing or deleting versions.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.

@@ -4,7 +4,7 @@ import { Buffer } from "node:buffer";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteExecutor } from "./sql_test_support.ts";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
-import { FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
+import { B2Blobs, FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
 import { createApp, hex } from "./app.ts";
 import type { Blobs, CdnPurger } from "./types.ts";
 
@@ -1830,6 +1830,7 @@ Deno.test("upload hardening: quarantine holds, restricted privacy, encoding poli
       origin,
       catalog,
       blobs,
+      purger: new FakePurger(),
       secrets: { adminToken },
       upstreams: {
         uploadServiceUrl: "https://upload.divine.video",
@@ -3936,6 +3937,129 @@ Deno.test("a restored moderation deletion cannot acknowledge a later owner delet
     equal(done.status, 200);
     equal((await done.json()).fully_deleted, 1);
     equal((await ctx.catalog.get(hash))?.cleanupPending, false);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("drain retains ordinary jobs until a configured purger succeeds", async () => {
+  const ctx = await setup();
+  try {
+    const hashes = ["a", "b", "c"].map((c) => c.repeat(64));
+    const reasons = ["admin_soft_delete", "quarantine", "moderate_deleted"];
+    for (const [i, hash] of hashes.entries()) {
+      await ctx.catalog.enqueuePurge(hash, reasons[i], i === 2, ctx.now);
+    }
+    const drain = (purger?: CdnPurger) =>
+      createApp({
+        origin: ctx.origin,
+        catalog: ctx.catalog,
+        blobs: ctx.blobs,
+        purger,
+        secrets: { adminToken: ctx.adminToken },
+        writesEnabled: true,
+        now: () => ctx.now + (purger ? 60 : 0),
+      })(
+        new Request(ctx.origin + "/admin/api/b2-cdn-purge/drain", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+        }),
+      );
+    equal(await (await drain()).json(), { result: 0, pending: 3, errors: 3, unknown: 0 });
+    equal((await ctx.catalog.listDuePurges(ctx.now + 60, 10)).length, 3);
+    equal(await (await drain(ctx.purger)).json(), { result: 3, pending: 0, errors: 0, unknown: 0 });
+    equal(ctx.purger.purged, hashes);
+    equal(await ctx.catalog.listDuePurges(ctx.now + 60, 10), []);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("admin vanish retries a bucket mismatch before crediting an empty B2 listing", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const hash = "b".repeat(64);
+    await ctx.catalog.cas(hash, null, {
+      hash,
+      owners: [owner],
+      revision: 1,
+      uploaded: ctx.now,
+      status: "active",
+      size: 1,
+      type: "image/jpeg",
+      gate: null,
+      ageRestricted: false,
+      held: false,
+      cleanupPending: false,
+    });
+    const bucket = "synthetic-media";
+    const listed: string[] = [];
+    const post = (bucketId: string) => {
+      const blobs = new B2Blobs({
+        region: "us-east-005",
+        bucket,
+        prefix: "media/",
+        allowCanonicalRoot: true,
+        id: "synthetic",
+        key: "synthetic",
+        eraser: { id: "synthetic", key: "synthetic", bucketId },
+      }, (input, init) => {
+        if (String(input).endsWith("/b2_authorize_account")) {
+          return Promise.resolve(Response.json({
+            authorizationToken: "synthetic",
+            apiInfo: {
+              storageApi: {
+                apiUrl: "https://api.invalid",
+                allowed: {
+                  buckets: [{ id: "metadata-id", name: "synthetic-metadata" }, {
+                    id: "media-id",
+                    name: bucket,
+                  }],
+                  namePrefix: "media/",
+                },
+              },
+            },
+          }));
+        }
+        if (!String(input).endsWith("/b2_list_file_versions")) {
+          throw new Error("unexpected request");
+        }
+        listed.push(JSON.parse(String(init?.body)).bucketId);
+        return Promise.resolve(Response.json({ files: [], nextFileName: null }));
+      });
+      return createApp({
+        origin: ctx.origin,
+        catalog: ctx.catalog,
+        blobs,
+        purger: ctx.purger,
+        writesEnabled: true,
+        secrets: { adminToken: ctx.adminToken },
+        now: () => ctx.now,
+      })(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    };
+    const failed = await post("metadata-id");
+    const body = await failed.json();
+    equal(failed.status, 500);
+    equal(body.vanished, false);
+    equal(body.fully_deleted, 0);
+    equal(body.errors, 1);
+    equal(listed, []);
+    equal(ctx.purger.purged, []);
+    equal((await ctx.catalog.get(hash))?.cleanupPending, true);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    const retry = await post("media-id");
+    equal(retry.status, 200);
+    equal((await retry.json()).fully_deleted, 1);
+    equal(listed, ["media-id"]);
+    equal(ctx.purger.purged, [hash]);
+    equal(await ctx.catalog.countPendingVanish(owner), 0);
   } finally {
     ctx.db.close();
   }
