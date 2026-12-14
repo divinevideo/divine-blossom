@@ -500,6 +500,13 @@ impl TranscodeState {
         }
     }
 
+    fn from_blob_with_media(metadata: &BlobMetadata) -> Self {
+        let mut state = Self::from_blob(metadata);
+        state.size = (metadata.size > 0).then_some(metadata.size);
+        state.dim = metadata.dim.clone();
+        state
+    }
+
     fn apply_to(&self, metadata: &mut BlobMetadata) {
         // During a rolling deploy an older POP may still write a newer versioned
         // callback to `blob:<hash>`; keep whichever generation is newer.
@@ -805,10 +812,10 @@ pub fn put_blob_metadata(metadata: &BlobMetadata) -> Result<()> {
                     if existing.archive_storage.is_some() {
                         next.archive_storage = existing.archive_storage.clone();
                     }
-                    // Preserve a newer inline transcode generation written by another
-                    // writer (e.g. an older POP during rolling deploy).
+                    // Preserve a newer inline transcode generation (including callback-updated
+                    // size and dimensions) written by another writer during rolling deploy.
                     if existing.transcode_generation > next.transcode_generation {
-                        TranscodeState::from_blob(&existing).apply_to(&mut next);
+                        TranscodeState::from_blob_with_media(&existing).apply_to(&mut next);
                     }
                 }
                 None => {}
@@ -1976,7 +1983,7 @@ pub(crate) fn sync_upload_transcode_state(
     let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
         return Ok(());
     };
-    let base = TranscodeState::from_blob(&base_blob);
+    let base = TranscodeState::from_blob_with_media(&base_blob);
     let key = transcode_status_key(hash);
     let final_state = with_json_store_io(
         &key,
@@ -3720,6 +3727,54 @@ mod tests {
             observed.transcode_status,
             Some(crate::blossom::TranscodeStatus::Complete)
         );
+
+        // Timing A: inline Complete(30) with new size and dimensions lands before sync
+        // with no overlay present. Sync returns the newer state including size and dim.
+        let mut inline_completed = blob.clone();
+        inline_completed.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        inline_completed.transcode_generation = Some(30);
+        inline_completed.transcode_attempt_count = 0;
+        inline_completed.transcode_terminal = false;
+        inline_completed.size = 250;
+        inline_completed.dim = Some("720x720".into());
+        let inline_base = super::TranscodeState::from_blob_with_media(&inline_completed);
+        let observed_inline = super::sync_upload_transcode_state_with_io(
+            &inline_base,
+            Some(crate::blossom::TranscodeStatus::Failed),
+            Some(20),
+            &super::UploadTranscodeSync::ResetPending,
+            &mut || Ok(None),
+            &mut |_, _, _| panic!("stale reupload reset must not overwrite newer inline completion"),
+        )
+        .unwrap()
+        .expect("returns observed inline completion");
+        let mut response_meta = blob.clone();
+        observed_inline.apply_to(&mut response_meta);
+        assert_eq!(response_meta.transcode_generation, Some(30));
+        assert_eq!(
+            response_meta.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+        assert_eq!(response_meta.size, 250);
+        assert_eq!(response_meta.dim.as_deref(), Some("720x720"));
+
+        // Timing B: inline Complete(30) with new size and dimensions lands after sync,
+        // so put_blob_metadata's newer-generation guard preserves status, size, and dim.
+        let mut stale_next = blob;
+        stale_next.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        stale_next.transcode_generation = Some(20);
+        stale_next.size = 100;
+        stale_next.dim = None;
+        if inline_completed.transcode_generation > stale_next.transcode_generation {
+            super::TranscodeState::from_blob_with_media(&inline_completed).apply_to(&mut stale_next);
+        }
+        assert_eq!(stale_next.transcode_generation, Some(30));
+        assert_eq!(
+            stale_next.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+        assert_eq!(stale_next.size, 250);
+        assert_eq!(stale_next.dim.as_deref(), Some("720x720"));
 
         // First upload failure on a zero-attempt blob uses max(1) so it never double-counts.
         let mut zero_base = base;
