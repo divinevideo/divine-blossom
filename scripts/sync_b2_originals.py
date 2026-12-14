@@ -601,22 +601,29 @@ class Worker:
                 return "changed"
             return self.observe("policy_read", demand_policy, self.kv, key) if reconcile else "blocked"
         archive = meta.get("archive_storage")
+        # An unfinished local download would reserve the only partial-file
+        # slot indefinitely after this key becomes ineligible. Keep the queue,
+        # remote readiness and append-only attempt evidence intact.
+        def discard_partial(result):
+            self.state.spool(key).unlink(missing_ok=True)
+            return result
+
         if archive is not None and not isinstance(archive, dict):
-            return "changed"
+            return discard_partial("changed")
         # Archive originals share the canonical upload bucket. A finalize
         # notification or inventory scan alone must never promote one to B2.
         # The same_inputs check under the copy gate rechecks this exact receipt.
         if archive and "provider" in archive:
             if archive["provider"] != "gcs" or archive.get("bucket") != self.source.bucket:
-                return "changed"
+                return discard_partial("changed")
             if not reconcile:
-                return "ignored"
+                return discard_partial("ignored")
         info = self.observe("source_head", self.source.head, key)
         same_inputs = lambda: self.observe("policy_read", approved_metadata, self.kv, key) == meta and self.observe("source_head", self.source.head, key) == info
         if info is None:
             return "missing" if self.invalidate(key, observed=observed, allowed=same_inputs) else "changed"
         if archive and archive.get("provider") == "gcs" and archive.get("file_id") != info["generation"]:
-            return "changed"
+            return discard_partial("changed")
         if info["size"] <= 0 or info["size"] > self.max_object_bytes:
             return "oversized" if self.invalidate(key, observed=observed, allowed=same_inputs) else "changed"
         if type(meta.get("size")) is not int or meta["size"] != info["size"]:

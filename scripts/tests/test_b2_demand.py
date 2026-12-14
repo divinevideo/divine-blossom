@@ -51,6 +51,23 @@ class DemandTests(WorkerFixture):
         self.assertIsNone(self.kv.get("b2-sync:v1:" + HASH))
         self.assertEqual(self.state.queued_demands(10), [])
 
+    def test_partial_download_cannot_block_another_hash_after_archive_registration(self):
+        other = "c" * 64
+        for demand, registered, expected in [(False, "7", "ignored"), (True, "8", "changed")]:
+            with self.subTest(demand=demand):
+                self.state.remember(other)
+                self.state.reset(other, {"size": len(DATA), "generation": "7"})
+                self.state.spool(other).write_bytes(DATA[:4])
+                self.kv.values["blob:" + other] = dict(self.kv.values["blob:" + HASH],
+                    sha256=other, archive_storage={"provider": "gcs", "bucket": self.source.bucket,
+                                                 "file_id": registered})
+                self.assertEqual(self.worker.process(other, mirror.Budget(1000), reconcile=demand), expected)
+                self.assertFalse(self.state.spool(other).exists())
+                self.assertIsNone(self.kv.get("b2-ready:" + other))
+                self.state.reset(HASH)
+                self.kv.values.pop("b2-ready:" + HASH, None)
+                self.assertEqual(self.process(), "ready")
+
     def test_demand_must_match_registered_archive_storage(self):
         registered = {"provider": "gcs", "bucket": self.source.bucket, "file_id": "7"}
         for overrides in [{"provider": "unknown"}, {"bucket": "wrong"}, {"file_id": "8"}]:
