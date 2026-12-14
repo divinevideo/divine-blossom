@@ -594,7 +594,7 @@ export class SqlCatalog implements Catalog {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
       sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
-        FROM purge_outbox WHERE next_retry_at <= ? ORDER BY id ASC LIMIT ?`,
+        FROM purge_outbox WHERE next_retry_at <= ? ORDER BY next_retry_at, id LIMIT ?`,
       args: [now, bounded],
     });
     return result.rows.map((r) => ({
@@ -615,7 +615,7 @@ export class SqlCatalog implements Catalog {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
       sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
-        FROM purge_outbox WHERE vanish_owner = ? ORDER BY id ASC LIMIT ?`,
+        FROM purge_outbox WHERE vanish_owner = ? ORDER BY next_retry_at, id LIMIT ?`,
       args: [owner.toLowerCase(), bounded],
     });
     return result.rows.map((r) => ({

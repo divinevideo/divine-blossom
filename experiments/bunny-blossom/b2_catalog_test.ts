@@ -491,3 +491,44 @@ Deno.test("interrupted vanish marker cleanup keeps the purge retryable", async (
   await catalog.completePurge(item.id);
   equal(await catalog.countPendingVanish(OWNER), 0);
 });
+
+Deno.test("concurrent B2 owner removals cannot lose both owner keys", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const left = new B2Catalog(config, async (input, init) => {
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      paused.resolve();
+      await resume.promise;
+    }
+    return fetcher(input, init);
+  });
+  const right = new B2Catalog(config, fetcher);
+  const other = "c".repeat(64);
+  await right.cas(HASH, null, { ...ROW, owners: [OWNER, other] });
+  const first = left.cas(HASH, 1, { ...ROW, revision: 2, owners: [other] });
+  await paused.promise;
+  const second = await right.cas(HASH, 1, { ...ROW, revision: 2, owners: [OWNER] });
+  resume.resolve();
+  equal(await first, true);
+  equal(second, false);
+  const row = await left.get(HASH);
+  for (const owner of row!.owners) {
+    equal((await right.list(owner, 10, null, { includeAllOwned: true })).items.length, 1);
+  }
+  // A losing caller can retry from the surviving owner index.
+  equal(
+    await right.cas(HASH, row!.revision, {
+      ...row!,
+      revision: row!.revision + 1,
+      owners: row!.owners.slice(1),
+    }),
+    true,
+  );
+});

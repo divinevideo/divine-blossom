@@ -307,6 +307,34 @@ export class B2Catalog implements Catalog {
       throw new Error("invalid revision");
     }
 
+    // A revision check followed by an unconditional PUT can let two writers
+    // detach different owners from the same snapshot. Advertise this writer
+    // under a unique key before reading the revision. Only a sole contender
+    // may proceed. A crashed worker's claim ages out without a shared unlock.
+    const prefix = `writers/${normalizedHash}/`;
+    const deadline = Date.now() + 120_000;
+    const claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
+    await this.putBytes(claim, "", "application/octet-stream");
+    try {
+      const active = await this.listObjects(prefix, {
+        startAfter: `${prefix}${Date.now()}_~`,
+        maxKeys: 2,
+      });
+      if (active.isTruncated || active.keys.length !== 1 || active.keys[0] !== claim) return false;
+      return await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
+    } finally {
+      await this.deleteObject(claim);
+    }
+  }
+
+  private async writeRevision(
+    decoded: BlobRecord,
+    encoded: string,
+    expectedRevision: number | null,
+    deadline: number,
+    options?: CasOptions,
+  ): Promise<boolean> {
+    const normalizedHash = decoded.hash;
     const [current, holds] = await Promise.all([
       this.get(normalizedHash),
       options?.requireUnquarantined ? this.getQuarantineHolds(normalizedHash) : Promise.resolve([]),
@@ -326,9 +354,6 @@ export class B2Catalog implements Catalog {
       await this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt, vanishOwner);
     }
 
-    // Write the canonical metadata object.
-    await this.putBytes(this.blobKey(normalizedHash), encoded);
-
     // Sync owner index keys and recent index keys. Retain every active owner
     // reference (including banned, held, gated, and legal-hold soft-deleted
     // rows) so vanish accounting sees all owned media; list() filters visibility.
@@ -341,14 +366,19 @@ export class B2Catalog implements Catalog {
       decoded.owners.map((owner) => this.ownerKey(owner, decoded.uploaded, normalizedHash)),
     );
 
+    // Seed new keys first. Readers cross-check the canonical owner list, so
+    // a failed PUT can leave a harmless stale key, never an unindexed owner.
+    const added = [...newOwnerKeys].filter((key) => !oldOwnerKeys.has(key));
+    await mapWithConcurrency(
+      added,
+      this.concurrency,
+      (key) => this.putBytes(key, "", "application/octet-stream"),
+    );
+    if (Date.now() + this.timeoutMs >= deadline) throw new Error("catalog writer expired");
+    await this.putBytes(this.blobKey(normalizedHash), encoded);
     const ops: (() => Promise<void>)[] = [];
     for (const k of oldOwnerKeys) {
       if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
-    }
-    for (const k of newOwnerKeys) {
-      if (!oldOwnerKeys.has(k) || current?.held || current?.gate || current?.status === "deleted") {
-        ops.push(() => this.putBytes(k, "", "application/octet-stream"));
-      }
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
@@ -644,14 +674,14 @@ export class B2Catalog implements Catalog {
       this.concurrency,
       (k) => this.getJson<PurgeItem>(k),
     )).filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
-    items.sort((a, b) => a.id - b.id);
+    items.sort((a, b) => a.nextRetryAt - b.nextRetryAt || a.id - b.id);
     return items.slice(0, bounded);
   }
 
   async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
     const bounded = Math.max(1, Math.min(limit, 50));
     const prefix = `vanish/${owner.toLowerCase()}/`;
-    const listed = await this.listObjects(prefix, { maxKeys: bounded });
+    const listed = await this.listObjects(prefix, { maxKeys: 100 });
     const ids = listed.keys
       .map((k) => Number(k.slice(prefix.length)))
       .filter((id) => Number.isSafeInteger(id) && id > 0);
@@ -663,7 +693,7 @@ export class B2Catalog implements Catalog {
     if (items.some((item) => item.vanishOwner !== owner.toLowerCase())) {
       throw new Error("inconsistent vanish marker");
     }
-    items.sort((a, b) => a.id - b.id);
+    items.sort((a, b) => a.nextRetryAt - b.nextRetryAt || a.id - b.id);
     return items.slice(0, bounded);
   }
 
