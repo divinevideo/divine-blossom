@@ -554,7 +554,8 @@ export class B2Catalog implements Catalog {
     // B2 summaries are a bounded sample. Owner keys alone also include
     // hidden rows and interrupted publications. Reuse the canonical listing
     // checks with the same visibility as the SQL admin summary.
-    const summaries = await mapWithConcurrency(pubkeys, this.concurrency, async (pubkey) => {
+    // Each list already uses the full read concurrency budget.
+    const summaries = await mapWithConcurrency(pubkeys, 1, async (pubkey) => {
       const { items } = await this.list(pubkey, this.maxListPageSize, null, {
         includeRestricted: true,
         includeQuarantined: true,

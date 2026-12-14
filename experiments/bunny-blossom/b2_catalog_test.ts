@@ -724,3 +724,28 @@ Deno.test("B2 vanish waits for a detached hold to clear and the CDN purge to suc
   equal(await catalog.countPendingVanish(OWNER), 0);
   equal((await catalog.get(HASH))?.cleanupPending, false);
 });
+
+Deno.test("B2 user summaries share the configured read concurrency", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  let inflight = 0, peak = 0;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    concurrency: 2,
+  }, async (input, init) => {
+    if (!(input instanceof Request && input.method === "GET" && input.url.includes("/blob/"))) {
+      return fetcher(input, init);
+    }
+    peak = Math.max(peak, ++inflight);
+    await new Promise((r) => setTimeout(r, 10));
+    inflight--;
+    return fetcher(input, init);
+  });
+  const owners = [OWNER, "f".repeat(64)];
+  for (const hash of [HASH, HASH2]) await catalog.cas(hash, null, { ...ROW, hash, owners });
+  peak = 0;
+  equal((await catalog.users(2)).length, 2);
+  equal(peak <= 2, true);
+});
