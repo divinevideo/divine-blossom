@@ -2738,6 +2738,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let malformed = 0;
       let activeHash: string | undefined;
       const countedDeletions = new Map<string, number>();
+      // A failed B2 write can leave an intent for a still-owned blob.
+      // Account for it once whether scanning or verifying a skipped prefix.
+      const countOwner = (row: BlobRecord) => {
+        if (row.owners.length === 1) countedDeletions.set(row.hash, row.revision + 1);
+      };
       const failedHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
@@ -2818,10 +2823,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (const row of page.items) {
             activeHash = row.hash;
             outstanding.delete(row.hash);
-            // A failed write can leave a marker for a still-owned blob.
-            // Account for that attempt once, even if this scan finds a new
-            // hold or fails before the catalog CAS.
-            if (row.owners.length === 1) countedDeletions.set(row.hash, row.revision + 1);
+            countOwner(row);
             if (
               row.held || row.gate !== null ||
               (await config.catalog.getQuarantineHolds(row.hash)).length > 0
@@ -2918,6 +2920,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (let step = 0; step < 10; step++) {
             const page = await listForVanish(pubkey, verifyCursor, 100);
             if (!page || page.items.length > 0) {
+              for (const row of page?.items ?? []) {
+                countOwner(row);
+                outstanding.delete(row.hash);
+              }
               remainingOwned = page?.items.length ?? 1;
               break;
             }

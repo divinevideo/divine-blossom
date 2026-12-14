@@ -1392,6 +1392,13 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
     const blocked = await post();
     equal(blocked.status, 202);
     equal((await blocked.json()).pending, held ? 2 : 1);
+    const after = `${ROW.uploaded}:${HASH}`;
+    for (const explicit of [true, false]) {
+      if (!explicit) await catalog.setVanishCursor(OWNER, after, ROW.uploaded);
+      const resumed = await post(explicit ? "?cursor=" + after : "");
+      equal(resumed.status, 202);
+      equal((await resumed.json()).pending, held ? 2 : 1);
+    }
     await catalog.removeQuarantineHold(HASH, "review");
     fail = false;
     const retry = await post();
