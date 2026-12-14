@@ -845,6 +845,27 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
     equal(v1FailBody.errors, 1);
     equal(ctx.blobs.store.has(h1), true);
 
+    // Neither an admin update nor a late archive registration can revive
+    // a detached last-owner row while its erasure is still in progress.
+    for (
+      const [path, token, payload] of [
+        ["/admin/api/restore", ctx.adminToken, { status: "active" }],
+        ["/admin/moderate", ctx.adminToken, { action: "BAN" }],
+        ["/admin/api/moderate", ctx.adminToken, { action: "APPROVE" }],
+        ["/internal/archive/v1/register", ctx.archiveToken, { owner: owner1, size: 3 }],
+      ] as const
+    ) {
+      const response = await ctx.app(
+        new Request(ctx.origin + path, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ sha256: h1, ...payload }),
+        }),
+      );
+      equal(response.status, 409);
+    }
+    equal((await ctx.catalog.get(h1))?.cleanupPending, true);
+
     // Retry while B2 delete still fails must still report 202 pending=1 (never vanished=true).
     const v1Retry = await postVanish(owner1);
     equal(v1Retry.status, 202);
@@ -1232,6 +1253,7 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
       )).status,
       202,
     );
+    equal(await catalog.countPendingVanish(pub1), 1);
     const beforeCleanup = seenRequests.length;
     equal(
       (await app(
@@ -1271,6 +1293,10 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
     equal(seenRequests.length, beforeCleanup);
     equal((await app(new Request(thumbDesc.url))).status, 404);
     equal((await uploadThumbAgain()).status, 201);
+    // Simulate an acknowledgement retry after a same-owner repost.
+    await catalog.enqueuePurge(thumbHash, "owner_delete", true, now, pub1);
+    equal(await (await drain()).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(await catalog.countPendingVanish(pub1), 0);
     equal((await app(new Request(thumbDesc.url))).status, 200);
     equal((await catalog.get(thumbHash))?.owners, [pub1]);
 
@@ -2983,6 +3009,17 @@ Deno.test("vanish drain waits for the tombstone, erasure and configured CDN purg
     equal((await ctx.app(request())).status, 200);
     equal(ctx.blobs.store.has(hash), false);
     equal(ctx.purger.purged, [hash]);
+
+    // A retry of an old job must never delete a different owner's repost
+    // or count its still-present bytes as a fresh physical deletion.
+    await ctx.catalog.enqueuePurge(hash, "admin_vanish", true, ctx.now, owner);
+    await ctx.catalog.cas(hash, 3, { ...row, revision: 4, owners: ["c".repeat(64)] });
+    await ctx.blobs.write(hash, new Uint8Array([1]), "video/mp4");
+    const superseded = await ctx.app(request());
+    equal(superseded.status, 200);
+    equal((await superseded.json()).fully_deleted, 0);
+    equal(ctx.blobs.store.has(hash), true);
+    equal(await ctx.catalog.countPendingVanish(owner), 0);
   } finally {
     ctx.db.close();
   }

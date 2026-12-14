@@ -74,6 +74,12 @@ function canReplaceOwnerDeletion(row: BlobRecord): boolean {
   return row.status === "deleted" && row.ownerDeleted === true && !row.cleanupPending;
 }
 
+// A reversible moderation deletion retains its owners. Once the final
+// owner detaches, only the ordinary owner-delete repost path may replace it.
+function isDetachedDeletion(row: BlobRecord | null): boolean {
+  return row?.status === "deleted" && row.owners.length === 0;
+}
+
 function isUploadUnavailable(row: BlobRecord | null): boolean {
   return Boolean(row?.gate || (row?.status === "deleted" && !canReplaceOwnerDeletion(row)));
 }
@@ -446,13 +452,26 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
   }
 
-  async function executePurgeItem(item: PurgeItem): Promise<"completed" | "deferred" | "error"> {
+  async function executePurgeItem(
+    item: PurgeItem,
+  ): Promise<"completed" | "superseded" | "deferred" | "error"> {
     try {
       const currentRow = await config.catalog.get(item.hash);
       const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
       // A B2 vanish job is visible before the metadata write. It is not
       // safe to consume it until the last owner has actually been detached.
       if (item.vanishOwner) {
+        const repost = item.reason === "owner_delete" &&
+          (item.deletionRevision === undefined ||
+            (currentRow?.revision ?? 0) > item.deletionRevision);
+        if (
+          currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner))
+        ) {
+          // A shared unlink or a later repost superseded this job. Never erase
+          // another owner's bytes or count them as a physical deletion.
+          await config.catalog.completePurge(item.id);
+          return "superseded";
+        }
         if (
           !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
           currentRow.held || currentRow.gate !== null || currentHolds.length
@@ -2014,7 +2033,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (
         !await config.catalog.cas(row.hash, row.revision, next, {
           requireUnquarantined: true,
-          purge: last ? { reason: "owner_delete", deleteB2: true, createdAt: now() } : undefined,
+          purge: last
+            ? { reason: "owner_delete", deleteB2: true, createdAt: now(), vanishOwner: owner }
+            : undefined,
         })
       ) {
         return jsonResp(409, { error: "concurrent parent change" });
@@ -2320,6 +2341,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (existing?.held || existing?.status === "banned") {
           return jsonResp(403, { error: "content blocked" });
         }
+        if (isDetachedDeletion(existing)) return jsonResp(409, { error: "owner removed" });
         const rec: BlobRecord = existing
           ? {
             ...existing,
@@ -2363,7 +2385,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let errors = 0;
       for (const item of due) {
         const outcome = await executePurgeItem(item);
-        if (outcome === "completed") {
+        if (outcome === "completed" || outcome === "superseded") {
           completed++;
         } else if (outcome === "error") {
           errors++;
@@ -2397,6 +2419,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
 
+      if (isDetachedDeletion(row)) return jsonResp(409, { error: "owner removed" });
       const oldStatus = row.status;
       const newStatus: BlobStatus = mapped === "delete" ? "deleted" : mapped;
       const needsPurge = newStatus !== "active" && newStatus !== "pending";
@@ -2482,6 +2505,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
+      if (isDetachedDeletion(row)) {
+        // Release a subsequent legal hold without restoring erased media.
+        if (!row.held) return jsonResp(409, { error: "owner removed" });
+        if (
+          !await config.catalog.cas(hash, row.revision, {
+            ...row,
+            revision: row.revision + 1,
+            held: false,
+          })
+        ) {
+          return jsonResp(409, { error: "concurrent update" });
+        }
+        return jsonResp(200, { success: true, sha256: hash, status: "deleted" });
+      }
       const next: BlobRecord = {
         ...row,
         revision: row.revision + 1,

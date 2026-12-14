@@ -351,7 +351,14 @@ export class B2Catalog implements Catalog {
     // interrupted CAS never loses pending erasure/purge accountability.
     if (options?.purge?.vanishOwner) {
       const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
-      await this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt, vanishOwner);
+      await this.enqueuePurge(
+        normalizedHash,
+        reason,
+        deleteB2,
+        createdAt,
+        vanishOwner,
+        decoded.revision,
+      );
     }
 
     // Sync owner index keys and recent index keys. Retain every active owner
@@ -642,6 +649,7 @@ export class B2Catalog implements Catalog {
     deleteB2: boolean,
     now: number,
     vanishOwner?: string | null,
+    deletionRevision?: number,
   ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
@@ -655,6 +663,7 @@ export class B2Catalog implements Catalog {
       nextRetryAt: now,
       createdAt: now,
       vanishOwner: normalizedOwner,
+      deletionRevision,
     };
     await this.putBytes(this.purgeKey(id), JSON.stringify(item));
     if (normalizedOwner) {

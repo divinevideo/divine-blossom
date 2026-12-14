@@ -98,6 +98,8 @@ export interface PurgeItem {
   nextRetryAt: number;
   createdAt: number;
   vanishOwner?: string | null;
+  /** B2 publishes the job before this revision. SQL publishes atomically. */
+  deletionRevision?: number;
 }
 
 export interface ListPage {
