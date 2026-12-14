@@ -43,9 +43,10 @@ interface ListObjectsResult {
 }
 
 // A failed canonical PUT can leave an intent behind. The next writer must
-// reuse it for the same operation, even after the writer lease expires.
-async function deletionIntentId(owner: string, hash: string, revision: number, reason: string) {
-  const bytes = new TextEncoder().encode(JSON.stringify([owner, hash, revision, reason]));
+// reuse it for the same deletion, even across endpoints or writer leases.
+// The committing writer supplies the current reason in the job payload.
+async function deletionIntentId(owner: string, hash: string, revision: number) {
+  const bytes = new TextEncoder().encode(JSON.stringify([owner, hash, revision]));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return "v1-" +
     Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -747,7 +748,7 @@ export class B2Catalog implements Catalog {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
     const id = normalizedOwner && deletionRevision !== undefined
-      ? await deletionIntentId(normalizedOwner, normalizedHash, deletionRevision, reason)
+      ? await deletionIntentId(normalizedOwner, normalizedHash, deletionRevision)
       : `${Date.now()}-${crypto.randomUUID()}`;
     onPurgeIntent?.(id);
     const item: PurgeItem = {

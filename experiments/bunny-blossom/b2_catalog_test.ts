@@ -894,6 +894,9 @@ Deno.test("an interrupted B2 vanish retires after owner deletion and a gated rep
     }),
     true,
   );
+  const [retried] = await catalog.listPendingVanishPurges(OWNER, 1);
+  equal(retried.id, interrupted.id);
+  equal(retried.reason, "owner_delete");
   let bytes = "original";
   let purges = 0;
   const adminToken = "synthetic-admin-token-1234567890";
@@ -929,7 +932,7 @@ Deno.test("an interrupted B2 vanish retires after owner deletion and a gated rep
   equal((await (await post("b2-cdn-purge/drain")).json()).result, 1);
   equal(bytes, "");
   equal(purges, 1);
-  equal(await catalog.countPendingVanish(OWNER), 1);
+  equal(await catalog.countPendingVanish(OWNER), 0);
   equal(await catalog.cas(HASH, 3, { ...ROW, revision: 4, owners: [], gate: "unpublished" }), true);
   bytes = "repost";
   const result = await post("vanish");
@@ -1254,7 +1257,7 @@ Deno.test("ownership added behind a stale key during a failed purge keeps B2 pen
   equal(result.pending, 1);
 });
 
-Deno.test("duplicate B2 intents share a single version batch per request", async () => {
+Deno.test("user and admin retries share one B2 intent and one version batch per request", async () => {
   const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
   const catalog = new B2Catalog({
     region: "us-east-005",
@@ -1292,11 +1295,16 @@ Deno.test("duplicate B2 intents share a single version batch per request", async
     );
   const first = await post();
   equal(first.status, 202);
-  equal((await first.json()).fully_deleted, 0);
+  const deferred = await first.json();
+  equal(deferred.fully_deleted, 0);
+  equal(deferred.pending, 1);
+  equal(await catalog.countPendingVanish(OWNER), 1);
   equal(batches, 1);
   const done = await post();
   equal(done.status, 200);
-  equal((await done.json()).fully_deleted, 1);
+  const completed = await done.json();
+  equal(completed.fully_deleted, 1);
+  equal(completed.pending, 0);
   equal(batches, 2);
   equal(await catalog.countPendingVanish(OWNER), 0);
 });
