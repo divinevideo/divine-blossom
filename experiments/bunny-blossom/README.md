@@ -121,6 +121,13 @@ upgrading a catalog previously built from a B2 backup import, verify all owners 
 the original inventory before enabling deletes. Rebuild incomplete records from a complete backup in
 a fresh catalog. Backfilling indexes alone cannot restore missing references.
 
+The live B2 importer processes all tombstones before each blob scan, including on resume. A missing
+or null blob still gets a held record with any owners from `refs:*`. With `--skip-existing`,
+matching tombstones get their indexes repaired and conflicting records stop the import. An unknown
+blob status without a tombstone stops both importers for reconciliation. Run imports offline and
+check the full inventory before setting the verification flag in the deploy script's `--env-file`
+under `env`.
+
 Configure the CDN purger before enabling deletes. Missing purge configuration leaves ordinary and
 account purge jobs pending. Use a bucket-scoped B2 eraser key with `listFiles` and `deleteFiles`.
 The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authorize-account) must list
@@ -130,7 +137,9 @@ without listing or deleting versions.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.
-Keep writes disabled if the target environment cannot meet those assumptions.
+Measure subrequests and duration for an admin vanish request that scans held pages, detaches owners
+and drains versioned deletions. Confirm the deployed runtime can finish within its limits and retry
+any remaining work. Keep writes disabled if these checks fail.
 
 Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
 after erasure and CDN purge. Keep admin vanish off if either check fails.

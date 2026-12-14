@@ -69,7 +69,7 @@ def transform_kv_blob(
     raw_status = str(raw_meta.get("status", "pending")).strip().lower()
     status = STATUS_MAP.get(raw_status)
     if not status and not is_tombstone:
-        return None
+        raise ValueError(f"unrecognized blob status for {hash_val}, reconcile before import")
 
     owners: list[str] = []
     primary_owner = str(raw_meta.get("owner", "")).strip().lower()
@@ -363,6 +363,15 @@ def fetch_fastly_kv_quarantine_holds(
     return rows
 
 
+def parse_owner_refs(value: Any) -> list[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(owner, str) or not HASH_RE.fullmatch(owner.strip().lower())
+        for owner in value
+    ):
+        raise ValueError("invalid ownership references")
+    return [owner.strip().lower() for owner in value]
+
+
 def fetch_fastly_kv_refs(
     store_id: str,
     token: str,
@@ -391,8 +400,7 @@ def fetch_fastly_kv_refs(
         try:
             with urllib.request.urlopen(kreq, timeout=15) as kr:
                 parsed = json.loads(kr.read().decode())
-            if isinstance(parsed, list):
-                refs[h] = [str(o).strip().lower() for o in parsed if isinstance(o, str)]
+            refs[h] = parse_owner_refs(parsed)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 continue
@@ -533,12 +541,7 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
         if kind == "tombstone":
             tombstones.add(h)
         elif kind == "refs":
-            if not isinstance(value, list) or any(
-                not isinstance(owner, str) or not HASH_RE.fullmatch(owner.strip().lower())
-                for owner in value
-            ):
-                raise ValueError("invalid ownership references")
-            refs.setdefault(h, []).extend(owner.strip().lower() for owner in value)
+            refs.setdefault(h, []).extend(parse_owner_refs(value))
         elif value is not None:  # JSON null is an erasure fence, as in the live importer.
             if not isinstance(value, dict) or h in blobs:
                 raise ValueError("invalid or duplicate blob metadata")

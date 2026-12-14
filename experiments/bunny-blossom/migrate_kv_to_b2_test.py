@@ -18,6 +18,7 @@ from migrate_kv_to_b2 import (
     main,
     migrate_to_b2,
     rev_timestamp,
+    stream_fastly_blobs_to_b2,
 )
 
 
@@ -194,6 +195,90 @@ class MigrateKvToB2Test(unittest.TestCase):
         self.assertTrue(only_row["held"])
         self.assertEqual(only_row["owners"], [other])
         self.assertIn(f"owners/{other}/{rev_timestamp(0)}_{h_only}", store.objects)
+
+    def test_live_tombstones_survive_missing_blobs_and_resumed_scans(self):
+        orphan, fence, stale, ordinary, primary, shared = (c * 64 for c in "1234ab")
+        source = {
+            f"refs:{orphan}": [shared.upper()],
+            f"blob:{fence}": None,
+            f"refs:{fence}": [primary],
+            f"blob:{stale}": {"owner": primary, "status": "obsolete", "uploaded": 45},
+            f"refs:{stale}": [shared],
+            f"blob:{ordinary}": {"owner": primary, "status": "active"},
+        }
+        for resume in (False, True):
+            with self.subTest(resume=resume), tempfile.TemporaryDirectory() as folder:
+                cursor = Path(folder) / "cursor"
+                if resume:
+                    cursor.write_text("next-page")
+                keys = [f"blob:{ordinary}"]
+                if not resume:
+                    keys.extend([f"blob:{stale}", f"blob:{fence}"])
+                page = io.BytesIO(json.dumps({"data": keys}).encode())
+                store = FakeB2Store("synthetic-bucket")
+                client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                                    key_id="synthetic", app_key="synthetic", opener=store.opener)
+                with patch("migrate_kv_to_b2.urllib.request.urlopen", return_value=page), patch(
+                    "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, key: source.get(key)
+                ):
+                    summary = stream_fastly_blobs_to_b2(
+                        "store", "synthetic", client, tombstones={orphan, fence, stale},
+                        cursor_file=cursor, page_size=2, verify_sample=10,
+                    )
+                self.assertEqual(summary["blobs"], 4)
+                self.assertEqual(summary["verified"], 4)
+                self.assertEqual(summary["skipped"], 0)
+                self.assertFalse(json.loads(store.objects[f"blob/{ordinary}.json"])["held"])
+                for h, owners, timestamp in ((orphan, [shared], 0), (fence, [primary], 0),
+                                             (stale, [primary, shared], 45)):
+                    row = json.loads(store.objects[f"blob/{h}.json"])
+                    self.assertTrue(row["held"])
+                    self.assertEqual(row["status"], "deleted")
+                    self.assertEqual(row["owners"], owners)
+                    for owner in owners:
+                        self.assertIn(f"owners/{owner}/{rev_timestamp(timestamp)}_{h}", store.objects)
+                        self.assertTrue(store.objects[f"owner_generation/{owner}"])
+
+    def test_live_skip_existing_cannot_mask_conflicting_tombstone(self):
+        h = "a" * 64
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                            key_id="synthetic", app_key="synthetic", opener=store.opener)
+        key = f"blob/{h}.json"
+        store.objects[key] = b'{"status":"active"}'
+        with patch("migrate_kv_to_b2.fetch_fastly_key", return_value=None), patch(
+            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+        ), self.assertRaisesRegex(RuntimeError, "tombstone"):
+            stream_fastly_blobs_to_b2("store", "synthetic", client, tombstones={h}, skip_existing=True)
+        self.assertEqual(store.objects[key], b'{"status":"active"}')
+
+    def test_live_retry_repairs_tombstone_indexes_without_replacing_metadata(self):
+        h, owner = "a" * 64, "b" * 64
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                            key_id="synthetic", app_key="synthetic", opener=store.opener)
+        key = f"blob/{h}.json"
+        migrate_to_b2([], b2=client, tombstones={h}, refs_by_hash={h: [owner]})
+        original = json.dumps(json.loads(store.objects[key]), indent=2).encode()
+        store.objects = {key: original}
+        with patch("migrate_kv_to_b2.fetch_fastly_key", side_effect=[None, [owner]]), patch(
+            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+        ):
+            summary = stream_fastly_blobs_to_b2(
+                "store", "synthetic", client, tombstones={h}, skip_existing=True, verify_sample=1
+            )
+        self.assertEqual(summary["verified"], 1)
+        self.assertEqual(store.objects[key], original)
+        self.assertIn(f"owners/{owner}/{rev_timestamp(0)}_{h}", store.objects)
+
+    def test_reject_incomplete_ownership_and_unrecognized_status_without_tombstone(self):
+        h = "a" * 64
+        with self.assertRaisesRegex(ValueError, "unrecognized blob status"):
+            self.import_backup({f"blob:{h}": {"status": "obsolete"}})
+        with patch("migrate_kv_to_b2.fetch_fastly_key", side_effect=[None, ["bad"]]), patch(
+            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+        ), self.assertRaisesRegex(ValueError, "invalid ownership references"):
+            stream_fastly_blobs_to_b2("store", "synthetic", None, tombstones={h}, dry_run=True)
 
     def test_build_objects_helpers_are_deterministic(self) -> None:
         h = "d" * 64

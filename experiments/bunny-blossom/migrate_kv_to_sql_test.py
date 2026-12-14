@@ -186,8 +186,9 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 },
             ),
         ]
-        # Non-tombstoned unrecognized status still skips; tombstoned status is authoritative.
-        self.assertIsNone(transform_kv_blob(f"blob:{stale_tomb}", {"owner": OWNER, "status": "legacy_unknown"}))
+        # Without a tombstone, require reconciliation instead of silently dropping an owned row.
+        with self.assertRaisesRegex(ValueError, "unrecognized blob status"):
+            migrate_entries(entries, dry_run=True)
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "blossom.db"
             summary = migrate_entries(
