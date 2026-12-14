@@ -458,6 +458,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   ): Promise<"completed" | "superseded" | "deferred" | "error"> {
     try {
       const currentRow = await config.catalog.get(item.hash);
+      // A moderation delete can survive a restore and subsequent owner
+      // deletion. Only the attributed job may erase or acknowledge that
+      // tombstone, including its mandatory CDN purge.
+      if (
+        !item.vanishOwner && item.deleteB2 && currentRow?.deletionRevision !== undefined &&
+        isDetachedDeletion(currentRow)
+      ) {
+        await config.catalog.completePurge(item.id);
+        return "superseded";
+      }
       const currentHolds = currentRow?.held ||
           (item.vanishOwner && currentRow?.gate && item.reason !== "owner_delete")
         ? []
@@ -2722,6 +2732,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let anotherPage = false;
       let unresolvedPrefix = false;
       let remainingOwned = 0;
+      const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
+      let before: string | null = null;
       try {
         const explicitCursor = url.searchParams.get("cursor") || null;
         const cursorless = explicitCursor === null;
@@ -2734,8 +2746,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         // Only a server checkpoint can attest that all previous pages were
         // processed without skipping an owner. Never trust a client cursor for this.
-        const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
-        const before = await generation();
+        before = await generation();
         if (before === null) {
           return jsonResp(202, {
             ...initial,
@@ -2957,9 +2968,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             // Retain the lower bound observed locally if both reads fail.
           }
         }
-        const pending = indexed ??
-          (skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
-            Number(anotherPage) + Number(unresolvedPrefix));
+        const observed = skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
+          Number(anotherPage);
+        let pending = indexed === undefined
+          ? observed + Number(unresolvedPrefix)
+          : Math.max(indexed, observed);
+        // A concurrent B2 publication can land behind the scan even if
+        // this request failed before reaching the normal completion fence.
+        if (pending === 0 && before !== null) {
+          try {
+            if (before !== await generation()) pending = 1;
+          } catch {
+            // The request is already failing. Keep the observed lower bound.
+          }
+        }
         return jsonResp(pending ? 202 : 503, {
           ...initial,
           fully_deleted: completedHashes.size,

@@ -3862,3 +3862,62 @@ Deno.test("explicit and cursorless SQL retries agree on failure after clean and 
     }
   }
 });
+
+Deno.test("a restored moderation deletion cannot acknowledge a later owner deletion", async () => {
+  const ctx = await setup();
+  try {
+    const sk = generateSecretKey();
+    const owner = getPublicKey(sk);
+    const hash = "f".repeat(64);
+    await ctx.catalog.cas(hash, null, {
+      revision: 1,
+      hash,
+      size: 1,
+      type: "image/jpeg",
+      uploaded: ctx.now,
+      owners: [owner],
+      status: "active",
+      held: false,
+      ageRestricted: false,
+      gate: null,
+      cleanupPending: false,
+    });
+    const app = createApp({
+      origin: ctx.origin,
+      catalog: ctx.catalog,
+      blobs: ctx.blobs,
+      writesEnabled: true,
+      now: () => ctx.now,
+      secrets: { adminToken: ctx.adminToken },
+    });
+    const admin = (path: string) =>
+      new Request(ctx.origin + "/admin/api/" + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+        body: JSON.stringify({ sha256: hash, action: "delete", pubkey: owner }),
+      });
+    equal((await app(admin("moderate"))).status, 200);
+    equal((await app(admin("restore"))).status, 200);
+    equal(
+      (await app(
+        new Request(ctx.origin + "/" + hash, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(sk, "delete", ctx.now, hash) },
+        }),
+      )).status,
+      202,
+    );
+    const drain = await app(admin("b2-cdn-purge/drain?max=1"));
+    equal((await drain.json()).result, 1);
+    equal((await ctx.catalog.get(hash))?.cleanupPending, true);
+    equal(ctx.blobs.deletedPrefixes, []);
+    equal((await app(admin("vanish"))).status, 500);
+    equal((await ctx.catalog.get(hash))?.cleanupPending, true);
+    const done = await ctx.app(admin("vanish"));
+    equal(done.status, 200);
+    equal((await done.json()).fully_deleted, 1);
+    equal((await ctx.catalog.get(hash))?.cleanupPending, false);
+  } finally {
+    ctx.db.close();
+  }
+});

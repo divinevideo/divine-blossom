@@ -1439,3 +1439,24 @@ Deno.test("public B2 pagination resumes past a hidden page without returning its
   equal((await list("c".repeat(64), cursor)).status, 400);
   equal((await list(OWNER, cursor + "xyz")).status, 400);
 });
+
+Deno.test("a new B2 hold during a failed owner mutation keeps the account pending", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  await catalog.cas(HASH, null, ROW);
+  catalog.getQuarantineHolds = async () => {
+    await catalog.cas(HASH2, null, { ...ROW, hash: HASH2, held: true, uploaded: ROW.uploaded + 1 });
+    throw new Error("hold lookup unavailable");
+  };
+  const retry = await requestAdminVanish(catalog);
+  equal(retry.status, 202);
+  const body = await retry.json();
+  equal(body.pending, 1);
+  equal(body.errors, 1);
+  equal(body.vanished, false);
+});
