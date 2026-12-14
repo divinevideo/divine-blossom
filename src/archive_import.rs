@@ -248,22 +248,28 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
 fn admit(i: &Item) -> Result<serde_json::Value> {
     admit_for(i, false)
 }
+
+fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
+    if let Some(a) = record.admission.as_ref().filter(|a| {
+        record.copy_admission != Some(true) && a.owner == i.owner && a.attempt == i.attempt
+    }) {
+        let generation = a.generation.as_deref().ok_or_else(invalid)?;
+        with_stage(Stage::ParentRelease, || {
+            if receipt.version == 2 {
+                parent_gate::replay_archive_registration(&i.sha256, &a.attempt, generation)
+            } else {
+                parent_gate::archive_release(&i.sha256, &a.attempt, generation)
+            }
+        })?;
+    }
+    Ok(serde_json::json!({"receipt":receipt}))
+}
+
 fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     with_stage(Stage::Policy, || policy(i))?;
     let record = with_stage(Stage::ArchiveRead, || read(&i.sha256))?;
     if let Some(receipt) = record.receipts.get(&i.owner).filter(|_| !copy) {
-        if let Some(a) = record
-            .admission
-            .as_ref()
-            .filter(|a| record.copy_admission != Some(true) && a.owner == i.owner && a.attempt == i.attempt)
-        {
-            with_stage(Stage::ParentRelease, || parent_gate::archive_release(
-                &i.sha256,
-                &a.attempt,
-                a.generation.as_deref().ok_or_else(invalid)?,
-            ))?;
-        }
-        return Ok(serde_json::json!({"receipt":receipt}));
+        return replay_receipt(i, &record, receipt);
     }
     if record.settled.contains(&i.attempt) {
         return Err(denied());
@@ -350,18 +356,7 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
         {
             return Err(invalid());
         }
-        if let Some(a) = record
-            .admission
-            .as_ref()
-            .filter(|a| a.owner == i.owner && a.attempt == i.attempt)
-        {
-            parent_gate::archive_release(
-                &i.sha256,
-                &i.attempt,
-                a.generation.as_deref().ok_or_else(invalid)?,
-            )?;
-        }
-        return Ok(serde_json::json!({"receipt":receipt}));
+        return replay_receipt(i, &record, receipt);
     }
     // Pausing rollout leaves reconciliation, settlement and existing reads intact.
     if provider == StorageProvider::Gcs
@@ -873,6 +868,73 @@ mod tests {
         let response = call_items(std::slice::from_ref(i), op);
         assert_eq!(response.get_status(), StatusCode::OK);
         serde_json::from_str(&response.into_body().into_string()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_gcs_replay_after_demand_rotation() {
+        let item = sample("a", "b", "c");
+        let mut registration = item.clone();
+        registration.generation =
+            Some(admit(&item).unwrap()["generation"].as_str().unwrap().into());
+        registration.bucket = Some("gcs".into());
+        registration.file_id = Some("7".into());
+        let result = call(&registration, "register-gcs");
+        assert_eq!(result["items"][0]["ok"], true);
+        let hash = &item.sha256;
+        let gate = format!("b2-sync:v1:{hash}");
+        let worker = "demand-worker";
+        let generation = parent_gate::archive_claim(hash, worker).unwrap();
+        assert_eq!(
+            call(&registration, "register-gcs")["items"][0]["error"],
+            "retry"
+        );
+        assert_eq!(call(&item, "admit")["items"][0]["error"], "retry");
+        assert!(admit(&sample("a", "d", "e")).is_err());
+        parent_gate::archive_check(hash, worker, &generation).unwrap();
+        parent_gate::archive_release(hash, worker, &generation).unwrap();
+        let released = fixture_origin(&gate).unwrap();
+        assert_eq!(call(&registration, "register-gcs"), result);
+        assert_eq!(call(&item, "admit"), result);
+        assert_eq!(fixture_origin(&gate).unwrap(), released);
+        let origin_gate = gate.clone();
+        with_lookup(
+            Box::new(move |key| {
+                if key == origin_gate {
+                    return Ok(Some(OriginEntry {
+                        generation: 100,
+                        body: br#"{"state":"erasing"}"#.to_vec(),
+                    }));
+                }
+                fixture_origin(key)
+            }),
+            || {
+                assert_eq!(call(&item, "admit")["items"][0]["error"], "policy_denied");
+            },
+        );
+        // A successor release is never evidence for the original settlement.
+        assert!(parent_gate::archive_release(
+            hash,
+            &item.attempt,
+            registration.generation.as_deref().unwrap()
+        )
+        .is_err());
+        parent_gate::claim_erasure(&metadata::open_store().unwrap(), hash).unwrap();
+        let erasing = fixture_origin(&gate).unwrap();
+        assert_eq!(
+            call(&registration, "register-gcs")["items"][0]["error"],
+            "policy_denied"
+        );
+        assert_eq!(call(&item, "admit")["items"][0]["error"], "policy_denied");
+        assert_eq!(fixture_origin(&gate).unwrap(), erasing);
+
+        // A retry after receipt persistence but before release must still
+        // complete its own exact CAS and leave a normal release sentinel.
+        let interrupted = "f".repeat(64);
+        let original = parent_gate::archive_claim(&interrupted, &item.attempt).unwrap();
+        parent_gate::replay_archive_registration(&interrupted, &item.attempt, &original).unwrap();
+        assert!(!parent_gate::archive_owned(&interrupted, &item.attempt).unwrap());
+        parent_gate::archive_release(&interrupted, &item.attempt, &original).unwrap();
     }
 
     #[test]

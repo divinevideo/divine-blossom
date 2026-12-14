@@ -67,6 +67,13 @@ retain their gate. Existing receipt replay, reconciliation, settlement and
 playback remain available. Keep the upgraded reader and metadata writers
 deployed because older binaries can discard the provider tag or v2 bucket.
 
+After a demand worker claims and releases the gate, replaying the original
+`admit` or `register-gcs` can return its persisted v2 receipt without changing
+the successor's release. A retry can finish the original release only while
+that exact attempt and generation still own the gate. A competing copy
+returns `retry` and erasure denies replay. This does not provide a settlement
+proof for either writer.
+
 ### Settlement
 
 Cleanup MUST continue to use legacy `settle` once the durable authority establishes
