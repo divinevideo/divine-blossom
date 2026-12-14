@@ -177,6 +177,15 @@ class B2S3Client:
         if status not in (200, 201, 204):
             raise RuntimeError(f"B2 PUT {rel_key} failed ({status}): {payload[:200]!r}")
 
+    def exists(self, rel_key: str) -> bool:
+        req = self._signed_request("HEAD", rel_key)
+        status, _ = self._send(req)
+        if status == 200:
+            return True
+        if status in (403, 404):
+            return False
+        raise RuntimeError(f"B2 HEAD {rel_key} failed ({status})")
+
     def get_bytes(self, rel_key: str) -> bytes | None:
         req = self._signed_request("GET", rel_key)
         status, payload = self._send(req)
@@ -319,6 +328,7 @@ def stream_fastly_blobs_to_b2(
     cursor_file: Path | None = None,
     workers: int = 16,
     dry_run: bool = False,
+    skip_existing: bool = False,
     verify_sample: int = 0,
     tombstones: set[str] | None = None,
 ) -> dict[str, int]:
@@ -330,7 +340,8 @@ def stream_fastly_blobs_to_b2(
         cursor = saved or None
 
     pages = 0
-    totals = {"pages": 0, "blobs": 0, "objects_written": 0, "skipped": 0, "verified": 0}
+    started = time.monotonic()
+    totals = {"pages": 0, "blobs": 0, "objects_written": 0, "skipped": 0, "existing": 0, "verified": 0}
     sample_records: list[dict[str, Any]] = []
 
     while True:
@@ -354,11 +365,13 @@ def stream_fastly_blobs_to_b2(
 
         blob_keys = [k for k in page.get("data", []) if isinstance(k, str) and k.startswith("blob:")]
 
-        def process_key(kv_key: str) -> tuple[dict[str, Any] | None, int]:
+        def process_key(kv_key: str) -> tuple[str, dict[str, Any] | None, int]:
+            h = kv_key[len("blob:") :].strip().lower()
+            if skip_existing and not dry_run and b2 is not None and b2.exists(f"blob/{h}.json"):
+                return "existing", None, 0
             raw = fetch_fastly_key(store_id, token, kv_key)
             if not isinstance(raw, dict):
-                return None, 0
-            h = kv_key[len("blob:") :].strip().lower()
+                return "skipped", None, 0
             extra_owners: list[str] = []
             refs_raw = fetch_fastly_key(store_id, token, f"refs:{h}")
             if isinstance(refs_raw, list):
@@ -372,19 +385,21 @@ def stream_fastly_blobs_to_b2(
                 is_tombstone=h in tombstones,
             )
             if rec is None:
-                return None, 0
+                return "skipped", None, 0
             objs = build_b2_objects_for_record(rec)
             if not dry_run:
                 assert b2 is not None
                 for rel_key, body, ctype in objs:
                     b2.put_bytes(rel_key, body, ctype)
-            return rec, len(objs)
+            return "written", rec, len(objs)
 
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futs = [pool.submit(process_key, k) for k in blob_keys]
             for fut in as_completed(futs):
-                rec, written = fut.result()
-                if rec is None:
+                outcome, rec, written = fut.result()
+                if outcome == "existing":
+                    totals["existing"] += 1
+                elif outcome == "skipped" or rec is None:
                     totals["skipped"] += 1
                 else:
                     totals["blobs"] += 1
@@ -394,6 +409,13 @@ def stream_fastly_blobs_to_b2(
 
         pages += 1
         totals["pages"] = pages
+        elapsed = max(0.001, time.monotonic() - started)
+        rate = (totals["blobs"] + totals["existing"]) / elapsed
+        print(
+            f"[page {pages}] migrated={totals['blobs']} existing={totals['existing']} "
+            f"skipped={totals['skipped']} objs={totals['objects_written']} rate={rate:.1f}/s",
+            file=sys.stderr,
+        )
         cursor = (page.get("meta") or {}).get("next_cursor")
         if cursor_file:
             cursor_file.write_text((cursor or "") + "\n", encoding="utf-8")
@@ -442,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-truncated", action="store_true", help="Allow stopping early at --max-pages")
     parser.add_argument("--cursor-file", type=Path, help="Checkpoint file for resumable blob:* streaming")
     parser.add_argument("--workers", type=int, default=16, help="Concurrent HTTP workers")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip blobs already present in B2")
     parser.add_argument("--verify-sample", type=int, default=5, help="Readback-verify N migrated items in B2")
     parser.add_argument("--dry-run", action="store_true", help="Transform without writing to B2")
     args = parser.parse_args(argv)
@@ -507,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
         cursor_file=args.cursor_file,
         workers=args.workers,
         dry_run=args.dry_run,
+        skip_existing=args.skip_existing,
         verify_sample=args.verify_sample,
         tombstones=tombstones,
     )

@@ -289,3 +289,65 @@ Deno.test("FastlyKvOverlayCatalog composes cleanly over B2Catalog for copy-on-wr
   equal((await primary.get(legacyHash))?.status, "banned");
   equal((await overlay.get(legacyHash))?.status, "banned");
 });
+
+Deno.test("FastlyKvOverlayCatalog backfillOnRead auto-copies Fastly KV hits into B2Catalog so second read skips Fastly", async () => {
+  const { fetcher: s3Fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const primary = new B2Catalog(
+    {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "key-id",
+      key: "secret-key",
+    },
+    s3Fetcher,
+  );
+
+  const legacyHash = "e".repeat(64);
+  let kvCalls = 0;
+  const kvFetcher: typeof fetch = (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    kvCalls++;
+    if (url.endsWith(encodeURIComponent(`blob:${legacyHash}`))) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            sha256: legacyHash,
+            size: 987,
+            type: "video/mp4",
+            uploaded: 1790000100,
+            owner: OWNER,
+            status: "active",
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    if (url.endsWith(encodeURIComponent(`list:${OWNER}`))) {
+      return Promise.resolve(new Response(JSON.stringify([legacyHash]), { status: 200 }));
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+
+  const overlay = new FastlyKvOverlayCatalog(
+    primary,
+    {
+      storeId: "store12345678",
+      apiToken: "tok",
+      readQuarantineFallback: false,
+      backfillOnRead: true,
+    },
+    kvFetcher,
+  );
+
+  // First read hits Fastly KV and automatically writes revision=1 into B2Catalog.
+  const first = await overlay.get(legacyHash);
+  equal(first?.revision, 1);
+  equal(first?.hash, legacyHash);
+  equal((await primary.get(legacyHash))?.revision, 1);
+  const callsAfterFirst = kvCalls;
+
+  // Second read hits B2Catalog directly with zero Fastly KV calls.
+  const second = await overlay.get(legacyHash);
+  equal(second?.revision, 1);
+  equal(kvCalls, callsAfterFirst);
+});

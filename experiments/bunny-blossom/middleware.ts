@@ -65,6 +65,7 @@ if (Boolean(fastlyKvStoreId) !== Boolean(fastlyApiToken)) {
   );
 }
 const fastlyKvReadQuarantine = env("BLOSSOM_FASTLY_KV_READ_QUARANTINE") !== "false";
+const fastlyKvBackfillOnRead = env("BLOSSOM_FASTLY_KV_BACKFILL_ON_READ") === "true";
 
 let primaryCatalog: Catalog;
 if (kvB2Bucket) {
@@ -93,6 +94,7 @@ const catalog = fastlyKvStoreId && fastlyApiToken
     storeId: fastlyKvStoreId,
     apiToken: fastlyApiToken,
     readQuarantineFallback: fastlyKvReadQuarantine,
+    backfillOnRead: fastlyKvBackfillOnRead,
   })
   : primaryCatalog;
 

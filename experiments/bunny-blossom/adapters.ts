@@ -602,6 +602,8 @@ export interface FastlyKvOverlayConfig {
   apiToken: string;
   /** Check Fastly KV `quarantine:v1:<hash>` when falling back (default true). */
   readQuarantineFallback?: boolean;
+  /** Copy Fastly KV fallback hits into the primary catalog on read (idempotent, revision=1). */
+  backfillOnRead?: boolean;
   /** Base Fastly API URL (default "https://api.fastly.com"). */
   apiBaseUrl?: string;
   /** Per-request timeout in ms (default 8000). */
@@ -828,6 +830,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   private readonly storeId: string;
   private readonly apiToken: string;
   private readonly readQuarantineFallback: boolean;
+  private readonly backfillOnRead: boolean;
   private readonly apiBaseUrl: string;
   private readonly timeoutMs: number;
 
@@ -849,6 +852,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     this.storeId = config.storeId;
     this.apiToken = config.apiToken.trim();
     this.readQuarantineFallback = config.readQuarantineFallback !== false;
+    this.backfillOnRead = config.backfillOnRead === true;
     this.apiBaseUrl = base;
     this.timeoutMs = config.timeoutMs ?? 8_000;
   }
@@ -874,7 +878,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return { found: true, text: await res.text() };
   }
 
-  async get(hash: string): Promise<BlobRecord | null> {
+  private async getInternal(hash: string, allowBackfill: boolean): Promise<BlobRecord | null> {
     const normalizedHash = hash.toLowerCase();
     const local = await this.primary.get(normalizedHash);
     if (local !== null) return local;
@@ -884,6 +888,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       this.fetchKvKey(`tombstone:${normalizedHash}`),
       this.fetchKvKey(`refs:${normalizedHash}`),
     ]);
+    let legacy: BlobRecord | null = null;
     if (tombstoneRes.found) {
       let raw: Record<string, unknown> = {};
       if (blobRes.found) {
@@ -896,23 +901,39 @@ export class FastlyKvOverlayCatalog implements Catalog {
           // Tombstone still wins even if stale blob JSON is unreadable.
         }
       }
-      return parseFastlyKvBlob(normalizedHash, raw, true);
+      legacy = parseFastlyKvBlob(normalizedHash, raw, true);
+    } else if (blobRes.found) {
+      const parsed = JSON.parse(blobRes.text);
+      // Fastly Blossom writes literal JSON `null` to `blob:<hash>` as an erasure generation fence.
+      if (parsed === null) return null;
+      if (typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("corrupt Fastly KV blob metadata");
+      }
+      const extraOwners = refsRes.found ? parseFastlyBlobRefs(refsRes.text) : [];
+      legacy = parseFastlyKvBlob(
+        normalizedHash,
+        parsed as Record<string, unknown>,
+        false,
+        extraOwners,
+      );
     }
-    if (!blobRes.found) return null;
+    if (legacy === null || !allowBackfill) return legacy;
 
-    const parsed = JSON.parse(blobRes.text);
-    // Fastly Blossom writes literal JSON `null` to `blob:<hash>` as an erasure generation fence.
-    if (parsed === null) return null;
-    if (typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("corrupt Fastly KV blob metadata");
+    // Best-effort copy-on-read into primary (e.g. B2Catalog) so future reads never hit Fastly KV.
+    try {
+      const promoted: BlobRecord = { ...legacy, revision: 1 };
+      const inserted = await this.primary.cas(normalizedHash, null, promoted);
+      if (inserted) return promoted;
+      // Concurrent writer beat us to primary; return the fresher primary record.
+      const raced = await this.primary.get(normalizedHash);
+      return raced ?? legacy;
+    } catch {
+      return legacy;
     }
-    const extraOwners = refsRes.found ? parseFastlyBlobRefs(refsRes.text) : [];
-    return parseFastlyKvBlob(
-      normalizedHash,
-      parsed as Record<string, unknown>,
-      false,
-      extraOwners,
-    );
+  }
+
+  async get(hash: string): Promise<BlobRecord | null> {
+    return await this.getInternal(hash, this.backfillOnRead);
   }
 
   async cas(
@@ -1026,9 +1047,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
       if (!HASH.test(h) || seen.has(h)) continue;
       seen.add(h);
 
-      // SQL already had its own pages. A promoted or deleted row must not
+      // Primary already had its own pages. A promoted or deleted row must not
       // reappear from the legacy owner index on a later page.
-      const rec = await this.get(h);
+      const rec = await this.getInternal(h, false);
       if (rec !== null && rec.revision !== 0) continue;
       kvFetches++;
 
