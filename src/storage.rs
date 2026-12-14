@@ -6129,6 +6129,65 @@ mod tests {
     }
 
     #[test]
+    fn archive_read_bypasses_a_primed_older_generation_416_once() {
+        let mut reads = Vec::new();
+        let response = super::archive_gcs_response("7", 9, Some("bytes=9-"), |uncached| {
+            reads.push(uncached);
+            let mut resp = fastly::Response::from_status(416)
+                .with_header("Content-Length", "0")
+                .with_header("Content-Range", "bytes */9");
+            if !uncached {
+                resp.set_header("x-goog-generation", "6");
+            }
+            Ok(resp)
+        })
+        .unwrap();
+        assert_eq!(reads, [false, true]);
+        assert_eq!(response.get_status().as_u16(), 416);
+        assert_eq!(response.get_header_str("Content-Length"), Some("0"));
+        assert_eq!(response.get_header_str("Content-Range"), Some("bytes */9"));
+        assert!(response.into_body().into_bytes().is_empty());
+    }
+
+    #[test]
+    fn archive_read_recovers_206_after_shorter_cached_416() {
+        let mut reads = Vec::new();
+        let response = super::archive_gcs_response("7", 9, Some("bytes=6-8"), |uncached| {
+            reads.push(uncached);
+            if uncached {
+                Ok(fastly::Response::from_status(206)
+                    .with_header("x-goog-generation", "7")
+                    .with_header("Content-Length", "3")
+                    .with_header("Content-Range", "bytes 6-8/9")
+                    .with_body("new"))
+            } else {
+                Ok(fastly::Response::from_status(416)
+                    .with_header("x-goog-generation", "6")
+                    .with_header("Content-Length", "0")
+                    .with_header("Content-Range", "bytes */5"))
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, [false, true]);
+        assert_eq!(response.get_status().as_u16(), 206);
+        assert_eq!(response.into_body().into_string(), "new");
+    }
+
+    #[test]
+    fn archive_retry_rejects_second_mismatched_generation_416() {
+        let mut reads = Vec::new();
+        let result = super::archive_gcs_response("7", 9, Some("bytes=9-"), |uncached| {
+            reads.push(uncached);
+            Ok(fastly::Response::from_status(416)
+                .with_header("x-goog-generation", "6")
+                .with_header("Content-Length", "0")
+                .with_header("Content-Range", "bytes */9"))
+        });
+        assert_eq!(reads, [false, true]);
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn cdn_invalidation_rejects_unbounded_or_ambiguous_batches_before_dispatch() {
         let hashes: Vec<String> = (0..5).map(|n| format!("{n:064x}")).collect();
         assert!(super::validate_b2_cdn_purge_batch(&hashes[..4]).is_ok());
@@ -8533,10 +8592,15 @@ fn archive_gcs_response(
 ) -> Result<Response> {
     let mut response = fetch(false)?;
     // The immutable cache key predates archive registration and omits the GCS
-    // generation. Bypass it once if it returns an older representation.
-    if response.get_status().is_success()
-        && response.get_header_str("x-goog-generation") != Some(generation)
-    {
+    // generation. Bypass it once if it returns an older representation or a
+    // stale synthesized 416.
+    let stale_cached_success = response.get_status().is_success()
+        && response.get_header_str("x-goog-generation") != Some(generation);
+    let stale_cached_unsatisfied = response.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && response
+            .get_header_str("x-goog-generation")
+            .is_some_and(|observed| observed != generation);
+    if stale_cached_success || stale_cached_unsatisfied {
         drop(response);
         response = fetch(true)?;
     }
