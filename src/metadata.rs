@@ -35,7 +35,10 @@ const BLOB_PREFIX: &str = "blob:";
 const QUARANTINE_PREFIX: &str = "quarantine:v1:";
 const TRANSCODE_STATUS_PREFIX: &str = "transcode:v1:";
 const TRANSCODE_WRITE_LOCK_PREFIX: &str = "transcode-lock:v1:";
-const TRANSCODE_WRITE_LOCK_TTL: Duration = Duration::from_secs(60);
+/// Lifetime of the per-hash transcode write lock. Must outlive the 120-second
+/// Fastly Compute request ceiling (docs/service-levels/media-pipeline.md) so a
+/// lock can lapse only once its holder can no longer be running.
+const TRANSCODE_WRITE_LOCK_TTL: Duration = Duration::from_secs(180);
 
 /// Key prefix for user blob lists
 const LIST_PREFIX: &str = "list:";
@@ -132,35 +135,97 @@ struct StaleFallbackPolicy<'p> {
     permits_overwrite: &'p dyn Fn() -> bool,
 }
 
+fn transcode_lock_value(acquired_at: u64) -> String {
+    serde_json::json!({"version": 1, "acquired_at": acquired_at}).to_string()
+}
+
+/// A transcode lock whose holder can no longer be running. Fastly may keep an expired
+/// item for up to a day before deleting it, so the lease timestamp in the value — not
+/// the item TTL — decides when an abandoned lock can be taken over.
+fn transcode_lock_lapsed(body: &[u8], now: u64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|lock| lock.get("acquired_at")?.as_u64())
+        .is_some_and(|acquired_at| {
+            now.saturating_sub(acquired_at) >= TRANSCODE_WRITE_LOCK_TTL.as_secs()
+        })
+}
+
+fn transcode_lock_still_valid(acquired_at: u64, now: u64) -> bool {
+    now.saturating_sub(acquired_at) < TRANSCODE_WRITE_LOCK_TTL.as_secs()
+}
+
 /// Short-lived per-hash add-only lock serializing all writers to `transcode:v1:<hash>`
 /// (ordinary CAS updates, stale-generation fallbacks, admission, upload sync, and vanish
 /// fencing) so no writer can interleave with a fallback overwrite or vanish fence.
+/// Abandoned locks are taken over only by a generation-conditioned write once the
+/// 180s lease (longer than the 120s Fastly request ceiling) has lapsed.
 struct TranscodeWriteLock {
     key: String,
+    acquired_at: u64,
 }
 
 impl TranscodeWriteLock {
     fn acquire(store: &KVStore, hash: &str) -> Result<Option<Self>> {
         let key = transcode_write_lock_key(hash);
+        let now = unix_now();
+        let failed = |error: KVStoreError| {
+            BlossomError::MetadataError(format!("Failed to acquire transcode write lock: {error}"))
+        };
         match observe_kv(
             KvOperation::InsertAdd,
             store
                 .build_insert()
                 .mode(InsertMode::Add)
                 .time_to_live(TRANSCODE_WRITE_LOCK_TTL)
-                .execute(&key, "1"),
+                .execute(&key, transcode_lock_value(now)),
         ) {
-            Ok(()) => Ok(Some(Self { key })),
-            Err(KVStoreError::ItemPreconditionFailed) => Ok(None),
-            Err(error) => Err(BlossomError::MetadataError(format!(
-                "Failed to acquire transcode write lock: {error}"
-            ))),
+            Ok(()) => {
+                return Ok(Some(Self {
+                    key,
+                    acquired_at: now,
+                }));
+            }
+            Err(KVStoreError::ItemPreconditionFailed) => {}
+            Err(error) => return Err(failed(error)),
         }
+        let mut held = match store.lookup(&key) {
+            Ok(held) => held,
+            // Released or expired since the add lost: the next retry takes it.
+            Err(KVStoreError::ItemNotFound) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
+        let generation = held.current_generation();
+        if !transcode_lock_lapsed(&held.take_body().into_bytes(), now) {
+            return Ok(None);
+        }
+        match observe_kv(
+            KvOperation::InsertCas,
+            store
+                .build_insert()
+                .if_generation_match(generation)
+                .time_to_live(TRANSCODE_WRITE_LOCK_TTL)
+                .execute(&key, transcode_lock_value(now)),
+        ) {
+            Ok(()) => Ok(Some(Self {
+                key,
+                acquired_at: now,
+            })),
+            Err(KVStoreError::ItemPreconditionFailed) => Ok(None),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    fn is_valid_now(&self) -> bool {
+        transcode_lock_still_valid(self.acquired_at, unix_now())
     }
 }
 
 impl Drop for TranscodeWriteLock {
     fn drop(&mut self) {
+        if !self.is_valid_now() {
+            return;
+        }
         if let Ok(store) = open_store() {
             let _ = store.delete(&self.key);
         }
@@ -1923,7 +1988,7 @@ pub fn update_transcode_status_with_metadata(
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
     let store = open_store()?;
-    let _lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
+    let lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
         BlossomError::MetadataError("transcode status changed too many times".into())
     })?;
     let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
@@ -1933,7 +1998,7 @@ pub fn update_transcode_status_with_metadata(
     let key = transcode_status_key(hash);
     // TODO(#427): remove stale-generation fallback once the Fastly support case on
     // generation-conditional write failures for existing KV items is resolved.
-    let permits_overwrite = || blob_exists_at_origin(hash);
+    let permits_overwrite = || lock.is_valid_now() && blob_exists_at_origin(hash);
     let result = with_json_store_io(
         &key,
         "transcode status",
@@ -3848,6 +3913,28 @@ mod tests {
         assert_eq!(outcome, None);
         assert_eq!(reads.get(), 2);
         assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn transcode_write_lock_lease_outlives_request_ceiling_and_handles_abandoned_locks() {
+        use super::{
+            transcode_lock_lapsed, transcode_lock_still_valid, transcode_lock_value,
+            TRANSCODE_WRITE_LOCK_TTL,
+        };
+        let lease = TRANSCODE_WRITE_LOCK_TTL.as_secs();
+        // Lease must strictly outlive the 120-second Fastly Compute request ceiling.
+        assert!(lease > 120);
+        let acquired = 1_700_000_000;
+        let body = transcode_lock_value(acquired);
+        // Active holder: not lapsed, still valid for overwrite and release.
+        assert!(!transcode_lock_lapsed(body.as_bytes(), acquired + lease - 1));
+        assert!(transcode_lock_still_valid(acquired, acquired + lease - 1));
+        // Abandoned or delayed holder at/past lease boundary: takeover permitted,
+        // and the delayed holder refuses overwrite and skips deleting the lock.
+        assert!(transcode_lock_lapsed(body.as_bytes(), acquired + lease));
+        assert!(!transcode_lock_still_valid(acquired, acquired + lease));
+        // Unparseable lock body never permits blind takeover.
+        assert!(!transcode_lock_lapsed(b"1", u64::MAX));
     }
 
     #[test]
