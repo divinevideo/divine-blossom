@@ -90,7 +90,7 @@ export interface SubtitleJob {
 }
 
 export interface PurgeItem {
-  id: number;
+  id: number | string;
   hash: string;
   reason: string;
   deleteB2: boolean;
@@ -169,8 +169,8 @@ export interface Catalog {
   countPendingVanish?(owner: string): Promise<number>;
   getVanishCursor?(owner: string): Promise<string | null>;
   setVanishCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
-  completePurge(id: number): Promise<void>;
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void>;
+  completePurge(id: PurgeItem["id"]): Promise<void>;
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
 }
 
 export interface Blobs {

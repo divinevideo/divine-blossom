@@ -664,14 +664,14 @@ export class SqlCatalog implements Catalog {
     });
   }
 
-  async completePurge(id: number): Promise<void> {
+  async completePurge(id: PurgeItem["id"]): Promise<void> {
     await this.client.execute({
       sql: "DELETE FROM purge_outbox WHERE id = ?",
       args: [id],
     });
   }
 
-  async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  async deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     await this.client.execute({
       sql: "UPDATE purge_outbox SET attempts = ?, next_retry_at = ? WHERE id = ?",
       args: [attempts, nextRetryAt, id],
@@ -1238,11 +1238,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve();
   }
 
-  completePurge(id: number): Promise<void> {
+  completePurge(id: PurgeItem["id"]): Promise<void> {
     return this.primary.completePurge(id);
   }
 
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     return this.primary.deferPurge(id, attempts, nextRetryAt);
   }
 }

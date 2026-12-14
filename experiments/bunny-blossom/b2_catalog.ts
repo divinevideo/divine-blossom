@@ -125,7 +125,6 @@ export class B2Catalog implements Catalog {
   private readonly maxListPageSize: number;
   private readonly concurrency: number;
   private readonly timeoutMs: number;
-  private lastPurgeId = 0;
 
   constructor(
     config: B2CatalogConfig,
@@ -275,15 +274,8 @@ export class B2Catalog implements Catalog {
     return `quarantine/${hash}/${encodeSegment(holdId)}`;
   }
 
-  private purgeKey(id: number): string {
+  private purgeKey(id: PurgeItem["id"]): string {
     return `purge/${String(id).padStart(16, "0")}.json`;
-  }
-
-  private nextPurgeId(nowSecs: number): number {
-    const candidate = Math.max(Date.now(), nowSecs * 1000) * 1000 +
-      Math.floor(Math.random() * 1000);
-    this.lastPurgeId = candidate > this.lastPurgeId ? candidate : this.lastPurgeId + 1;
-    return this.lastPurgeId;
   }
 
   async get(hash: string): Promise<BlobRecord | null> {
@@ -416,14 +408,12 @@ export class B2Catalog implements Catalog {
         if (!hash) throw new Error("unexpected blob key");
         const row = await this.get(hash);
         if (!row) throw new Error("missing blob during backfill");
-        if (row.held || row.gate !== null || row.status === "deleted") {
-          for (const owner of row.owners) {
-            await this.putBytes(
-              this.ownerKey(owner, row.uploaded, hash),
-              "",
-              "application/octet-stream",
-            );
-          }
+        for (const owner of row.owners) {
+          await this.putBytes(
+            this.ownerKey(owner, row.uploaded, hash),
+            "",
+            "application/octet-stream",
+          );
         }
       });
       scanned += page.keys.length;
@@ -635,7 +625,7 @@ export class B2Catalog implements Catalog {
     ]);
   }
 
-  private vanishMarkerKey(owner: string, id: number): string {
+  private vanishMarkerKey(owner: string, id: PurgeItem["id"]): string {
     return `vanish/${owner.toLowerCase()}/${String(id).padStart(18, "0")}`;
   }
 
@@ -653,7 +643,7 @@ export class B2Catalog implements Catalog {
   ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
-    const id = this.nextPurgeId(now);
+    const id = `${Date.now()}-${crypto.randomUUID()}`;
     const item: PurgeItem = {
       id,
       hash: normalizedHash,
@@ -675,35 +665,47 @@ export class B2Catalog implements Catalog {
     }
   }
 
+  // Advance even when every job on this page is held or in backoff.
+  // Global drain and inline account retries have independent scan positions.
+  private async purgePage(prefix: string, limit: number): Promise<string[]> {
+    const cursorKey = `purge_scan/${prefix}cursor.json`;
+    const cursor = await this.getJson<{ after: string }>(cursorKey);
+    const page = await this.listObjects(prefix, {
+      maxKeys: Math.max(1, Math.min(limit, 50)),
+      startAfter: cursor?.after,
+    });
+    const last = page.keys.at(-1);
+    if (last && page.isTruncated) {
+      await this.putBytes(cursorKey, JSON.stringify({ after: last }));
+    } else if (cursor) {
+      await this.deleteObject(cursorKey);
+    }
+    return page.keys;
+  }
+
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
-    const bounded = Math.max(1, Math.min(limit, 50));
-    const listed = await this.listObjects("purge/", { maxKeys: 100 });
-    const items = (await mapWithConcurrency(
-      listed.keys,
+    const keys = await this.purgePage("purge/", limit);
+    const items = await mapWithConcurrency(
+      keys,
       this.concurrency,
-      (k) => this.getJson<PurgeItem>(k),
-    )).filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
-    items.sort((a, b) => a.nextRetryAt - b.nextRetryAt || a.id - b.id);
-    return items.slice(0, bounded);
+      (key) => this.getJson<PurgeItem>(key),
+    );
+    return items.filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
   }
 
   async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
-    const bounded = Math.max(1, Math.min(limit, 50));
     const prefix = `vanish/${owner.toLowerCase()}/`;
-    const listed = await this.listObjects(prefix, { maxKeys: 100 });
-    const ids = listed.keys
-      .map((k) => Number(k.slice(prefix.length)))
-      .filter((id) => Number.isSafeInteger(id) && id > 0);
-    const items = (await mapWithConcurrency(
-      ids,
-      this.concurrency,
-      (id) => this.getJson<PurgeItem>(this.purgeKey(id)),
-    )).filter((p): p is PurgeItem => p !== null);
+    const keys = await this.purgePage(prefix, limit);
+    const items = (await mapWithConcurrency(keys, this.concurrency, (key) => {
+      const suffix = key.slice(prefix.length);
+      // Keep numeric IDs and their differing marker/job padding readable.
+      const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
+      return this.getJson<PurgeItem>(this.purgeKey(id));
+    })).filter((p): p is PurgeItem => p !== null);
     if (items.some((item) => item.vanishOwner !== owner.toLowerCase())) {
       throw new Error("inconsistent vanish marker");
     }
-    items.sort((a, b) => a.nextRetryAt - b.nextRetryAt || a.id - b.id);
-    return items.slice(0, bounded);
+    return items;
   }
 
   async countPendingVanish(owner: string): Promise<number> {
@@ -725,7 +727,7 @@ export class B2Catalog implements Catalog {
     await this.putBytes(key, JSON.stringify({ cursor, updated_at: now }));
   }
 
-  async completePurge(id: number): Promise<void> {
+  async completePurge(id: PurgeItem["id"]): Promise<void> {
     const key = this.purgeKey(id);
     const existing = await this.getJson<PurgeItem>(key);
     // Keep the job available for retry until the account marker is cleared.
@@ -735,7 +737,7 @@ export class B2Catalog implements Catalog {
     await this.deleteObject(key);
   }
 
-  async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  async deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     const key = this.purgeKey(id);
     const existing = await this.getJson<PurgeItem>(key);
     if (!existing) return;

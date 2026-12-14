@@ -406,9 +406,9 @@ Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers,
     true,
   );
 
-  // Recreate a pre-upgrade bucket with no owner keys for held or gated rows.
+  // Recreate a pre-upgrade bucket with missing owner keys for hidden rows.
   for (const key of objects.keys()) {
-    if (key.startsWith("owners/") && !key.endsWith(hBanned)) objects.delete(key);
+    if (key.startsWith("owners/")) objects.delete(key);
   }
   equal(await catalog.backfillOwnerIndex(), 3);
   equal(await catalog.backfillOwnerIndex(), 3);
@@ -531,4 +531,48 @@ Deno.test("concurrent B2 owner removals cannot lose both owner keys", async () =
     }),
     true,
   );
+});
+
+Deno.test("independent B2 writers and a full deferred page cannot hide a later erasure", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const first = new B2Catalog(config, fetcher);
+  const second = new B2Catalog(config, fetcher);
+  const now = 1900000000;
+  const random = Math.random;
+  try {
+    Math.random = () => 0;
+    await first.enqueuePurge(HASH, "admin_vanish", true, now, OWNER);
+    await second.enqueuePurge(HASH2, "admin_vanish", true, now, OWNER);
+  } finally {
+    Math.random = random;
+  }
+  equal(await first.countPendingVanish(OWNER), 2);
+  for (let id = 1; id <= 100; id++) {
+    objects.set(
+      `purge/${String(id).padStart(16, "0")}.json`,
+      JSON.stringify({
+        id,
+        hash: id.toString(16).padStart(64, "0"),
+        reason: "admin_vanish",
+        deleteB2: true,
+        attempts: 1,
+        nextRetryAt: now + 60,
+        createdAt: now - 1,
+        vanishOwner: OWNER,
+      }),
+    );
+    objects.set(`vanish/${OWNER}/${String(id).padStart(18, "0")}`, "");
+  }
+  for (let i = 0; i < 5; i++) {
+    equal((await first.listDuePurges(now, 20)).length, 0);
+    equal((await first.listPendingVanishPurges(OWNER, 20)).length, 20);
+  }
+  equal((await second.listDuePurges(now, 20)).map((x) => x.hash).sort(), [HASH, HASH2]);
+  equal((await second.listPendingVanishPurges(OWNER, 20)).map((x) => x.hash).sort(), [HASH, HASH2]);
 });

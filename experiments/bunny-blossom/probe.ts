@@ -150,11 +150,11 @@ class MemoryCatalog implements Catalog {
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     return Promise.resolve(this.purges.filter((p) => p.nextRetryAt <= now).slice(0, limit));
   }
-  completePurge(id: number): Promise<void> {
+  completePurge(id: PurgeItem["id"]): Promise<void> {
     this.purges = this.purges.filter((p) => p.id !== id);
     return Promise.resolve();
   }
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     const p = this.purges.find((item) => item.id === id);
     if (p) {
       p.attempts = attempts;
