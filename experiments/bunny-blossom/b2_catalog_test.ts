@@ -1436,6 +1436,10 @@ Deno.test("public B2 pagination resumes past a hidden page without returning its
     );
   const hidden = await list(OWNER);
   equal(await hidden.json(), []);
+  const exposed = (hidden.headers.get("access-control-expose-headers") ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase());
+  equal(exposed.includes("x-next-cursor"), true);
   const cursor = hidden.headers.get("x-next-cursor")!;
   equal(Boolean(cursor), true);
   equal(cursor.includes(HASH2), false);
