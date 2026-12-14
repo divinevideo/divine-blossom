@@ -143,6 +143,7 @@ class Origin(BaseHTTPRequestHandler):
                     return self.reply(404)
             if key != f"blob:{HASH}":
                 assert key in {f"tombstone:{HASH}", f"quarantine:v1:{HASH}", f"refs:{HASH}",
+                               f"transcode:v1:{HASH}",
                                f"vanish_in_progress:v1:{OWNER}",
                                "bunny-delivery-retained-zones:v1"}, key
                 return self.reply(404)
