@@ -3611,3 +3611,56 @@ Deno.test("drain preserves counters and later jobs when retry scheduling fails",
     ctx.db.close();
   }
 });
+
+Deno.test("a failed resumed scan retains earlier SQL holds in the pending count", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const last = "f".repeat(64);
+    for (let i = 0; i <= 100; i++) {
+      const hash = i === 100 ? last : i.toString(16).padStart(64, "0");
+      equal(
+        await ctx.catalog.cas(hash, null, {
+          revision: 1,
+          hash,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: ctx.now - i,
+          owners: [owner],
+          status: "active",
+          held: i < 100,
+          ageRestricted: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+    const post = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    const first = await post();
+    equal(first.status, 202);
+    equal((await first.json()).skipped_held, 100);
+    const holds = ctx.catalog.getQuarantineHolds.bind(ctx.catalog);
+    ctx.catalog.getQuarantineHolds = (hash) =>
+      hash === last ? Promise.reject(new Error("lookup unavailable")) : holds(hash);
+    const resumed = await post();
+    const body = await resumed.json();
+    equal(resumed.status, 202);
+    equal(body.pending > 0, true);
+    equal(body.errors, 1);
+    equal(body.vanished, false);
+    ctx.catalog.getQuarantineHolds = holds;
+    const recovered = await post();
+    equal(recovered.status, 202);
+    equal((await recovered.json()).fully_deleted, 1);
+  } finally {
+    ctx.db.close();
+  }
+});

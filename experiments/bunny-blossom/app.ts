@@ -2676,6 +2676,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // and the queue without counting the failed attempt as deferred.
       const outstanding = new Set<string>();
       let anotherPage = false;
+      let unresolvedPrefix = false;
       let remainingOwned = 0;
       try {
         const explicitCursor = url.searchParams.get("cursor");
@@ -2712,6 +2713,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             ? null
             : checkpoint)
           : explicitCursor;
+        // A raw checkpoint can follow earlier holds. If this scan fails,
+        // that prefix remains deferred until verification accounts for it.
+        unresolvedPrefix = startCursor !== null && !cleanPrefix;
         let casSkipped = false;
         let scanCursor: string | null = startCursor;
 
@@ -2834,6 +2838,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             verifyCursor = page.nextCursor;
             if (step === 9) remainingOwned = 1;
           }
+          unresolvedPrefix = false;
         }
 
         // A concurrent deletion can transfer work from the owner index to
@@ -2863,7 +2868,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           next_cursor: casSkipped ? startCursor : scanCursor,
         });
       } catch {
-        const pending = skippedHeld + remainingOwned + outstanding.size + Number(anotherPage);
+        const pending = skippedHeld + remainingOwned + outstanding.size + Number(anotherPage) +
+          Number(unresolvedPrefix);
         return jsonResp(pending ? 202 : 503, {
           ...initial,
           fully_deleted: completedHashes.size,
