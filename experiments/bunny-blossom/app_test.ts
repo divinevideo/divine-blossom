@@ -3664,3 +3664,51 @@ Deno.test("a failed resumed scan retains earlier SQL holds in the pending count"
     ctx.db.close();
   }
 });
+
+Deno.test("canonical holds and gates need no quarantine lookup and do not block later erasure", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "b".repeat(64);
+    const post = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    const insert = (hash: string, held: boolean, gate: string | null, age: number) =>
+      ctx.catalog.cas(hash, null, {
+        revision: 1,
+        hash,
+        size: 1,
+        type: "image/jpeg",
+        uploaded: ctx.now - age,
+        owners: [owner],
+        status: "active",
+        held,
+        gate,
+        ageRestricted: false,
+        cleanupPending: false,
+      });
+    const actionable = "d".repeat(64);
+    const holds = ctx.catalog.getQuarantineHolds.bind(ctx.catalog);
+    ctx.catalog.getQuarantineHolds = (hash) =>
+      hash === actionable ? holds(hash) : Promise.reject(new Error("unavailable"));
+    await insert("a".repeat(64), true, null, 0);
+    const first = await post();
+    equal(first.status, 202);
+    equal((await first.json()).pending, 1);
+    await insert("c".repeat(64), false, "incomplete", 1);
+    await insert(actionable, false, null, 2);
+    const second = await post();
+    equal(second.status, 202);
+    const body = await second.json();
+    equal(body.skipped_held, 2);
+    equal(body.pending, 2);
+    equal(body.errors, 0);
+    equal(body.fully_deleted, 1);
+  } finally {
+    ctx.db.close();
+  }
+});

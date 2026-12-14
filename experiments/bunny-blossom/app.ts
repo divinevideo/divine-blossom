@@ -457,7 +457,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   ): Promise<"completed" | "superseded" | "deferred" | "error"> {
     try {
       const currentRow = await config.catalog.get(item.hash);
-      const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
+      const currentHolds = currentRow?.held ||
+          (item.vanishOwner && currentRow?.gate && item.reason !== "owner_delete")
+        ? []
+        : await config.catalog.getQuarantineHolds(item.hash);
       // A B2 vanish job is visible before the metadata write. It is not
       // safe to consume it until the last owner has actually been detached.
       if (item.vanishOwner) {
@@ -2081,8 +2084,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let skippedHeld = 0;
       let casSkipped = false;
       for (const row of page.items) {
-        const holds = await config.catalog.getQuarantineHolds(row.hash);
-        if (row.held || holds.length > 0 || row.gate !== null) {
+        if (
+          row.held || row.gate !== null ||
+          (await config.catalog.getQuarantineHolds(row.hash)).length > 0
+        ) {
           skippedHeld++;
           continue;
         }
@@ -2744,8 +2749,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
             outstanding.delete(row.hash);
-            const holds = await config.catalog.getQuarantineHolds(row.hash);
-            if (row.held || holds.length > 0 || row.gate !== null) {
+            if (
+              row.held || row.gate !== null ||
+              (await config.catalog.getQuarantineHolds(row.hash)).length > 0
+            ) {
               skippedHeld++;
               continue;
             }
