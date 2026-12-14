@@ -1349,9 +1349,9 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
       },
       purger: { purgeHash: () => Promise.resolve() },
     });
-    const post = () =>
+    const post = (query = "") =>
       app(
-        new Request("https://media.invalid/admin/api/vanish", {
+        new Request("https://media.invalid/admin/api/vanish" + query, {
           method: "POST",
           headers: { authorization: `Bearer ${adminToken}` },
           body: JSON.stringify({ pubkey: OWNER }),
@@ -1369,12 +1369,14 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
     }
     const lookup = catalog.getQuarantineHolds.bind(catalog);
     catalog.getQuarantineHolds = () => Promise.reject(new Error("hold lookup failed"));
-    const unavailable = await post();
-    const failure = await unavailable.json();
-    equal(failure.errors, 1);
-    equal(failure.pending, held ? 1 : 0);
-    equal(unavailable.status, held ? 202 : 503);
-    equal(await catalog.countPendingVanish(OWNER), 1);
+    for (const query of ["", "?cursor="]) {
+      const unavailable = await post(query);
+      const failure = await unavailable.json();
+      equal(failure.errors, 1);
+      equal(failure.pending, held ? 1 : 0);
+      equal(unavailable.status, held ? 202 : 503);
+      equal(await catalog.countPendingVanish(OWNER), 1);
+    }
     catalog.getQuarantineHolds = lookup;
     fail = false;
     const retry = await post();

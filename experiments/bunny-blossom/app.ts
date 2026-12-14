@@ -2722,7 +2722,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unresolvedPrefix = false;
       let remainingOwned = 0;
       try {
-        const explicitCursor = url.searchParams.get("cursor");
+        const explicitCursor = url.searchParams.get("cursor") || null;
         const cursorless = explicitCursor === null;
         if (
           config.catalog.vanishImportVerified === false ||
