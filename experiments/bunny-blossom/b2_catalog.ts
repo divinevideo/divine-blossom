@@ -551,23 +551,21 @@ export class B2Catalog implements Catalog {
     const pubkeys = listed.commonPrefixes
       .map((p) => p.slice("owners/".length).replace(/\/$/, "").toLowerCase())
       .filter((p) => HASH.test(p));
-    return await mapWithConcurrency(pubkeys, this.concurrency, async (pubkey) => {
-      const page = await this.listObjects(`owners/${pubkey}/`, { maxKeys: 100 });
-      let latestUploaded = 0;
-      if (page.keys.length > 0) {
-        const suffix = page.keys[0].slice(`owners/${pubkey}/`.length);
-        const sep = suffix.indexOf("_");
-        if (sep !== -1) {
-          const revTs = Number(suffix.slice(0, sep));
-          if (Number.isInteger(revTs)) latestUploaded = MAX_UPLOADED_TS - revTs;
-        }
-      }
+    // B2 summaries are a bounded sample. Owner keys alone also include
+    // hidden rows and interrupted publications. Reuse the canonical listing
+    // checks with the same visibility as the SQL admin summary.
+    const summaries = await mapWithConcurrency(pubkeys, this.concurrency, async (pubkey) => {
+      const { items } = await this.list(pubkey, this.maxListPageSize, null, {
+        includeRestricted: true,
+        includeQuarantined: true,
+      });
       return {
         pubkey,
-        blob_count: page.keys.length,
-        latest_uploaded: latestUploaded,
+        blob_count: items.length,
+        latest_uploaded: items[0]?.uploaded ?? 0,
       };
     });
+    return summaries.filter((row) => row.blob_count > 0);
   }
 
   async getQuarantineHolds(hash: string): Promise<string[]> {

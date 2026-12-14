@@ -417,6 +417,14 @@ Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers,
   // Public list hides banned, held, and gated blobs.
   equal((await catalog.list(OWNER, 10)).items.length, 0);
 
+  equal(await catalog.users(10), []);
+  // An owner key can outlive an interrupted metadata write. Neither a
+  // missing record nor a canonical record for another owner counts.
+  const other = "e".repeat(64);
+  objects.set(`owners/${other}/8100000000_${HASH}`, "");
+  objects.set(`owners/${other}/8100000001_${hBanned}`, "");
+  equal(await catalog.users(10), []);
+
   // Vanish includeAllOwned sees all three owned records.
   const allOwned = await catalog.list(OWNER, 10, null, {
     includeRestricted: true,

@@ -97,6 +97,12 @@ import tools.
 Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
 after erasure and CDN purge. Keep admin vanish off if either check fails.
 
+## B2 admin summaries
+
+The B2 admin user summary samples the newest catalog page per account (20 keys by default). It
+counts only visible records whose canonical metadata confirms ownership. Use paginated listings for
+inventory. Account erasure checks all pages, including hidden records.
+
 ## Durability note
 
 Bunny Database is in public preview and documents possible acknowledged-write loss during primary
