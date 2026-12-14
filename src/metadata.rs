@@ -603,7 +603,7 @@ fn transcode_write_lock_key(hash: &str) -> String {
     format!("{}{}", TRANSCODE_WRITE_LOCK_PREFIX, hash.to_lowercase())
 }
 
-fn get_base_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+pub(crate) fn get_base_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
     let store = open_store()?;
     let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
     parse_blob_metadata_lookup(store.lookup(&key))
