@@ -4606,13 +4606,14 @@ fn publish_upload_service_upload_with_policy(
         if dim.is_some() && metadata.dim.is_none() {
             metadata.dim = dim.clone();
         }
-        let mut transcode_overlay_sync: Option<(TranscodeStatus, TranscodeMetadataUpdate)> = None;
+        let observed_transcode_status = metadata.transcode_status;
+        let observed_transcode_generation = metadata.transcode_generation;
+        let mut transcode_overlay_sync: Option<crate::metadata::UploadTranscodeSync> = None;
         if should_record_upload_service_transcode_failure(
             metadata.transcode_status,
             transcode_error_code.as_deref(),
         ) {
             let error_code = transcode_error_code.as_ref().unwrap();
-            let had_attempts = metadata.transcode_attempt_count > 0;
             metadata.transcode_status = Some(TranscodeStatus::Failed);
             metadata.transcode_error_code = Some(error_code.clone());
             metadata.transcode_error_message = transcode_error_message.clone();
@@ -4623,18 +4624,12 @@ fn publish_upload_service_upload_with_policy(
             // webhook) stays terminal — a reupload of the same bytes is not
             // evidence that the media became transcodable.
             metadata.transcode_terminal = metadata.transcode_terminal || transcode_terminal;
-            transcode_overlay_sync = Some((
-                TranscodeStatus::Failed,
-                TranscodeMetadataUpdate {
-                    error_code: Some(error_code.clone()),
-                    error_message: transcode_error_message.clone(),
-                    last_attempt_at: derivative_failure_recorded_at.clone(),
-                    retry_after: None,
-                    terminal: Some(metadata.transcode_terminal),
-                    increment_attempt_count: !had_attempts,
-                    ..TranscodeMetadataUpdate::default()
-                },
-            ));
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::RecordFailure {
+                error_code: error_code.clone(),
+                error_message: transcode_error_message.clone(),
+                last_attempt_at: derivative_failure_recorded_at.clone(),
+                terminal: transcode_terminal,
+            });
         } else if metadata.allows_video_encoding() && should_reset_transcode_failure_on_clean_upload(
             &metadata.mime_type,
             metadata.transcode_status,
@@ -4648,14 +4643,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcode_retry_after = None;
             metadata.transcode_attempt_count = 0;
             metadata.transcode_terminal = false;
-            transcode_overlay_sync = Some((
-                TranscodeStatus::Pending,
-                TranscodeMetadataUpdate {
-                    terminal: Some(false),
-                    reset_attempt_count: true,
-                    ..TranscodeMetadataUpdate::default()
-                },
-            ));
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
@@ -4684,12 +4672,15 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
         }
-        put_blob_metadata(&metadata)?;
-        if let Some((status, update)) = transcode_overlay_sync {
-            crate::metadata::update_transcode_status_with_metadata(
-                &hash, status, None, None, update,
+        if let Some(sync) = transcode_overlay_sync {
+            crate::metadata::sync_upload_transcode_state(
+                &hash,
+                observed_transcode_status,
+                observed_transcode_generation,
+                sync,
             )?;
         }
+        put_blob_metadata(&metadata)?;
         eagerly_trigger_transcription_if_needed(
             &hash,
             &auth.pubkey,
@@ -7922,7 +7913,6 @@ fn handle_transcode_status(mut req: Request) -> Result<Response> {
             retry_after: parsed.retry_after_epoch_secs,
             terminal: Some(parsed.terminal),
             increment_attempt_count: matches!(parsed.status, TranscodeStatus::Failed),
-            reset_attempt_count: false,
             generation: parsed.generation,
             require_generation_after_versioned: derivative_generation_guard_enabled(),
             malformed_generation: parsed.malformed_generation,

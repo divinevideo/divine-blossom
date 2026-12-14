@@ -34,8 +34,8 @@ const KV_STORE_NAME: &str = "blossom_metadata";
 const BLOB_PREFIX: &str = "blob:";
 const QUARANTINE_PREFIX: &str = "quarantine:v1:";
 const TRANSCODE_STATUS_PREFIX: &str = "transcode:v1:";
-const TRANSCODE_FALLBACK_LOCK_PREFIX: &str = "transcode-lock:v1:";
-const TRANSCODE_FALLBACK_LOCK_TTL: Duration = Duration::from_secs(60);
+const TRANSCODE_WRITE_LOCK_PREFIX: &str = "transcode-lock:v1:";
+const TRANSCODE_WRITE_LOCK_TTL: Duration = Duration::from_secs(60);
 
 /// Key prefix for user blob lists
 const LIST_PREFIX: &str = "list:";
@@ -130,34 +130,36 @@ struct StaleFallbackPolicy<'p> {
     /// Route name in the `kv_stale_generation_fallback.v1` record.
     route: &'static str,
     permits_overwrite: &'p dyn Fn() -> bool,
-    /// Optional add-only lock key held from origin confirmation through overwrite
-    /// to serialize concurrent fallbacks on the same key.
-    lock: Option<(&'p str, Duration)>,
 }
 
-struct FallbackLockGuard {
+/// Short-lived per-hash add-only lock serializing all writers to `transcode:v1:<hash>`
+/// (ordinary CAS updates, stale-generation fallbacks, admission, upload sync, and vanish
+/// fencing) so no writer can interleave with a fallback overwrite or vanish fence.
+struct TranscodeWriteLock {
     key: String,
 }
 
-impl FallbackLockGuard {
-    fn acquire(store: &KVStore, key: &str, ttl: Duration) -> Option<Self> {
+impl TranscodeWriteLock {
+    fn acquire(store: &KVStore, hash: &str) -> Result<Option<Self>> {
+        let key = transcode_write_lock_key(hash);
         match observe_kv(
             KvOperation::InsertAdd,
             store
                 .build_insert()
                 .mode(InsertMode::Add)
-                .time_to_live(ttl)
-                .execute(key, "1"),
+                .time_to_live(TRANSCODE_WRITE_LOCK_TTL)
+                .execute(&key, "1"),
         ) {
-            Ok(()) => Some(Self {
-                key: key.to_string(),
-            }),
-            Err(_) => None,
+            Ok(()) => Ok(Some(Self { key })),
+            Err(KVStoreError::ItemPreconditionFailed) => Ok(None),
+            Err(error) => Err(BlossomError::MetadataError(format!(
+                "Failed to acquire transcode write lock: {error}"
+            ))),
         }
     }
 }
 
-impl Drop for FallbackLockGuard {
+impl Drop for TranscodeWriteLock {
     fn drop(&mut self) {
         if let Ok(store) = open_store() {
             let _ = store.delete(&self.key);
@@ -195,24 +197,16 @@ fn with_json_store_io<R>(
     let origin_errors = std::cell::Cell::new(0u32);
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
-    let fallback_lock: std::cell::RefCell<Option<FallbackLockGuard>> = std::cell::RefCell::new(None);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
     // Paths that did not opt in never confirm, so they can never overwrite.
-    let mut confirm = || {
-        let policy = fallback_policy?;
-        if let Some((lock_key, ttl)) = policy.lock {
-            let guard = FallbackLockGuard::acquire(&store, lock_key, ttl)?;
-            *fallback_lock.borrow_mut() = Some(guard);
-        }
-        match crate::kv_origin::lookup(key) {
-            Ok(Some(origin)) => Some(origin.map(|entry| {
-                (
-                    String::from_utf8_lossy(&entry.body).into_owned(),
-                    entry.generation,
-                )
-            })),
-            _ => None,
-        }
+    let mut confirm = || match fallback_policy.map(|_| crate::kv_origin::lookup(key)) {
+        Some(Ok(Some(origin))) => Some(origin.map(|entry| {
+            (
+                String::from_utf8_lossy(&entry.body).into_owned(),
+                entry.generation,
+            )
+        })),
+        _ => None,
     };
     let mut overwrite = |value: String, time_to_live: Option<Duration>| {
         if !fallback_policy.is_some_and(|policy| (policy.permits_overwrite)()) {
@@ -533,8 +527,8 @@ fn transcode_status_key(hash: &str) -> String {
     format!("{}{}", TRANSCODE_STATUS_PREFIX, hash.to_lowercase())
 }
 
-fn transcode_fallback_lock_key(hash: &str) -> String {
-    format!("{}{}", TRANSCODE_FALLBACK_LOCK_PREFIX, hash.to_lowercase())
+fn transcode_write_lock_key(hash: &str) -> String {
+    format!("{}{}", TRANSCODE_WRITE_LOCK_PREFIX, hash.to_lowercase())
 }
 
 fn get_base_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
@@ -910,8 +904,12 @@ pub(crate) fn finish_vanish_metadata_delete(
     store.pending_insert_wait(handle).map_err(|error| {
         BlossomError::MetadataError(format!("Failed to delete metadata: {error}"))
     })?;
-    // Retain a null CAS fence on the transcode overlay too, so a late callback or
-    // admission that captured a live base before vanish cannot recreate it via Add.
+    // Acquire the per-hash transcode write lock before writing the null CAS fence so
+    // an in-flight transcode callback or stale-generation fallback cannot interleave
+    // and replace the fence with live metadata.
+    let _lock = TranscodeWriteLock::acquire(store, hash)?.ok_or_else(|| {
+        BlossomError::MetadataError("Transcode write lock held during vanish".into())
+    })?;
     store
         .build_insert()
         .execute(&transcode_status_key(hash), "null")
@@ -1609,7 +1607,6 @@ pub fn update_user_list_for_vanish(
         StaleFallbackPolicy {
             route: "vanish_list",
             permits_overwrite: &permits_overwrite,
-            lock: None,
         },
         vanish_user_list_mutation(removals, retry_hashes),
     )
@@ -1673,6 +1670,10 @@ const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
 pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
+    let store = open_store()?;
+    let _lock = TranscodeWriteLock::acquire(&store, &before.sha256)?.ok_or_else(|| {
+        BlossomError::MetadataError(format!("{TRANSCODE_ADMISSION_OPERATION} changed too many times"))
+    })?;
     let Some(base_blob) = get_base_blob_metadata_uncached(&before.sha256)? else {
         return Ok(());
     };
@@ -1771,7 +1772,6 @@ pub struct TranscodeMetadataUpdate {
     pub retry_after: Option<u64>,
     pub terminal: Option<bool>,
     pub increment_attempt_count: bool,
-    pub reset_attempt_count: bool,
     pub generation: Option<u64>,
     pub require_generation_after_versioned: bool,
     pub malformed_generation: bool,
@@ -1906,12 +1906,15 @@ pub fn update_transcode_status_with_metadata(
     dim: Option<String>,
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
+    let store = open_store()?;
+    let _lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
+        BlossomError::MetadataError("transcode status changed too many times".into())
+    })?;
     let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
         return Err(BlossomError::NotFound("Blob not found".into()));
     };
     let base = TranscodeState::from_blob(&base_blob);
     let key = transcode_status_key(hash);
-    let lock_key = transcode_fallback_lock_key(hash);
     // TODO(#427): remove stale-generation fallback once the Fastly support case on
     // generation-conditional write failures for existing KV items is resolved.
     let permits_overwrite = || blob_exists_at_origin(hash);
@@ -1923,7 +1926,6 @@ pub fn update_transcode_status_with_metadata(
         Some(StaleFallbackPolicy {
             route: "transcode_status",
             permits_overwrite: &permits_overwrite,
-            lock: Some((&lock_key, TRANSCODE_FALLBACK_LOCK_TTL)),
         }),
         |lookup, write, fallback| {
             update_transcode_status_with_io(
@@ -1934,6 +1936,121 @@ pub fn update_transcode_status_with_metadata(
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
+}
+
+/// Upload-time transcode state mutation synchronized onto `transcode:v1:<hash>`.
+pub(crate) enum UploadTranscodeSync {
+    RecordFailure {
+        error_code: String,
+        error_message: Option<String>,
+        last_attempt_at: Option<String>,
+        terminal: bool,
+    },
+    ResetPending,
+}
+
+/// Synchronize a duplicate-upload transcode failure or clean-reupload reset onto
+/// `transcode:v1:<hash>` only if the overlay still matches the `(status, generation)`
+/// observed before the upload decision. A concurrent worker completion is never
+/// downgraded back to `Pending` or `Failed`.
+pub(crate) fn sync_upload_transcode_state(
+    hash: &str,
+    observed_status: Option<crate::blossom::TranscodeStatus>,
+    observed_generation: Option<u64>,
+    sync: UploadTranscodeSync,
+) -> Result<()> {
+    let store = open_store()?;
+    let _lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
+        BlossomError::MetadataError("transcode status changed too many times".into())
+    })?;
+    let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
+        return Ok(());
+    };
+    let base = TranscodeState::from_blob(&base_blob);
+    let key = transcode_status_key(hash);
+    with_json_store_io(
+        &key,
+        "transcode status",
+        JsonRead::EdgeFirst,
+        Some("transcode_status"),
+        None,
+        |lookup, write, _| {
+            sync_upload_transcode_state_with_io(
+                &base,
+                observed_status,
+                observed_generation,
+                &sync,
+                lookup,
+                write,
+            )
+        },
+    )?;
+    invalidate_metadata_cache(hash);
+    Ok(())
+}
+
+fn sync_upload_transcode_state_with_io(
+    base: &TranscodeState,
+    observed_status: Option<crate::blossom::TranscodeStatus>,
+    observed_generation: Option<u64>,
+    sync: &UploadTranscodeSync,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<(), String> {
+    update_json_conditionally_with_io(
+        8,
+        "transcode status",
+        |current: Option<Option<TranscodeState>>| {
+            let mut state = match current {
+                Some(None) => return Ok(ConditionalJsonMutation::Complete(())),
+                Some(Some(existing)) => {
+                    if base.transcode_generation > existing.transcode_generation {
+                        base.clone()
+                    } else {
+                        existing
+                    }
+                }
+                None => base.clone(),
+            };
+            if state.transcode_status != observed_status
+                || state.transcode_generation != observed_generation
+            {
+                return Ok(ConditionalJsonMutation::Complete(()));
+            }
+            match sync {
+                UploadTranscodeSync::RecordFailure {
+                    error_code,
+                    error_message,
+                    last_attempt_at,
+                    terminal,
+                } => {
+                    state.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
+                    state.transcode_error_code = Some(error_code.clone());
+                    state.transcode_error_message = error_message.clone();
+                    state.transcode_last_attempt_at = last_attempt_at.clone();
+                    state.transcode_retry_after = None;
+                    state.transcode_attempt_count = state.transcode_attempt_count.max(1);
+                    state.transcode_terminal = state.transcode_terminal || *terminal;
+                }
+                UploadTranscodeSync::ResetPending => {
+                    state.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+                    state.transcode_error_code = None;
+                    state.transcode_error_message = None;
+                    state.transcode_last_attempt_at = None;
+                    state.transcode_retry_after = None;
+                    state.transcode_attempt_count = 0;
+                    state.transcode_terminal = false;
+                }
+            }
+            Ok(ConditionalJsonMutation::Write {
+                value: Some(state),
+                result: (),
+                time_to_live: None,
+            })
+        },
+        lookup,
+        write,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1997,9 +2114,6 @@ fn update_transcode_status_with_io(
                 }
                 crate::blossom::TranscodeStatus::Processing
                 | crate::blossom::TranscodeStatus::Pending => {
-                    if update.reset_attempt_count {
-                        state.transcode_attempt_count = 0;
-                    }
                     state.transcode_error_code = update.error_code.clone();
                     state.transcode_error_message = update.error_message.clone();
                     state.transcode_last_attempt_at = update.last_attempt_at.clone();
@@ -3533,7 +3647,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_reupload_reset_clears_terminal_failure_on_overlay() {
+    fn clean_reupload_reset_clears_terminal_failure_and_skips_newer_completion() {
         use std::cell::RefCell;
         let mut blob = status_fixture();
         blob.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
@@ -3543,19 +3657,11 @@ mod tests {
         blob.transcode_error_code = Some("transcode_failed".into());
         let base = super::TranscodeState::from_blob(&blob);
         let state = RefCell::new((serde_json::to_string(&base).unwrap(), 100u64));
-        let mut confirm = || None;
-        let mut overwrite = |_, _| Ok(false);
-        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
-        let outcome = super::update_transcode_status_with_io(
+        super::sync_upload_transcode_state_with_io(
             &base,
-            crate::blossom::TranscodeStatus::Pending,
-            None,
-            None,
-            super::TranscodeMetadataUpdate {
-                terminal: Some(false),
-                reset_attempt_count: true,
-                ..Default::default()
-            },
+            Some(crate::blossom::TranscodeStatus::Failed),
+            Some(20),
+            &super::UploadTranscodeSync::ResetPending,
             &mut || Ok(Some(state.borrow().clone())),
             &mut |json, expected, _| {
                 let mut current = state.borrow_mut();
@@ -3565,12 +3671,10 @@ mod tests {
                 *current = (json, current.1 + 1);
                 Ok(true)
             },
-            &mut fallback,
         )
         .unwrap();
-        assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
         let overlay: super::TranscodeState = serde_json::from_str(&state.borrow().0).unwrap();
-        let mut merged = blob;
+        let mut merged = blob.clone();
         overlay.apply_to(&mut merged);
         assert_eq!(
             merged.transcode_status,
@@ -3580,6 +3684,54 @@ mod tests {
         assert_eq!(merged.transcode_attempt_count, 0);
         assert_eq!(merged.transcode_error_code, None);
         assert_eq!(merged.transcode_generation, Some(20));
+
+        // If a newer Complete(30) landed before sync ran, reset must NOT downgrade it.
+        let mut completed = base.clone();
+        completed.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        completed.transcode_generation = Some(30);
+        completed.transcode_attempt_count = 0;
+        completed.transcode_terminal = false;
+        super::sync_upload_transcode_state_with_io(
+            &base,
+            Some(crate::blossom::TranscodeStatus::Failed),
+            Some(20),
+            &super::UploadTranscodeSync::ResetPending,
+            &mut || Ok(Some((serde_json::to_string(&completed).unwrap(), 101))),
+            &mut |_, _, _| panic!("stale reupload reset must not overwrite newer completion"),
+        )
+        .unwrap();
+
+        // First upload failure on a zero-attempt blob uses max(1) so it never double-counts.
+        let mut zero_base = base;
+        zero_base.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        zero_base.transcode_generation = None;
+        zero_base.transcode_attempt_count = 1; // already bumped by put_blob_metadata
+        zero_base.transcode_terminal = false;
+        let saved = RefCell::new(None::<String>);
+        super::sync_upload_transcode_state_with_io(
+            &zero_base,
+            Some(crate::blossom::TranscodeStatus::Pending),
+            None,
+            &super::UploadTranscodeSync::RecordFailure {
+                error_code: "upload_transcode_failed".into(),
+                error_message: Some("bad video".into()),
+                last_attempt_at: Some("2026-12-14T15:00:00Z".into()),
+                terminal: false,
+            },
+            &mut || Ok(None),
+            &mut |json, _, _| {
+                *saved.borrow_mut() = Some(json);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        let written: super::TranscodeState =
+            serde_json::from_str(saved.borrow().as_deref().unwrap()).unwrap();
+        assert_eq!(written.transcode_attempt_count, 1);
+        assert_eq!(
+            written.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Failed)
+        );
     }
 
     #[test]
