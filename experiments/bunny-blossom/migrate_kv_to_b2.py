@@ -36,6 +36,7 @@ from migrate_kv_to_sql import (
     extract_active_quarantine_holds,
     fetch_fastly_kv_quarantine_holds,
     fetch_fastly_kv_tombstones,
+    iter_fastly_kv_keys,
     parse_owner_refs,
     read_kv_backup,
     transform_kv_blob,
@@ -179,15 +180,6 @@ class B2S3Client:
         status, payload = self._send(req)
         if status not in (200, 201, 204):
             raise RuntimeError(f"B2 PUT {rel_key} failed ({status}): {payload[:200]!r}")
-
-    def exists(self, rel_key: str) -> bool:
-        req = self._signed_request("HEAD", rel_key)
-        status, _ = self._send(req)
-        if status == 200:
-            return True
-        if status == 404:
-            return False
-        raise RuntimeError(f"B2 HEAD {rel_key} failed ({status})")
 
     def get_bytes(self, rel_key: str) -> bytes | None:
         req = self._signed_request("GET", rel_key)
@@ -369,16 +361,13 @@ def stream_fastly_blobs_to_b2(
         held = h in tombstones
         existing = None
         if skip_existing and not dry_run and b2 is not None:
-            if held:
-                existing = b2.get_bytes(f"blob/{h}.json")
-            elif b2.exists(f"blob/{h}.json"):
-                return "existing", None, 0
+            existing = b2.get_bytes(f"blob/{h}.json")
         raw = fetch_fastly_key(store_id, token, kv_key)
         if raw is None and held:
             raw = {"status": "deleted"}
         if not isinstance(raw, dict):
-            if held:
-                raise ValueError("invalid tombstoned blob metadata")
+            if held or existing is not None:
+                raise ValueError("cannot verify Fastly blob metadata")
             return "skipped", None, 0
         refs = fetch_fastly_key(store_id, token, f"refs:{h}")
         rec = transform_kv_blob(
@@ -390,26 +379,25 @@ def stream_fastly_blobs_to_b2(
         objs = build_b2_objects_for_record(rec)
         if existing is not None:
             if json.loads(existing) != rec:
-                raise RuntimeError("existing B2 metadata conflicts with a Fastly tombstone")
+                kind = "tombstone" if held else "blob"
+                raise RuntimeError(f"existing B2 metadata conflicts with a Fastly {kind}")
             # An interrupted import may have written the row but missed its indexes.
             objs = objs[1:]
         if not dry_run:
             assert b2 is not None
             for rel_key, body, ctype in objs:
                 b2.put_bytes(rel_key, body, ctype)
-        return "written", rec, len(objs)
+        return "existing" if existing is not None else "written", rec, len(objs)
 
     def process_batch(blob_keys: list[str]) -> None:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futs = [pool.submit(process_key, k) for k in blob_keys]
             for fut in as_completed(futs):
                 outcome, rec, written = fut.result()
-                if outcome == "existing":
-                    totals["existing"] += 1
-                elif outcome == "skipped" or rec is None:
+                if rec is None:
                     totals["skipped"] += 1
                 else:
-                    totals["blobs"] += 1
+                    totals["existing" if outcome == "existing" else "blobs"] += 1
                     totals["objects_written"] += written
                     if len(sample_records) < verify_sample:
                         sample_records.append(rec)
@@ -439,10 +427,16 @@ def stream_fastly_blobs_to_b2(
         with urllib.request.urlopen(req, timeout=20) as resp:
             page = json.loads(resp.read().decode("utf-8"))
 
-        blob_keys = [
-            k for k in page.get("data", [])
-            if isinstance(k, str) and k.startswith("blob:") and k[len("blob:") :].strip().lower() not in tombstones
-        ]
+        blob_keys = []
+        for key in page.get("data", []):
+            if not isinstance(key, str) or not key.startswith("blob:"):
+                continue
+            h = key[len("blob:") :]
+            # Point lookups for holds and references depend on canonical keys.
+            if not HASH_RE.fullmatch(h):
+                raise ValueError("invalid or noncanonical Fastly blob key, reconcile before import")
+            if h not in tombstones:
+                blob_keys.append(key)
         process_batch(blob_keys)
 
         pages += 1
@@ -502,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-truncated", action="store_true", help="Allow stopping early at --max-pages")
     parser.add_argument("--cursor-file", type=Path, help="Checkpoint file for resumable blob:* streaming")
     parser.add_argument("--workers", type=int, default=16, help="Concurrent HTTP workers")
-    parser.add_argument("--skip-existing", action="store_true", help="Skip existing blobs, checking tombstones and restoring their indexes")
+    parser.add_argument("--skip-existing", action="store_true", help="Preserve matching B2 records and repair indexes, stopping on conflicts")
     parser.add_argument("--verify-sample", type=int, default=5, help="Readback-verify N migrated items in B2")
     parser.add_argument("--dry-run", action="store_true", help="Transform without writing to B2")
     args = parser.parse_args(argv)
@@ -561,6 +555,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(q_summary, indent=2))
         return 0
 
+    # Lowercase point lookups cannot distinguish missing refs from a case variant.
+    for key in iter_fastly_kv_keys(args.kv_store_id, token, prefix="refs:", page_size=args.page_size):
+        if not HASH_RE.fullmatch(key[len("refs:") :]):
+            raise ValueError("invalid or noncanonical Fastly refs key")
     tombstones = fetch_fastly_kv_tombstones(args.kv_store_id, token, max_pages=0, page_size=args.page_size)
     b_summary = stream_fastly_blobs_to_b2(
         args.kv_store_id,

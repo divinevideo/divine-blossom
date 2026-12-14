@@ -208,13 +208,27 @@ def list_fastly_kv_keys(
     page_size: int = 100,
     allow_truncated: bool = False,
 ) -> list[str]:
+    return list(iter_fastly_kv_keys(
+        store_id, token, prefix=prefix, max_pages=max_pages, page_size=page_size,
+        allow_truncated=allow_truncated,
+    ))
+
+
+def iter_fastly_kv_keys(
+    store_id: str,
+    token: str,
+    *,
+    prefix: str,
+    max_pages: int = 0,
+    page_size: int = 100,
+    allow_truncated: bool = False,
+) -> Iterable[str]:
     """List Fastly KV keys for a prefix. `max_pages=0` paginates until exhausted.
 
     Fastly's KV store `prefix` query parameter rejects colons (`:`) with HTTP 400, so send the
     colon-free prefix upstream and filter returned keys client-side by the full `prefix`.
     """
     api_prefix = prefix.split(":", 1)[0]
-    keys: list[str] = []
     cursor: str | None = None
     pages = 0
     while True:
@@ -237,12 +251,11 @@ def list_fastly_kv_keys(
             page = json.loads(resp.read().decode())
         for key in page.get("data", []):
             if isinstance(key, str) and key.startswith(prefix):
-                keys.append(key)
+                yield key
         pages += 1
         cursor = page.get("meta", {}).get("next_cursor")
         if not cursor:
             break
-    return keys
 
 
 def fetch_fastly_kv_entries(
@@ -390,9 +403,9 @@ def fetch_fastly_kv_refs(
         allow_truncated=allow_truncated,
     )
     for key in keys:
-        h = key[len("refs:"):].strip().lower()
+        h = key[len("refs:"):]
         if not HASH_RE.fullmatch(h):
-            continue
+            raise ValueError("invalid or noncanonical Fastly refs key")
         kreq = urllib.request.Request(
             f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
             headers={"Fastly-Key": token},

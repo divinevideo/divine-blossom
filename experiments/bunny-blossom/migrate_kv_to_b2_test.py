@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
@@ -238,6 +239,49 @@ class MigrateKvToB2Test(unittest.TestCase):
                     for owner in owners:
                         self.assertIn(f"owners/{owner}/{rev_timestamp(timestamp)}_{h}", store.objects)
                         self.assertTrue(store.objects[f"owner_generation/{owner}"])
+
+    def test_live_resume_repairs_ordinary_owner_after_failed_index_write(self):
+        h, owner = "a" * 64, "b" * 64
+        source = {f"blob:{h}": {"owner": owner, "status": "active", "uploaded": 45}}
+        store = FakeB2Store("synthetic-bucket")
+        index = f"owners/{owner}/{rev_timestamp(45)}_{h}"
+        failed = False
+
+        def fail_once(req, timeout):
+            nonlocal failed
+            if not failed and req.get_method() == "PUT" and req.full_url.endswith(index):
+                failed = True
+                return 500, b"synthetic failure"
+            return store.opener(req, timeout)
+
+        client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                            key_id="synthetic", app_key="synthetic", opener=fail_once)
+        page = json.dumps({"data": list(source)}).encode()
+        with patch("migrate_kv_to_b2.urllib.request.urlopen", side_effect=[io.BytesIO(page), io.BytesIO(page)]), patch(
+            "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, k: source.get(k)
+        ):
+            with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
+                stream_fastly_blobs_to_b2("store", "synthetic", client)
+            self.assertNotIn(index, store.objects)
+            stream_fastly_blobs_to_b2("store", "synthetic", client, skip_existing=True)
+        self.assertIn(index, store.objects)
+
+    def test_live_rejects_mixed_case_refs_before_using_lowercase_point_lookups(self):
+        pages = [io.BytesIO(json.dumps({"data": keys}).encode()) for keys in ([], ["refs:" + "A" * 64])]
+        with patch.dict(os.environ, FASTLY_API_TOKEN="synthetic"), patch(
+            "urllib.request.urlopen", side_effect=pages
+        ), self.assertRaisesRegex(ValueError, "noncanonical"):
+            main(["--kv-store-id", "store", "--dry-run"])
+
+    def test_live_noncanonical_held_blob_cannot_silently_lose_owner(self):
+        h, owner = "ab" * 32, "c" * 64
+        key = f"blob:{h.upper()}"
+        source = {key: {"owner": owner, "status": "deleted"}}
+        page = io.BytesIO(json.dumps({"data": [key]}).encode())
+        with patch("migrate_kv_to_b2.urllib.request.urlopen", return_value=page), patch(
+            "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, k: source.get(k)
+        ), self.assertRaisesRegex(ValueError, "noncanonical"):
+            stream_fastly_blobs_to_b2("store", "synthetic", None, tombstones={h}, dry_run=True)
 
     def test_live_skip_existing_cannot_mask_conflicting_tombstone(self):
         h = "a" * 64

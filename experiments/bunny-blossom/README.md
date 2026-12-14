@@ -99,10 +99,12 @@ Pause writes and drain any outstanding erasures with the previous runtime before
 purge jobs have no account attribution. New catalogs can start directly with the current schema and
 import tools.
 
-- For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once, then apply
-  `schema.sql`. For a preview database with `vanish_owner` but no `deletion_revision`, run
+- For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once. For a
+  preview database with `vanish_owner` but no `deletion_revision`, run
   `ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER;` instead of the upgrade script.
-  The local SQLite importer handles both cases automatically.
+  **Then apply `schema.sql` to every catalog**, even if both columns already exist. It restores
+  missing indexes for array and legacy singular owners and respects explicitly empty arrays. The
+  local SQLite importer handles these steps automatically.
 - For an existing B2 metadata bucket, run `deno run --allow-env --allow-net backfill_owners.ts` with
   the runtime's metadata bucket settings. Verify the scanned count against the canonical blob
   inventory. The idempotent backfill restores all canonical owner keys, including those for hidden
@@ -121,12 +123,14 @@ upgrading a catalog previously built from a B2 backup import, verify all owners 
 the original inventory before enabling deletes. Rebuild incomplete records from a complete backup in
 a fresh catalog. Backfilling indexes alone cannot restore missing references.
 
-The live B2 importer processes all tombstones before each blob scan, including on resume. A missing
-or null blob still gets a held record with any owners from `refs:*`. With `--skip-existing`,
-matching tombstones get their indexes repaired and conflicting records stop the import. An unknown
-blob status without a tombstone stops both importers for reconciliation. Run imports offline and
-check the full inventory before setting the verification flag in the deploy script's `--env-file`
-under `env`.
+Use lowercase hash keys for live blobs and references. Start a fresh scan when upgrading the live B2
+importer. Discard checkpoints from older versions. The live B2 importer processes all tombstones
+before each blob scan, including on resume. A missing or null blob still gets a held record with any
+owners from `refs:*`. With `--skip-existing`, matching records get their indexes repaired and
+conflicting records stop the import. Run `backfill_owners.ts` after any import started with an older
+version to repair interrupted writes. An unknown blob status without a tombstone stops both
+importers for reconciliation. Run imports offline and check the full inventory before setting the
+verification flag in the deploy script's `--env-file` under `env`.
 
 Configure the CDN purger before enabling deletes. Missing purge configuration leaves ordinary and
 account purge jobs pending. Use a bucket-scoped B2 eraser key with `listFiles` and `deleteFiles`.
