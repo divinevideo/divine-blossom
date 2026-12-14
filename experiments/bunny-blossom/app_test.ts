@@ -650,7 +650,7 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
       rows.set(`list:${owner}`, JSON.stringify(hashes));
       const catalog = new FastlyKvOverlayCatalog(
         ctx.catalog,
-        { storeId: "synthetic-store", apiToken: "synthetic" },
+        { storeId: "synthetic-store", apiToken: "synthetic", vanishImportVerified: true },
         (input) => {
           const key = decodeURIComponent(String(input).split("/keys/")[1]);
           const value = rows.get(key);
@@ -718,7 +718,7 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
       await ctx.blobs.write(hashes[240], new Uint8Array([1, 2, 3]), "video/mp4");
       const catalog = new FastlyKvOverlayCatalog(
         ctx.catalog,
-        { storeId: "synthetic-store", apiToken: "synthetic" },
+        { storeId: "synthetic-store", apiToken: "synthetic", vanishImportVerified: true },
         (input) => {
           const key = decodeURIComponent(String(input).split("/keys/")[1]);
           const value = rows.get(key);
@@ -813,7 +813,7 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
       );
     };
 
-    // 1. Sole-owner vanish fails closed (202, vanished=false, pending=1, errors=1) while B2 erase or CDN purge fails,
+    // 1. Sole-owner vanish fails closed (500, vanished=false, pending=0, errors=1) while B2 erase or CDN purge fails,
     //    stays pending on retries, and reports 200 vanished=true only after drain/erasure completes.
     const owner1 = getPublicKey(generateSecretKey());
     const h1 = "1".repeat(64);
@@ -837,12 +837,15 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
 
     failDelete = true;
     const v1Fail = await postVanish(owner1);
-    equal(v1Fail.status, 202);
+    equal(v1Fail.status, 500);
     const v1FailBody = await v1Fail.json();
     equal(v1FailBody.vanished, false);
     equal(v1FailBody.fully_deleted, 0);
-    equal(v1FailBody.pending, 1);
+    equal(v1FailBody.pending, 0);
     equal(v1FailBody.errors, 1);
+    equal(v1FailBody.reason, "NIP-62 vanish sweep");
+    equal(v1FailBody.malformed_hash_exceptions, 0);
+    equal(await ctx.catalog.countPendingVanish(owner1), 1);
     equal(ctx.blobs.store.has(h1), true);
 
     // Neither an admin update nor a late archive registration can revive
@@ -866,12 +869,12 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
     }
     equal((await ctx.catalog.get(h1))?.cleanupPending, true);
 
-    // Retry while B2 delete still fails must still report 202 pending=1 (never vanished=true).
+    // Retry while B2 delete still fails must still report 500 pending=0 (never vanished=true).
     const v1Retry = await postVanish(owner1);
-    equal(v1Retry.status, 202);
+    equal(v1Retry.status, 500);
     const v1RetryBody = await v1Retry.json();
     equal(v1RetryBody.vanished, false);
-    equal(v1RetryBody.pending, 1);
+    equal(v1RetryBody.pending, 0);
     equal(v1RetryBody.errors, 1);
 
     // Purge drain with throwing purger returns exact 4-key contract {result:0, pending:1, errors:1, unknown:0}.
@@ -3039,7 +3042,7 @@ Deno.test("vanish drain waits for the tombstone, erasure and configured CDN purg
         body: JSON.stringify({ pubkey: owner }),
       });
     const failed = await withoutPurger(request());
-    equal(failed.status, 202);
+    equal(failed.status, 500);
     equal((await failed.json()).fully_deleted, 0);
     equal(ctx.blobs.store.has(hash), false);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
@@ -3121,6 +3124,7 @@ Deno.test("admin vanish rechecks primary after a concurrent legacy promotion", a
       storeId: "synthetic-store",
       apiToken: "synthetic",
       backfillOnRead: true,
+      vanishImportVerified: true,
     }, (input) => {
       const key = decodeURIComponent(String(input).split("/keys/")[1]);
       const value = key === `list:${owner}`
@@ -3157,6 +3161,10 @@ Deno.test("admin vanish rechecks primary after a concurrent legacy promotion", a
     const first = await post();
     equal((await ctx.catalog.get(hashes[10]))?.owners, [owner]);
     equal(first.status, 202);
+    equal((await first.json()).fully_deleted, 10);
+    // The next scan finishes the legacy page and rediscovers the
+    // promoted primary record. A fresh sweep can now detach it.
+    equal((await post()).status, 202);
     equal((await post()).status, 200);
     equal((await ctx.catalog.get(hashes[10]))?.owners, []);
   } finally {
@@ -3254,6 +3262,7 @@ Deno.test("admin vanish catches a held legacy row promoted during prefix verific
       storeId: "synthetic-store",
       apiToken: "synthetic",
       backfillOnRead: true,
+      vanishImportVerified: true,
     }, async (input): Promise<Response> => {
       const key = decodeURIComponent(String(input).split("/keys/")[1]);
       if (key === `list:${owner}`) {
@@ -3328,7 +3337,7 @@ Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload
     );
     const complete = ctx.catalog.completePurge.bind(ctx.catalog);
     ctx.catalog.completePurge = () => Promise.reject(new Error("lost acknowledgement"));
-    equal((await vanish()).status, 202);
+    equal((await vanish()).status, 500);
     ctx.catalog.completePurge = complete;
     equal((await ctx.catalog.get(hash))?.cleanupPending, false);
     const write = ctx.blobs.write.bind(ctx.blobs);
@@ -3412,7 +3421,7 @@ Deno.test("SQL attributes deletion to the correct repost after a lost acknowledg
     equal(await detach(owner, 2), true);
     const complete = ctx.catalog.completePurge.bind(ctx.catalog);
     ctx.catalog.completePurge = () => Promise.reject(new Error("lost acknowledgement"));
-    equal((await vanish(owner)).status, 202);
+    equal((await vanish(owner)).status, 500);
     ctx.catalog.completePurge = complete;
     equal(await ctx.catalog.cas(hash, 3, { ...row, revision: 4, owners: [other] }), true);
     await ctx.blobs.write(hash, new Uint8Array([2]), row.type);
@@ -3424,6 +3433,110 @@ Deno.test("SQL attributes deletion to the correct repost after a lost acknowledg
     equal(await ctx.catalog.countPendingVanish(other), 1);
     equal((await (await vanish(other)).json()).fully_deleted, 1);
     equal(ctx.blobs.store.has(hash), false);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("admin vanish requires verified legacy import and counts malformed list entries", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const hash = "b".repeat(64);
+    const overlay = (vanishImportVerified?: boolean) =>
+      new FastlyKvOverlayCatalog(ctx.catalog, {
+        storeId: "synthetic-store",
+        apiToken: "synthetic",
+        vanishImportVerified,
+      }, (input) => {
+        const key = decodeURIComponent(String(input).split("/keys/")[1]);
+        const value = key === `list:${owner}`
+          ? ["invalid", null]
+          : key === `blob:${hash}`
+          ? { owner, uploaded: ctx.now, size: 2, status: "deleted" }
+          : key === `tombstone:${hash}`
+          ? {}
+          : null;
+        return Promise.resolve(value ? Response.json(value) : new Response(null, { status: 404 }));
+      });
+    const post = (catalog: FastlyKvOverlayCatalog) =>
+      createApp({
+        origin: ctx.origin,
+        catalog,
+        blobs: ctx.blobs,
+        purger: ctx.purger,
+        secrets: { adminToken: ctx.adminToken },
+        writesEnabled: true,
+        now: () => ctx.now,
+      })(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner, reason: "synthetic sweep" }),
+        }),
+      );
+    const legacy = overlay();
+    const row = (await legacy.get(hash))!;
+    equal(row.held, true);
+    const blocked = await post(legacy);
+    equal(blocked.status, 503);
+    equal((await blocked.json()).vanished, false);
+    equal(await ctx.catalog.cas(hash, null, { ...row, revision: 1 }), true);
+    const response = await post(overlay(true));
+    equal(response.status, 202);
+    const body = await response.json();
+    equal(body.skipped_held, 1);
+    equal(body.reason, "synthetic sweep");
+    equal(body.malformed_hash_exceptions, 2);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("admin vanish distinguishes deferred holds, attempted failures and unavailable catalogs", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "b".repeat(64);
+    const post = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner, reason: "retry" }),
+        }),
+      );
+    for (const held of [true, false]) {
+      const hash = (held ? "c" : "d").repeat(64);
+      await ctx.catalog.cas(hash, null, {
+        revision: 1,
+        hash,
+        size: 1,
+        type: "image/jpeg",
+        uploaded: ctx.now,
+        owners: [owner],
+        status: "active",
+        held,
+        ageRestricted: false,
+        gate: null,
+        cleanupPending: false,
+      });
+    }
+    ctx.purger.purgeHash = () => Promise.reject(new Error("unavailable"));
+    const mixed = await post();
+    const result = await mixed.json();
+    equal(mixed.status, 202);
+    equal(result.pending, 1);
+    equal(result.errors, 1);
+    equal(result.skipped_held, 1);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    ctx.catalog.list = () => Promise.reject(new Error("unavailable"));
+    const failed = await post();
+    const failure = await failed.json();
+    equal(failed.status, 503);
+    equal(failure.reason, "retry");
+    equal(failure.pending, 0);
+    equal(failure.errors, 1);
+    equal(failure.vanished, false);
   } finally {
     ctx.db.close();
   }

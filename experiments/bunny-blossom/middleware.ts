@@ -95,6 +95,7 @@ const catalog = fastlyKvStoreId && fastlyApiToken
     apiToken: fastlyApiToken,
     readQuarantineFallback: fastlyKvReadQuarantine,
     backfillOnRead: fastlyKvBackfillOnRead,
+    vanishImportVerified: env("BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED") === "true",
   })
   : primaryCatalog;
 

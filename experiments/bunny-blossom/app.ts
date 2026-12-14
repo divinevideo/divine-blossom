@@ -2637,179 +2637,209 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const body = await readJson<{ pubkey?: string; reason?: string }>(req);
       const pubkey = body.pubkey?.toLowerCase() ?? "";
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
-      const explicitCursor = url.searchParams.get("cursor");
-      const cursorless = explicitCursor === null;
-      if (
-        !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
-        !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
-      ) {
-        return jsonResp(503, { vanished: false, pending: 0, errors: 1 });
-      }
-      // Only a server checkpoint can attest that all previous pages were
-      // processed without skipping an owner. Never trust a client cursor for this.
-      const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
-      const before = await generation();
-      if (before === null) {
-        return jsonResp(202, {
-          pubkey,
-          vanished: false,
-          fully_deleted: 0,
-          unlinked: 0,
-          pending: 1,
-          errors: 0,
-          erased: 0,
-          skipped_held: 0,
-          remaining: true,
-          next_cursor: explicitCursor,
-        });
-      }
-      const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
-      const prefix = `clean:${before}:`;
-      const cleanPrefix = checkpoint?.startsWith(prefix) ?? false;
-      const startCursor = cursorless
-        ? (cleanPrefix
-          ? checkpoint!.slice(prefix.length)
-          : checkpoint?.startsWith("clean:")
-          ? null
-          : checkpoint)
-        : explicitCursor;
+      const reason = typeof body.reason === "string" ? body.reason : "Admin-initiated vanish";
+      const initial = {
+        pubkey,
+        reason,
+        vanished: false,
+        fully_deleted: 0,
+        unlinked: 0,
+        malformed_hash_exceptions: 0,
+        budget_refused: 0,
+      };
       const completedHashes = new Set<string>();
       let unlinked = 0;
       let skippedHeld = 0;
-      let errors = 0;
-      let casSkipped = false;
-      let scanCursor: string | null = startCursor;
+      let malformed = 0;
+      const failedHashes = new Set<string>();
+      try {
+        const explicitCursor = url.searchParams.get("cursor");
+        const cursorless = explicitCursor === null;
+        if (
+          config.catalog.vanishImportVerified === false ||
+          !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
+          !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
+        ) {
+          return jsonResp(503, { ...initial, pending: 0, errors: 1 });
+        }
+        // Only a server checkpoint can attest that all previous pages were
+        // processed without skipping an owner. Never trust a client cursor for this.
+        const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
+        const before = await generation();
+        if (before === null) {
+          return jsonResp(202, {
+            ...initial,
+            pending: 1,
+            errors: 0,
+            erased: 0,
+            skipped_held: 0,
+            remaining: true,
+            next_cursor: explicitCursor,
+          });
+        }
+        const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
+        const prefix = `clean:${before}:`;
+        const cleanPrefix = checkpoint?.startsWith(prefix) ?? false;
+        const startCursor = cursorless
+          ? (cleanPrefix
+            ? checkpoint!.slice(prefix.length)
+            : checkpoint?.startsWith("clean:")
+            ? null
+            : checkpoint)
+          : explicitCursor;
+        let casSkipped = false;
+        let scanCursor: string | null = startCursor;
 
-      // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
-      // Explicit-cursor callers advance one page; cursorless callers (like funnelcake-janitor)
-      // advance across leading empty pages within a bounded per-call budget and persist the
-      // resume cursor so retries never stall on empty or held prefix pages.
-      const maxSteps = cursorless ? 10 : 1;
-      const maxMutations = cursorless ? 20 : 100;
-      let mutations = 0;
-      let steps = 0;
-      while (steps < maxSteps) {
-        const pageLimit = cursorless ? Math.max(1, maxMutations - mutations) : 100;
-        const page = await listForVanish(pubkey, scanCursor, pageLimit);
-        if (!page) {
-          if (cursorless && scanCursor !== null) {
-            await config.catalog.setVanishCursor(pubkey, null, now());
-            scanCursor = null;
-            continue;
+        // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
+        // Explicit-cursor callers advance one page; cursorless callers (like funnelcake-janitor)
+        // advance across leading empty pages within a bounded per-call budget and persist the
+        // resume cursor so retries never stall on empty or held prefix pages.
+        const maxSteps = cursorless ? 10 : 1;
+        const maxMutations = 10;
+        let mutations = 0;
+        let steps = 0;
+        while (steps < maxSteps) {
+          const pageLimit = maxMutations - mutations;
+          const page = await listForVanish(pubkey, scanCursor, pageLimit);
+          if (!page) {
+            if (cursorless && scanCursor !== null) {
+              await config.catalog.setVanishCursor(pubkey, null, now());
+              scanCursor = null;
+              continue;
+            }
+            return jsonResp(400, { error: "invalid cursor" });
           }
-          return jsonResp(400, { error: "invalid cursor" });
-        }
-        steps++;
-        for (const row of page.items) {
-          const holds = await config.catalog.getQuarantineHolds(row.hash);
-          if (row.held || holds.length > 0 || row.gate !== null) {
-            skippedHeld++;
-            continue;
+          steps++;
+          malformed += page.malformedHashExceptions ?? 0;
+          for (const row of page.items) {
+            const holds = await config.catalog.getQuarantineHolds(row.hash);
+            if (row.held || holds.length > 0 || row.gate !== null) {
+              skippedHeld++;
+              continue;
+            }
+            const owners = row.owners.filter((k) => k !== pubkey);
+            const last = owners.length === 0;
+            if (
+              await config.catalog.cas(
+                row.hash,
+                row.revision,
+                {
+                  ...row,
+                  owners,
+                  revision: row.revision + 1,
+                  status: last ? "deleted" : row.status,
+                  cleanupPending: last || row.cleanupPending,
+                  deletedAt: last ? now() : row.deletedAt,
+                  ownerDeleted: undefined,
+                },
+                {
+                  requireUnquarantined: true,
+                  purge: last
+                    ? {
+                      reason: "admin_vanish",
+                      deleteB2: true,
+                      createdAt: now(),
+                      vanishOwner: pubkey,
+                    }
+                    : undefined,
+                },
+              )
+            ) {
+              mutations++;
+              if (!last) unlinked++;
+            } else {
+              casSkipped = true;
+            }
           }
-          const owners = row.owners.filter((k) => k !== pubkey);
-          const last = owners.length === 0;
-          if (
-            await config.catalog.cas(
-              row.hash,
-              row.revision,
-              {
-                ...row,
-                owners,
-                revision: row.revision + 1,
-                status: last ? "deleted" : row.status,
-                cleanupPending: last || row.cleanupPending,
-                deletedAt: last ? now() : row.deletedAt,
-                ownerDeleted: undefined,
-              },
-              {
-                requireUnquarantined: true,
-                purge: last
-                  ? {
-                    reason: "admin_vanish",
-                    deleteB2: true,
-                    createdAt: now(),
-                    vanishOwner: pubkey,
-                  }
-                  : undefined,
-              },
-            )
-          ) {
-            mutations++;
-            if (!last) unlinked++;
-          } else {
-            casSkipped = true;
-          }
-        }
-        if (casSkipped) {
-          break;
-        }
-        scanCursor = page.nextCursor;
-        if (cursorless) {
-          const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0;
-          const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
-          await config.catalog.setVanishCursor(pubkey, resume, now());
-        }
-        if (scanCursor === null || mutations >= maxMutations) {
-          break;
-        }
-      }
-
-      const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
-
-      // Drain once, after validating the cursor, including work left by
-      // earlier requests. Count distinct blobs even after an interrupted CAS.
-      const queued = await config.catalog.listPendingVanishPurges(pubkey, 20);
-      for (const item of queued) {
-        const outcome = await executePurgeItem(item);
-        if (outcome === "completed") completedHashes.add(item.hash);
-        else if (outcome === "error") errors++;
-      }
-      const fullyDeleted = completedHashes.size;
-      const hasMorePages = scanCursor !== null || casSkipped;
-      let remainingOwned = 0;
-      if (
-        !hasMorePages &&
-        skippedHeld === 0 &&
-        errors === 0
-      ) {
-        // Recheck the head for new primary rows. For explicit or unverified
-        // cursors also prove the skipped prefix is empty. If it exceeds the
-        // budget, the next cursorless sweep can establish that incrementally.
-        let verifyCursor: string | null = null;
-        for (let step = 0; step < 10; step++) {
-          const page = await listForVanish(pubkey, verifyCursor, 100);
-          if (!page || page.items.length > 0) {
-            remainingOwned = page?.items.length ?? 1;
+          if (casSkipped) {
             break;
           }
-          if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
-          verifyCursor = page.nextCursor;
-          if (step === 9) remainingOwned = 1;
+          scanCursor = page.nextCursor;
+          if (cursorless) {
+            const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0;
+            const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
+            await config.catalog.setVanishCursor(pubkey, resume, now());
+          }
+          if (scanCursor === null || mutations >= maxMutations) {
+            break;
+          }
         }
-      }
 
-      // A concurrent deletion can transfer work from the owner index to
-      // the outbox. Count it after scanning, then fence B2 owner additions
-      // through that count, including while another worker drains the queue.
-      const pendingScan = skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
-      let pending = pendingScan + await config.catalog.countPendingVanish(
-        pubkey,
-        pendingScan === 0 && errors === 0,
-      );
-      if (pending === 0 && errors === 0 && before !== await generation()) pending = 1;
-      const vanished = pending === 0 && errors === 0;
-      return jsonResp(vanished ? 200 : 202, {
-        pubkey,
-        vanished,
-        fully_deleted: fullyDeleted,
-        unlinked,
-        pending,
-        errors,
-        erased: fullyDeleted,
-        skipped_held: skippedHeld,
-        remaining: hasMorePages,
-        next_cursor: casSkipped ? startCursor : scanCursor,
-      });
+        const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
+
+        // Drain once, after validating the cursor, including work left by
+        // earlier requests. Count distinct blobs even after an interrupted CAS.
+        const queued = await config.catalog.listPendingVanishPurges(pubkey, maxMutations);
+        const failedIds: PurgeItem["id"][] = [];
+        for (const item of queued) {
+          const outcome = await executePurgeItem(item);
+          if (outcome === "completed") completedHashes.add(item.hash);
+          else if (outcome === "error") {
+            failedIds.push(item.id);
+            failedHashes.add(item.hash);
+          }
+        }
+        // Failed attempts remain durable but only deferred work counts as pending.
+        const errors = failedHashes.size;
+        const fullyDeleted = completedHashes.size;
+        const hasMorePages = scanCursor !== null || casSkipped;
+        let remainingOwned = 0;
+        if (
+          !hasMorePages &&
+          skippedHeld === 0
+        ) {
+          // Recheck the head for new primary rows. For explicit or unverified
+          // cursors also prove the skipped prefix is empty. If it exceeds the
+          // budget, the next cursorless sweep can establish that incrementally.
+          let verifyCursor: string | null = null;
+          for (let step = 0; step < 10; step++) {
+            const page = await listForVanish(pubkey, verifyCursor, 100);
+            if (!page || page.items.length > 0) {
+              remainingOwned = page?.items.length ?? 1;
+              break;
+            }
+            if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
+            verifyCursor = page.nextCursor;
+            if (step === 9) remainingOwned = 1;
+          }
+        }
+
+        // A concurrent deletion can transfer work from the owner index to
+        // the outbox. Count it after scanning, then fence B2 owner additions
+        // through that count, including while another worker drains the queue.
+        const pendingScan = skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
+        let pending = pendingScan + await config.catalog.countPendingVanish(
+          pubkey,
+          pendingScan === 0,
+          failedIds,
+        );
+        if (pending === 0 && errors === 0 && before !== await generation()) pending = 1;
+        const vanished = pending === 0 && errors === 0;
+        return jsonResp(pending > 0 ? 202 : errors > 0 ? 500 : 200, {
+          pubkey,
+          reason,
+          budget_refused: 0,
+          malformed_hash_exceptions: malformed,
+          vanished,
+          fully_deleted: fullyDeleted,
+          unlinked,
+          pending,
+          errors,
+          erased: fullyDeleted,
+          skipped_held: skippedHeld,
+          remaining: hasMorePages,
+          next_cursor: casSkipped ? startCursor : scanCursor,
+        });
+      } catch {
+        return jsonResp(skippedHeld ? 202 : 503, {
+          ...initial,
+          fully_deleted: completedHashes.size,
+          unlinked,
+          malformed_hash_exceptions: malformed,
+          pending: skippedHeld,
+          errors: failedHashes.size + 1,
+        });
+      }
     }
 
     if (path === "/admin/api/stats" && method === "GET") {

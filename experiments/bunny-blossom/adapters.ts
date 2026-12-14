@@ -658,14 +658,19 @@ export class SqlCatalog implements Catalog {
     }));
   }
 
-  async countPendingVanish(owner: string, checkOwnership = false): Promise<number> {
+  async countPendingVanish(
+    owner: string,
+    checkOwnership = false,
+    failedIds: PurgeItem["id"][] = [],
+  ): Promise<number> {
+    const exclude = failedIds.length ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})` : "";
     const result = await this.client.execute({
       // A legacy row can move into SQL after the overlay has scanned the
       // primary. Check both SQL sources in one snapshot before certifying.
       sql: `SELECT
-          (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? LIMIT 100))
+          (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? ${exclude} LIMIT 100))
           + EXISTS (SELECT 1 FROM blob_owners WHERE owner = ?) AS cnt`,
-      args: [owner.toLowerCase(), checkOwnership ? owner.toLowerCase() : null],
+      args: [owner.toLowerCase(), ...failedIds, checkOwnership ? owner.toLowerCase() : null],
     });
     return Number(result.rows[0]?.cnt ?? 0);
   }
@@ -716,6 +721,8 @@ export interface FastlyKvOverlayConfig {
   readQuarantineFallback?: boolean;
   /** Copy Fastly KV fallback hits into the primary catalog on read (idempotent, revision=1). */
   backfillOnRead?: boolean;
+  /** Operator verified a full legacy owner and hold import. Defaults to false. */
+  vanishImportVerified?: boolean;
   /** Base Fastly API URL (default "https://api.fastly.com"). */
   apiBaseUrl?: string;
   /** Per-request timeout in ms (default 8000). */
@@ -943,6 +950,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   private readonly apiToken: string;
   private readonly readQuarantineFallback: boolean;
   private readonly backfillOnRead: boolean;
+  readonly vanishImportVerified: boolean;
   private readonly apiBaseUrl: string;
   private readonly timeoutMs: number;
 
@@ -965,6 +973,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     this.apiToken = config.apiToken.trim();
     this.readQuarantineFallback = config.readQuarantineFallback !== false;
     this.backfillOnRead = config.backfillOnRead === true;
+    this.vanishImportVerified = config.vanishImportVerified === true;
     this.apiBaseUrl = base;
     this.timeoutMs = config.timeoutMs ?? 8_000;
   }
@@ -1146,6 +1155,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     // page contains no visible or actionable records.
     const maxKvFetches = Math.min(bounded, 10);
     let kvFetches = 0;
+    let malformedHashExceptions = 0;
     let idx = kvOffset ?? 0;
     // Promoted, malformed, or duplicate entries must not permit an unbounded
     // scan even when they don't consume the Fastly fetch budget.
@@ -1154,9 +1164,12 @@ export class FastlyKvOverlayCatalog implements Catalog {
     while (idx < scanEnd && merged.length < bounded && kvFetches < maxKvFetches) {
       const candidate = rawHashes[idx];
       idx++;
-      if (typeof candidate !== "string") continue;
-      const h = candidate.toLowerCase();
-      if (!HASH.test(h) || seen.has(h)) continue;
+      const h = typeof candidate === "string" ? candidate.toLowerCase() : "";
+      if (!HASH.test(h)) {
+        malformedHashExceptions++;
+        continue;
+      }
+      if (seen.has(h)) continue;
       seen.add(h);
 
       // Primary already had its own pages. A promoted or deleted row must not
@@ -1185,6 +1198,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const nextCursor = idx < rawHashes.length ? `kv:${idx}` : null;
     return {
       items: merged.slice(0, bounded),
+      ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
       nextCursor,
     };
   }
@@ -1250,9 +1264,13 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve([]);
   }
 
-  countPendingVanish(owner: string, checkOwnership = false): Promise<number> {
+  countPendingVanish(
+    owner: string,
+    checkOwnership = false,
+    failedIds: PurgeItem["id"][] = [],
+  ): Promise<number> {
     return this.primary.countPendingVanish
-      ? this.primary.countPendingVanish(owner, checkOwnership)
+      ? this.primary.countPendingVanish(owner, checkOwnership, failedIds)
       : Promise.resolve(0);
   }
 

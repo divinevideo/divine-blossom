@@ -105,6 +105,7 @@ export interface PurgeItem {
 }
 
 export interface ListPage {
+  malformedHashExceptions?: number;
   items: BlobRecord[];
   nextCursor: string | null;
 }
@@ -137,6 +138,7 @@ export interface CasOptions {
 }
 
 export interface Catalog {
+  readonly vanishImportVerified?: boolean;
   get(hash: string): Promise<BlobRecord | null>;
   cas(
     hash: string,
@@ -168,7 +170,11 @@ export interface Catalog {
   ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
   listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
-  countPendingVanish?(owner: string, checkOwnership?: boolean): Promise<number>;
+  countPendingVanish?(
+    owner: string,
+    checkOwnership?: boolean,
+    failedIds?: PurgeItem["id"][],
+  ): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;
   getVanishCursor?(owner: string): Promise<string | null>;

@@ -96,8 +96,14 @@ import tools.
   inventory. The idempotent backfill restores all canonical owner keys, including those for hidden
   records without overwriting blob metadata.
 
-If the Fastly KV overlay is enabled, keep the legacy owner lists read-only while the overlay is in
-use. Its cursors are offsets and changes to the lists can shift entries behind a saved cursor.
+With Fastly KV fallback, admin vanish returns 503 until a full legacy import has been verified.
+Freeze legacy writes. Import all `blob:*`, `refs:*`, `tombstone:*` and `quarantine:v1:*` data into
+the primary. Compare canonical owner and hold records with the source inventory, including a held
+blob absent from its owner's list. Resolve skipped records and mismatches before setting
+`BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED=true`. Backfilling primary indexes alone cannot recover
+unlisted legacy holds. Keep legacy owner lists read-only while the overlay is in use because its
+cursors are offsets. Clear the verification flag before changing the import or fallback source.
+
 Configure the CDN purger before enabling deletes. Missing purge configuration leaves jobs pending.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed

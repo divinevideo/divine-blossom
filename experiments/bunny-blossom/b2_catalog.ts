@@ -467,19 +467,16 @@ export class B2Catalog implements Catalog {
     const hasMore = listed.isTruncated || listed.keys.length > bounded;
     const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
 
-    const hashes = pageKeys
-      .map((k) => {
-        const suffix = k.slice(prefix.length);
-        const sep = suffix.indexOf("_");
-        return sep === -1 ? "" : suffix.slice(sep + 1).toLowerCase();
-      })
-      .filter((h) => HASH.test(h));
-
-    const fetched = await mapWithConcurrency(hashes, this.concurrency, async (h) => {
+    const fetched = await mapWithConcurrency(pageKeys, this.concurrency, async (key) => {
+      const h = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
+      if (!HASH.test(h)) return null;
       const [rec, holds] = await Promise.all([
         this.get(h),
         options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
       ]);
+      // Failed publications can leave an older key for the same hash.
+      // Retain raw pagination, but only emit the canonical timestamp.
+      if (!rec || key !== this.ownerKey(normalizedOwner, rec.uploaded, rec.hash)) return null;
       return { rec, holds };
     });
 
@@ -496,8 +493,9 @@ export class B2Catalog implements Catalog {
       nextCursor = `${MAX_UPLOADED_TS - Number(match[1])}:${match[2]}`;
     }
 
-    for (const { rec, holds } of fetched) {
-      if (!rec) continue;
+    for (const entry of fetched) {
+      if (!entry) continue;
+      const { rec, holds } = entry;
       if (!rec.owners.includes(normalizedOwner)) continue;
       if (!options?.includeAllOwned) {
         if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
@@ -721,9 +719,15 @@ export class B2Catalog implements Catalog {
     return items;
   }
 
-  async countPendingVanish(owner: string): Promise<number> {
+  async countPendingVanish(
+    owner: string,
+    _checkOwnership = false,
+    failedIds: PurgeItem["id"][] = [],
+  ): Promise<number> {
     const listed = await this.listObjects(`vanish/${owner.toLowerCase()}/`, { maxKeys: 100 });
-    return listed.keys.length;
+    const failed = new Set(failedIds.map((id) => this.vanishMarkerKey(owner.toLowerCase(), id)));
+    const deferred = listed.keys.filter((key) => !failed.has(key)).length;
+    return listed.isTruncated ? Math.max(1, deferred) : deferred;
   }
 
   async ownerGeneration(owner: string): Promise<string | null> {

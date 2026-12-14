@@ -710,7 +710,11 @@ Deno.test("B2 vanish waits for a detached hold to clear and the CDN purge to suc
       }),
     );
   const vanish = () => post("vanish", { pubkey: OWNER });
-  equal((await vanish()).status, 202);
+  const failed = await vanish();
+  equal(failed.status, 500);
+  const failure = await failed.json();
+  equal(failure.pending, 0);
+  equal(failure.errors, 1);
   equal(await catalog.countPendingVanish(OWNER), 1);
   equal((await post("delete", { sha256: HASH, legal_hold: true })).status, 200);
   failPurge = false;
@@ -975,4 +979,34 @@ Deno.test("a lost acknowledgement cannot transfer cleanup to a later deletion", 
   equal(await catalog.countPendingVanish(OWNER), 0);
   equal(await catalog.countPendingVanish(other), 1);
   equal((await catalog.get(HASH))?.cleanupPending, true);
+});
+
+Deno.test("a stale timestamped B2 owner key cannot duplicate a retried upload", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const failed = new B2Catalog(config, (input, init) => {
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      return Promise.reject(new Error("canonical PUT failed"));
+    }
+    return fetcher(input, init);
+  });
+  equal(await failed.cas(HASH, null, ROW).catch((e) => e.message), "canonical PUT failed");
+  for (const key of objects.keys()) {
+    if (key.startsWith("writers/") || key.startsWith("owner_writes/")) objects.delete(key);
+  }
+  const catalog = new B2Catalog(config, fetcher);
+  equal(await catalog.cas(HASH, null, { ...ROW, uploaded: ROW.uploaded + 1 }), true);
+  equal((await catalog.list(OWNER, 10)).items.length, 1);
+  equal((await catalog.users(10))[0].blob_count, 1);
+  const first = await catalog.list(OWNER, 1);
+  equal(first.items.length, 1);
+  equal(Boolean(first.nextCursor), true);
+  const stale = await catalog.list(OWNER, 1, first.nextCursor, { includeAllOwned: true });
+  equal(stale.items, []);
+  equal(stale.nextCursor, null);
 });
