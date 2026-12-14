@@ -31,6 +31,7 @@ import urllib.parse
 import urllib.request
 
 from migrate_kv_to_sql import (
+    HASH_RE,
     extract_active_quarantine_holds,
     fetch_fastly_kv_entries,
     fetch_fastly_kv_quarantine_holds,
@@ -277,6 +278,19 @@ def migrate_to_b2(
             continue
         blob_records[rec["hash"]] = rec
         all_objects.extend(build_b2_objects_for_record(rec))
+
+    # Preserve tombstone-only hashes even when no `blob:<hash>` entry exists.
+    for h in sorted(tombstones - set(blob_records)):
+        if HASH_RE.fullmatch(h):
+            rec = transform_kv_blob(
+                f"blob:{h}",
+                {"status": "deleted"},
+                extra_owners=refs_by_hash.get(h, ()),
+                is_tombstone=True,
+            )
+            if rec is not None:
+                blob_records[rec["hash"]] = rec
+                all_objects.extend(build_b2_objects_for_record(rec))
 
     # Deduplicate quarantine holds preserving order
     seen_holds: set[tuple[str, str]] = set()

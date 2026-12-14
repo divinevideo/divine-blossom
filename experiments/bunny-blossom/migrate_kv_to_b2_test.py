@@ -163,6 +163,38 @@ class MigrateKvToB2Test(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.import_backup(bad)
 
+    def test_tombstone_overrides_unrecognized_blob_status_and_preserves_owners(self) -> None:
+        h_stale, h_only, primary, other = (c * 64 for c in "12ab")
+        backup = {
+            f"blob:{h_stale}": {"owner": primary, "uploaded": 456, "status": "legacy_unknown"},
+            f"refs:{h_stale}": [other],
+            f"tombstone:{h_stale}": {"deleted_at": 500},
+        }
+        objects = self.import_backup(backup)
+        row = json.loads(objects[f"blob/{h_stale}.json"])
+        self.assertEqual(row["status"], "deleted")
+        self.assertTrue(row["held"])
+        self.assertEqual(row["owners"], [primary, other])
+        for owner in (primary, other):
+            self.assertIn(f"owners/{owner}/{rev_timestamp(456)}_{h_stale}", objects)
+
+        # Direct migrate_to_b2 also preserves tombstone-only hashes and their refs owners.
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(
+            region="us-east-005",
+            bucket=store.bucket,
+            key_id="synthetic",
+            app_key="synthetic",
+            opener=store.opener,
+        )
+        summary = migrate_to_b2([], b2=client, tombstones={h_only}, refs_by_hash={h_only: [other]})
+        self.assertEqual(summary["blobs"], 1)
+        only_row = json.loads(store.objects[f"blob/{h_only}.json"])
+        self.assertEqual(only_row["status"], "deleted")
+        self.assertTrue(only_row["held"])
+        self.assertEqual(only_row["owners"], [other])
+        self.assertIn(f"owners/{other}/{rev_timestamp(0)}_{h_only}", store.objects)
+
     def test_build_objects_helpers_are_deterministic(self) -> None:
         h = "d" * 64
         qkey, qbody, ctype = build_b2_object_for_quarantine(h, "hold-9", 1700000000)

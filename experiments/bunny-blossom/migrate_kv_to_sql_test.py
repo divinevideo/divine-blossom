@@ -161,6 +161,7 @@ class MigrateKvToSqlTests(unittest.TestCase):
     def test_tombstone_only_and_refs_co_owners(self) -> None:
         co_owner = "d" * 64
         tomb_only = "e" * 64
+        stale_tomb = "f" * 64
         entries = [
             (
                 f"blob:{H1}",
@@ -173,22 +174,41 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     "status": "active",
                 },
             ),
+            (
+                f"blob:{stale_tomb}",
+                {
+                    "sha256": stale_tomb,
+                    "size": 50,
+                    "type": "video/mp4",
+                    "uploaded": 1700000005,
+                    "owner": OWNER,
+                    "status": "legacy_unknown",
+                },
+            ),
         ]
+        # Non-tombstoned unrecognized status still skips; tombstoned status is authoritative.
+        self.assertIsNone(transform_kv_blob(f"blob:{stale_tomb}", {"owner": OWNER, "status": "legacy_unknown"}))
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "blossom.db"
             summary = migrate_entries(
                 entries,
-                tombstones={tomb_only},
-                refs_by_hash={H1: [co_owner]},
+                tombstones={tomb_only, stale_tomb},
+                refs_by_hash={H1: [co_owner], tomb_only: [co_owner], stale_tomb: [co_owner]},
                 sqlite_path=db_path,
             )
-            self.assertEqual(summary, {"transformed": 2, "written": 2, "skipped": 0})
+            self.assertEqual(summary, {"transformed": 3, "written": 3, "skipped": 0})
             conn = sqlite3.connect(str(db_path))
             try:
                 owners = conn.execute("SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner", (H1,)).fetchall()
                 self.assertEqual(owners, [(OWNER,), (co_owner,)])
                 tomb = conn.execute("SELECT status, held FROM blobs WHERE hash = ?", (tomb_only,)).fetchone()
                 self.assertEqual(tomb, ("deleted", 1))
+                tomb_owners = conn.execute("SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner", (tomb_only,)).fetchall()
+                self.assertEqual(tomb_owners, [(co_owner,)])
+                stale = conn.execute("SELECT status, held FROM blobs WHERE hash = ?", (stale_tomb,)).fetchone()
+                self.assertEqual(stale, ("deleted", 1))
+                stale_owners = conn.execute("SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner", (stale_tomb,)).fetchall()
+                self.assertEqual(stale_owners, [(OWNER,), (co_owner,)])
             finally:
                 conn.close()
 

@@ -68,7 +68,7 @@ def transform_kv_blob(
 
     raw_status = str(raw_meta.get("status", "pending")).strip().lower()
     status = STATUS_MAP.get(raw_status)
-    if not status:
+    if not status and not is_tombstone:
         return None
 
     owners: list[str] = []
@@ -434,7 +434,12 @@ def migrate_entries(
     # Preserve tombstone-only hashes even when no `blob:<hash>` entry exists.
     for h in sorted(tombstones - seen_hashes):
         if HASH_RE.fullmatch(h):
-            rec = transform_kv_blob(f"blob:{h}", {"status": "deleted"}, is_tombstone=True)
+            rec = transform_kv_blob(
+                f"blob:{h}",
+                {"status": "deleted"},
+                extra_owners=refs_by_hash.get(h, ()),
+                is_tombstone=True,
+            )
             if rec is not None:
                 records.append(rec)
 
