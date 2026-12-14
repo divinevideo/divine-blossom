@@ -805,10 +805,20 @@ export class B2Catalog implements Catalog {
     _checkOwnership = false,
     failedIds: PurgeItem["id"][] = [],
   ): Promise<number> {
-    const listed = await this.listObjects(`vanish/${owner.toLowerCase()}/`, { maxKeys: 100 });
+    const prefix = `vanish/${owner.toLowerCase()}/`;
     const failed = new Set(failedIds.map((id) => this.vanishMarkerKey(owner.toLowerCase(), id)));
-    const deferred = listed.keys.filter((key) => !failed.has(key)).length;
-    return listed.isTruncated ? Math.max(1, deferred) : deferred;
+    // A truncated page may contain only failed attempts. Each continuation
+    // must consume at least one excluded ID, bounding the additional reads.
+    let startAfter: string | undefined;
+    for (let page = 0; page <= failed.size; page++) {
+      const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
+      const deferred = listed.keys.filter((key) => !failed.has(key)).length;
+      if (deferred || !listed.isTruncated) return deferred;
+      const last = listed.keys.at(-1);
+      if (!last || (startAfter && last <= startAfter)) break;
+      startAfter = last;
+    }
+    throw new Error("incomplete vanish marker listing");
   }
 
   async ownerGeneration(owner: string): Promise<string | null> {

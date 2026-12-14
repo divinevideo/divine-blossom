@@ -1180,3 +1180,76 @@ Deno.test("a verified overlay combines malformed primary and legacy entries acro
   equal(result.status, 200);
   equal((await result.json()).malformed_hash_exceptions, 3);
 });
+
+Deno.test("short marker pages do not turn failed attempts into deferred jobs", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (
+      url.searchParams.get("prefix") === `vanish/${OWNER}/` &&
+      url.searchParams.get("max-keys") === "100"
+    ) {
+      url.searchParams.set("max-keys", "1");
+      return fetcher(url, init);
+    }
+    return fetcher(input, init);
+  });
+  for (const hash of [HASH, HASH2]) equal(await catalog.cas(hash, null, { ...ROW, hash }), true);
+  // No physical eraser is configured, so both attempted jobs fail.
+  const result = await requestAdminVanish(catalog);
+  equal(result.status, 500);
+  const body = await result.json();
+  equal(body.pending, 0);
+  equal(body.errors, 2);
+  const jobs = await catalog.listPendingVanishPurges(OWNER, 10);
+  equal(jobs.length, 2);
+  equal(await catalog.countPendingVanish(OWNER, false, [jobs[0].id]), 1);
+});
+
+Deno.test("ownership added behind a stale key during a failed purge keeps B2 pending", async () => {
+  const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 1,
+  }, fetcher);
+  equal(await catalog.cas(HASH, null, ROW), true);
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: {
+      purgeHash: async () => {
+        objects.set(`owners/${OWNER}/8199999998_${HASH}`, "");
+        await catalog.cas(HASH2, null, { ...ROW, hash: HASH2, held: true });
+        throw new Error("CDN unavailable");
+      },
+    },
+  });
+  const response = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+  equal((await catalog.get(HASH2))?.held, true);
+  equal(response.status, 202);
+  const result = await response.json();
+  equal(result.errors, 1);
+  equal(result.pending, 1);
+});

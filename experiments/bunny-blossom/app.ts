@@ -2850,7 +2850,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           pendingScan === 0,
           failedIds,
         );
-        if (pending === 0 && errors === 0 && before !== await generation()) pending = 1;
+        if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
         return jsonResp(pending > 0 ? 202 : errors > 0 ? 500 : 200, {
           pubkey,
