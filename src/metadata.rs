@@ -609,6 +609,29 @@ fn get_base_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
     parse_blob_metadata_lookup(store.lookup(&key))
 }
 
+/// Read `blob:<hash>` from the KV origin when configured so seeding a new
+/// `transcode:v1:<hash>` overlay never inherits a stale POP-local retry count
+/// or status. Falls back to the edge lookup only when origin reads are
+/// unconfigured; an origin read error propagates rather than using stale data.
+fn get_base_blob_metadata_origin_preferred(hash: &str) -> Result<Option<BlobMetadata>> {
+    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+    resolve_base_blob_metadata(crate::kv_origin::lookup(&key)?, || {
+        get_base_blob_metadata_uncached(hash)
+    })
+}
+
+fn resolve_base_blob_metadata(
+    origin: Option<Option<blossom_core::kv_origin::OriginEntry>>,
+    edge_fallback: impl FnOnce() -> Result<Option<BlobMetadata>>,
+) -> Result<Option<BlobMetadata>> {
+    match origin {
+        Some(Some(entry)) => serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
+            .map_err(|error| BlossomError::MetadataError(format!("Failed to parse metadata: {error}"))),
+        Some(None) => Ok(None),
+        None => edge_fallback(),
+    }
+}
+
 fn get_transcode_state(hash: &str) -> Result<Option<TranscodeState>> {
     let key = transcode_status_key(hash);
     match observe_kv(KvOperation::Lookup, open_store()?.lookup(&key)) {
@@ -1755,7 +1778,7 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
     let _lock = TranscodeWriteLock::acquire(&store, &before.sha256)?.ok_or_else(|| {
         BlossomError::MetadataError(format!("{TRANSCODE_ADMISSION_OPERATION} changed too many times"))
     })?;
-    let Some(base_blob) = get_base_blob_metadata_uncached(&before.sha256)? else {
+    let Some(base_blob) = get_base_blob_metadata_origin_preferred(&before.sha256)? else {
         return Ok(());
     };
     let base = TranscodeState::from_blob(&base_blob);
@@ -1991,7 +2014,7 @@ pub fn update_transcode_status_with_metadata(
     let lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
         BlossomError::MetadataError("transcode status changed too many times".into())
     })?;
-    let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
+    let Some(base_blob) = get_base_blob_metadata_origin_preferred(hash)? else {
         return Err(BlossomError::NotFound("Blob not found".into()));
     };
     let base = TranscodeState::from_blob(&base_blob);
@@ -2045,7 +2068,7 @@ pub(crate) fn sync_upload_transcode_state(
     let _lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
         BlossomError::MetadataError("transcode status changed too many times".into())
     })?;
-    let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
+    let Some(base_blob) = get_base_blob_metadata_origin_preferred(hash)? else {
         return Ok(());
     };
     let base = TranscodeState::from_blob_with_media(&base_blob);
@@ -3935,6 +3958,70 @@ mod tests {
         assert!(!transcode_lock_still_valid(acquired, acquired + lease));
         // Unparseable lock body never permits blind takeover.
         assert!(!transcode_lock_lapsed(b"1", u64::MAX));
+    }
+
+    #[test]
+    fn origin_preferred_base_seed_uses_authoritative_retry_count() {
+        use std::cell::RefCell;
+        // Stale POP still sees Failed(20, attempts=2); origin has reset Pending(20, attempts=0).
+        let mut stale_pop = status_fixture();
+        stale_pop.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
+        stale_pop.transcode_generation = Some(20);
+        stale_pop.transcode_attempt_count = 2;
+
+        let mut fresh_origin = stale_pop.clone();
+        fresh_origin.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        fresh_origin.transcode_attempt_count = 0;
+
+        let origin_entry = blossom_core::kv_origin::OriginEntry {
+            body: serde_json::to_vec(&fresh_origin).unwrap(),
+            generation: 42,
+        };
+        let resolved = super::resolve_base_blob_metadata(Some(Some(origin_entry)), || {
+            panic!("configured origin read must not fall back to stale POP")
+        })
+        .unwrap()
+        .expect("origin blob exists");
+        assert_eq!(resolved.transcode_attempt_count, 0);
+
+        let base = super::TranscodeState::from_blob(&resolved);
+        let saved = RefCell::new(None::<String>);
+        let mut confirm = || panic!("add-only create must not invoke stale fallback");
+        let mut overwrite = |_, _| panic!("add-only create must not overwrite");
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let outcome = super::update_transcode_status_with_io(
+            &base,
+            crate::blossom::TranscodeStatus::Failed,
+            None,
+            None,
+            super::TranscodeMetadataUpdate {
+                generation: Some(30),
+                increment_attempt_count: true,
+                error_code: Some("transcode_timeout".into()),
+                ..Default::default()
+            },
+            &mut || Ok(None),
+            &mut |json, expected, _| {
+                assert_eq!(expected, None);
+                *saved.borrow_mut() = Some(json);
+                Ok(true)
+            },
+            &mut fallback,
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+        let written: super::TranscodeState =
+            serde_json::from_str(saved.borrow().as_deref().unwrap()).unwrap();
+        // First failure after origin reset records attempt 1, not stale POP's 2 + 1 = 3.
+        assert_eq!(written.transcode_attempt_count, 1);
+        assert_eq!(written.transcode_generation, Some(30));
+
+        // When origin is unconfigured (None), falls back to edge read.
+        let unconfigured =
+            super::resolve_base_blob_metadata(None, || Ok(Some(stale_pop.clone())))
+                .unwrap()
+                .expect("edge fallback returns blob");
+        assert_eq!(unconfigured.transcode_attempt_count, 2);
     }
 
     #[test]
