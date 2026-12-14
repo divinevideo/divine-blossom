@@ -94,6 +94,10 @@ import tools.
   inventory. The idempotent backfill restores all canonical owner keys, including those for hidden
   records without overwriting blob metadata.
 
+If the Fastly KV overlay is enabled, keep the legacy owner lists read-only while the overlay is in
+use. Its cursors are offsets and changes to the lists can shift entries behind a saved cursor.
+Configure the CDN purger before enabling deletes. Missing purge configuration leaves jobs pending.
+
 Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
 after erasure and CDN purge. Keep admin vanish off if either check fails.
 

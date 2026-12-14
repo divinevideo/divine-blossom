@@ -749,3 +749,68 @@ Deno.test("B2 user summaries share the configured read concurrency", async () =>
   equal((await catalog.users(2)).length, 2);
   equal(peak <= 2, true);
 });
+
+function requestAdminVanish(catalog: B2Catalog) {
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+  });
+  return app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+}
+
+Deno.test("B2 completion checks generation after a concurrent drain clears the final job", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  await catalog.enqueuePurge(HASH, "admin_vanish", true, ROW.uploaded, OWNER);
+  const [job] = await catalog.listPendingVanishPurges(OWNER, 1);
+  catalog.listPendingVanishPurges = () => Promise.resolve([]);
+  const count = catalog.countPendingVanish.bind(catalog);
+  catalog.countPendingVanish = async (owner) => {
+    equal(await catalog.cas(HASH2, null, { ...ROW, hash: HASH2, held: true }), true);
+    await catalog.completePurge(job.id);
+    return count(owner);
+  };
+  const response = await requestAdminVanish(catalog);
+  equal(response.status, 202);
+  equal((await response.json()).vanished, false);
+});
+
+Deno.test("B2 completion follows a short truncated owner page to a held record", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.searchParams.get("prefix") === `owners/${OWNER}/`) {
+      url.searchParams.set("max-keys", "1");
+      return fetcher(url, init);
+    }
+    return fetcher(input, init);
+  });
+  objects.set(`owners/${OWNER}/8199999998_${HASH}`, "");
+  equal(await catalog.cas(HASH2, null, { ...ROW, hash: HASH2, held: true }), true);
+  const response = await requestAdminVanish(catalog);
+  equal(response.status, 202);
+  equal((await response.json()).skipped_held, 1);
+});

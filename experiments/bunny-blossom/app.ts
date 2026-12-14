@@ -2781,16 +2781,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
       }
 
-      // A concurrent last-owner deletion can transfer work from the owner
-      // index to the outbox during verification. Read the outbox last.
-      if (!hasMorePages && before !== await generation()) {
-        remainingOwned = Math.max(1, remainingOwned);
-      }
+      // A concurrent deletion can transfer work from the owner index to
+      // the outbox. Count it after scanning, then fence B2 owner additions
+      // through that count, including while another worker drains the queue.
       const pendingScan = skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
-      const pending = pendingScan + await config.catalog.countPendingVanish(
+      let pending = pendingScan + await config.catalog.countPendingVanish(
         pubkey,
         pendingScan === 0 && errors === 0,
       );
+      if (pending === 0 && errors === 0 && before !== await generation()) pending = 1;
       const vanished = pending === 0 && errors === 0;
       return jsonResp(vanished ? 200 : 202, {
         pubkey,

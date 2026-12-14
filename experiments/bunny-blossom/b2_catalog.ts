@@ -70,11 +70,14 @@ function parseListObjectsV2Xml(xml: string): ListObjectsResult {
     commonPrefixes.push(xmlUnescape(m[1]));
   }
   const truncMatch = xml.match(/<IsTruncated>(true|false)<\/IsTruncated>/);
+  if (!truncMatch || !xml.includes("</ListBucketResult>")) {
+    throw new Error("incomplete B2 listing");
+  }
   const nextMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
   return {
     keys,
     commonPrefixes,
-    isTruncated: truncMatch?.[1] === "true",
+    isTruncated: truncMatch[1] === "true",
     nextContinuationToken: nextMatch ? xmlUnescape(nextMatch[1]) : null,
   };
 }
@@ -243,6 +246,9 @@ export class B2Catalog implements Catalog {
     }
     const xml = await res.text();
     const parsed = parseListObjectsV2Xml(xml);
+    if (parsed.isTruncated && !options?.delimiter && !parsed.keys.length) {
+      throw new Error("truncated B2 listing without a continuation key");
+    }
     const strip = (
       k: string,
     ) => (this.prefix && k.startsWith(this.prefix) ? k.slice(this.prefix.length) : k);
@@ -457,7 +463,7 @@ export class B2Catalog implements Catalog {
 
     const prefix = `owners/${normalizedOwner}/`;
     const listed = await this.listObjects(prefix, { maxKeys: bounded + 1, startAfter });
-    const hasMore = listed.keys.length > bounded;
+    const hasMore = listed.isTruncated || listed.keys.length > bounded;
     const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
 
     const hashes = pageKeys
@@ -477,19 +483,16 @@ export class B2Catalog implements Catalog {
     });
 
     const items: BlobRecord[] = [];
-    let lastUploaded: number | null = null;
-    let lastHash: string | null = null;
-    for (let i = 0; i < pageKeys.length; i++) {
-      const suffix = pageKeys[i].slice(prefix.length);
-      const sep = suffix.indexOf("_");
-      if (sep !== -1) {
-        const revTs = Number(suffix.slice(0, sep));
-        const h = suffix.slice(sep + 1).toLowerCase();
-        if (Number.isInteger(revTs) && HASH.test(h)) {
-          lastUploaded = MAX_UPLOADED_TS - revTs;
-          lastHash = h;
-        }
+    // B2 may truncate before max-keys. Resume from the exact last key
+    // processed even if every record on the page was filtered out.
+    let nextCursor: string | null = null;
+    if (hasMore) {
+      const last = pageKeys.at(-1);
+      const match = last && /^(\d{10})_([a-f0-9]{64})$/.exec(last.slice(prefix.length));
+      if (!match || !last.startsWith(prefix) || (startAfter && last <= startAfter)) {
+        throw new Error("invalid B2 owner continuation key");
       }
+      nextCursor = `${MAX_UPLOADED_TS - Number(match[1])}:${match[2]}`;
     }
 
     for (const { rec, holds } of fetched) {
@@ -505,9 +508,6 @@ export class B2Catalog implements Catalog {
       items.push(rec);
     }
 
-    const nextCursor = hasMore && lastUploaded !== null && lastHash !== null
-      ? `${lastUploaded}:${lastHash}`
-      : null;
     return { items, nextCursor };
   }
 
