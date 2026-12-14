@@ -2746,9 +2746,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             next_cursor: explicitCursor,
           });
         }
-        const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
+        const checkpoint = await config.catalog.getVanishCursor(pubkey);
         const prefix = `clean:${before}:`;
-        const cleanPrefix = checkpoint?.startsWith(prefix) ?? false;
+        // Switching to an explicit continuation preserves the proof only
+        // when both the cursor and ownership generation match exactly.
+        const cleanPrefix = cursorless
+          ? checkpoint?.startsWith(prefix) ?? false
+          : checkpoint === prefix + explicitCursor;
         const startCursor = cursorless
           ? (cleanPrefix
             ? checkpoint!.slice(prefix.length)

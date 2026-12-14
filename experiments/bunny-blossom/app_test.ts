@@ -3790,3 +3790,52 @@ Deno.test("SQL rolls back the deletion and owner index when queue insertion fail
     ctx.db.close();
   }
 });
+
+Deno.test("explicit and cursorless SQL retries agree on failure after clean and held pages", async () => {
+  for (const held of [false, true]) {
+    const ctx = await setup();
+    try {
+      const owner = "b".repeat(64);
+      for (let i = held ? -1 : 0; i <= 10; i++) {
+        const hash = (i + 1).toString(16).padStart(64, "0");
+        await ctx.catalog.cas(hash, null, {
+          revision: 1,
+          hash,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: ctx.now - i,
+          owners: [owner],
+          status: "active",
+          held: i < 0,
+          ageRestricted: false,
+          gate: null,
+          cleanupPending: false,
+        });
+      }
+      const post = (query = "") =>
+        ctx.app(
+          new Request(ctx.origin + "/admin/api/vanish" + query, {
+            method: "POST",
+            headers: { authorization: `Bearer ${ctx.adminToken}` },
+            body: JSON.stringify({ pubkey: owner }),
+          }),
+        );
+      const first = await post();
+      equal(first.status, 202);
+      const page = await first.json();
+      equal(page.fully_deleted, 10);
+      equal(Boolean(page.next_cursor), true);
+      ctx.db.exec(`CREATE TRIGGER reject_purge BEFORE INSERT ON purge_outbox
+        BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END;`);
+      for (const query of ["", "?cursor=" + encodeURIComponent(page.next_cursor)]) {
+        const retry = await post(query);
+        const body = await retry.json();
+        equal(body.errors, 1);
+        equal(body.pending, held ? 1 : 0);
+        equal(retry.status, held ? 202 : 503);
+      }
+    } finally {
+      ctx.db.close();
+    }
+  }
+});
