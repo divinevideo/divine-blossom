@@ -70,6 +70,10 @@ pub(crate) fn can_read_origin() -> bool {
         .ok()
         .flatten()
         .is_some_and(|value| !value.trim().is_empty());
+    can_read_origin_for_store(store_configured)
+}
+
+pub(crate) fn can_read_origin_for_store(store_configured: bool) -> bool {
     !store_configured || crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 

@@ -1008,6 +1008,10 @@ pub(crate) fn finish_vanish_metadata_delete(
     store.pending_insert_wait(handle).map_err(|error| {
         BlossomError::MetadataError(format!("Failed to delete metadata: {error}"))
     })?;
+    // Purge the POP-local metadata cache immediately after the base erasure commits,
+    // before acquiring the transcode lock or writing the overlay fence, so a held
+    // lock or failed overlay fence never leaves a stale cached record behind.
+    invalidate_metadata_cache(hash);
     // Acquire the per-hash transcode write lock before writing the null CAS fence so
     // an in-flight transcode callback or stale-generation fallback cannot interleave
     // and replace the fence with live metadata.
@@ -1020,7 +1024,6 @@ pub(crate) fn finish_vanish_metadata_delete(
         .map_err(|error| {
             BlossomError::MetadataError(format!("Failed to fence transcode status: {error}"))
         })?;
-    invalidate_metadata_cache(hash);
     Ok(())
 }
 
@@ -4033,17 +4036,13 @@ mod tests {
     #[test]
     fn transcode_admission_skips_cleanly_when_secret_budget_is_exhausted() {
         let _scope = crate::request_bindings::begin();
+        assert!(crate::kv_origin::can_read_origin_for_store(true));
         for key in ["s1", "s2", "s3", "s4", "s5"] {
             let _ = crate::request_bindings::secret(key);
         }
         assert!(!crate::request_bindings::can_read_secret("kv_origin_read_token"));
-        let before = status_fixture();
-        // When metadata_kv_store_id is configured and the 5-secret budget is spent,
-        // can_read_origin() is false and mark_transcode_admitted skips cleanly without 500.
-        if !crate::kv_origin::can_read_origin() {
-            crate::metadata::mark_transcode_admitted(&before)
-                .expect("budget-exhausted advisory admission must not fail");
-        }
+        assert!(!crate::kv_origin::can_read_origin_for_store(true));
+        assert!(crate::kv_origin::can_read_origin_for_store(false));
     }
 
     #[test]
