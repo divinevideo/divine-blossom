@@ -1,7 +1,8 @@
 // Unit tests for B2Catalog (S3-compatible Backblaze B2 KV store) and FastlyKvOverlayCatalog composition.
 
 import { FastlyKvOverlayCatalog } from "./adapters.ts";
-import { createApp } from "./app.ts";
+import { createApp, hex } from "./app.ts";
+import { finalizeEvent, generateSecretKey } from "nostr-tools/pure";
 import { B2Catalog } from "./b2_catalog.ts";
 import type { BlobRecord } from "./types.ts";
 
@@ -1057,4 +1058,82 @@ Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async
   equal(response.status, 202);
   equal((await response.json()).skipped_held, 1);
   equal(await catalog.ownerGeneration(OWNER) !== before, true);
+});
+
+Deno.test("a lost B2 reservation release does not strand direct publication", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  let lost = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (
+      !lost && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes("/writers/")
+    ) {
+      lost = true;
+      return Promise.reject(new Error("lost reservation release"));
+    }
+    return fetcher(input, init);
+  });
+  const body = new Uint8Array([5, 6, 7]);
+  const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
+  const event = finalizeEvent({
+    kind: 24242,
+    created_at: ROW.uploaded,
+    content: "upload",
+    tags: [["t", "upload"], ["expiration", String(ROW.uploaded + 60)], ["x", hash]],
+  }, generateSecretKey());
+  let writes = 0;
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: {},
+    now: () => ROW.uploaded,
+    blobs: {
+      read: () => Promise.resolve(new Response(body)),
+      write: () => {
+        writes++;
+        return Promise.resolve();
+      },
+    },
+  });
+  const post = () =>
+    app(
+      new Request("https://media.invalid/upload", {
+        method: "PUT",
+        body,
+        headers: {
+          authorization: `Nostr ${btoa(JSON.stringify(event))}`,
+          "content-type": "image/jpeg",
+        },
+      }),
+    );
+  equal((await post()).status, 201);
+  equal(lost, true);
+  equal((await catalog.get(hash))?.gate, null);
+  equal((await post()).status, 200);
+  equal(writes, 1);
+});
+
+Deno.test("malformed B2 owner entries inside and at the page boundary do not hide holds", async () => {
+  const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 2,
+  }, fetcher);
+  await catalog.cas(HASH, null, { ...ROW, held: true });
+  objects.set(`owners/${OWNER}/8199999997_invalid`, "");
+  objects.set(`owners/${OWNER}/8199999998_invalid`, "");
+  const result = await requestAdminVanish(catalog);
+  equal(result.status, 202);
+  const body = await result.json();
+  equal(body.malformed_hash_exceptions, 2);
+  equal(body.skipped_held, 1);
 });

@@ -315,9 +315,18 @@ export class B2Catalog implements Catalog {
     await this.putBytes(claim, "", "application/octet-stream");
     const active = await this.listObjects(prefix, {
       startAfter: `${prefix}${Date.now()}_~`,
-      maxKeys: 2,
+      maxKeys: 8,
     });
-    const exclusive = !active.isTruncated && active.keys.length === 1 && active.keys[0] === claim;
+    // A successful reservation can lose its release reply. Ignore only
+    // claims explicitly marked complete by their own writer, never a claim
+    // retained after an ambiguous canonical write.
+    let exclusive = !active.isTruncated && active.keys.includes(claim);
+    for (const key of active.keys) {
+      if (key !== claim && await this.getText(key) !== "released") {
+        exclusive = false;
+        break;
+      }
+    }
     // Release only on a known outcome. A timed-out PUT can still land,
     // so an ambiguous write retains the claim for the rest of its lease.
     const written = exclusive &&
@@ -325,7 +334,13 @@ export class B2Catalog implements Catalog {
     // An obsolete key deletion can still land after its reply is lost.
     // Keep the lease in that case. A failed release also expires naturally.
     if (written === "committed-with-lease") return true;
-    await this.deleteObject(claim).catch(() => {});
+    try {
+      await this.deleteObject(claim);
+    } catch {
+      // A late DELETE of this unique key is harmless. When both requests
+      // fail the lease still expires, without undoing a committed write.
+      await this.putBytes(claim, "released", "text/plain").catch(() => {});
+    }
     return written;
   }
 
@@ -466,8 +481,19 @@ export class B2Catalog implements Catalog {
   ): Promise<ListPage> {
     const normalizedOwner = owner.toLowerCase();
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
+    const prefix = `owners/${normalizedOwner}/`;
     let startAfter: string | undefined;
-    if (cursor) {
+    if (cursor?.startsWith("b2:")) {
+      // Malformed legacy keys lack a timestamp/hash pair. Keep their
+      // continuation strictly within this owner's prefix.
+      try {
+        const suffix = decodeURIComponent(cursor.slice(3));
+        if (suffix.length > 1024) throw new Error("invalid cursor");
+        startAfter = prefix + suffix;
+      } catch {
+        throw new Error("invalid cursor");
+      }
+    } else if (cursor) {
       const [tsStr, lastHash] = cursor.split(":");
       const ts = Number(tsStr);
       if (!Number.isInteger(ts) || !lastHash || !HASH.test(lastHash)) {
@@ -476,14 +502,17 @@ export class B2Catalog implements Catalog {
       startAfter = this.ownerKey(normalizedOwner, ts, lastHash);
     }
 
-    const prefix = `owners/${normalizedOwner}/`;
     const listed = await this.listObjects(prefix, { maxKeys: bounded + 1, startAfter });
     const hasMore = listed.isTruncated || listed.keys.length > bounded;
     const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
 
+    let malformedHashExceptions = 0;
     const fetched = await mapWithConcurrency(pageKeys, this.concurrency, async (key) => {
       const h = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
-      if (!HASH.test(h)) return null;
+      if (!HASH.test(h)) {
+        malformedHashExceptions++;
+        return null;
+      }
       const [rec, holds] = await Promise.all([
         this.get(h),
         options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
@@ -501,10 +530,12 @@ export class B2Catalog implements Catalog {
     if (hasMore) {
       const last = pageKeys.at(-1);
       const match = last && /^(\d{10})_([a-f0-9]{64})$/.exec(last.slice(prefix.length));
-      if (!match || !last.startsWith(prefix) || (startAfter && last <= startAfter)) {
+      if (!last || !last.startsWith(prefix) || (startAfter && last <= startAfter)) {
         throw new Error("invalid B2 owner continuation key");
       }
-      nextCursor = `${MAX_UPLOADED_TS - Number(match[1])}:${match[2]}`;
+      nextCursor = match
+        ? `${MAX_UPLOADED_TS - Number(match[1])}:${match[2]}`
+        : `b2:${encodeURIComponent(last.slice(prefix.length))}`;
     }
 
     for (const entry of fetched) {
@@ -521,7 +552,7 @@ export class B2Catalog implements Catalog {
       items.push(rec);
     }
 
-    return { items, nextCursor };
+    return { items, nextCursor, ...(malformedHashExceptions ? { malformedHashExceptions } : {}) };
   }
 
   async recent(limit: number): Promise<BlobRecord[]> {
