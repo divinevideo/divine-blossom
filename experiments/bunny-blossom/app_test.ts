@@ -2,6 +2,7 @@
 
 import { Buffer } from "node:buffer";
 import { DatabaseSync } from "node:sqlite";
+import { sqliteExecutor } from "./sql_test_support.ts";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
 import { createApp, hex } from "./app.ts";
@@ -103,13 +104,7 @@ function nip98Auth(sk: Uint8Array, url: string, method: string, now: number): st
 async function setup() {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   const blobs = new FakeBlobs();
   const purger = new FakePurger();
   const now = 1800000000;
@@ -1099,13 +1094,7 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
 Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodies, dedupe, ProofMode forwarding, and hold enforcement", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   const blobs = new FakeBlobs();
   const purger = new FakePurger();
   const now = 1800000100;
@@ -1485,13 +1474,7 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
 Deno.test("BUD-06 HEAD /upload pre-validation and Divine resumable init/complete publish to SQL catalog and Track 1 playback", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   const blobs = new FakeBlobs();
   const now = 1800000200;
   const origin = "https://media-bunny.divine.video";
@@ -1783,13 +1766,7 @@ Deno.test("BUD-06 HEAD /upload pre-validation and Divine resumable init/complete
 Deno.test("upload hardening: quarantine holds, restricted privacy, encoding policy, chunked size bounds, auth normalization, and derivative failures", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   const blobs = new FakeBlobs();
   const now = 1800000300;
   const origin = "https://media-bunny.divine.video";
@@ -3763,6 +3740,52 @@ Deno.test("lost acknowledgement credits confirmed erasure exactly once without a
     equal(done.fully_deleted, 0);
     equal(ctx.blobs.deletedPrefixes, [hash]);
     equal(await ctx.catalog.countPendingVanish(owner), 0);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("SQL rolls back the deletion and owner index when queue insertion fails", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const hash = "c".repeat(64);
+    await ctx.catalog.cas(hash, null, {
+      revision: 1,
+      hash,
+      size: 1,
+      type: "image/jpeg",
+      uploaded: ctx.now,
+      owners: [owner],
+      status: "active",
+      held: false,
+      ageRestricted: false,
+      gate: null,
+      cleanupPending: false,
+    });
+    const post = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    ctx.db.exec(`CREATE TRIGGER reject_purge BEFORE INSERT ON purge_outbox
+      BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END;`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failed = await post();
+      equal(failed.status, 503);
+      equal((await failed.json()).vanished, false);
+      equal((await ctx.catalog.get(hash))?.owners, [owner]);
+      equal((await ctx.catalog.list(owner, 1)).items.length, 1);
+      equal(ctx.blobs.deletedPrefixes, []);
+    }
+    ctx.db.exec("DROP TRIGGER reject_purge");
+    const retry = await post();
+    equal(retry.status, 200);
+    equal((await retry.json()).fully_deleted, 1);
+    equal(ctx.blobs.deletedPrefixes, [hash]);
   } finally {
     ctx.db.close();
   }

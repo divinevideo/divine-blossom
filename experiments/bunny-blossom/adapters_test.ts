@@ -1,6 +1,7 @@
 // Real SQLite + SigV4 + B2 erasure + Bunny purge adapter tests.
 
 import { DatabaseSync } from "node:sqlite";
+import { sqliteExecutor } from "./sql_test_support.ts";
 import {
   B2Blobs,
   BunnyPurger,
@@ -46,13 +47,7 @@ const ROW: BlobRecord = {
 Deno.test("SQL adapter executes atomic CAS, indexed owner pagination, quarantine, subtitles, and purge outbox", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   try {
     equal(await catalog.get(HASH), null);
     equal(await catalog.cas(HASH, null, ROW), true);
@@ -338,13 +333,7 @@ Deno.test("normalizeCachedMediaRange clamps oversized closed and suffix ranges a
 Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombstones/quarantine, and promotes atomically on CAS", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
 
   const kvHash = "1".repeat(64);
   const tombHash = "2".repeat(64);

@@ -242,7 +242,7 @@ export interface SqlExecutor {
     sql: string;
     args: (string | number | null)[];
   }): Promise<{ rows: Record<string, unknown>[] }>;
-  transaction?(mode: "write" | "read"): Promise<SqlTransaction>;
+  transaction(mode: "write" | "read"): Promise<SqlTransaction>;
 }
 
 /**
@@ -378,25 +378,22 @@ export class SqlCatalog implements Catalog {
       return true;
     };
 
-    if (typeof this.client.transaction === "function") {
-      const tx = await this.client.transaction("write");
-      try {
-        const applied = await runWithExecutor(tx);
-        if (applied) {
-          await tx.commit();
-        } else {
-          await tx.rollback();
-        }
-        return applied;
-      } catch (err) {
-        await tx.rollback().catch(() => {});
-        throw err;
-      } finally {
-        tx.close?.();
+    // Never publish the row without its owner index and any erasure job.
+    const tx = await this.client.transaction("write");
+    try {
+      const applied = await runWithExecutor(tx);
+      if (applied) {
+        await tx.commit();
+      } else {
+        await tx.rollback();
       }
+      return applied;
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
     }
-
-    return await runWithExecutor(this.client);
   }
 
   async list(
