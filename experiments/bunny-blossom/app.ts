@@ -489,8 +489,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const allowB2Delete = item.deleteB2 &&
         currentHolds.length === 0 &&
         (!currentRow ||
-          (!currentRow.held && currentRow.status === "deleted" &&
-            (currentRow.cleanupPending || Boolean(item.vanishOwner))));
+          (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
       if (allowB2Delete) {
         if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
         const res = await config.blobs.deletePrefix(item.hash, async () => {
@@ -526,7 +525,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
       }
       await config.catalog.completePurge(item.id);
-      return "completed";
+      // Retrying an acknowledgement after cleanup must not count (or erase)
+      // a second generation that may already be uploading.
+      return item.vanishOwner && !allowB2Delete ? "superseded" : "completed";
     } catch {
       const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
       await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
@@ -2717,8 +2718,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         !hasMorePages &&
         skippedHeld === 0 &&
         pendingOutbox === 0 &&
-        errors === 0 &&
-        startCursor !== null
+        errors === 0
       ) {
         // Recheck the head for new primary rows. For explicit or unverified
         // cursors also prove the skipped prefix is empty. If it exceeds the

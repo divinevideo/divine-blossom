@@ -1282,6 +1282,12 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
     clock += 60;
     equal(await (await drain()).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
     clock = now;
+    // New bytes may arrive before the repost publishes its catalog revision.
+    // Retrying an acknowledged deletion must not delete those bytes.
+    await blobs.write(thumbHash, thumbBytes, "image/jpeg");
+    await catalog.enqueuePurge(thumbHash, "owner_delete", true, now, pub1);
+    equal(await (await drain()).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(blobs.store.has(thumbHash), true);
     const staleCompletion = await app(
       new Request(`${origin}/upload/up_previous/complete`, {
         method: "POST",
@@ -3070,6 +3076,58 @@ Deno.test("cursorless vanish finishes long empty scans without forgetting earlie
     for (let i = 0; i < 30 && status === 202; i++) status = await post();
     equal(status, 200);
     equal(await ctx.catalog.getVanishCursor(owner), null);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("admin vanish rechecks primary after a concurrent legacy promotion", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const hashes = Array.from({ length: 11 }, (_, i) => i.toString(16).padStart(64, "0"));
+    const catalog = new FastlyKvOverlayCatalog(ctx.catalog, {
+      storeId: "synthetic-store",
+      apiToken: "synthetic",
+      backfillOnRead: true,
+    }, (input) => {
+      const key = decodeURIComponent(String(input).split("/keys/")[1]);
+      const value = key === `list:${owner}`
+        ? hashes
+        : key.startsWith("blob:")
+        ? { owner, status: "active", uploaded: ctx.now, size: 1 }
+        : null;
+      return Promise.resolve(
+        new Response(value ? JSON.stringify(value) : null, { status: value ? 200 : 404 }),
+      );
+    });
+    const cas = catalog.cas.bind(catalog);
+    catalog.cas = async (...args) => {
+      if (args[0] === hashes[0] && args[1] === 0) await catalog.get(hashes[10]);
+      return cas(...args);
+    };
+    const app = createApp({
+      origin: ctx.origin,
+      catalog,
+      blobs: ctx.blobs,
+      purger: ctx.purger,
+      writesEnabled: true,
+      secrets: { adminToken: ctx.adminToken },
+      now: () => ctx.now,
+    });
+    const post = () =>
+      app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    const first = await post();
+    equal((await ctx.catalog.get(hashes[10]))?.owners, [owner]);
+    equal(first.status, 202);
+    equal((await post()).status, 200);
+    equal((await ctx.catalog.get(hashes[10]))?.owners, []);
   } finally {
     ctx.db.close();
   }
