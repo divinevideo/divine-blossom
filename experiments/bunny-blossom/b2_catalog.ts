@@ -133,6 +133,7 @@ function encodeSegment(raw: string): string {
  */
 export class B2Catalog implements Catalog {
   private readonly aws: AwsClient;
+  private readonly cursorKey: () => Promise<CryptoKey>;
   private readonly reservations = new WeakMap<object, {
     hash: string;
     revision: number;
@@ -161,6 +162,9 @@ export class B2Catalog implements Catalog {
     }
     this.prefix = prefix;
     this.baseUrl = `https://s3.${config.region}.backblazeb2.com/${config.bucket}`;
+    const secret = config.key;
+    let derived: Promise<CryptoKey> | undefined;
+    this.cursorKey = () => derived ??= this.deriveCursorKey(secret);
     this.aws = new AwsClient({
       accessKeyId: config.id,
       secretAccessKey: config.key,
@@ -421,7 +425,6 @@ export class B2Catalog implements Catalog {
         createdAt,
         vanishOwner,
         decoded.revision,
-        options.onPurgeIntent,
       );
     }
 
@@ -520,6 +523,61 @@ export class B2Catalog implements Catalog {
     }
   }
 
+  // Public pages can end on a hidden key. Keep that key opaque while
+  // allowing a different edge instance to resume the exact same listing.
+  private async deriveCursorKey(secret: string): Promise<CryptoKey> {
+    const encoder = new TextEncoder();
+    const material = await crypto.subtle.importKey("raw", encoder.encode(secret), "HKDF", false, [
+      "deriveKey",
+    ]);
+    return crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: encoder.encode(this.baseUrl + "/" + this.prefix),
+        info: encoder.encode("blossom/b2/public-cursor/v1"),
+      },
+      material,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+  }
+
+  private async publicCursor(prefix: string, suffix: string): Promise<string> {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const encoder = new TextEncoder();
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: encoder.encode(prefix) },
+      await this.cursorKey(),
+      encoder.encode(suffix),
+    );
+    return "p1:" + btoa(String.fromCharCode(...iv, ...new Uint8Array(ciphertext)))
+      .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  }
+
+  private async resumePublicCursor(prefix: string, cursor: string): Promise<string> {
+    try {
+      if (cursor.length > 1600) throw new Error("invalid cursor");
+      const bytes = Uint8Array.from(
+        atob(cursor.slice(3).replaceAll("-", "+").replaceAll("_", "/")),
+        (c) => c.charCodeAt(0),
+      );
+      const plaintext = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: bytes.slice(0, 12),
+          additionalData: new TextEncoder().encode(prefix),
+        },
+        await this.cursorKey(),
+        bytes.slice(12),
+      );
+      return prefix + new TextDecoder().decode(plaintext);
+    } catch {
+      throw new Error("invalid cursor");
+    }
+  }
+
   async list(
     owner: string,
     limit: number,
@@ -530,7 +588,9 @@ export class B2Catalog implements Catalog {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
     const prefix = `owners/${normalizedOwner}/`;
     let startAfter: string | undefined;
-    if (cursor?.startsWith("b2:")) {
+    if (cursor?.startsWith("p1:")) {
+      startAfter = await this.resumePublicCursor(prefix, cursor);
+    } else if (cursor?.startsWith("b2:")) {
       // Malformed legacy keys lack a timestamp/hash pair. Keep their
       // continuation strictly within this owner's prefix.
       try {
@@ -580,7 +640,9 @@ export class B2Catalog implements Catalog {
       if (!last || !last.startsWith(prefix) || (startAfter && last <= startAfter)) {
         throw new Error("invalid B2 owner continuation key");
       }
-      nextCursor = match
+      nextCursor = !options?.includeAllOwned
+        ? await this.publicCursor(prefix, last.slice(prefix.length))
+        : match
         ? `${MAX_UPLOADED_TS - Number(match[1])}:${match[2]}`
         : `b2:${encodeURIComponent(last.slice(prefix.length))}`;
     }
@@ -743,14 +805,12 @@ export class B2Catalog implements Catalog {
     now: number,
     vanishOwner?: string | null,
     deletionRevision?: number,
-    onPurgeIntent?: CasOptions["onPurgeIntent"],
   ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
     const id = normalizedOwner && deletionRevision !== undefined
       ? await deletionIntentId(normalizedOwner, normalizedHash, deletionRevision)
       : `${Date.now()}-${crypto.randomUUID()}`;
-    onPurgeIntent?.(id);
     const item: PurgeItem = {
       id,
       hash: normalizedHash,
@@ -819,9 +879,18 @@ export class B2Catalog implements Catalog {
     owner: string,
     _checkOwnership = false,
     failedIds: PurgeItem["id"][] = [],
+    failedDeletion?: Pick<BlobRecord, "hash" | "revision">,
   ): Promise<number> {
     const prefix = `vanish/${owner.toLowerCase()}/`;
     const failed = new Set(failedIds.map((id) => this.vanishMarkerKey(owner.toLowerCase(), id)));
+    if (failedDeletion) {
+      const id = await deletionIntentId(
+        owner.toLowerCase(),
+        failedDeletion.hash,
+        failedDeletion.revision,
+      );
+      failed.add(this.vanishMarkerKey(owner, id));
+    }
     // A truncated page may contain only failed attempts. Each continuation
     // must consume at least one excluded ID, bounding the additional reads.
     let startAfter: string | undefined;

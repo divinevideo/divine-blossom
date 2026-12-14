@@ -113,6 +113,15 @@ Keep writes disabled if the target environment cannot meet those assumptions.
 Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
 after erasure and CDN purge. Keep admin vanish off if either check fails.
 
+## B2 list pagination
+
+Treat `x-next-cursor` as opaque. An empty page can still have a continuation when visibility filters
+hide all its rows. Pass it back as `cursor` until the header is absent. Public B2 cursors are scoped
+to the account and catalog. Rotating the metadata key invalidates them, so restart pagination after
+an invalid cursor response. Legacy timestamp and hash cursors remain readable. Before rollout, check
+that a filtered page resumes on another instance using the same catalog settings and Web Crypto
+support for HKDF and AES-GCM.
+
 ## B2 admin summaries
 
 The B2 admin user summary samples the newest catalog page per account (20 keys by default). It

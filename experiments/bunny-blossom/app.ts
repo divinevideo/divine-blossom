@@ -2712,7 +2712,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unlinked = 0;
       let skippedHeld = 0;
       let malformed = 0;
-      let activeIntent: PurgeItem["id"] | undefined;
+      let activeDeletion: Pick<BlobRecord, "hash" | "revision"> | undefined;
       const failedHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
@@ -2787,10 +2787,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
             outstanding.delete(row.hash);
+            // A prior attempt may already have written a marker, even
+            // if this retry fails before reaching the catalog CAS.
+            activeDeletion = row.owners.length === 1
+              ? { hash: row.hash, revision: row.revision + 1 }
+              : undefined;
             if (
               row.held || row.gate !== null ||
               (await config.catalog.getQuarantineHolds(row.hash)).length > 0
             ) {
+              activeDeletion = undefined;
               skippedHeld++;
               continue;
             }
@@ -2811,9 +2817,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                 },
                 {
                   requireUnquarantined: true,
-                  onPurgeIntent: (id) => {
-                    activeIntent = id;
-                  },
                   purge: last
                     ? {
                       reason: "admin_vanish",
@@ -2832,7 +2835,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               outstanding.add(row.hash);
               casSkipped = true;
             }
-            activeIntent = undefined;
+            activeDeletion = undefined;
           }
           if (casSkipped) {
             break;
@@ -2920,10 +2923,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
-        if (activeIntent !== undefined) failedIds.push(activeIntent);
         let queued = 0;
         try {
-          queued = await config.catalog.countPendingVanish?.(pubkey, false, failedIds) ?? 0;
+          queued =
+            await config.catalog.countPendingVanish?.(pubkey, false, failedIds, activeDeletion) ??
+              0;
         } catch {
           // Retain the lower bound observed locally if both reads fail.
         }

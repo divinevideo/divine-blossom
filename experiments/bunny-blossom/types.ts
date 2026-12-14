@@ -135,8 +135,6 @@ export interface ListOptions {
 export interface CasOptions {
   /** Request-local token shared only by the reservation and publication CAS. */
   publication?: { gate: string };
-  /** B2 can persist an intent before the canonical write succeeds. */
-  onPurgeIntent?: (id: PurgeItem["id"]) => void;
   requireUnquarantined?: boolean;
   purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
 }
@@ -178,6 +176,7 @@ export interface Catalog {
     owner: string,
     checkOwnership?: boolean,
     failedIds?: PurgeItem["id"][],
+    failedDeletion?: Pick<BlobRecord, "hash" | "revision">,
   ): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;

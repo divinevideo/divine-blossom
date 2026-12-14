@@ -158,7 +158,8 @@ Deno.test("B2Catalog supports blobs, owner pagination, quarantine holds, subtitl
   const page1 = await catalog.list(OWNER, 1);
   equal(page1.items.length, 1);
   equal(page1.items[0].hash, HASH2);
-  equal(page1.nextCursor, `1800000010:${HASH2}`);
+  equal(Boolean(page1.nextCursor), true);
+  equal((await catalog.list(OWNER, 1, `1800000010:${HASH2}`)).items[0].hash, HASH);
 
   const page2 = await catalog.list(OWNER, 1, page1.nextCursor);
   equal(page2.items.length, 1);
@@ -1366,10 +1367,58 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
       equal(await catalog.countPendingVanish(OWNER), 1);
       for (const key of objects.keys()) if (key.startsWith("writers/")) objects.delete(key);
     }
+    const lookup = catalog.getQuarantineHolds.bind(catalog);
+    catalog.getQuarantineHolds = () => Promise.reject(new Error("hold lookup failed"));
+    const unavailable = await post();
+    const failure = await unavailable.json();
+    equal(failure.errors, 1);
+    equal(failure.pending, held ? 1 : 0);
+    equal(unavailable.status, held ? 202 : 503);
+    equal(await catalog.countPendingVanish(OWNER), 1);
+    catalog.getQuarantineHolds = lookup;
     fail = false;
     const retry = await post();
     equal(retry.status, held ? 202 : 200);
     equal((await retry.json()).fully_deleted, 1);
     equal(await catalog.countPendingVanish(OWNER), 0);
   }
+});
+
+Deno.test("public B2 pagination resumes past a hidden page without returning its raw key", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const catalog = new B2Catalog(config, fetcher);
+  await catalog.cas(HASH, null, { ...ROW, status: "active" });
+  await catalog.cas(HASH2, null, { ...ROW, hash: HASH2, uploaded: ROW.uploaded + 1, held: true });
+  const list = (owner: string, cursor = "") =>
+    createApp({
+      catalog: new B2Catalog(config, fetcher),
+      origin: "https://media.invalid",
+      writesEnabled: false,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+      },
+      secrets: {},
+    })(
+      new Request(
+        `https://media.invalid/list/${owner}?limit=1&cursor=${encodeURIComponent(cursor)}`,
+      ),
+    );
+  const hidden = await list(OWNER);
+  equal(await hidden.json(), []);
+  const cursor = hidden.headers.get("x-next-cursor")!;
+  equal(Boolean(cursor), true);
+  equal(cursor.includes(HASH2), false);
+  equal(cursor.includes(String(ROW.uploaded + 1)), false);
+  const visible = await list(OWNER, cursor);
+  equal((await visible.json())[0].sha256, HASH);
+  equal(visible.headers.get("x-next-cursor"), null);
+  equal((await list("c".repeat(64), cursor)).status, 400);
+  equal((await list(OWNER, cursor + "xyz")).status, 400);
 });
