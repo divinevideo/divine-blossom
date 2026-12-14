@@ -3,7 +3,9 @@
 
 import * as BunnySDK from "@bunny.net/edgescript-sdk";
 import { B2Blobs, BunnyPurger, FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
+import { B2Catalog } from "./b2_catalog.ts";
 import { createApp } from "./app.ts";
+import type { Catalog } from "./types.ts";
 
 function env(name: string, fallback?: string): string | undefined {
   const val = Deno.env.get(name)?.trim();
@@ -17,8 +19,13 @@ function required(primary: string, legacy?: string): string {
 }
 
 const origin = required("BLOSSOM_PUBLIC_ORIGIN", "SPIKE_PUBLIC_ORIGIN");
-const sqlUrl = required("BLOSSOM_SQL_URL", "SPIKE_SQL_PRIMARY_URL");
-const sqlToken = required("BLOSSOM_SQL_TOKEN", "SPIKE_SQL_TOKEN");
+const kvB2Bucket = env("BLOSSOM_KV_B2_BUCKET");
+const kvB2Region = env("BLOSSOM_KV_B2_REGION") ?? env("BLOSSOM_B2_REGION", "us-east-005");
+const kvB2KeyId = env("BLOSSOM_KV_B2_KEY_ID");
+const kvB2Key = env("BLOSSOM_KV_B2_KEY");
+const kvB2Prefix = env("BLOSSOM_KV_B2_PREFIX") ?? "";
+const sqlUrl = env("BLOSSOM_SQL_URL") ?? env("SPIKE_SQL_PRIMARY_URL");
+const sqlToken = env("BLOSSOM_SQL_TOKEN") ?? env("SPIKE_SQL_TOKEN");
 const b2Region = required("BLOSSOM_B2_REGION", "SPIKE_B2_REGION");
 const b2Bucket = required("BLOSSOM_B2_BUCKET", "SPIKE_B2_BUCKET");
 const b2KeyId = required("BLOSSOM_B2_KEY_ID", "SPIKE_B2_KEY_ID");
@@ -62,15 +69,38 @@ if (Boolean(fastlyKvStoreId) !== Boolean(fastlyApiToken)) {
   );
 }
 const fastlyKvReadQuarantine = env("BLOSSOM_FASTLY_KV_READ_QUARANTINE") !== "false";
+const fastlyKvBackfillOnRead = env("BLOSSOM_FASTLY_KV_BACKFILL_ON_READ") === "true";
 
-const sqlCatalog = new SqlCatalog(sqlUrl, sqlToken);
+let primaryCatalog: Catalog;
+if (kvB2Bucket) {
+  if (!kvB2Region || !kvB2KeyId || !kvB2Key) {
+    throw new Error(
+      "BLOSSOM_KV_B2_REGION, BLOSSOM_KV_B2_KEY_ID, and BLOSSOM_KV_B2_KEY are required when BLOSSOM_KV_B2_BUCKET is set",
+    );
+  }
+  primaryCatalog = new B2Catalog({
+    region: kvB2Region,
+    bucket: kvB2Bucket,
+    prefix: kvB2Prefix,
+    id: kvB2KeyId,
+    key: kvB2Key,
+  });
+} else {
+  if (!sqlUrl || !sqlToken) {
+    throw new Error(
+      "Missing BLOSSOM_KV_B2_BUCKET or BLOSSOM_SQL_URL/BLOSSOM_SQL_TOKEN",
+    );
+  }
+  primaryCatalog = new SqlCatalog(sqlUrl, sqlToken);
+}
 const catalog = fastlyKvStoreId && fastlyApiToken
-  ? new FastlyKvOverlayCatalog(sqlCatalog, {
+  ? new FastlyKvOverlayCatalog(primaryCatalog, {
     storeId: fastlyKvStoreId,
     apiToken: fastlyApiToken,
     readQuarantineFallback: fastlyKvReadQuarantine,
+    backfillOnRead: fastlyKvBackfillOnRead,
   })
-  : sqlCatalog;
+  : primaryCatalog;
 
 const handler = createApp({
   origin,

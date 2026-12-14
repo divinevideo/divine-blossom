@@ -1,0 +1,353 @@
+// Unit tests for B2Catalog (S3-compatible Backblaze B2 KV store) and FastlyKvOverlayCatalog composition.
+
+import { FastlyKvOverlayCatalog } from "./adapters.ts";
+import { B2Catalog } from "./b2_catalog.ts";
+import type { BlobRecord } from "./types.ts";
+
+function equal(a: unknown, b: unknown) {
+  if (JSON.stringify(a) !== JSON.stringify(b)) {
+    throw new Error(`values differ:\n  got:  ${JSON.stringify(a)}\n  want: ${JSON.stringify(b)}`);
+  }
+}
+
+function xmlEscape(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function createFakeS3Fetcher(bucket: string): {
+  fetcher: typeof fetch;
+  objects: Map<string, string>;
+} {
+  const objects = new Map<string, string>();
+  const bucketPrefix = `/${bucket}/`;
+
+  const fetcher: typeof fetch = async (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+    const method = req.method.toUpperCase();
+
+    if (
+      method === "GET" && url.pathname === `/${bucket}` && url.searchParams.get("list-type") === "2"
+    ) {
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const startAfter = url.searchParams.get("start-after") ?? "";
+      const delimiter = url.searchParams.get("delimiter") ?? "";
+      const maxKeys = Number(url.searchParams.get("max-keys") ?? "1000");
+
+      const allSorted = Array.from(objects.keys())
+        .filter((k) => k.startsWith(prefix) && (!startAfter || k > startAfter))
+        .sort();
+
+      const contents: string[] = [];
+      const commonPrefixes = new Set<string>();
+      for (const k of allSorted) {
+        if (delimiter) {
+          const rest = k.slice(prefix.length);
+          const idx = rest.indexOf(delimiter);
+          if (idx !== -1) {
+            commonPrefixes.add(prefix + rest.slice(0, idx + delimiter.length));
+            continue;
+          }
+        }
+        contents.push(k);
+      }
+      const total = contents.length + commonPrefixes.size;
+      const truncated = total > maxKeys;
+      const slicedKeys = contents.slice(0, maxKeys);
+      const slicedPrefixes = Array.from(commonPrefixes).sort().slice(0, maxKeys);
+      const xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<ListBucketResult>",
+        `<IsTruncated>${truncated ? "true" : "false"}</IsTruncated>`,
+        ...slicedKeys.map((k) => `<Contents><Key>${xmlEscape(k)}</Key></Contents>`),
+        ...slicedPrefixes.map((p) =>
+          `<CommonPrefixes><Prefix>${xmlEscape(p)}</Prefix></CommonPrefixes>`
+        ),
+        "</ListBucketResult>",
+      ].join("");
+      return new Response(xml, { status: 200, headers: { "content-type": "application/xml" } });
+    }
+
+    if (!url.pathname.startsWith(bucketPrefix)) {
+      return new Response("not found", { status: 404 });
+    }
+    const key = url.pathname
+      .slice(bucketPrefix.length)
+      .split("/")
+      .map((s) => decodeURIComponent(s))
+      .join("/");
+
+    if (method === "GET") {
+      const val = objects.get(key);
+      if (val === undefined) return new Response("NoSuchKey", { status: 404 });
+      return new Response(val, { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (method === "PUT") {
+      const body = await req.text();
+      objects.set(key, body);
+      return new Response(null, { status: 200 });
+    }
+    if (method === "DELETE") {
+      objects.delete(key);
+      return new Response(null, { status: 204 });
+    }
+    return new Response("method not allowed", { status: 405 });
+  };
+
+  return { fetcher, objects };
+}
+
+const HASH = "a".repeat(64);
+const HASH2 = "d".repeat(64);
+const OWNER = "b".repeat(64);
+const ROW: BlobRecord = {
+  hash: HASH,
+  revision: 1,
+  size: 1234,
+  type: "video/mp4",
+  uploaded: 1800000000,
+  owners: [OWNER],
+  status: "pending",
+  ageRestricted: false,
+  held: false,
+  gate: null,
+  cleanupPending: false,
+};
+
+Deno.test("B2Catalog supports blobs, owner pagination, quarantine holds, subtitles, purge outbox, and recent/users", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog(
+    {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      prefix: "test/",
+      id: "key-id",
+      key: "secret-key",
+      maxListPageSize: 10,
+    },
+    fetcher,
+  );
+
+  // Initial miss + insert + duplicate guard + revision update
+  equal(await catalog.get(HASH), null);
+  equal(await catalog.cas(HASH, null, ROW), true);
+  equal(await catalog.cas(HASH, null, ROW), false);
+  equal((await catalog.get(HASH))?.hash, HASH);
+  equal(objects.has(`test/blob/${HASH}.json`), true);
+
+  equal(await catalog.cas(HASH, 1, { ...ROW, revision: 2, status: "active" }), true);
+  equal(await catalog.cas(HASH, 1, { ...ROW, revision: 2, status: "banned" }), false);
+
+  // Second newer blob should paginate ahead of older blob (uploaded DESC, hash ASC)
+  equal(
+    await catalog.cas(HASH2, null, {
+      ...ROW,
+      hash: HASH2,
+      uploaded: 1800000010,
+      status: "active",
+    }),
+    true,
+  );
+  const page1 = await catalog.list(OWNER, 1);
+  equal(page1.items.length, 1);
+  equal(page1.items[0].hash, HASH2);
+  equal(page1.nextCursor, `1800000010:${HASH2}`);
+
+  const page2 = await catalog.list(OWNER, 1, page1.nextCursor);
+  equal(page2.items.length, 1);
+  equal(page2.items[0].hash, HASH);
+  equal(page2.nextCursor, null);
+
+  // Recent & users
+  const recent = await catalog.recent(5);
+  equal(recent.map((r) => r.hash), [HASH2, HASH]);
+  const users = await catalog.users(10);
+  equal(users.length, 1);
+  equal(users[0].pubkey, OWNER);
+  equal(users[0].blob_count, 2);
+  equal(users[0].latest_uploaded, 1800000010);
+
+  // Quarantine holds block requireUnquarantined and hide from default list()
+  await catalog.addQuarantineHold(HASH, "legal/hold:1", 1800000100);
+  equal(await catalog.getQuarantineHolds(HASH), ["legal/hold:1"]);
+  equal(
+    await catalog.cas(HASH, 2, { ...ROW, revision: 3, status: "active" }, {
+      requireUnquarantined: true,
+    }),
+    false,
+  );
+  const publicList = await catalog.list(OWNER, 10);
+  equal(publicList.items.map((r) => r.hash), [HASH2]);
+  const adminList = await catalog.list(OWNER, 10, null, { includeQuarantined: true });
+  equal(adminList.items.map((r) => r.hash), [HASH2, HASH]);
+  await catalog.removeQuarantineHold(HASH, "legal/hold:1");
+  equal(await catalog.getQuarantineHolds(HASH), []);
+
+  // Subtitles
+  await catalog.upsertSubtitleJob({
+    job_id: "sub-1",
+    video_sha256: HASH,
+    lang: "en",
+    status: "queued",
+    vtt_key: null,
+    error: null,
+    created_at: 1800000200,
+    updated_at: 1800000200,
+  });
+  equal((await catalog.getSubtitleJob("sub-1"))?.status, "queued");
+  await catalog.upsertSubtitleJob({
+    job_id: "sub-1",
+    video_sha256: HASH,
+    lang: "en",
+    status: "ready",
+    vtt_key: `${HASH}.en.vtt`,
+    error: null,
+    created_at: 1800000200,
+    updated_at: 1800000250,
+  });
+  equal((await catalog.getSubtitleByHash(HASH, "en"))?.vtt_key, `${HASH}.en.vtt`);
+  equal((await catalog.getSubtitleByHash(HASH))?.job_id, "sub-1");
+
+  // Purge outbox (including atomic enqueue from cas options.purge)
+  equal(
+    await catalog.cas(
+      HASH,
+      2,
+      { ...ROW, revision: 3, status: "deleted", owners: [], cleanupPending: true },
+      { purge: { reason: "owner_delete", deleteB2: true, createdAt: 1800000300 } },
+    ),
+    true,
+  );
+  const due = await catalog.listDuePurges(1800000300, 10);
+  equal(due.length, 1);
+  equal(due[0].hash, HASH);
+  equal(due[0].deleteB2, true);
+  await catalog.deferPurge(due[0].id, 1, 1800000400);
+  equal((await catalog.listDuePurges(1800000350, 10)).length, 0);
+  equal((await catalog.listDuePurges(1800000450, 10)).length, 1);
+  await catalog.completePurge(due[0].id);
+  equal((await catalog.listDuePurges(1800000500, 10)).length, 0);
+
+  // Deleted blob removed from owner index
+  const afterDelete = await catalog.list(OWNER, 10);
+  equal(afterDelete.items.map((r) => r.hash), [HASH2]);
+});
+
+Deno.test("FastlyKvOverlayCatalog composes cleanly over B2Catalog for copy-on-write migration", async () => {
+  const { fetcher: s3Fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const primary = new B2Catalog(
+    {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "key-id",
+      key: "secret-key",
+    },
+    s3Fetcher,
+  );
+
+  const legacyHash = "c".repeat(64);
+  const kvFetcher: typeof fetch = (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.endsWith(encodeURIComponent(`blob:${legacyHash}`))) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            sha256: legacyHash,
+            size: 456,
+            type: "video/mp4",
+            uploaded: 1790000000,
+            owner: OWNER,
+            status: "active",
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+
+  const overlay = new FastlyKvOverlayCatalog(
+    primary,
+    { storeId: "store12345678", apiToken: "tok", readQuarantineFallback: true },
+    kvFetcher,
+  );
+
+  const readLegacy = await overlay.get(legacyHash);
+  equal(readLegacy?.revision, 0);
+  equal(readLegacy?.hash, legacyHash);
+
+  // Promoting via cas(expectedRevision=0 -> revision=1) writes to B2Catalog.
+  equal(
+    await overlay.cas(legacyHash, 0, { ...readLegacy!, revision: 1, status: "banned" }),
+    true,
+  );
+  equal((await primary.get(legacyHash))?.status, "banned");
+  equal((await overlay.get(legacyHash))?.status, "banned");
+});
+
+Deno.test("FastlyKvOverlayCatalog backfillOnRead auto-copies Fastly KV hits into B2Catalog so second read skips Fastly", async () => {
+  const { fetcher: s3Fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const primary = new B2Catalog(
+    {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "key-id",
+      key: "secret-key",
+    },
+    s3Fetcher,
+  );
+
+  const legacyHash = "e".repeat(64);
+  let kvCalls = 0;
+  const kvFetcher: typeof fetch = (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    kvCalls++;
+    if (url.endsWith(encodeURIComponent(`blob:${legacyHash}`))) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            sha256: legacyHash,
+            size: 987,
+            type: "video/mp4",
+            uploaded: 1790000100,
+            owner: OWNER,
+            status: "active",
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    if (url.endsWith(encodeURIComponent(`list:${OWNER}`))) {
+      return Promise.resolve(new Response(JSON.stringify([legacyHash]), { status: 200 }));
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+
+  const overlay = new FastlyKvOverlayCatalog(
+    primary,
+    {
+      storeId: "store12345678",
+      apiToken: "tok",
+      readQuarantineFallback: false,
+      backfillOnRead: true,
+    },
+    kvFetcher,
+  );
+
+  // First read hits Fastly KV and automatically writes revision=1 into B2Catalog.
+  const first = await overlay.get(legacyHash);
+  equal(first?.revision, 1);
+  equal(first?.hash, legacyHash);
+  equal((await primary.get(legacyHash))?.revision, 1);
+  const callsAfterFirst = kvCalls;
+
+  // Second read hits B2Catalog directly with zero Fastly KV calls.
+  const second = await overlay.get(legacyHash);
+  equal(second?.revision, 1);
+  equal(kvCalls, callsAfterFirst);
+});
