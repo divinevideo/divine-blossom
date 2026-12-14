@@ -2425,7 +2425,27 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
 
-      if (isDetachedDeletion(row)) return jsonResp(409, { error: "owner removed" });
+      if (isDetachedDeletion(row)) {
+        // Moderation may revoke repost permission without replacing the
+        // tombstone or interrupting an outstanding owner erasure.
+        if (!row.ownerDeleted || mapped === "active" || mapped === "pending") {
+          return jsonResp(409, { error: "owner removed" });
+        }
+        if (
+          !await config.catalog.cas(hash, row.revision, {
+            ...row,
+            revision: row.revision + 1,
+            ownerDeleted: undefined,
+            deleteReason: body.reason ?? row.deleteReason,
+          })
+        ) return jsonResp(409, { error: "concurrent update" });
+        return jsonResp(200, {
+          success: true,
+          sha256: hash,
+          old_status: row.status,
+          new_status: row.status,
+        });
+      }
       const oldStatus = row.status;
       const newStatus: BlobStatus = mapped === "delete" ? "deleted" : mapped;
       const needsPurge = newStatus !== "active" && newStatus !== "pending";

@@ -3189,3 +3189,57 @@ Deno.test("account completion counts jobs created during final owner verificatio
     ctx.db.close();
   }
 });
+
+Deno.test("a ban before or after owner cleanup prevents repost without interrupting erasure", async () => {
+  const ctx = await setup();
+  try {
+    for (const before of [true, false]) {
+      const body = new Uint8Array([1, 2, before ? 3 : 4]);
+      const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
+      const key = generateSecretKey();
+      const upload = () =>
+        ctx.app(
+          new Request(ctx.origin + "/upload", {
+            method: "PUT",
+            body,
+            headers: {
+              authorization: blossomAuth(key, "upload", ctx.now, hash),
+              "content-type": "image/jpeg",
+            },
+          }),
+        );
+      const ban = () =>
+        ctx.app(
+          new Request(ctx.origin + "/admin/moderate", {
+            method: "POST",
+            headers: { authorization: `Bearer ${ctx.adminToken}` },
+            body: JSON.stringify({ sha256: hash, action: "BAN" }),
+          }),
+        );
+      equal((await upload()).status, 201);
+      equal(
+        (await ctx.app(
+          new Request(ctx.origin + "/" + hash, {
+            method: "DELETE",
+            headers: { authorization: blossomAuth(key, "delete", ctx.now, hash) },
+          }),
+        )).status,
+        202,
+      );
+      if (before) equal((await ban()).status, 200);
+      const drain = await ctx.app(
+        new Request(ctx.origin + "/admin/api/b2-cdn-purge/drain", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.drainToken}` },
+        }),
+      );
+      equal((await drain.json()).pending, 0);
+      if (!before) equal((await ban()).status, 200);
+      equal((await ctx.catalog.get(hash))?.ownerDeleted, undefined);
+      equal((await upload()).status, 503);
+      equal(ctx.blobs.store.has(hash), false);
+    }
+  } finally {
+    ctx.db.close();
+  }
+});
