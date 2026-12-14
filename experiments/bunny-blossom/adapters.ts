@@ -87,6 +87,14 @@ export function normalizeCachedMediaRange(
   return range;
 }
 
+export function encodeRecord(hash: string, row: BlobRecord, options?: CasOptions): string {
+  return JSON.stringify({
+    ...row,
+    hash,
+    deletionRevision: options?.purge?.vanishOwner ? row.revision : row.deletionRevision,
+  });
+}
+
 export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
   if (typeof raw !== "string") throw new Error("corrupt metadata row");
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -188,6 +196,9 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
       : undefined,
     deleteReason: typeof parsed.deleteReason === "string" ? parsed.deleteReason : undefined,
     deletedAt: typeof parsed.deletedAt === "number" ? parsed.deletedAt : undefined,
+    deletionRevision: typeof parsed.deletionRevision === "number"
+      ? parsed.deletionRevision
+      : undefined,
     ownerDeleted: parsed.ownerDeleted === true ? true : undefined,
   };
 }
@@ -198,11 +209,12 @@ function purgeInsert(
   deleteB2: boolean,
   now: number,
   vanishOwner?: string | null,
+  deletionRevision?: number,
 ) {
   return {
     sql:
-      `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner)
-      VALUES (?, ?, ?, 0, ?, ?, ?)`,
+      `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision)
+      VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
     args: [
       hash.toLowerCase(),
       reason,
@@ -210,6 +222,7 @@ function purgeInsert(
       now,
       now,
       vanishOwner ? vanishOwner.toLowerCase() : null,
+      vanishOwner ? deletionRevision ?? null : null,
     ],
   };
 }
@@ -263,7 +276,7 @@ export class SqlCatalog implements Catalog {
     options?: CasOptions,
   ): Promise<boolean> {
     const normalizedHash = hash.toLowerCase();
-    const encoded = JSON.stringify({ ...row, hash: normalizedHash });
+    const encoded = encodeRecord(normalizedHash, row, options);
     const decoded = decodeRecord(encoded, normalizedHash);
     if (decoded.revision !== (expected ?? 0) + 1) throw new Error("invalid revision");
 
@@ -351,7 +364,16 @@ export class SqlCatalog implements Catalog {
       }
       if (options?.purge) {
         const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
-        await exec.execute(purgeInsert(normalizedHash, reason, deleteB2, createdAt, vanishOwner));
+        await exec.execute(
+          purgeInsert(
+            normalizedHash,
+            reason,
+            deleteB2,
+            createdAt,
+            vanishOwner,
+            decoded.deletionRevision,
+          ),
+        );
       }
       return true;
     };
@@ -593,7 +615,8 @@ export class SqlCatalog implements Catalog {
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
-      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
+      sql:
+        `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision
         FROM purge_outbox WHERE next_retry_at <= ? ORDER BY next_retry_at, id LIMIT ?`,
       args: [now, bounded],
     });
@@ -605,6 +628,7 @@ export class SqlCatalog implements Catalog {
       attempts: Number(r.attempts),
       nextRetryAt: Number(r.next_retry_at),
       createdAt: Number(r.created_at),
+      deletionRevision: r.deletion_revision == null ? undefined : Number(r.deletion_revision),
       vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
         ? null
         : String(r.vanish_owner),
@@ -614,7 +638,8 @@ export class SqlCatalog implements Catalog {
   async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
-      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner
+      sql:
+        `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision
         FROM purge_outbox WHERE vanish_owner = ? ORDER BY next_retry_at, id LIMIT ?`,
       args: [owner.toLowerCase(), bounded],
     });
@@ -626,6 +651,7 @@ export class SqlCatalog implements Catalog {
       attempts: Number(r.attempts),
       nextRetryAt: Number(r.next_retry_at),
       createdAt: Number(r.created_at),
+      deletionRevision: r.deletion_revision == null ? undefined : Number(r.deletion_revision),
       vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
         ? null
         : String(r.vanish_owner),

@@ -64,6 +64,8 @@ export interface BlobRecord {
   deleteReason?: string;
   deletedAt?: number;
   ownerDeleted?: boolean;
+  /** Revision that detached the last owner, preserved through holds and moderation. */
+  deletionRevision?: number;
 }
 
 export interface BlobDescriptor {

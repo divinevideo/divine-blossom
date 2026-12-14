@@ -3,7 +3,7 @@
 // as private objects in Backblaze B2 (where Class A/B/C API calls are $0 on pay-as-you-go).
 
 import { AwsClient } from "aws4fetch";
-import { decodeRecord } from "./adapters.ts";
+import { decodeRecord, encodeRecord } from "./adapters.ts";
 import type {
   BlobRecord,
   CasOptions,
@@ -299,7 +299,7 @@ export class B2Catalog implements Catalog {
     options?: CasOptions,
   ): Promise<boolean> {
     const normalizedHash = hash.toLowerCase();
-    const encoded = JSON.stringify({ ...row, hash: normalizedHash });
+    const encoded = encodeRecord(normalizedHash, row, options);
     const decoded = decodeRecord(encoded, normalizedHash);
     if (decoded.revision !== (expectedRevision ?? 0) + 1) {
       throw new Error("invalid revision");

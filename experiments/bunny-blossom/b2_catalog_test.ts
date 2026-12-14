@@ -934,3 +934,45 @@ Deno.test("an interrupted B2 vanish retires after owner deletion and a gated rep
   equal(bytes, "repost");
   equal(purges, 1);
 });
+
+Deno.test("a lost acknowledgement cannot transfer cleanup to a later deletion", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  const other = "c".repeat(64);
+  const detach = (owner: string, revision: number) =>
+    catalog.cas(HASH, revision - 1, {
+      ...ROW,
+      revision,
+      owners: [],
+      status: "deleted",
+      ownerDeleted: true,
+      cleanupPending: true,
+    }, {
+      purge: {
+        reason: "owner_delete",
+        vanishOwner: owner,
+        deleteB2: true,
+        createdAt: ROW.uploaded,
+      },
+    });
+  await catalog.cas(HASH, null, ROW);
+  equal(await detach(OWNER, 2), true);
+  const first = (await catalog.get(HASH))!;
+  // The cleanup CAS succeeded but its job acknowledgement failed.
+  equal(await catalog.cas(HASH, 2, { ...first, revision: 3, cleanupPending: false }), true);
+  equal(await catalog.cas(HASH, 3, { ...ROW, revision: 4, owners: [other] }), true);
+  equal(await detach(other, 5), true);
+  const second = (await catalog.get(HASH))!;
+  equal(await catalog.cas(HASH, 5, { ...second, revision: 6, held: true }), true);
+  const result = await requestAdminVanish(catalog);
+  equal(result.status, 200);
+  equal((await result.json()).fully_deleted, 0);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+  equal(await catalog.countPendingVanish(other), 1);
+  equal((await catalog.get(HASH))?.cleanupPending, true);
+});

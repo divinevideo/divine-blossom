@@ -3371,3 +3371,60 @@ Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload
     ctx.db.close();
   }
 });
+
+Deno.test("SQL attributes deletion to the correct repost after a lost acknowledgement", async () => {
+  const ctx = await setup();
+  try {
+    const hash = "f".repeat(64);
+    const owner = "b".repeat(64);
+    const other = "c".repeat(64);
+    const row = {
+      hash,
+      size: 1,
+      type: "image/jpeg",
+      uploaded: ctx.now,
+      status: "active" as const,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+      ageRestricted: false,
+    };
+    const detach = (who: string, revision: number) =>
+      ctx.catalog.cas(hash, revision - 1, {
+        ...row,
+        revision,
+        owners: [],
+        status: "deleted",
+        ownerDeleted: true,
+        cleanupPending: true,
+      }, {
+        purge: { reason: "owner_delete", vanishOwner: who, deleteB2: true, createdAt: ctx.now },
+      });
+    const vanish = (pubkey: string) =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey }),
+        }),
+      );
+    await ctx.catalog.cas(hash, null, { ...row, revision: 1, owners: [owner] });
+    equal(await detach(owner, 2), true);
+    const complete = ctx.catalog.completePurge.bind(ctx.catalog);
+    ctx.catalog.completePurge = () => Promise.reject(new Error("lost acknowledgement"));
+    equal((await vanish(owner)).status, 202);
+    ctx.catalog.completePurge = complete;
+    equal(await ctx.catalog.cas(hash, 3, { ...row, revision: 4, owners: [other] }), true);
+    await ctx.blobs.write(hash, new Uint8Array([2]), row.type);
+    equal(await detach(other, 5), true);
+    const result = await vanish(owner);
+    equal(result.status, 200);
+    equal((await result.json()).fully_deleted, 0);
+    equal(ctx.blobs.store.has(hash), true);
+    equal(await ctx.catalog.countPendingVanish(other), 1);
+    equal((await (await vanish(other)).json()).fully_deleted, 1);
+    equal(ctx.blobs.store.has(hash), false);
+  } finally {
+    ctx.db.close();
+  }
+});

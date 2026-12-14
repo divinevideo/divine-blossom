@@ -100,7 +100,7 @@ class MigrateKvToSqlTests(unittest.TestCase):
             migrate_entries([], sqlite_path=path)
             conn = sqlite3.connect(path)
             try:
-                self.assertEqual(conn.execute("SELECT hash, vanish_owner FROM purge_outbox").fetchall(), [(H1, None)])
+                self.assertEqual(conn.execute("SELECT hash, vanish_owner, deletion_revision FROM purge_outbox").fetchall(), [(H1, None, None)])
                 self.assertEqual(conn.execute("SELECT owner, hash FROM blob_owners").fetchall(), [(OWNER, H2)])
             finally:
                 conn.close()

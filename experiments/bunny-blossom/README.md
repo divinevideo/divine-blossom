@@ -88,7 +88,9 @@ purge jobs have no account attribution. New catalogs can start directly with the
 import tools.
 
 - For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once, then apply
-  `schema.sql`. The local SQLite importer runs both steps automatically.
+  `schema.sql`. For a preview database with `vanish_owner` but no `deletion_revision`, run
+  `ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER;` instead of the upgrade script.
+  The local SQLite importer handles both cases automatically.
 - For an existing B2 metadata bucket, run `deno run --allow-env --allow-net backfill_owners.ts` with
   the runtime's metadata bucket settings. Verify the scanned count against the canonical blob
   inventory. The idempotent backfill restores all canonical owner keys, including those for hidden

@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS purge_outbox (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
-  vanish_owner TEXT
+  vanish_owner TEXT,
+  deletion_revision INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_purge_outbox_due ON purge_outbox(next_retry_at, id);

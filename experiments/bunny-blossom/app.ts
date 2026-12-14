@@ -461,21 +461,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // A B2 vanish job is visible before the metadata write. It is not
       // safe to consume it until the last owner has actually been detached.
       if (item.vanishOwner) {
-        const newer = item.deletionRevision === undefined ||
-          (currentRow?.revision ?? 0) > item.deletionRevision;
-        const repost = item.reason === "owner_delete" && newer;
-        // A new upload can reserve the hash only after owner cleanup.
-        // This supersedes every earlier deletion attempt, including B2
-        // vanish jobs persisted before an interrupted tombstone write.
-        // Moderation status can change while the upload remains gated.
-        const reserved = newer && currentRow?.gate && !currentRow.owners.length &&
-          !currentRow.cleanupPending;
-        if (
-          reserved ||
-          (currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner)))
-        ) {
-          // A shared unlink or a later repost superseded this job. Never erase
-          // another owner's bytes or count them as a physical deletion.
+        // A job can outlive a successful erase and even a later repost
+        // and deletion. Match the original detachment, not the mutable
+        // revision of subsequent moderation and cleanup writes.
+        const superseded = item.deletionRevision !== undefined
+          ? currentRow && currentRow.revision >= item.deletionRevision &&
+            currentRow.deletionRevision !== item.deletionRevision
+          : currentRow?.owners.length &&
+            (item.reason === "owner_delete" || !currentRow.owners.includes(item.vanishOwner));
+        if (superseded) {
           await config.catalog.completePurge(item.id);
           return "superseded";
         }
