@@ -1226,6 +1226,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve(0);
   }
 
+  ownerGeneration(owner: string): Promise<string> {
+    return this.primary.ownerGeneration?.(owner) ?? Promise.resolve("sql");
+  }
+
   getVanishCursor(owner: string): Promise<string | null> {
     return this.primary.getVanishCursor
       ? this.primary.getVanishCursor(owner)

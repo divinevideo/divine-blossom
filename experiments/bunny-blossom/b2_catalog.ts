@@ -367,15 +367,24 @@ export class B2Catalog implements Catalog {
 
     // Seed new keys first. Readers cross-check the canonical owner list, so
     // a failed PUT can leave a harmless stale key, never an unindexed owner.
-    const added = [...newOwnerKeys].filter((key) => !oldOwnerKeys.has(key));
-    await mapWithConcurrency(
-      added,
-      this.concurrency,
-      (key) => this.putBytes(key, "", "application/octet-stream"),
+    const added = decoded.owners.filter((owner) =>
+      !oldOwnerKeys.has(this.ownerKey(owner, decoded.uploaded, normalizedHash))
     );
+    // Invalidate any earlier scan before an ownership addition, then also
+    // invalidate scans that started while the new record was being written.
+    const invalidate = (owner: string) =>
+      this.putBytes(`owner_generation/${owner}`, crypto.randomUUID(), "text/plain");
+    await mapWithConcurrency(added, this.concurrency, async (owner) => {
+      await invalidate(owner);
+      await this.putBytes(
+        this.ownerKey(owner, decoded.uploaded, normalizedHash),
+        "",
+        "application/octet-stream",
+      );
+    });
     if (Date.now() + this.timeoutMs >= deadline) throw new Error("catalog writer expired");
     await this.putBytes(this.blobKey(normalizedHash), encoded);
-    const ops: (() => Promise<void>)[] = [];
+    const ops: (() => Promise<void>)[] = added.map((owner) => () => invalidate(owner));
     for (const k of oldOwnerKeys) {
       if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
     }
@@ -711,6 +720,10 @@ export class B2Catalog implements Catalog {
   async countPendingVanish(owner: string): Promise<number> {
     const listed = await this.listObjects(`vanish/${owner.toLowerCase()}/`, { maxKeys: 100 });
     return listed.keys.length;
+  }
+
+  async ownerGeneration(owner: string): Promise<string> {
+    return await this.getText(`owner_generation/${owner.toLowerCase()}`) ?? "initial";
   }
 
   async getVanishCursor(owner: string): Promise<string | null> {

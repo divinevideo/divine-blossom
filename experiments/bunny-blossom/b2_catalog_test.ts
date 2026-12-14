@@ -1,6 +1,7 @@
 // Unit tests for B2Catalog (S3-compatible Backblaze B2 KV store) and FastlyKvOverlayCatalog composition.
 
 import { FastlyKvOverlayCatalog } from "./adapters.ts";
+import { createApp } from "./app.ts";
 import { B2Catalog } from "./b2_catalog.ts";
 import type { BlobRecord } from "./types.ts";
 
@@ -575,4 +576,49 @@ Deno.test("independent B2 writers and a full deferred page cannot hide a later e
   }
   equal((await second.listDuePurges(now, 20)).map((x) => x.hash).sort(), [HASH, HASH2]);
   equal((await second.listPendingVanishPurges(OWNER, 20)).map((x) => x.hash).sort(), [HASH, HASH2]);
+});
+
+Deno.test("new ownership invalidates a clean checkpoint behind stale B2 owner keys", async () => {
+  const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 1,
+  }, fetcher);
+  const other = "c".repeat(64);
+  await catalog.cas(HASH, null, { ...ROW, owners: [other] });
+  for (let i = 0; i < 11; i++) {
+    objects.set(
+      `owners/${OWNER}/${String(8199999998 + i).padStart(10, "0")}_${
+        i.toString(16).padStart(64, "0")
+      }`,
+      "",
+    );
+  }
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+    secrets: { adminToken: "synthetic-admin-token-1234567890" },
+    writesEnabled: true,
+  });
+  const post = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: "Bearer synthetic-admin-token-1234567890" },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+  equal((await post()).status, 202);
+  await catalog.cas(HASH, 1, { ...ROW, revision: 2, owners: [OWNER, other] });
+  const response = await post();
+  if (response.status === 200) equal((await catalog.get(HASH))?.owners, [other]);
+  for (let i = 0; i < 3 && (await catalog.get(HASH))?.owners.includes(OWNER); i++) await post();
+  equal((await catalog.get(HASH))?.owners, [other]);
 });

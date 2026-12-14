@@ -3132,3 +3132,29 @@ Deno.test("admin vanish rechecks primary after a concurrent legacy promotion", a
     ctx.db.close();
   }
 });
+
+Deno.test("account completion counts jobs created during final owner verification", async () => {
+  const ctx = await setup();
+  try {
+    const hash = "d".repeat(64);
+    const owner = "e".repeat(64);
+    const list = ctx.catalog.list.bind(ctx.catalog);
+    let scans = 0;
+    ctx.catalog.list = async (...args) => {
+      if (++scans === 2) await ctx.catalog.enqueuePurge(hash, "user_vanish", true, ctx.now, owner);
+      return await list(...args);
+    };
+    const response = await ctx.app(
+      new Request(ctx.origin + "/admin/api/vanish?cursor=1:" + hash, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+        body: JSON.stringify({ pubkey: owner }),
+      }),
+    );
+    equal(scans, 2);
+    equal(response.status, 202);
+    equal((await response.json()).pending, 1);
+  } finally {
+    ctx.db.close();
+  }
+});

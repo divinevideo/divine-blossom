@@ -2615,10 +2615,17 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       // Only a server checkpoint can attest that all previous pages were
       // processed without skipping an owner. Never trust a client cursor for this.
+      const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
+      const before = await generation();
       const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
-      const cleanPrefix = checkpoint?.startsWith("clean:") ?? false;
+      const prefix = `clean:${before}:`;
+      const cleanPrefix = checkpoint?.startsWith(prefix) ?? false;
       const startCursor = cursorless
-        ? (cleanPrefix ? checkpoint!.slice("clean:".length) : checkpoint)
+        ? (cleanPrefix
+          ? checkpoint!.slice(prefix.length)
+          : checkpoint?.startsWith("clean:")
+          ? null
+          : checkpoint)
         : explicitCursor;
       const completedHashes = new Set<string>();
       let unlinked = 0;
@@ -2698,7 +2705,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
       const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
       if (cursorless && !casSkipped) {
-        const resume = scanCursor && cleanScan ? `clean:${scanCursor}` : scanCursor;
+        const resume = scanCursor && cleanScan ? prefix + scanCursor : scanCursor;
         await config.catalog.setVanishCursor(pubkey, resume, now());
       }
 
@@ -2711,13 +2718,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         else if (outcome === "error") errors++;
       }
       const fullyDeleted = completedHashes.size;
-      const pendingOutbox = await config.catalog.countPendingVanish(pubkey);
       const hasMorePages = scanCursor !== null || casSkipped;
       let remainingOwned = 0;
       if (
         !hasMorePages &&
         skippedHeld === 0 &&
-        pendingOutbox === 0 &&
         errors === 0
       ) {
         // Recheck the head for new primary rows. For explicit or unverified
@@ -2736,6 +2741,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
       }
 
+      // A concurrent last-owner deletion can transfer work from the owner
+      // index to the outbox during verification. Read the outbox last.
+      if (!hasMorePages && before !== await generation()) {
+        remainingOwned = Math.max(1, remainingOwned);
+      }
+      const pendingOutbox = await config.catalog.countPendingVanish(pubkey);
       const pending = pendingOutbox + skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
       const vanished = pending === 0 && errors === 0;
       return jsonResp(vanished ? 200 : 202, {
