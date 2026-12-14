@@ -4,8 +4,10 @@ import io
 from pathlib import Path
 import sys
 import unittest
+from urllib.error import HTTPError
+from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from publish_bunny_media import S3Source, FastlyCatalog, BunnyAdmin, GCSProducer, APIRefused
+from publish_bunny_media import S3Source, FastlyCatalog, BunnyAdmin, GCSProducer, APIRefused, PublicationUncertain
 from sync_b2_originals import ControlAPIError
 
 PARENT = 'a' * 64
@@ -97,6 +99,30 @@ class AdapterTests(unittest.TestCase):
         http.result = ControlAPIError(502)
         with self.assertRaises(ConnectionError):
             api.publish({})
+
+    def test_server_errors_only_report_fixed_categories_and_never_authorize_retry(self):
+        for body, reason in [
+            (b'{"error":"Parent gate changed or busy"}', 'gate_busy'),
+            (b'{"error":"Bunny worker response unverified"}', 'worker_response'),
+            (b'{"error":"private fixture detail"}', 'other'),
+            (b'{"error":"other","error":"Parent gate changed or busy"}', 'other'),
+            (b'{"error":"Parent gate changed or busy","detail":"private"}', 'other'),
+            (b'{"error":[]}', 'other'),
+            (b'{"error":"Parent gate changed or busy"}' + b' ' * 1024, 'other'),
+            (b'<html>gateway failure</html>', 'other'),
+        ]:
+            for op in ['publish', 'finalize']:
+                with self.subTest(reason=reason, op=op):
+                    api = BunnyAdmin('fixture-token')
+                    stream = io.BytesIO(body)
+                    failure = HTTPError('https://fixture.invalid/', 502, 'failure', {}, stream)
+                    api.http.opener.open = Mock(side_effect=failure)
+                    with self.assertRaises(PublicationUncertain) as caught:
+                        getattr(api, op)({})
+                    self.assertEqual(caught.exception.counter, f'uncertain_{op}_{reason}')
+                    self.assertEqual(str(caught.exception), 'publication outcome uncertain')
+                    self.assertTrue(stream.closed)
+                    api.http.opener.open.assert_called_once()
 
     def test_any_existing_producer_claim_blocks_snapshot(self):
         class Bucket:

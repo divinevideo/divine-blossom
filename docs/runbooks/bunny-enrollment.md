@@ -99,7 +99,15 @@ server’s verified finalization response grants readiness.
 The journal binds its schema and source scope and persists acknowledged object
 receipts. Restarting between acknowledged objects resumes that family. A crash
 or lost response during an external write/finalization becomes `uncertain` and
-is never automatically retried or cleared. A source read timeout before a write
+is never automatically retried or cleared. The first new uncertain outcome ends
+that pass. Other parents remain queued for the next invocation. Suspend recurring
+invocations while investigating a provider fault.
+
+For HTTP 5xx replies, the report includes a fixed category such as
+`uncertain_publish_gate_busy` or `uncertain_finalize_verification` in addition
+to the `uncertain` total. The category describes what the server reported.
+It cannot establish that no write occurred. Unrecognized replies use
+`other`. Raw error text and identifiers stay out of the report. A source read timeout before a write
 can retry. Either admin operation can return HTTP 200 with
 `{"result":"retryable_no_write"}` after the native worker confirms a pre-write
 failure and Compute settles its gate. The runner keeps its receipts and retries

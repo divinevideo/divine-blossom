@@ -14,7 +14,7 @@ import sys
 import urllib.parse
 
 from b2_playback_family import _master, _variant, validate_source_identity
-from sync_b2_originals import JsonHTTP, ControlAPIError, Budget
+from sync_b2_originals import JsonHTTP, ControlAPIError, Budget, unambiguous_json_object
 
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 HEX_IN_URL = re.compile(r'(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])')
@@ -538,7 +538,11 @@ class Reconciler:
                     # protocol result can release the local write fence.
                     self.state.save(parent, 'uncertain', progress)
                     report['uncertain'] += 1
-                    continue
+                    if isinstance(error, PublicationUncertain):
+                        report[error.counter] += 1
+                    # An upstream fault can affect every parent. Preserve the remaining
+                    # queue instead of creating more unresolved writes in this pass.
+                    break
                 if isinstance(error, ValueError):
                     self.state.observed(parent, dry_run)
                 elif dry_run:
@@ -587,11 +591,46 @@ class FastlyCatalog:
                                  max_response_bytes=64 * 1024)
 
 
+class PublicationUncertain(ConnectionError):
+    def __init__(self, operation, reason):
+        self.counter = f'uncertain_{operation}_{reason}'
+        super().__init__('publication outcome uncertain')
+
+
+class PublicationHTTP(JsonHTTP):
+    # Only constant categories cross the log boundary. Even a familiar error is
+    # diagnostic evidence only and cannot establish whether the worker wrote.
+    REASONS = {
+        'Parent gate changed or busy': 'gate_busy',
+        'Parent gate unavailable': 'gate_unavailable',
+        'Bunny worker response unverified': 'worker_response',
+        'Bunny writer outcome uncertain': 'worker_outcome',
+        'Bunny readback unverified': 'readback',
+        'Bunny worker evidence mismatched': 'worker_evidence',
+        'Bunny verification unavailable': 'verification',
+        'Pilot erasure authorization unavailable': 'erasure_authorization',
+    }
+
+    def _http_error(self, error):
+        failure = super()._http_error(error)
+        if error.code >= 500:
+            try:
+                data = error.read(1025)
+                if len(data) <= 1024:
+                    body = json.loads(data, object_pairs_hook=unambiguous_json_object)
+                    if isinstance(body, dict) and set(body) == {'error'}:
+                        failure.category = self.REASONS.get(body['error'], 'other')
+            except Exception:
+                # Truncated, unreadable or non-JSON bodies are still ambiguous.
+                pass
+        return failure
+
+
 class BunnyAdmin:
     def __init__(self, token, http=None):
         if not token or '\r' in token or '\n' in token:
             raise ValueError('invalid administrative credential')
-        self.token, self.http = token, http or JsonHTTP()
+        self.token, self.http = token, http or PublicationHTTP()
 
     def _post(self, operation, payload):
         try:
@@ -603,7 +642,7 @@ class BunnyAdmin:
             return reply
         except ControlAPIError as error:
             if error.status >= 500:
-                raise ConnectionError('publication outcome uncertain') from None
+                raise PublicationUncertain(operation, getattr(error, 'category', 'other')) from None
             raise APIRefused(error.status) from None
 
     def publish(self, payload):
