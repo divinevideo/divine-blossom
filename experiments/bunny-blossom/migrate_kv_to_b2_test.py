@@ -95,6 +95,7 @@ class MigrateKvToB2Test(unittest.TestCase):
             now_ts=1800000500,
         )
         self.assertEqual(summary["blobs"], 2)
+        self.assertTrue(store.objects[f"staging/owner_generation/{owner}"])
         self.assertEqual(summary["quarantine_holds"], 1)
         self.assertIn(f"staging/blob/{h1}.json", store.objects)
         self.assertIn(f"staging/owners/{owner}/{rev_timestamp(1800000000)}_{h1}", store.objects)
@@ -128,7 +129,8 @@ class MigrateKvToB2Test(unittest.TestCase):
                 "cleanupPending": False,
             }
         )
-        self.assertEqual(len(objs), 3)
+        self.assertEqual(len(objs), 4)
+        self.assertIn("owner_generation/" + "e" * 64, [key for key, _, _ in objs])
 
 
 if __name__ == "__main__":

@@ -1038,3 +1038,23 @@ Deno.test("a confirmed B2 unlink is credited when secondary cleanup fails", asyn
     equal((await (await requestAdminVanish(catalog)).json()).unlinked, 0);
   }
 });
+
+Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 1,
+  }, fetcher);
+  objects.set(`blob/${HASH}.json`, JSON.stringify({ ...ROW, held: true }));
+  objects.set(`owners/${OWNER}/8199999998_${HASH2}`, "");
+  const before = await catalog.ownerGeneration(OWNER);
+  await catalog.setVanishCursor(OWNER, `clean:${before}:1700000000:${HASH}`, ROW.uploaded);
+  equal(await catalog.backfillOwnerIndex(), 1);
+  const response = await requestAdminVanish(catalog);
+  equal(response.status, 202);
+  equal((await response.json()).skipped_held, 1);
+  equal(await catalog.ownerGeneration(OWNER) !== before, true);
+});

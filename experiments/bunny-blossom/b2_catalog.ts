@@ -441,6 +441,8 @@ export class B2Catalog implements Catalog {
         const row = await this.get(hash);
         if (!row) throw new Error("missing blob during backfill");
         for (const owner of row.owners) {
+          // A restored key can precede a formerly clean cursor.
+          await this.putBytes(`owner_generation/${owner}`, crypto.randomUUID(), "text/plain");
           await this.putBytes(
             this.ownerKey(owner, row.uploaded, hash),
             "",

@@ -4,6 +4,7 @@
 Writes the exact object layout consumed by `B2Catalog` (`b2_catalog.ts`):
   - `<prefix>blob/<hash>.json`
   - `<prefix>owners/<owner>/<revTs>_<hash>`
+  - `<prefix>owner_generation/<owner>`
   - `<prefix>recent/<revTs>_<hash>`
   - `<prefix>quarantine/<hash>/<url-encoded-hold-id>`
 
@@ -23,6 +24,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -206,6 +208,8 @@ def build_b2_objects_for_record(record: dict[str, Any]) -> list[tuple[str, bytes
         (f"recent/{rev_ts}_{h}", b"", "application/octet-stream"),
     ]
     for owner in record.get("owners", []):
+        # Invalidate clean scans from before this offline import.
+        objs.append((f"owner_generation/{owner.lower()}", uuid.uuid4().hex.encode(), "text/plain"))
         objs.append((f"owners/{owner.lower()}/{rev_ts}_{h}", b"", "application/octet-stream"))
     return objs
 
