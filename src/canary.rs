@@ -133,24 +133,40 @@ pub(crate) fn handle_cdn(req: Request) -> Result<Response> {
     )
 }
 
+fn gcs_archive(metadata: &BlobMetadata) -> Result<Option<&crate::blossom::ArchiveStorage>> {
+    let receipt = metadata.archive_storage.as_ref().filter(|storage| {
+        storage.provider == blossom_core::storage_origin::StorageProvider::Gcs
+    });
+    if let Some(receipt) = receipt {
+        crate::storage::validate_archive_source(receipt)?;
+    }
+    Ok(receipt)
+}
+
 fn recheck_demand(hash: &str, metadata: &BlobMetadata) -> Result<bool> {
     let current = approved_metadata_with_limit(hash, true)?;
     let copying = copy_in_progress(hash)?;
-    if current.size != metadata.size || current.mime_type != metadata.mime_type {
+    if current.size != metadata.size
+        || current.mime_type != metadata.mime_type
+        || current.archive_storage != metadata.archive_storage
+    {
         return Err(BlossomError::NotFound("Blob not found".into()));
     }
     Ok(copying)
+}
+
+fn anonymous_playback_demand(req: &Request) -> bool {
+    req.get_method_str() == "GET"
+        && !req.contains_header("Authorization")
+        && !req.contains_header("Cookie")
+        && crate::storage::get_config("b2_demand_mirror_enabled").is_ok_and(|v| v == "true")
 }
 
 /// Canonical B2-first playback uses the same durable copy hints as the B2
 /// endpoint. A hint never grants write authority; the worker rechecks policy,
 /// exact source/destination versions and the existing copy/erase gate.
 pub(crate) fn queue_canonical_b2_miss(req: &Request, hash: &str, response: &Response) {
-    if !crate::storage::get_config("b2_demand_mirror_enabled").is_ok_and(|value| value == "true")
-        || req.get_method_str() != "GET"
-        || req.contains_header("Authorization")
-        || req.contains_header("Cookie")
-    {
+    if !anonymous_playback_demand(req) {
         return;
     }
     let Ok(metadata) = approved_metadata_with_limit(hash, true) else {
@@ -252,6 +268,7 @@ fn handle_demand(
         &fastly::http::Method,
         Option<&str>,
         std::time::Instant,
+        Option<&str>,
     ) -> Result<crate::storage::CanaryOrigin>,
     mode: DemandMode,
 ) -> Result<Response> {
@@ -261,8 +278,10 @@ fn handle_demand(
     let hash = canary::original_hash(req.get_method_str(), req.get_path())
         .ok_or_else(|| BlossomError::NotFound("Not found".into()))?;
     let metadata = approved_metadata_with_limit(&hash, true)?;
+    let archive = gcs_archive(&metadata)?;
     let copying = copy_in_progress(&hash)?;
     let eligible = metadata.size <= canary::MAX_DEMAND_BYTES;
+    let replica_enabled = archive.is_none() || crate::storage::b2_replica_enabled();
     let range = if *req.get_method() == fastly::http::Method::HEAD
         || (mode == DemandMode::Cdn && req.get_header_all("Range").count() != 1)
     {
@@ -279,10 +298,16 @@ fn handle_demand(
         crate::delivery_telemetry::fallback(Fallback::Oversized);
         eprintln!("b2-demand fallback=oversized");
     }
-    if !copying && eligible {
+    if !copying && eligible && replica_enabled {
         let store = open_store()?;
-        let ready = match store.lookup(&format!("b2-ready:{hash}")) {
-            Ok(mut lookup) => {
+        let ready = match (store.lookup(&format!("b2-ready:{hash}")), archive) {
+            (Ok(mut lookup), Some(archive)) => crate::storage::archive_readiness(
+                &lookup.take_body().into_bytes(),
+                &hash,
+                metadata.size,
+                archive,
+            )?,
+            (Ok(mut lookup), None) => {
                 let body = lookup.take_body().into_string();
                 if body.len() > 8192 {
                     return Err(BlossomError::StorageError(
@@ -302,13 +327,13 @@ fn handle_demand(
                 }
                 Some(ready)
             }
-            Err(KVStoreError::ItemNotFound) => {
+            (Err(KVStoreError::ItemNotFound), _) => {
                 crate::delivery_telemetry::fallback(Fallback::MissingReadiness);
                 eprintln!("b2-demand fallback=missing_readiness");
                 hint = Some(None);
                 None
             }
-            Err(_) => return Ok(unavailable()),
+            (Err(_), _) => return Ok(unavailable()),
         };
         if let Some(ready) = ready {
             let identity = blossom_core::b2_cdn::SegmentedOriginal {
@@ -391,11 +416,13 @@ fn handle_demand(
         req.get_method(),
         fallback_range,
         deadline,
+        archive.map(|storage| storage.file_id.as_str()),
     );
     copying_seen |= recheck_demand(&hash, &metadata)?;
     match outcome? {
         CanaryOrigin::Delivered(response) => {
-            if response.get_status().is_success() && eligible && !copying_seen {
+            let playback = archive.is_none() || anonymous_playback_demand(&req);
+            if response.get_status().is_success() && eligible && !copying_seen && playback {
                 if let Some(observed) = hint {
                     insert_demand_hint(
                         &hash,
@@ -430,9 +457,16 @@ fn handle_with_origin(
             ))
         }
     };
-    let ready: Readiness = match serde_json::from_str(&lookup.take_body().into_string()) {
-        Ok(ready) => ready,
-        Err(_) => return Ok(unavailable()),
+    let body = lookup.take_body().into_bytes();
+    let ready: Readiness = match gcs_archive(&metadata)? {
+        Some(archive) => match crate::storage::archive_readiness(&body, &hash, metadata.size, archive)? {
+            Some(ready) => ready,
+            None => return Ok(unavailable()),
+        },
+        None => match serde_json::from_slice(&body) {
+            Ok(ready) => ready,
+            Err(_) => return Ok(unavailable()),
+        },
     };
     let bucket = crate::storage::get_config("b2_media_bucket")
         .map_err(|_| BlossomError::StorageError("B2 canary configuration unavailable".into()))?;
@@ -445,7 +479,10 @@ fn handle_with_origin(
     if copy_in_progress(&hash)? {
         return Ok(unavailable());
     }
-    if current.size != metadata.size || current.mime_type != metadata.mime_type {
+    if current.size != metadata.size
+        || current.mime_type != metadata.mime_type
+        || current.archive_storage != metadata.archive_storage
+    {
         return Err(BlossomError::NotFound("Blob not found".into()));
     }
     let mut response = response;
@@ -489,6 +526,9 @@ mod tests {
         let mut response = crate::storage::with_uncached_storage_for_test(|| handle_main(request)).unwrap();
         assert_eq!(response.get_status().as_u16(), expected);
         if expected == 200 || expected == 206 {
+            for private in ["x-goog-meta-archiveattempt", "x-amz-meta-archiveattempt", "authorization"] {
+                assert!(!response.contains_header(private), "leaked {private}");
+            }
             assert_eq!(response.take_body().into_string(),config.get("test_body").unwrap());
         }
         let hint = crate::metadata::open_store().unwrap().lookup(&format!("b2-demand:v1:{hash}"));
@@ -783,6 +823,7 @@ mod tests {
             &fastly::http::Method::GET,
             None,
             std::time::Instant::now(),
+            None,
         )
         .unwrap();
         assert!(matches!(result, crate::storage::CanaryOrigin::Unavailable));
@@ -842,9 +883,9 @@ mod tests {
                 }
                 outcome
             },
-            |hash, size, method, range, deadline| {
+            |hash, size, method, range, deadline, generation| {
                 let outcome =
-                    crate::storage::download_demand_gcs(hash, size, method, range, deadline);
+                    crate::storage::download_demand_gcs(hash, size, method, range, deadline, generation);
                 if phase == "gcs" {
                     revoke();
                 }

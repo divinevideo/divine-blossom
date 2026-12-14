@@ -267,6 +267,17 @@ mod tests {
         let mut response = crate::handle_main(req).unwrap();
         let status = config.get("test_status").unwrap().parse::<u16>().unwrap();
         assert_eq!(response.get_status().as_u16(), status);
+        if let Some(expected) = config.get("test_hint") {
+            let key = format!("b2-demand:v1:{}", "a".repeat(64));
+            let hint = crate::metadata::open_store().unwrap().lookup(&key);
+            if expected == "true" {
+                let body = hint.unwrap().take_body().into_string();
+                let hint: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(hint["reason"], "missing_readiness");
+            } else {
+                assert!(matches!(hint, Err(fastly::kv_store::KVStoreError::ItemNotFound)));
+            }
+        }
         assert_eq!(
             response.get_header_str("Cache-Control"),
             Some("private, no-store")

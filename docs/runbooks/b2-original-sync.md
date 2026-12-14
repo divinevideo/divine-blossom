@@ -376,6 +376,11 @@ Tagged originals use this policy independently of global media origin flags.
 An absent readiness record or a missing pinned version can trigger demand.
 Stale readiness, an incorrect B2 version response, or an outage falls back to
 GCS without requesting a copy. A mismatched GCS generation fails closed.
+The direct canary and CDN also check the registered source bucket and
+generation. A B2-only canary returns unavailable for stale readiness.
+GCS demand-cache entries include the registered generation in their identity.
+For tagged originals only anonymous GETs can queue a copy. HEAD, cookies,
+authorization headers and disabled demand intake at the edge suppress hints.
 
 ### Canonical B2-first serving
 
