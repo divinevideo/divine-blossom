@@ -474,7 +474,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         if (
           !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
-          currentRow.held || currentRow.gate !== null || currentHolds.length
+          currentRow.held || currentHolds.length ||
+          // An explicit owner DELETE may detach an old gated row. Keep
+          // its publication gate intact while draining that deletion.
+          (currentRow.gate !== null && item.reason !== "owner_delete")
         ) {
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
           return "deferred";
@@ -2343,6 +2346,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (existing?.held || existing?.status === "banned") {
           return jsonResp(403, { error: "content blocked" });
         }
+        if (existing?.gate) return jsonResp(409, { error: "publication pending" });
         if (isDetachedDeletion(existing)) return jsonResp(409, { error: "owner removed" });
         const rec: BlobRecord = existing
           ? {

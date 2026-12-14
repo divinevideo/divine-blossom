@@ -987,7 +987,8 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
     equal(vHeldBody.skipped_held, 1);
     equal(ctx.blobs.store.has(hHeld), true);
 
-    const ownerGated = getPublicKey(generateSecretKey());
+    const gatedKey = generateSecretKey();
+    const ownerGated = getPublicKey(gatedKey);
     const hGated = "5".repeat(64);
     await blobs.write(hGated, new Uint8Array([7, 8]), "video/mp4");
     equal(
@@ -1012,6 +1013,35 @@ Deno.test("admin vanish enforces durable B2/CDN completion, all-owned visibility
     equal(vGatedBody.vanished, false);
     equal(vGatedBody.pending, 1);
     equal(ctx.blobs.store.has(hGated), true);
+
+    // Archive registration must not assign an owner to an upload in flight.
+    const registration = await ctx.app(
+      new Request(ctx.origin + "/internal/archive/v1/register", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.archiveToken}` },
+        body: JSON.stringify({ sha256: hGated, owner: coOwner, size: 2 }),
+      }),
+    );
+    equal(registration.status, 409);
+    // An explicit last-owner delete of a legacy gated row can finish cleanup
+    // without making the gated hash available for publication or repost.
+    const deleted = await ctx.app(
+      new Request(ctx.origin + "/" + hGated, {
+        method: "DELETE",
+        headers: { authorization: blossomAuth(gatedKey, "delete", ctx.now, hGated) },
+      }),
+    );
+    equal(deleted.status, 202);
+    const drained = await ctx.app(
+      new Request(ctx.origin + "/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.drainToken}` },
+      }),
+    );
+    equal((await drained.json()).result, 1);
+    equal(ctx.blobs.store.has(hGated), false);
+    equal((await ctx.catalog.get(hGated))?.gate, "copying");
+    equal((await postVanish(ownerGated)).status, 200);
 
     // 4. Cross-page quarantine hold: 101 blobs with a hold on blob #1.
     //    Page 2 (with skipped_held=0 and next_cursor=null) must STILL return 202 vanished=false.
