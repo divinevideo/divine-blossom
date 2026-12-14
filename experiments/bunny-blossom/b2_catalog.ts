@@ -322,7 +322,10 @@ export class B2Catalog implements Catalog {
     // so an ambiguous write retains the claim for the rest of its lease.
     const written = exclusive &&
       await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
-    await this.deleteObject(claim);
+    // An obsolete key deletion can still land after its reply is lost.
+    // Keep the lease in that case. A failed release also expires naturally.
+    if (written === "committed-with-lease") return true;
+    await this.deleteObject(claim).catch(() => {});
     return written;
   }
 
@@ -332,7 +335,7 @@ export class B2Catalog implements Catalog {
     expectedRevision: number | null,
     deadline: number,
     options?: CasOptions,
-  ): Promise<boolean> {
+  ): Promise<boolean | "committed-with-lease"> {
     const normalizedHash = decoded.hash;
     const [current, holds] = await Promise.all([
       this.get(normalizedHash),
@@ -396,8 +399,17 @@ export class B2Catalog implements Catalog {
     const ops: (() => Promise<void>)[] = added.map((owner) => () =>
       this.deleteObject(intent(owner))
     );
+    // The canonical PUT already committed the unlink. Readers validate
+    // ownership and timestamp, so a stale secondary key cannot undo it.
+    let retainClaim = false;
     for (const k of oldOwnerKeys) {
-      if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
+      if (!newOwnerKeys.has(k)) {
+        ops.push(() =>
+          this.deleteObject(k).catch(() => {
+            retainClaim = true;
+          })
+        );
+      }
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
@@ -414,7 +426,7 @@ export class B2Catalog implements Catalog {
       ops.push(() => this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt));
     }
     await mapWithConcurrency(ops, this.concurrency, (op) => op());
-    return true;
+    return retainClaim ? "committed-with-lease" : true;
   }
 
   // Offline upgrade only. Read canonical records, never a stale migration snapshot.

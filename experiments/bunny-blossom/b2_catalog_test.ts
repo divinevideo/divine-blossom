@@ -1010,3 +1010,31 @@ Deno.test("a stale timestamped B2 owner key cannot duplicate a retried upload", 
   equal(stale.items, []);
   equal(stale.nextCursor, null);
 });
+
+Deno.test("a confirmed B2 unlink is credited when secondary cleanup fails", async () => {
+  for (const path of ["/owners/", "/writers/"]) {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+    let interrupt = false;
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (
+        interrupt && input instanceof Request && input.method === "DELETE" &&
+        input.url.includes(path)
+      ) {
+        return Promise.reject(new Error("interrupted secondary cleanup"));
+      }
+      return fetcher(input, init);
+    });
+    const other = "c".repeat(64);
+    equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] }), true);
+    interrupt = true;
+    const result = await requestAdminVanish(catalog);
+    equal((await catalog.get(HASH))?.owners, [other]);
+    equal((await result.json()).unlinked, 1);
+    equal((await (await requestAdminVanish(catalog)).json()).unlinked, 0);
+  }
+});

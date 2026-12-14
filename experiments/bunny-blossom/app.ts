@@ -2652,6 +2652,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let skippedHeld = 0;
       let malformed = 0;
       const failedHashes = new Set<string>();
+      // If a later dependency fails, retain known work from earlier pages
+      // and the queue without counting the failed attempt as deferred.
+      const outstanding = new Set<string>();
+      let anotherPage = false;
+      let remainingOwned = 0;
       try {
         const explicitCursor = url.searchParams.get("cursor");
         const cursorless = explicitCursor === null;
@@ -2711,7 +2716,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
           steps++;
           malformed += page.malformedHashExceptions ?? 0;
+          anotherPage = page.nextCursor !== null;
+          for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
+            outstanding.delete(row.hash);
             const holds = await config.catalog.getQuarantineHolds(row.hash);
             if (row.held || holds.length > 0 || row.gate !== null) {
               skippedHeld++;
@@ -2746,8 +2754,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               )
             ) {
               mutations++;
-              if (!last) unlinked++;
+              if (last) outstanding.add(row.hash);
+              else unlinked++;
             } else {
+              outstanding.add(row.hash);
               casSkipped = true;
             }
           }
@@ -2771,8 +2781,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // earlier requests. Count distinct blobs even after an interrupted CAS.
         const queued = await config.catalog.listPendingVanishPurges(pubkey, maxMutations);
         const failedIds: PurgeItem["id"][] = [];
+        for (const item of queued) outstanding.add(item.hash);
         for (const item of queued) {
+          outstanding.delete(item.hash);
           const outcome = await executePurgeItem(item);
+          if (outcome === "deferred") outstanding.add(item.hash);
           if (outcome === "completed") completedHashes.add(item.hash);
           else if (outcome === "error") {
             failedIds.push(item.id);
@@ -2783,7 +2796,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const errors = failedHashes.size;
         const fullyDeleted = completedHashes.size;
         const hasMorePages = scanCursor !== null || casSkipped;
-        let remainingOwned = 0;
         if (
           !hasMorePages &&
           skippedHeld === 0
@@ -2831,12 +2843,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           next_cursor: casSkipped ? startCursor : scanCursor,
         });
       } catch {
-        return jsonResp(skippedHeld ? 202 : 503, {
+        const pending = skippedHeld + remainingOwned + outstanding.size + Number(anotherPage);
+        return jsonResp(pending ? 202 : 503, {
           ...initial,
           fully_deleted: completedHashes.size,
           unlinked,
           malformed_hash_exceptions: malformed,
-          pending: skippedHeld,
+          pending,
           errors: failedHashes.size + 1,
         });
       }

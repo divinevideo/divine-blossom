@@ -3541,3 +3541,48 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
     ctx.db.close();
   }
 });
+
+Deno.test("known deferred work survives a later queue or count outage", async () => {
+  for (const morePages of [true, false]) {
+    const ctx = await setup();
+    try {
+      const owner = "b".repeat(64);
+      for (let i = 0; i < (morePages ? 11 : 1); i++) {
+        const hash = i.toString(16).padStart(64, "0");
+        await ctx.catalog.cas(hash, null, {
+          revision: 1,
+          hash,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: ctx.now,
+          owners: [owner],
+          status: "active",
+          held: false,
+          ageRestricted: false,
+          gate: null,
+          cleanupPending: false,
+        });
+      }
+      if (morePages) {
+        ctx.catalog.listPendingVanishPurges = () => Promise.reject(new Error("queue unavailable"));
+      } else {
+        ctx.blobs.deletePrefix = () => Promise.resolve({ deleted: 1, remaining: true });
+        ctx.catalog.countPendingVanish = () => Promise.reject(new Error("count unavailable"));
+      }
+      const result = await ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+      equal(result.status, 202);
+      const body = await result.json();
+      equal(body.pending, morePages ? 11 : 1);
+      equal(body.errors, 1);
+      equal(body.vanished, false);
+    } finally {
+      ctx.db.close();
+    }
+  }
+});
