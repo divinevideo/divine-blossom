@@ -51,18 +51,26 @@ fn unrotated(v: &Value) -> bool {
         })
 }
 
-fn validate_layout(probe: &Value, expected: Geometry) -> Result<()> {
+fn validate_layout(probe: &Value, expected: Geometry) -> Result<&Value> {
     let streams = probe["streams"].as_array().context("Missing streams")?;
-    let layout_ok = match streams.as_slice() {
-        [_] => true,
-        [_, audio] => audio["codec_type"] == "audio" && audio["codec_name"] == "aac",
-        _ => false,
+    let video = match (expected, streams.as_slice()) {
+        (_, [video]) => video,
+        (_, [video, audio])
+            if video["codec_type"] == "video"
+                && audio["codec_type"] == "audio"
+                && audio["codec_name"] == "aac" =>
+        {
+            video
+        }
+        (Geometry::Source, [audio, video])
+            if audio["codec_type"] == "audio"
+                && audio["codec_name"] == "aac"
+                && video["codec_type"] == "video" =>
+        {
+            video
+        }
+        _ => anyhow::bail!("Expected one video track and at most one AAC track"),
     };
-    ensure!(
-        layout_ok,
-        "Expected one video track and at most one AAC track"
-    );
-    let video = &streams[0];
     ensure!(
         video["codec_type"] == "video"
             && video["codec_name"] == "h264"
@@ -78,7 +86,14 @@ fn validate_layout(probe: &Value, expected: Geometry) -> Result<()> {
             "Missing corrected display aspect"
         );
     }
-    Ok(())
+    Ok(video)
+}
+
+fn video_stream(probe: &Value) -> Result<&Value> {
+    probe["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+        .context("Missing video stream")
 }
 
 // Set the demuxer explicitly, including for the extensionless original.
@@ -132,7 +147,7 @@ async fn inspect(path: &Path, ts: bool, expected: Geometry) -> Result<Value> {
     )
     .await?;
     let probe: Value = serde_json::from_slice(&bytes)?;
-    validate_layout(&probe, expected)?;
+    let video = validate_layout(&probe, expected)?;
     let streams = probe["streams"].as_array().unwrap();
     let mut packet_count = 0_u64;
     for s in streams {
@@ -156,8 +171,8 @@ async fn inspect(path: &Path, ts: bool, expected: Geometry) -> Result<Value> {
                     expected.accepts(frame)
                         && frame["pix_fmt"] == "yuv420p"
                         && unrotated(frame)
-                        && frame["width"] == streams[0]["width"]
-                        && frame["height"] == streams[0]["height"],
+                        && frame["width"] == video["width"]
+                        && frame["height"] == video["height"],
                     "Unexpected frame geometry"
                 );
             }
@@ -247,7 +262,7 @@ async fn remux(input: &Path, output: &Path, side: u32, ts: bool) -> Result<()> {
 }
 
 fn video_duration(probe: &Value) -> Result<f64> {
-    probe["streams"][0]["duration"]
+    video_stream(probe)?["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -328,7 +343,7 @@ pub(crate) async fn prepare(input: &Path, output: &Path) -> Result<u32> {
         .await
         .context("Inspect square original")?;
     let source_side = u32::try_from(
-        source["streams"][0]["width"]
+        video_stream(&source)?["width"]
             .as_u64()
             .context("Missing square source side")?,
     )?;
