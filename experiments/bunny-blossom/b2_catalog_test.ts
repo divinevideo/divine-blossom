@@ -665,3 +665,54 @@ Deno.test("a partially published B2 owner cannot create a clean checkpoint", asy
   const after = await catalog.ownerGeneration(OWNER);
   equal(after !== null && after !== before, true);
 });
+
+Deno.test("B2 vanish waits for a detached hold to clear and the CDN purge to succeed", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  await catalog.cas(HASH, null, ROW);
+  const adminToken = "synthetic-admin-token-1234567890";
+  let failPurge = true;
+  let deletes = 0;
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: ++deletes === 1 ? 1 : 0, remaining: false }),
+    },
+    purger: {
+      purgeHash: () =>
+        failPurge ? Promise.reject(new Error("purge interrupted")) : Promise.resolve(),
+    },
+  });
+  const post = (path: string, body: object) =>
+    app(
+      new Request("https://media.invalid/admin/api/" + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify(body),
+      }),
+    );
+  const vanish = () => post("vanish", { pubkey: OWNER });
+  equal((await vanish()).status, 202);
+  equal(await catalog.countPendingVanish(OWNER), 1);
+  equal((await post("delete", { sha256: HASH, legal_hold: true })).status, 200);
+  failPurge = false;
+  equal((await vanish()).status, 202);
+  equal(deletes, 1);
+  equal((await post("restore", { sha256: HASH })).status, 200);
+  equal((await catalog.get(HASH))?.status, "deleted");
+  const done = await vanish();
+  equal(done.status, 200);
+  equal((await done.json()).fully_deleted, 1);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+  equal((await catalog.get(HASH))?.cleanupPending, false);
+});
