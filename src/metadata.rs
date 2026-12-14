@@ -19,7 +19,7 @@ use fastly::kv_store::{
     PendingLookupHandle,
 };
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,7 @@ const KV_STORE_NAME: &str = "blossom_metadata";
 /// Key prefix for blob metadata
 const BLOB_PREFIX: &str = "blob:";
 const QUARANTINE_PREFIX: &str = "quarantine:v1:";
+const TRANSCODE_STATUS_PREFIX: &str = "transcode:v1:";
 
 /// Key prefix for user blob lists
 const LIST_PREFIX: &str = "list:";
@@ -120,7 +121,7 @@ where
     )
 }
 
-/// The one write path allowed the stale-generation fallback, and the check that must
+/// A write path allowed the stale-generation fallback, and the check that must
 /// pass immediately before its unconditional overwrite.
 #[derive(Clone, Copy)]
 struct StaleFallbackPolicy<'p> {
@@ -419,19 +420,127 @@ fn parse_blob_refs_lookup(
     }
 }
 
+/// Transcode lifecycle fields stored on their own KV key (`transcode:v1:<hash>`)
+/// so transcode status updates do not contend with or share generation-conditional
+/// failures with `blob:<hash>` (issue #427).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TranscodeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_status: Option<crate::blossom::TranscodeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_last_attempt_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_retry_after: Option<u64>,
+    #[serde(default)]
+    transcode_attempt_count: u32,
+    #[serde(default)]
+    transcode_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcode_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dim: Option<String>,
+}
+
+impl TranscodeState {
+    fn from_blob(metadata: &BlobMetadata) -> Self {
+        Self {
+            transcode_status: metadata.transcode_status,
+            transcode_error_code: metadata.transcode_error_code.clone(),
+            transcode_error_message: metadata.transcode_error_message.clone(),
+            transcode_last_attempt_at: metadata.transcode_last_attempt_at.clone(),
+            transcode_retry_after: metadata.transcode_retry_after,
+            transcode_attempt_count: metadata.transcode_attempt_count,
+            transcode_terminal: metadata.transcode_terminal,
+            transcode_generation: metadata.transcode_generation,
+            size: None,
+            dim: None,
+        }
+    }
+
+    fn apply_to(&self, metadata: &mut BlobMetadata) {
+        // During a rolling deploy an older POP may still write a newer versioned
+        // callback to `blob:<hash>`; keep whichever generation is newer.
+        if metadata.transcode_generation > self.transcode_generation {
+            return;
+        }
+        metadata.transcode_status = self.transcode_status;
+        metadata.transcode_error_code = self.transcode_error_code.clone();
+        metadata.transcode_error_message = self.transcode_error_message.clone();
+        metadata.transcode_last_attempt_at = self.transcode_last_attempt_at.clone();
+        metadata.transcode_retry_after = self.transcode_retry_after;
+        metadata.transcode_attempt_count = self.transcode_attempt_count;
+        metadata.transcode_terminal = self.transcode_terminal;
+        metadata.transcode_generation = self.transcode_generation;
+        if let Some(size) = self.size {
+            metadata.size = size;
+        }
+        if let Some(dim) = &self.dim {
+            metadata.dim = Some(dim.clone());
+        }
+    }
+}
+
+fn transcode_status_key(hash: &str) -> String {
+    format!("{}{}", TRANSCODE_STATUS_PREFIX, hash.to_lowercase())
+}
+
+fn get_base_blob_metadata_uncached(hash: &str) -> Result<Option<BlobMetadata>> {
+    let store = open_store()?;
+    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+    parse_blob_metadata_lookup(store.lookup(&key))
+}
+
+fn get_transcode_state(hash: &str) -> Result<Option<TranscodeState>> {
+    let key = transcode_status_key(hash);
+    match observe_kv(KvOperation::Lookup, open_store()?.lookup(&key)) {
+        Ok(mut lookup) => serde_json::from_str::<Option<TranscodeState>>(
+            &lookup.take_body().into_string(),
+        )
+        .map_err(|error| {
+            BlossomError::MetadataError(format!("Invalid transcode status: {error}"))
+        }),
+        Err(KVStoreError::ItemNotFound) => Ok(None),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to lookup transcode status: {error}"
+        ))),
+    }
+}
+
+fn blob_exists_at_origin(hash: &str) -> bool {
+    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+    matches!(
+        crate::kv_origin::lookup(&key),
+        Ok(Some(Some(entry)))
+            if matches!(
+                serde_json::from_slice::<Option<BlobMetadata>>(&entry.body),
+                Ok(Some(_))
+            )
+    )
+}
+
 /// Get blob metadata directly from KV store (bypasses cache), alongside whether
 /// the hash carries any active quarantine hold even when metadata is absent.
 pub fn get_blob_metadata_uncached_with_hold_state(hash: &str) -> Result<(Option<BlobMetadata>, bool)> {
-    let store = open_store()?;
-    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
-    let metadata = parse_blob_metadata_lookup(store.lookup(&key))?;
+    let metadata = get_base_blob_metadata_uncached(hash)?;
     let holds = get_quarantine_holds(hash)?;
     let active_ids = holds.active_ids();
     let quarantined = !active_ids.is_empty();
-    let metadata = metadata.map(|mut meta| {
-        meta.quarantine_hold_ids = active_ids;
-        meta
-    });
+    let metadata = match metadata {
+        Some(mut meta) => {
+            meta.quarantine_hold_ids = active_ids;
+            if let Some(transcode) = get_transcode_state(hash)? {
+                transcode.apply_to(&mut meta);
+            }
+            Some(meta)
+        }
+        None => None,
+    };
     Ok((metadata, quarantined))
 }
 
@@ -484,7 +593,7 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
     let invalid = || BlossomError::MetadataError("Bunny publication policy invalid".into());
     let denied = || BlossomError::NotFound("Public MP4 unavailable".into());
     let entry = lookup(&format!("{BLOB_PREFIX}{hash}"))?.ok_or_else(denied)?;
-    let metadata: BlobMetadata = serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
+    let mut metadata: BlobMetadata = serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
         .map_err(|_| invalid())?.ok_or_else(denied)?;
     let is_pubkey =
         |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -527,8 +636,17 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
     // restricted, banned, deleted, and quarantined blobs stay off Bunny.
     if !matches!(metadata.status, BlobStatus::Active | BlobStatus::Pending)
         || !metadata.mime_type.starts_with("video/")
-        || metadata.size == 0
     {
+        return Ok(None);
+    }
+    if let Some(entry) = lookup(&transcode_status_key(hash))? {
+        let transcode: Option<TranscodeState> =
+            serde_json::from_slice(&entry.body).map_err(|_| invalid())?;
+        if let Some(transcode) = transcode {
+            transcode.apply_to(&mut metadata);
+        }
+    }
+    if metadata.size == 0 {
         return Ok(None);
     }
     Ok(Some(metadata))
@@ -763,7 +881,9 @@ fn auth_event_keys(hash: &str) -> [String; 2] {
 
 pub(crate) fn vanish_blob_artifact_delete_keys(hash: &str) -> Vec<String> {
     // Keep the empty reference value as a CAS fence against delayed imports.
-    auth_event_keys(hash).to_vec()
+    let mut keys = auth_event_keys(hash).to_vec();
+    keys.push(transcode_status_key(hash));
+    keys
 }
 
 fn subtitle_hash_key(hash: &str) -> String {
@@ -1498,14 +1618,18 @@ const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
 pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
-    let key = format!("{}{}", BLOB_PREFIX, before.sha256.to_lowercase());
+    let Some(base_blob) = get_base_blob_metadata_uncached(&before.sha256)? else {
+        return Ok(());
+    };
+    let base = TranscodeState::from_blob(&base_blob);
+    let key = transcode_status_key(&before.sha256);
     with_json_store_io(
         &key,
         TRANSCODE_ADMISSION_OPERATION,
         JsonRead::EdgeFirst,
         Some("transcode_admission"),
         None,
-        |lookup, write, _| mark_transcode_admitted_with_io(before, lookup, write),
+        |lookup, write, _| mark_transcode_admitted_with_state(before, &base, lookup, write),
     )?;
     invalidate_metadata_cache(&before.sha256);
     Ok(())
@@ -1520,12 +1644,34 @@ where
     L: FnMut() -> std::result::Result<Option<(String, u64)>, String>,
     W: FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String>,
 {
+    let base = TranscodeState::from_blob(before);
+    mark_transcode_admitted_with_state(before, &base, lookup, write)
+}
+
+fn mark_transcode_admitted_with_state<L, W>(
+    before: &BlobMetadata,
+    base: &TranscodeState,
+    lookup: L,
+    write: W,
+) -> std::result::Result<(), String>
+where
+    L: FnMut() -> std::result::Result<Option<(String, u64)>, String>,
+    W: FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String>,
+{
     update_json_conditionally_with_io(
         5,
         TRANSCODE_ADMISSION_OPERATION,
-        |current: Option<BlobMetadata>| {
-            let Some(mut current) = current else {
-                return Ok(ConditionalJsonMutation::Complete(()));
+        |current: Option<Option<TranscodeState>>| {
+            let mut current = match current {
+                Some(None) => return Ok(ConditionalJsonMutation::Complete(())),
+                Some(Some(existing)) => {
+                    if base.transcode_generation > existing.transcode_generation {
+                        base.clone()
+                    } else {
+                        existing
+                    }
+                }
+                None => base.clone(),
             };
             if current.transcode_status != before.transcode_status
                 || current.transcode_generation != before.transcode_generation
@@ -1538,7 +1684,7 @@ where
             }
             current.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
             Ok(ConditionalJsonMutation::Write {
-                value: current,
+                value: Some(current),
                 result: (),
                 time_to_live: None,
             })
@@ -1691,6 +1837,12 @@ fn generation_rejection(
 }
 
 /// Update transcode status and associated failure metadata for a video blob.
+///
+/// Writes to the dedicated `transcode:v1:<hash>` overlay key rather than
+/// `blob:<hash>`, so transcode status callbacks do not contend with moderation,
+/// erasure, or transcript writes and can safely use the bounded stale-generation
+/// fallback if Fastly KV rejects conditional writes on an unchanged generation
+/// (issue #427).
 pub fn update_transcode_status_with_metadata(
     hash: &str,
     status: crate::blossom::TranscodeStatus,
@@ -1698,98 +1850,124 @@ pub fn update_transcode_status_with_metadata(
     dim: Option<String>,
     update: TranscodeMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
-    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let Some(base_blob) = get_base_blob_metadata_uncached(hash)? else {
+        return Err(BlossomError::NotFound("Blob not found".into()));
+    };
+    let base = TranscodeState::from_blob(&base_blob);
+    let key = transcode_status_key(hash);
+    // TODO(#427): remove stale-generation fallback once the Fastly support case on
+    // generation-conditional write failures for existing KV items is resolved.
+    let permits_overwrite = || blob_exists_at_origin(hash);
     let result = with_json_store_io(
         &key,
-        "blob metadata",
+        "transcode status",
         JsonRead::EdgeFirst,
         Some("transcode_status"),
-        None,
-        |lookup, write, _| update_transcode_status_with_io(status, new_size, dim, update, lookup, write),
+        Some(StaleFallbackPolicy {
+            route: "transcode_status",
+            permits_overwrite: &permits_overwrite,
+        }),
+        |lookup, write, fallback| {
+            update_transcode_status_with_io(
+                &base, status, new_size, dim, update, lookup, write, fallback,
+            )
+        },
     )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     invalidate_metadata_cache(hash);
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_transcode_status_with_io(
+    base: &TranscodeState,
     status: crate::blossom::TranscodeStatus,
     new_size: Option<u64>,
     dim: Option<String>,
     update: TranscodeMetadataUpdate,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
+    fallback: &mut JsonFallback<'_, '_>,
 ) -> std::result::Result<Option<StatusUpdateOutcome>, String> {
-    update_json_conditionally_with_io(
+    update_json_conditionally_with_stale_fallback(
         8,
-        "blob metadata",
-        |current: Option<Option<BlobMetadata>>| {
-            let Some(Some(mut metadata)) = current else {
+        "transcode status",
+        |current: Option<Option<TranscodeState>>| {
+            let mut state = match current {
                 // Missing and erased records cannot be recreated by callbacks.
-                return Ok(ConditionalJsonMutation::Complete(None));
+                Some(None) => return Ok(ConditionalJsonMutation::Complete(None)),
+                Some(Some(existing)) => {
+                    if base.transcode_generation > existing.transcode_generation {
+                        base.clone()
+                    } else {
+                        existing
+                    }
+                }
+                None => base.clone(),
             };
             // The callback generation belongs to the record read for THIS CAS.
             // A lost write can expose a newer callback, including this delivery
             // already committed by another request.
             if let Some(outcome) = generation_rejection(
                 update.generation,
-                metadata.transcode_generation,
+                state.transcode_generation,
                 update.require_generation_after_versioned,
                 update.malformed_generation,
             ) {
                 return Ok(ConditionalJsonMutation::Complete(Some(outcome)));
             }
-            metadata.transcode_status = Some(status);
+            state.transcode_status = Some(status);
             match status {
                 crate::blossom::TranscodeStatus::Failed => {
                     if update.increment_attempt_count {
-                        metadata.transcode_attempt_count =
-                            metadata.transcode_attempt_count.saturating_add(1);
+                        state.transcode_attempt_count =
+                            state.transcode_attempt_count.saturating_add(1);
                     }
-                    metadata.transcode_error_code = update.error_code.clone();
-                    metadata.transcode_error_message = update.error_message.clone();
-                    metadata.transcode_last_attempt_at = update.last_attempt_at.clone();
-                    metadata.transcode_retry_after = update.retry_after;
-                    metadata.transcode_terminal = update.terminal.unwrap_or(false);
+                    state.transcode_error_code = update.error_code.clone();
+                    state.transcode_error_message = update.error_message.clone();
+                    state.transcode_last_attempt_at = update.last_attempt_at.clone();
+                    state.transcode_retry_after = update.retry_after;
+                    state.transcode_terminal = update.terminal.unwrap_or(false);
                 }
                 crate::blossom::TranscodeStatus::Complete => {
-                    metadata.transcode_error_code = None;
-                    metadata.transcode_error_message = None;
-                    metadata.transcode_last_attempt_at = update.last_attempt_at.clone();
-                    metadata.transcode_retry_after = None;
-                    metadata.transcode_attempt_count = 0;
-                    metadata.transcode_terminal = false;
+                    state.transcode_error_code = None;
+                    state.transcode_error_message = None;
+                    state.transcode_last_attempt_at = update.last_attempt_at.clone();
+                    state.transcode_retry_after = None;
+                    state.transcode_attempt_count = 0;
+                    state.transcode_terminal = false;
                 }
                 crate::blossom::TranscodeStatus::Processing
                 | crate::blossom::TranscodeStatus::Pending => {
-                    metadata.transcode_error_code = update.error_code.clone();
-                    metadata.transcode_error_message = update.error_message.clone();
-                    metadata.transcode_last_attempt_at = update.last_attempt_at.clone();
-                    metadata.transcode_retry_after = update.retry_after;
-                    metadata.transcode_terminal = update.terminal.unwrap_or(false);
+                    state.transcode_error_code = update.error_code.clone();
+                    state.transcode_error_message = update.error_message.clone();
+                    state.transcode_last_attempt_at = update.last_attempt_at.clone();
+                    state.transcode_retry_after = update.retry_after;
+                    state.transcode_terminal = update.terminal.unwrap_or(false);
                 }
             }
 
             if let Some(size) = new_size {
-                metadata.size = size;
+                state.size = Some(size);
             }
 
             if let Some(d) = &dim {
-                metadata.dim = Some(d.clone());
+                state.dim = Some(d.clone());
             }
 
             if let Some(generation) = update.generation {
-                metadata.transcode_generation = Some(generation);
+                state.transcode_generation = Some(generation);
             }
 
             Ok(ConditionalJsonMutation::Write {
-                value: Some(metadata),
+                value: Some(state),
                 result: Some(StatusUpdateOutcome::Applied),
                 time_to_live: None,
             })
         },
         lookup,
         write,
+        fallback,
     )
 }
 
@@ -2861,15 +3039,22 @@ mod tests {
     }
 
     // Run the production status transaction against a real generation-fenced
-    // in-memory record; interleave another commit immediately before its first PUT.
+    // in-memory `TranscodeState` record; interleave another commit immediately before its first PUT.
     fn status_race(
         mut concurrent: crate::blossom::BlobMetadata,
     ) -> (StatusUpdateOutcome, crate::blossom::BlobMetadata, usize) {
         use std::cell::{Cell, RefCell};
-        let state = RefCell::new((serde_json::to_string(&status_fixture()).unwrap(), 100u64));
+        let base_blob = status_fixture();
+        let base = super::TranscodeState::from_blob(&base_blob);
+        let state = RefCell::new((serde_json::to_string(&base).unwrap(), 100u64));
         let writes = Cell::new(0);
         concurrent.sha256 = "a1".repeat(32);
+        let concurrent_state = super::TranscodeState::from_blob(&concurrent);
+        let mut confirm = || None;
+        let mut overwrite = |_, _| Ok(false);
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
         let result = super::update_transcode_status_with_io(
+            &base,
             crate::blossom::TranscodeStatus::Failed,
             Some(200),
             Some("480x480".into()),
@@ -2885,7 +3070,7 @@ mod tests {
             &mut |json, expected, _| {
                 writes.set(writes.get() + 1);
                 if writes.get() == 1 {
-                    *state.borrow_mut() = (serde_json::to_string(&concurrent).unwrap(), 101);
+                    *state.borrow_mut() = (serde_json::to_string(&concurrent_state).unwrap(), 101);
                 }
                 let mut current = state.borrow_mut();
                 if expected != Some(current.1) {
@@ -2894,11 +3079,14 @@ mod tests {
                 *current = (json, current.1 + 1);
                 Ok(true)
             },
+            &mut fallback,
         )
         .unwrap()
         .expect("fixture exists");
-        let record = serde_json::from_str(&state.borrow().0).unwrap();
-        (result, record, writes.get())
+        let overlay: super::TranscodeState = serde_json::from_str(&state.borrow().0).unwrap();
+        let mut merged = concurrent;
+        overlay.apply_to(&mut merged);
+        (result, merged, writes.get())
     }
 
     #[test]
@@ -2968,29 +3156,37 @@ mod tests {
     }
 
     #[test]
-    fn status_cas_does_not_recreate_missing_or_erased_records() {
+    fn status_cas_does_not_recreate_erased_overlay_records() {
         use std::cell::Cell;
-        for erased in [None, Some(("null".to_string(), 100))] {
-            let writes = Cell::new(0);
-            let outcome = super::update_transcode_status_with_io(
-                crate::blossom::TranscodeStatus::Complete,
-                None,
-                None,
-                super::TranscodeMetadataUpdate::default(),
-                &mut || Ok(erased.clone()),
-                &mut |_, _, _| {
-                    writes.set(writes.get() + 1);
-                    Ok(true)
-                },
-            )
-            .unwrap();
-            assert_eq!(outcome, None);
-            assert_eq!(writes.get(), 0);
-        }
+        let base = super::TranscodeState::from_blob(&status_fixture());
+        let writes = Cell::new(0);
+        let mut confirm = || None;
+        let mut overwrite = |_, _| Ok(false);
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let outcome = super::update_transcode_status_with_io(
+            &base,
+            crate::blossom::TranscodeStatus::Complete,
+            None,
+            None,
+            super::TranscodeMetadataUpdate::default(),
+            &mut || Ok(Some(("null".to_string(), 100))),
+            &mut |_, _, _| {
+                writes.set(writes.get() + 1);
+                Ok(true)
+            },
+            &mut fallback,
+        )
+        .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(writes.get(), 0);
         // The record is erased after the first read but before its fenced PUT.
         let reads = Cell::new(0);
         let writes = Cell::new(0);
+        let mut confirm = || None;
+        let mut overwrite = |_, _| Ok(false);
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
         let result = super::update_transcode_status_with_io(
+            &base,
             crate::blossom::TranscodeStatus::Complete,
             None,
             None,
@@ -3002,7 +3198,7 @@ mod tests {
                 reads.set(reads.get() + 1);
                 Ok(Some((
                     if reads.get() == 1 {
-                        serde_json::to_string(&status_fixture()).unwrap()
+                        serde_json::to_string(&base).unwrap()
                     } else {
                         "null".into()
                     },
@@ -3013,6 +3209,7 @@ mod tests {
                 writes.set(writes.get() + 1);
                 Ok(false)
             },
+            &mut fallback,
         )
         .unwrap();
         assert_eq!(result, None);
@@ -3022,9 +3219,14 @@ mod tests {
     #[test]
     fn status_cas_keeps_storage_failure_and_exhaustion_retryable() {
         use std::cell::Cell;
+        let base = super::TranscodeState::from_blob(&status_fixture());
         for explicit_error in [false, true] {
             let writes = Cell::new(0);
+            let mut confirm = || None;
+            let mut overwrite = |_, _| Ok(false);
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
             let result = super::update_transcode_status_with_io(
+                &base,
                 crate::blossom::TranscodeStatus::Complete,
                 None,
                 None,
@@ -3032,12 +3234,7 @@ mod tests {
                     generation: Some(20),
                     ..Default::default()
                 },
-                &mut || {
-                    Ok(Some((
-                        serde_json::to_string(&status_fixture()).unwrap(),
-                        100,
-                    )))
-                },
+                &mut || Ok(Some((serde_json::to_string(&base).unwrap(), 100))),
                 &mut |_, _, _| {
                     writes.set(writes.get() + 1);
                     if explicit_error {
@@ -3046,6 +3243,7 @@ mod tests {
                         Ok(false)
                     }
                 },
+                &mut fallback,
             );
             assert!(result.is_err());
             assert_eq!(writes.get(), if explicit_error { 1 } else { 8 });
@@ -3054,6 +3252,7 @@ mod tests {
 
     #[test]
     fn status_cas_generation_guards_do_not_write() {
+        let base = super::TranscodeState::from_blob(&status_fixture());
         for (incoming, malformed, expected) in [
             (
                 None,
@@ -3066,7 +3265,11 @@ mod tests {
                 StatusUpdateOutcome::MalformedGeneration { stored: Some(10) },
             ),
         ] {
+            let mut confirm = || None;
+            let mut overwrite = |_, _| panic!("rejected callback must not overwrite");
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
             let result = super::update_transcode_status_with_io(
+                &base,
                 crate::blossom::TranscodeStatus::Failed,
                 None,
                 None,
@@ -3077,17 +3280,195 @@ mod tests {
                     increment_attempt_count: true,
                     ..Default::default()
                 },
-                &mut || {
-                    Ok(Some((
-                        serde_json::to_string(&status_fixture()).unwrap(),
-                        100,
-                    )))
-                },
+                &mut || Ok(Some((serde_json::to_string(&base).unwrap(), 100))),
                 &mut |_, _, _| panic!("rejected callback must not write"),
+                &mut fallback,
             )
             .unwrap();
             assert_eq!(result, Some(expected));
         }
+    }
+
+    #[test]
+    fn transcode_status_overwrites_on_unchanged_generation_when_origin_confirms() {
+        use blossom_core::conditional_update::StaleFallbackOutcome;
+        use std::cell::{Cell, RefCell};
+        let base = super::TranscodeState::from_blob(&status_fixture());
+        let stored = serde_json::to_string(&base).unwrap();
+        for (origin, permit, expected_outcome) in [
+            (
+                Some(Some((stored.clone(), 55))),
+                true,
+                Some(StaleFallbackOutcome::Written),
+            ),
+            (
+                Some(Some((stored.clone(), 55))),
+                false,
+                Some(StaleFallbackOutcome::Refused),
+            ),
+            (
+                Some(Some((stored.clone(), 56))),
+                true,
+                Some(StaleFallbackOutcome::GenerationChanged),
+            ),
+            (None, true, Some(StaleFallbackOutcome::Unconfirmed)),
+        ] {
+            let writes = Cell::new(0);
+            let overwrites = RefCell::new(Vec::new());
+            let mut confirm = || origin.clone();
+            let mut overwrite = |value: String, ttl| {
+                if !permit {
+                    return Ok(false);
+                }
+                overwrites.borrow_mut().push((value, ttl));
+                Ok(true)
+            };
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+            let result = super::update_transcode_status_with_io(
+                &base,
+                crate::blossom::TranscodeStatus::Complete,
+                Some(250),
+                Some("720x720".into()),
+                super::TranscodeMetadataUpdate {
+                    generation: Some(20),
+                    last_attempt_at: Some("2026-12-14T15:00:00Z".into()),
+                    ..Default::default()
+                },
+                &mut || Ok(Some((stored.clone(), 55))),
+                &mut |_, expected, _| {
+                    assert_eq!(expected, Some(55));
+                    writes.set(writes.get() + 1);
+                    Ok(false)
+                },
+                &mut fallback,
+            );
+            assert_eq!(fallback.outcome, expected_outcome);
+            assert_eq!(writes.get(), 8);
+            if expected_outcome == Some(StaleFallbackOutcome::Written) {
+                assert_eq!(result, Ok(Some(StatusUpdateOutcome::Applied)));
+                let written = overwrites.borrow();
+                assert_eq!(written.len(), 1);
+                assert_eq!(written[0].1, None);
+                let saved: super::TranscodeState = serde_json::from_str(&written[0].0).unwrap();
+                assert_eq!(
+                    saved.transcode_status,
+                    Some(crate::blossom::TranscodeStatus::Complete)
+                );
+                assert_eq!(saved.transcode_generation, Some(20));
+                assert_eq!(saved.transcode_attempt_count, 0);
+                assert_eq!(saved.size, Some(250));
+                assert_eq!(saved.dim.as_deref(), Some("720x720"));
+            } else {
+                assert!(result.unwrap_err().contains("changed too many times"));
+                assert!(overwrites.borrow().is_empty());
+            }
+        }
+        // Real contention (changing generations) must never trigger the fallback.
+        let generation = Cell::new(55u64);
+        let mut confirm = || panic!("contended writes must not invoke stale fallback");
+        let mut overwrite = |_, _| panic!("contended writes must not overwrite");
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let contended = super::update_transcode_status_with_io(
+            &base,
+            crate::blossom::TranscodeStatus::Complete,
+            None,
+            None,
+            super::TranscodeMetadataUpdate {
+                generation: Some(20),
+                ..Default::default()
+            },
+            &mut || {
+                let g = generation.get();
+                generation.set(g + 1);
+                Ok(Some((stored.clone(), g)))
+            },
+            &mut |_, _, _| Ok(false),
+            &mut fallback,
+        );
+        assert!(contended.unwrap_err().contains("changed too many times"));
+        assert_eq!(fallback.outcome, None);
+    }
+
+    #[test]
+    fn transcode_status_seeds_from_base_blob_when_overlay_is_absent() {
+        use std::cell::{Cell, RefCell};
+        let base = super::TranscodeState::from_blob(&status_fixture());
+        let saved = RefCell::new(None::<String>);
+        let expected_gen = Cell::new(Some(999u64));
+        let mut confirm = || panic!("add-only create must not invoke stale fallback");
+        let mut overwrite = |_, _| panic!("add-only create must not overwrite");
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let result = super::update_transcode_status_with_io(
+            &base,
+            crate::blossom::TranscodeStatus::Failed,
+            None,
+            None,
+            super::TranscodeMetadataUpdate {
+                generation: Some(15),
+                increment_attempt_count: true,
+                error_code: Some("transcode_timeout".into()),
+                ..Default::default()
+            },
+            &mut || Ok(None),
+            &mut |json, expected, _| {
+                expected_gen.set(expected);
+                *saved.borrow_mut() = Some(json);
+                Ok(true)
+            },
+            &mut fallback,
+        )
+        .unwrap();
+        assert_eq!(result, Some(StatusUpdateOutcome::Applied));
+        assert_eq!(expected_gen.get(), None);
+        let written: super::TranscodeState =
+            serde_json::from_str(saved.borrow().as_deref().unwrap()).unwrap();
+        assert_eq!(written.transcode_attempt_count, 3);
+        assert_eq!(written.transcode_generation, Some(15));
+        assert_eq!(
+            written.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn transcode_state_overlay_respects_newer_base_generation() {
+        let mut base = status_fixture();
+        base.transcode_generation = Some(30);
+        base.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        base.status = crate::blossom::BlobStatus::Banned;
+
+        let stale_overlay = super::TranscodeState {
+            transcode_status: Some(crate::blossom::TranscodeStatus::Processing),
+            transcode_generation: Some(20),
+            size: Some(999),
+            dim: Some("100x100".into()),
+            ..Default::default()
+        };
+        stale_overlay.apply_to(&mut base);
+        assert_eq!(
+            base.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+        assert_eq!(base.transcode_generation, Some(30));
+        assert_eq!(base.size, 100);
+        assert_eq!(base.status, crate::blossom::BlobStatus::Banned);
+
+        let newer_overlay = super::TranscodeState {
+            transcode_status: Some(crate::blossom::TranscodeStatus::Failed),
+            transcode_generation: Some(40),
+            size: Some(321),
+            dim: Some("640x360".into()),
+            ..Default::default()
+        };
+        newer_overlay.apply_to(&mut base);
+        assert_eq!(
+            base.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Failed)
+        );
+        assert_eq!(base.transcode_generation, Some(40));
+        assert_eq!(base.size, 321);
+        assert_eq!(base.dim.as_deref(), Some("640x360"));
+        assert_eq!(base.status, crate::blossom::BlobStatus::Banned);
     }
 
     #[test]
