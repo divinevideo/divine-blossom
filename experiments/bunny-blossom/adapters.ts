@@ -1027,7 +1027,8 @@ export class FastlyKvOverlayCatalog implements Catalog {
           // Tombstone still wins even if stale blob JSON is unreadable.
         }
       }
-      legacy = parseFastlyKvBlob(normalizedHash, raw, true);
+      const extraOwners = refsRes.found ? parseFastlyBlobRefs(refsRes.text) : [];
+      legacy = parseFastlyKvBlob(normalizedHash, raw, true, extraOwners);
     } else if (blobRes.found) {
       const parsed = JSON.parse(blobRes.text);
       // Fastly Blossom writes literal JSON `null` to `blob:<hash>` as an erasure generation fence.

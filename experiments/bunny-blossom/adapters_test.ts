@@ -382,6 +382,7 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       }),
     ],
     [`tombstone:${tombHash}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`refs:${tombHash}`, JSON.stringify([OWNER, coOwner.toUpperCase()])],
     [
       `blob:${quarHash}`,
       JSON.stringify({
@@ -463,6 +464,9 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(tombRec?.status, "deleted");
     equal(tombRec?.held, true);
     equal(tombRec?.revision, 0);
+    equal(tombRec?.owners, [OWNER, coOwner]);
+    kvStore.delete(`blob:${tombHash}`);
+    equal((await overlay.get(tombHash))?.owners, [OWNER, coOwner]);
 
     // 3. Quarantine holds are read from Fastly KV, block requireUnquarantined CAS, and reject silent release.
     equal(await overlay.getQuarantineHolds(quarHash), ["review:1"]);

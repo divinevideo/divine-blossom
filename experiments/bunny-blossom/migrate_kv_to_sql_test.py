@@ -120,6 +120,15 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_reject_duplicate_normalized_blob_keys_before_sql_writes(self):
+        entries = [(f"blob:{H1}", {"owner": OWNER, "status": "active"}),
+                   (f"blob:{H1.upper()}", {"owner": "d" * 64, "status": "active"})]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.db"
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                migrate_entries(entries, sqlite_path=path)
+            self.assertFalse(path.exists())
+
     def test_remote_sql_batch_rolls_back_partial_owner_writes_and_checks_tombstones(self):
         db = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(db.close)

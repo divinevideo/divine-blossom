@@ -490,6 +490,8 @@ def migrate_entries(
         if rec is None:
             skipped += 1
         else:
+            if rec["hash"] in seen_hashes:
+                raise ValueError("duplicate normalized blob hash, reconcile before import")
             seen_hashes.add(rec["hash"])
             records.append(rec)
 
