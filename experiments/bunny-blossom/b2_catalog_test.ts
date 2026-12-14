@@ -1263,8 +1263,8 @@ Deno.test("duplicate B2 intents share a single version batch per request", async
     key: "synthetic",
   }, fetcher);
   await catalog.cas(HASH, null, ROW);
-  // Simulate the first writer persisting its intent but losing its metadata PUT.
-  await catalog.enqueuePurge(HASH, "admin_vanish", true, ROW.uploaded, OWNER, 2);
+  // A user attempt persisted its intent but lost its metadata PUT before the admin retry.
+  await catalog.enqueuePurge(HASH, "user_vanish", true, ROW.uploaded, OWNER, 2);
   let batches = 0;
   const adminToken = "synthetic-admin-token-1234567890";
   const app = createApp({
@@ -1349,14 +1349,16 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
         }),
       );
     fail = true;
-    const attempt = await post();
-    equal(attempt.status, held ? 202 : 503);
-    const body = await attempt.json();
-    equal(body.errors, 1);
-    equal(body.pending, held ? 1 : 0);
-    equal(await catalog.countPendingVanish(OWNER), 1);
+    for (let i = 0; i < 2; i++) {
+      const attempt = await post();
+      equal(attempt.status, held ? 202 : 503);
+      const body = await attempt.json();
+      equal(body.errors, 1);
+      equal(body.pending, held ? 1 : 0);
+      equal(await catalog.countPendingVanish(OWNER), 1);
+      for (const key of objects.keys()) if (key.startsWith("writers/")) objects.delete(key);
+    }
     fail = false;
-    for (const key of objects.keys()) if (key.startsWith("writers/")) objects.delete(key);
     const retry = await post();
     equal(retry.status, held ? 202 : 200);
     equal((await retry.json()).fully_deleted, 1);
