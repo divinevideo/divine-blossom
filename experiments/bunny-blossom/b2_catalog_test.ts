@@ -814,3 +814,35 @@ Deno.test("B2 completion follows a short truncated owner page to a held record",
   equal(response.status, 202);
   equal((await response.json()).skipped_held, 1);
 });
+
+Deno.test("a lost B2 write reply retains the claim while a late PUT settles", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  let delayed!: Request;
+  const writer = new B2Catalog(config, (input, init) => {
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      delayed = input;
+      return Promise.reject(new Error("ambiguous write"));
+    }
+    return fetcher(input, init);
+  });
+  const other = "c".repeat(64);
+  const catalog = new B2Catalog(config, fetcher);
+  await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] });
+  const first = writer.cas(HASH, 1, { ...ROW, revision: 2, owners: [other] });
+  equal(await first.catch((e) => e.message), "ambiguous write");
+  const second = await catalog.cas(HASH, 1, { ...ROW, revision: 2, owners: [OWNER] });
+  await fetcher(delayed);
+  equal(second, false);
+  equal((await catalog.list(other, 1)).items.length, 1);
+  for (const key of objects.keys()) {
+    if (key.startsWith("writers/")) objects.delete(key);
+  }
+  equal(await catalog.cas(HASH, 1, { ...ROW, revision: 2, owners: [OWNER] }), false);
+  equal(await catalog.cas(HASH, 2, { ...ROW, revision: 3, owners: [] }), true);
+});

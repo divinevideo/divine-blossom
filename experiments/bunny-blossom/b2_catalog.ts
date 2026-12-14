@@ -313,16 +313,17 @@ export class B2Catalog implements Catalog {
     const deadline = Date.now() + 120_000;
     const claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
     await this.putBytes(claim, "", "application/octet-stream");
-    try {
-      const active = await this.listObjects(prefix, {
-        startAfter: `${prefix}${Date.now()}_~`,
-        maxKeys: 2,
-      });
-      if (active.isTruncated || active.keys.length !== 1 || active.keys[0] !== claim) return false;
-      return await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
-    } finally {
-      await this.deleteObject(claim);
-    }
+    const active = await this.listObjects(prefix, {
+      startAfter: `${prefix}${Date.now()}_~`,
+      maxKeys: 2,
+    });
+    const exclusive = !active.isTruncated && active.keys.length === 1 && active.keys[0] === claim;
+    // Release only on a known outcome. A timed-out PUT can still land,
+    // so an ambiguous write retains the claim for the rest of its lease.
+    const written = exclusive &&
+      await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
+    await this.deleteObject(claim);
+    return written;
   }
 
   private async writeRevision(

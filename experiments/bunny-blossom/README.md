@@ -98,6 +98,10 @@ If the Fastly KV overlay is enabled, keep the legacy owner lists read-only while
 use. Its cursors are offsets and changes to the lists can shift entries behind a saved cursor.
 Configure the CDN purger before enabling deletes. Missing purge configuration leaves jobs pending.
 
+B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
+writes and that delayed storage operations settle within the claim window, including clock skew.
+Keep writes disabled if the target environment cannot meet those assumptions.
+
 Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
 after erasure and CDN purge. Keep admin vanish off if either check fails.
 
