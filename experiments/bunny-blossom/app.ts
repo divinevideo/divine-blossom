@@ -2287,7 +2287,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const due = await config.catalog.listDuePurges(now(), limit);
       let completed = 0;
       let deferred = 0;
-      let skippedHeld = 0;
+      let errors = 0;
       for (const item of due) {
         try {
           const currentRow = await config.catalog.get(item.hash);
@@ -2301,9 +2301,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             currentHolds.length === 0 &&
             (!currentRow ||
               (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
-          if (item.deleteB2 && !allowB2Delete) {
-            skippedHeld++;
-          } else if (allowB2Delete) {
+          if (allowB2Delete) {
             if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
             const res = await config.blobs.deletePrefix(item.hash, async () => {
               const [latest, holds] = await Promise.all([
@@ -2345,10 +2343,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         } catch {
           const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+          errors++;
           deferred++;
         }
       }
-      return jsonResp(200, { drained: due.length, completed, deferred, skipped_held: skippedHeld });
+      return jsonResp(200, {
+        result: completed,
+        pending: deferred,
+        errors,
+        unknown: 0,
+      });
     }
 
     // Admin & Moderation endpoints

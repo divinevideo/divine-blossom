@@ -464,8 +464,11 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
       }),
     );
     equal(drain.status, 200);
-    const drainJson = await drain.json() as { completed: number };
-    equal(drainJson.completed >= 1, true);
+    const drainJson = await drain.json() as Record<string, number>;
+    equal(Object.keys(drainJson).sort(), ["errors", "pending", "result", "unknown"]);
+    equal(drainJson.result >= 1, true);
+    equal(drainJson.errors, 0);
+    equal(drainJson.unknown, 0);
     equal(ctx.blobs.deletedPrefixes.includes(hash), true);
     equal(ctx.blobs.store.size, 0);
     const repost = await ctx.app(
@@ -568,8 +571,9 @@ Deno.test("security hardening: mirror SSRF, report signature, drain hold-guard, 
       }),
     );
     equal(drainRes.status, 200);
-    const drainBody = await drainRes.json() as { skipped_held: number };
-    equal(drainBody.skipped_held, 1);
+    const drainBody = await drainRes.json() as Record<string, number>;
+    equal(Object.keys(drainBody).sort(), ["errors", "pending", "result", "unknown"]);
+    equal(drainBody, { result: 1, pending: 0, errors: 0, unknown: 0 });
     equal(ctx.blobs.deletedPrefixes.includes(h), false);
     equal(ctx.blobs.store.has(h), true);
   } finally {
@@ -897,11 +901,11 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
         }),
       );
     await catalog.addQuarantineHold(thumbHash, "cleanup-hold", now);
-    equal((await (await drain()).json()).deferred, 1);
+    equal(await (await drain()).json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
     equal(blobs.store.has(thumbHash), true);
     await catalog.removeQuarantineHold(thumbHash, "cleanup-hold");
     clock += 60;
-    equal((await (await drain()).json()).completed, 1);
+    equal(await (await drain()).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
     clock = now;
     const staleCompletion = await app(
       new Request(`${origin}/upload/up_previous/complete`, {
@@ -2026,16 +2030,12 @@ Deno.test("upload hardening: quarantine holds, restricted privacy, encoding poli
       }),
     );
     equal(drainAfterRestore.status, 200);
-    const drainAfterRestoreBody = await drainAfterRestore.json() as {
-      drained: number;
-      completed: number;
-      deferred: number;
-      skipped_held: number;
-    };
-    equal(drainAfterRestoreBody.drained >= 2, true);
-    equal(drainAfterRestoreBody.completed, drainAfterRestoreBody.drained);
-    equal(drainAfterRestoreBody.deferred, 0);
-    equal(drainAfterRestoreBody.skipped_held >= 1, true);
+    const drainAfterRestoreBody = await drainAfterRestore.json() as Record<string, number>;
+    equal(Object.keys(drainAfterRestoreBody).sort(), ["errors", "pending", "result", "unknown"]);
+    equal(drainAfterRestoreBody.result >= 2, true);
+    equal(drainAfterRestoreBody.pending, 0);
+    equal(drainAfterRestoreBody.errors, 0);
+    equal(drainAfterRestoreBody.unknown, 0);
     equal(blobs.store.has(mirrorHash), true);
 
     // 11. /upload/:id/complete preserves Cloud Run 409 ("Upload incomplete"), /upload/init returns 400/503 on
