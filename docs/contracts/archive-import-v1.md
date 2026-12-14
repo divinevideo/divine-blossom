@@ -6,7 +6,7 @@ bytes and performs no provider verification downloads. A dedicated
 this interface. `archive_import_enabled=true` enables admissions. Existing
 registration, reconciliation and settlement remain available when admissions pause.
 
-`admit`, `admit-copy`, `check`, `register`, `reconcile`, `settle`, and
+`admit`, `admit-copy`, `check`, `register`, `register-gcs`, `reconcile`, `settle`, and
 `settle-copy` accept:
 
 ```json
@@ -35,6 +35,39 @@ before releasing the gate. `reconcile` returns any existing admission and owner 
 registered. `settle` releases only the matching attempt; the durable CloudSQL authority
 must establish that all physical effects have finished or were explicitly rejected.
 Never use settlement to time out an uncertain write.
+
+### GCS-backed originals
+
+New `register-gcs` receipts require `archive_import_gcs_enabled=true`. This
+separate switch defaults off. The trusted importer must first create or
+verify the canonical object in `gcs_bucket` under the lowercase SHA-256 key,
+checking the actual bytes, size and generation while holding the admission.
+Blossom makes no provider calls during registration. Send the original
+admitted item plus these fields, keeping the two generations distinct.
+
+```json
+{"generation":"42","bucket":"synthetic-media","file_id":"123456789"}
+```
+
+`generation` identifies the parent gate. `file_id` is the canonical GCS
+generation as a nonzero decimal u64 string. The request envelope remains v1.
+The returned owner receipt has `version: 2`, adds the configured `bucket`, and
+keeps the existing ID derivation, SHA-256, owner, size, content type, created
+flag and file ID fields. A later admission for another owner returns the same
+storage binding so the importer can reuse those bytes.
+
+```json
+{"provider":"gcs","bucket":"synthetic-media","file_id":"123456789"}
+```
+
+Existing B2 storage stays untagged and `register` returns v1 receipts. A
+different provider or GCS generation cannot replace an existing binding.
+Disable the GCS switch to pause new registrations. These return `retry` and
+retain their gate. Existing receipt replay, reconciliation, settlement and
+playback remain available. Keep the upgraded reader and metadata writers
+deployed because older binaries can discard the provider tag or v2 bucket.
+
+### Settlement
 
 Cleanup MUST continue to use legacy `settle` once the durable authority establishes
 that physical effects have finished or were explicitly rejected. This includes
@@ -122,8 +155,11 @@ See the [archive handler and synthetic contract](../../src/archive_import.rs) an
 [parent-gate helpers](../../src/parent_gate.rs) for the implementation.
 
 Registration preserves moderation status and existing ownership. New records start
-pending. An `archive_storage` receipt makes bare original GET and Range use B2 even
-when legacy global reads still prefer GCS. Normal visibility checks run first.
+pending. Untagged `archive_storage` keeps original GET and Range on B2.
+Tagged GCS storage prefers a verified, version-pinned B2 replica and falls
+back to the registered GCS generation. Both paths preserve the normal access
+checks and archive processing restrictions. See the
+[demand rollout checks](../runbooks/b2-original-sync.md#archive-originals).
 The public hash URL and Blossom descriptor format are unchanged.
 
 `process-thumbnail`, `process-transcode`, `process-transcript`, `process-moderation`,
@@ -145,7 +181,9 @@ archive record. Neither ordinary retries nor enabling the feature can override e
 
 Run `scripts/run-archive-import-tests.py` with Viceroy for real synthetic KV, ownership,
 replay, authorization, aggregate idempotency, erasure and signed Range tests. Registration
-must generate no media reads; the fixture permits exactly one explicit Range request.
+must generate no media reads. The fixture checks the exact cold and warm
+Range requests. Run `scripts/run-b2-canonical-demand-tests.py` for rollback,
+unavailable origins, invalid versions, and demand eligibility.
 
 Archive ownership mutations check permanent owner/hash and account-erasure fences inside
 the generation-conditional update. Starting account erasure retires archive authority

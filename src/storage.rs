@@ -724,31 +724,12 @@ pub(crate) fn b2_canary_cache_enabled() -> bool {
     config_flag("b2_canary_cache_enabled")
 }
 
-pub(crate) fn download_demand_b2(
+fn pinned_b2_request(
+    config: &S3Config,
     ready: &blossom_core::canary::Readiness,
     method: &Method,
     range: Option<&str>,
-    deadline: Instant,
-) -> Result<CanaryOrigin> {
-    if !b2_replica_enabled() {
-        return Err(BlossomError::StorageError("B2 erasure is disabled".into()));
-    }
-    let config = S3Config::load_b2_media()
-        .map_err(|_| BlossomError::StorageError("B2 demand configuration unavailable".into()))?;
-    let Some(authorization) = authorize_b2_vanish_with_deadline(Some(
-        (Instant::now() + DEMAND_ATTEMPT_BUDGET).min(deadline),
-    ))
-    .map_err(|_| {
-        BlossomError::StorageError("B2 demand erasure authorization unavailable".into())
-    })?
-    else {
-        return Ok(CanaryOrigin::Unavailable);
-    };
-    if authorization.bucket_name.as_deref() != Some(config.bucket.as_str()) {
-        return Err(BlossomError::StorageError(
-            "B2 read and erasure buckets do not match".into(),
-        ));
-    }
+) -> Result<Request> {
     let version = ready
         .destination_version_id
         .bytes()
@@ -776,7 +757,36 @@ pub(crate) fn download_demand_b2(
         );
     }
     request.set_pass(true);
-    sign_request(&mut request, &config, Some("UNSIGNED-PAYLOAD".into()))?;
+    sign_request(&mut request, config, Some("UNSIGNED-PAYLOAD".into()))?;
+    Ok(request)
+}
+
+pub(crate) fn download_demand_b2(
+    ready: &blossom_core::canary::Readiness,
+    method: &Method,
+    range: Option<&str>,
+    deadline: Instant,
+) -> Result<CanaryOrigin> {
+    if !b2_replica_enabled() {
+        return Err(BlossomError::StorageError("B2 erasure is disabled".into()));
+    }
+    let config = S3Config::load_b2_media()
+        .map_err(|_| BlossomError::StorageError("B2 demand configuration unavailable".into()))?;
+    let Some(authorization) = authorize_b2_vanish_with_deadline(Some(
+        (Instant::now() + DEMAND_ATTEMPT_BUDGET).min(deadline),
+    ))
+    .map_err(|_| {
+        BlossomError::StorageError("B2 demand erasure authorization unavailable".into())
+    })?
+    else {
+        return Ok(CanaryOrigin::Unavailable);
+    };
+    if authorization.bucket_name.as_deref() != Some(config.bucket.as_str()) {
+        return Err(BlossomError::StorageError(
+            "B2 read and erasure buckets do not match".into(),
+        ));
+    }
+    let request = pinned_b2_request(&config, ready, method, range)?;
     let fetch = || {
         let Some(response) = send_demand(
             request,
@@ -1078,8 +1088,8 @@ pub struct FallbackDownloadResult {
     pub response: Response,
     pub source: String, // "gcs" or the backend name that served the content
     pub diagnostics: Option<BlobFetchDiagnostics>,
-    /// Only a confirmed B2 404 followed by successful GCS delivery may enqueue
-    /// migration. Outages and origin/configuration failures are not absence.
+    /// Eligible GCS delivery after a B2 miss or absent archive readiness.
+    /// Outages and origin/configuration failures are not absence.
     pub b2_missing: bool,
 }
 
@@ -8382,6 +8392,68 @@ mod tests {
     }
 }
 
+/// The demand worker binds a verified B2 version to the canonical GCS generation.
+/// An unversioned B2 read could expose an unfinished or unrelated write.
+fn archive_replica(
+    hash: &str,
+    range: Option<&str>,
+    size: u64,
+    receipt: &crate::blossom::ArchiveStorage,
+) -> Result<CanaryOrigin> {
+    #[derive(Deserialize)]
+    struct ArchiveReadiness {
+        #[serde(flatten)]
+        ready: blossom_core::canary::Readiness,
+        source_bucket: String,
+        source_generation: String,
+    }
+
+    if crate::canary::copy_in_progress(hash)? || !b2_replica_enabled() {
+        return Ok(CanaryOrigin::Unavailable);
+    }
+    let body = match crate::metadata::open_store()?.lookup(&format!("b2-ready:{hash}")) {
+        Ok(mut entry) => entry.take_body().into_bytes(),
+        Err(fastly::kv_store::KVStoreError::ItemNotFound) => return Ok(CanaryOrigin::Missing),
+        Err(_) => return Ok(CanaryOrigin::Unavailable),
+    };
+    if body.len() > 8192 {
+        return Ok(CanaryOrigin::Unavailable);
+    }
+    let Ok(record) = serde_json::from_slice::<ArchiveReadiness>(&body) else {
+        return Ok(CanaryOrigin::Unavailable);
+    };
+    if record.source_bucket != receipt.bucket
+        || record.source_generation != receipt.file_id
+        || record.ready.destination_version_id == "null"
+        || !record
+            .ready
+            .matches(hash, &get_config("b2_media_bucket")?, size)
+    {
+        return Ok(CanaryOrigin::Unavailable);
+    }
+    let request = pinned_b2_request(
+        &S3Config::load_b2_media()?,
+        &record.ready,
+        &Method::GET,
+        range,
+    )?;
+    let Some(response) = send_demand(
+        request,
+        B2_MEDIA_BACKEND,
+        Instant::now() + DEMAND_ATTEMPT_BUDGET,
+    )?
+    else {
+        return Ok(CanaryOrigin::Unavailable);
+    };
+    let version = &record.ready.destination_version_id;
+    if response.get_status().is_success()
+        && response.get_header_str("x-amz-version-id") != Some(version)
+    {
+        return Ok(CanaryOrigin::Unavailable);
+    }
+    demand_delivery(response, size, &Method::GET, range, Some(version))
+}
+
 /// Archive originals bypass legacy global origin policy; public policy ran at the caller.
 pub(crate) fn download_archive_original(
     hash: &str,
@@ -8389,6 +8461,51 @@ pub(crate) fn download_archive_original(
     expected_size: Option<u64>,
     receipt: &crate::blossom::ArchiveStorage,
 ) -> Result<FallbackDownloadResult> {
+    if receipt.provider == StorageProvider::Gcs {
+        if receipt.bucket != get_config("gcs_bucket")?
+            || crate::parent_gate::generation(&receipt.file_id).is_none()
+        {
+            return Err(BlossomError::StorageError("Archive source mismatch".into()));
+        }
+        let size = expected_size
+            .ok_or_else(|| BlossomError::StorageError("Missing archive size".into()))?;
+        let range = normalize_cached_media_range(range, expected_size);
+        let range = range.as_deref();
+        let missing = match archive_replica(hash, range, size, receipt)? {
+            CanaryOrigin::Delivered(response) => {
+                return Ok(FallbackDownloadResult {
+                    response: blob_download_response(response)?,
+                    source: "b2".into(),
+                    diagnostics: None,
+                    b2_missing: false,
+                })
+            }
+            CanaryOrigin::Missing => true,
+            CanaryOrigin::Unavailable => false,
+        };
+        let mut response = blob_download_response(
+            fetch_media_origin(StorageProvider::Gcs, hash, range, true, false)
+                .map_err(MediaFetchError::into_storage_error)?,
+        )?;
+        if response.get_header_str("x-goog-generation") != Some(receipt.file_id.as_str())
+            || !blossom_core::canary::demand_origin_matches(
+                response.get_status().as_u16(),
+                response.get_header_str("Content-Length"),
+                response.get_header_str("Content-Range"),
+                size,
+                range,
+            )
+        {
+            return Err(BlossomError::StorageError("Archive source mismatch".into()));
+        }
+        response.remove_header("x-goog-generation");
+        return Ok(FallbackDownloadResult {
+            response,
+            source: SOURCE_GCS.into(),
+            diagnostics: None,
+            b2_missing: missing,
+        });
+    }
     if receipt.bucket != get_config("b2_media_bucket")? {
         return Err(BlossomError::StorageError("Archive bucket mismatch".into()));
     }

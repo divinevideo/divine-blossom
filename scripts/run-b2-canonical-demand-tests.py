@@ -14,7 +14,7 @@ HASH, OWNER = "a" * 64, "b" * 64
 class Origin(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def do_GET(self):
-        is_b2 = self.path == f"/private-test/{HASH}"
+        is_b2 = self.path == f"/private-test/{HASH}" + self.server.version_query
         assert is_b2 or self.path == f"/gcs-test/{HASH}"
         self.server.reads.append("b2" if is_b2 else "gcs")
         status = self.server.b2_status if is_b2 else self.server.gcs_status
@@ -22,6 +22,10 @@ class Origin(BaseHTTPRequestHandler):
         if status == 200 and self.headers.get("Range"):
             status, body = 206, body[1:4]
         self.send_response(status)
+        if not is_b2:
+            self.send_header("x-goog-generation", self.server.generation)
+        else:
+            self.send_header("x-amz-version-id", self.server.version)
         self.send_header("Content-Length", str(len(body)))
         if status == 206: self.send_header("Content-Range", "bytes 1-3/9")
         self.end_headers(); self.wfile.write(body)
@@ -61,18 +65,46 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                 ("quarantine",404,True,False,404,[]),
                 ("authorization_present",404,True,False,401,[]),
                 ("cookie_present",404,True,False,200,["b2","gcs"]),
+                ("archive_rollback",200,True,True,200,["gcs"]),
+                ("archive_outage",503,True,False,200,["b2","gcs"]),
+                ("archive_changed",404,True,False,502,["b2","gcs"]),
+                ("archive_warm",200,True,False,200,["b2"]),
+                ("archive_missing",404,True,True,200,["b2","gcs"]),
+                ("archive_wrong_version",200,True,False,200,["b2","gcs"]),
+                ("archive_stale",200,True,False,200,["gcs"]),
+                ("archive_no_replica",200,True,False,200,["gcs"]),
+                ("archive_copying",200,True,False,200,["gcs"]),
+                ("archive_erasing",200,True,False,404,[]),
             ]
             for name, status, enabled, hint, expected, reads in cases:
                 server.b2_status, server.reads = status, []
+                server.generation = "8" if name == "archive_changed" else "7"
+                server.version = "wrong" if name == "archive_wrong_version" else "warm-1"
+                server.version_query = "?versionId=warm-1" if name.startswith("archive_") else ""
                 server.gcs_status = 503 if name == "gcs_unavailable" else 200
                 metadata = {"sha256":HASH,"size":9,"type":"video/mp4","uploaded":"2026-01-01T00:00:00Z","owner":OWNER,"status":"active"}
                 if name == "nonvideo": metadata['type'] = 'image/png'
+                if name.startswith("archive_"):
+                    metadata["archive_storage"] = {"provider":"gcs", "bucket":"gcs-test", "file_id":"7"}
                 data = {f"blob:{HASH}":json.dumps(metadata)}
-                if name == "copying": data[f"b2-sync:v1:{HASH}"] = json.dumps({'state':'copying','attempt_id':'synthetic'})
+                if name.startswith("archive_") and name != "archive_rollback":
+                    data[f"b2-ready:{HASH}"] = json.dumps({
+                        "version":1, "sha256":HASH, "key":HASH, "verified_sha256":HASH,
+                        "bucket":"private-test", "size":9, "verified_at":1,
+                        "destination_version_id":"warm-1", "source_bucket":"gcs-test",
+                        "source_generation":"6" if name == "archive_stale" else "7",
+                    })
+                if name in ("copying", "archive_copying"):
+                    data[f"b2-sync:v1:{HASH}"] = json.dumps({'state':'copying','attempt_id':'synthetic'})
+                if name == "archive_erasing":
+                    data[f"b2-sync:v1:{HASH}"] = json.dumps({'state':'erasing'})
                 if name == "quarantine":data[f"quarantine:v1:{HASH}"] = json.dumps({'version':1,'holds':{'review':{'version':1,'active':True}}})
                 kv.write_text(json.dumps(data))
                 values = {"media_read_primary":"b2","gcs_fallback_enabled":"true","gcs_bucket":"gcs-test","b2_media_bucket":"private-test","b2_media_region":"us-west-004","b2_demand_mirror_enabled":"true" if enabled else "false","test_expected_status":str(expected),"test_hint":"true" if hint else "false","test_body":"gcsbytes!"}
-                if name == "hit":values['test_body'] = 'b2 bytes!'
+                if name.startswith("archive_"):
+                    values.update(b2_replica_enabled='true', archive_import_gcs_enabled='false', media_read_primary='gcs', gcs_fallback_enabled='false')
+                if name == "archive_no_replica": values['b2_replica_enabled'] = 'false'
+                if name in ("hit", "archive_warm"):values['test_body'] = 'b2 bytes!'
                 if name == "range":values.update(test_range='bytes=1-3',test_body='csb')
                 if name == "authorization_present":values['test_authorization'] = ''
                 if name == "cookie_present":values['test_cookie'] = ''
