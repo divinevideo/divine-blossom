@@ -182,8 +182,13 @@ fn validate_child(playlist: &str, ts: &str, file_size: u64) -> Result<f64> {
         tags.contains("#EXT-X-VERSION") && tags.contains("#EXT-X-PLAYLIST-TYPE"),
         "missing VOD or version tag"
     );
+    // FFmpeg's hlsenc rounds exact .5 durations down (0.5000001 threshold),
+    // so e.g. 6.500000s segments carry TARGETDURATION:6.
     ensure!(
-        target > 0 && duration.is_finite() && duration > 0.0 && duration.round() <= target as f64,
+        target > 0
+            && duration.is_finite()
+            && duration > 0.0
+            && duration <= target as f64 + 0.500001,
         "invalid segment duration"
     );
     ensure!(
@@ -277,6 +282,43 @@ mod tests {
             MASTER.replace("RESOLUTION=1280x720,", ""),
         ] {
             fs::write(input.path().join("master.m3u8"), invalid).unwrap();
+            assert!(prepare(input.path(), output.path()).is_err());
+            assert!(!output.path().join("master.m3u8").exists());
+        }
+    }
+
+    #[test]
+    fn accepts_ffmpeg_half_down_target_duration_rounding_and_rejects_overruns() {
+        for (target, duration) in [(5, "5.500000"), (6, "6.500000"), (7, "6.533333")] {
+            let (input, output) = family();
+            let playlist = child(720)
+                .replace(
+                    "#EXT-X-TARGETDURATION:6",
+                    &format!("#EXT-X-TARGETDURATION:{target}"),
+                )
+                .replace("#EXTINF:6.400000,", &format!("#EXTINF:{duration},"));
+            for dir in [&input, &output] {
+                fs::write(dir.path().join("stream_720p.m3u8"), &playlist).unwrap();
+            }
+            prepare(input.path(), output.path()).unwrap();
+        }
+
+        for (target, duration) in [
+            (6, "6.533333"),
+            (6, "6.600000"),
+            (6, "7.000000"),
+            (0, "0.400000"),
+        ] {
+            let (input, output) = family();
+            let playlist = child(720)
+                .replace(
+                    "#EXT-X-TARGETDURATION:6",
+                    &format!("#EXT-X-TARGETDURATION:{target}"),
+                )
+                .replace("#EXTINF:6.400000,", &format!("#EXTINF:{duration},"));
+            for dir in [&input, &output] {
+                fs::write(dir.path().join("stream_720p.m3u8"), &playlist).unwrap();
+            }
             assert!(prepare(input.path(), output.path()).is_err());
             assert!(!output.path().join("master.m3u8").exists());
         }
