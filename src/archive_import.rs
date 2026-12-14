@@ -4,6 +4,7 @@ use crate::error::{BlossomError, Result};
 use crate::archive_diagnostics::{self, observe_kv, with_stage, KvOperation, Stage};
 use crate::{metadata, parent_gate};
 use blossom_core::conditional_update::ConditionalJsonMutation as Mutation;
+use blossom_core::storage_origin::StorageProvider;
 use fastly::http::{Method, StatusCode};
 use fastly::kv_store::KVStoreError;
 use fastly::{Request, Response};
@@ -49,6 +50,8 @@ struct Registration {
     created: bool,
     content_type: String,
     file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket: Option<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Record {
@@ -245,22 +248,35 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
 fn admit(i: &Item) -> Result<serde_json::Value> {
     admit_for(i, false)
 }
+
+fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
+    let matching = record.admission.as_ref().filter(|a| {
+        record.copy_admission != Some(true) && a.owner == i.owner && a.attempt == i.attempt
+    });
+    if receipt.version == 2 {
+        // Another owner can replace the retained admission. The saved receipt
+        // still needs a gate check, but has no authority to release that writer.
+        let admission = match matching {
+            Some(a) => Some((a.attempt.as_str(), a.generation.as_deref().ok_or_else(invalid)?)),
+            None => None,
+        };
+        with_stage(Stage::ParentRelease, || {
+            parent_gate::replay_archive_registration(&i.sha256, admission)
+        })?;
+    } else if let Some(a) = matching {
+        let generation = a.generation.as_deref().ok_or_else(invalid)?;
+        with_stage(Stage::ParentRelease, || {
+            parent_gate::archive_release(&i.sha256, &a.attempt, generation)
+        })?;
+    }
+    Ok(serde_json::json!({"receipt":receipt}))
+}
+
 fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     with_stage(Stage::Policy, || policy(i))?;
     let record = with_stage(Stage::ArchiveRead, || read(&i.sha256))?;
     if let Some(receipt) = record.receipts.get(&i.owner).filter(|_| !copy) {
-        if let Some(a) = record
-            .admission
-            .as_ref()
-            .filter(|a| a.owner == i.owner && a.attempt == i.attempt)
-        {
-            with_stage(Stage::ParentRelease, || parent_gate::archive_release(
-                &i.sha256,
-                &a.attempt,
-                a.generation.as_deref().ok_or_else(invalid)?,
-            ))?;
-        }
-        return Ok(serde_json::json!({"receipt":receipt}));
+        return replay_receipt(i, &record, receipt);
     }
     if record.settled.contains(&i.attempt) {
         return Err(denied());
@@ -308,20 +324,52 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"generation":generation,"storage":storage}))
 }
 fn register(i: &Item) -> Result<serde_json::Value> {
+    register_original(i, StorageProvider::B2)
+}
+fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::Value> {
     policy(i)?;
+    let (version, receipt_bucket) = match provider {
+        StorageProvider::B2 => (1, None),
+        StorageProvider::Gcs => {
+            let bucket = i
+                .bucket
+                .as_ref()
+                .filter(|b| !b.is_empty())
+                .ok_or_else(invalid)?;
+            if i.file_id
+                .as_deref()
+                .and_then(parent_gate::generation)
+                .is_none()
+                || bucket != &crate::storage::get_config("gcs_bucket")?
+            {
+                return Err(invalid());
+            }
+            (2, Some(bucket.clone()))
+        }
+    };
     let record = read(&i.sha256)?;
+    if record.copy_admission == Some(true)
+        && record
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.attempt == i.attempt)
+    {
+        return Err(invalid());
+    }
     if let Some(receipt) = record.receipts.get(&i.owner) {
-        if i.file_id.as_deref() != Some(&receipt.file_id) {
+        if receipt.version != version
+            || receipt.bucket != receipt_bucket
+            || i.file_id.as_deref() != Some(&receipt.file_id)
+        {
             return Err(invalid());
         }
-        if let Some(a) = record.admission.as_ref().filter(|a| a.attempt == i.attempt) {
-            parent_gate::archive_release(
-                &i.sha256,
-                &i.attempt,
-                a.generation.as_deref().ok_or_else(invalid)?,
-            )?;
-        }
-        return Ok(serde_json::json!({"receipt":receipt}));
+        return replay_receipt(i, &record, receipt);
+    }
+    // Pausing rollout leaves reconciliation, settlement and existing reads intact.
+    if provider == StorageProvider::Gcs
+        && crate::storage::optional_config("archive_import_gcs_enabled")?.as_deref() != Some("true")
+    {
+        return Err(unavailable());
     }
     let a = record.admission.ok_or_else(invalid)?;
     let mut original = i.clone();
@@ -338,17 +386,18 @@ fn register(i: &Item) -> Result<serde_json::Value> {
         .filter(|s| !s.is_empty() && s.len() <= 1024)
         .ok_or_else(invalid)?;
     let bucket = i.bucket.as_ref().ok_or_else(invalid)?;
-    if bucket != &crate::storage::get_config("b2_media_bucket")? {
+    if provider == StorageProvider::B2 && bucket != &crate::storage::get_config("b2_media_bucket")?
+    {
         return Err(invalid());
     }
     let storage = ArchiveStorage {
+        provider,
         bucket: bucket.clone(),
         file_id: file_id.clone(),
     };
     let new_metadata:BlobMetadata=serde_json::from_value(serde_json::json!({
         "sha256":i.sha256,"size":i.size,"type":i.content_type,"uploaded":crate::current_timestamp(),
         "owner":i.owner,"status":"pending","transcode_status":"pending","transcript_status":"pending",
-        "archive_storage":storage,
     })).map_err(|_|invalid())?;
     metadata::update_json_conditionally(
         &format!("blob:{}", i.sha256),
@@ -358,31 +407,39 @@ fn register(i: &Item) -> Result<serde_json::Value> {
             owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
             parent_gate::archive_check(&i.sha256, &i.attempt, generation)
                 .map_err(|e| e.to_string())?;
-            let current = current.flatten();
-            let is_new = current.is_none();
-            let mut meta: BlobMetadata = current.unwrap_or_else(|| new_metadata.clone());
+            if matches!(current, Some(None)) {
+                return Ok(Mutation::Complete(Err(denied())));
+            }
+            let mut meta: BlobMetadata = current.flatten().unwrap_or_else(|| new_metadata.clone());
             if !matches!(meta.status, BlobStatus::Active | BlobStatus::Pending)
                 || meta.size != i.size
                 || meta.mime_type != i.content_type
             {
                 return Err("Archive metadata conflict".into());
             }
-            if !is_new && meta.archive_storage.is_some() {
-                return Ok(Mutation::Complete(()));
+            if let Some(existing) = &meta.archive_storage {
+                if existing.provider != provider
+                    || (provider == StorageProvider::Gcs && existing != &storage)
+                {
+                    return Ok(Mutation::Complete(Err(invalid())));
+                }
+                return Ok(Mutation::Complete(Ok(())));
             }
+            meta.video_encoding_allowed = false;
             meta.archive_storage = Some(storage.clone());
             Ok(Mutation::Write {
                 value: Some(meta),
-                result: (),
+                result: Ok(()),
                 time_to_live: None,
             })
         },
-    )?;
+    )??;
     metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))?;
     metadata::add_archive_blob_ref(&i.sha256, &i.owner)?;
     policy(i)?;
     let receipt = Registration {
-        version: 1,
+        version,
+        bucket: receipt_bucket,
         created: read(&i.sha256)?.created,
         id: hex::encode(Sha256::digest(format!(
             "archive-registration-v1:{}:{}",
@@ -399,6 +456,9 @@ fn register(i: &Item) -> Result<serde_json::Value> {
         let mut record: Record = current.ok_or_else(|| "Missing admission".to_string())?;
         if record.receipts.get(&i.owner) == Some(&receipt) {
             return Ok(Mutation::Complete(()));
+        }
+        if record.receipts.contains_key(&i.owner) || record.admission.as_ref() != Some(&a) {
+            return Err("Archive admission changed".into());
         }
         record.receipts.insert(i.owner.clone(), receipt.clone());
         record
@@ -658,6 +718,7 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
             }
             match op {
             "admit"=>admit(i),"admit-copy"=>admit_for(i,true),"register"=>register(i),
+            "register-gcs"=>register_original(i, StorageProvider::Gcs),
             "check"=>{policy(i)?;parent_gate::archive_check(&i.sha256,&i.attempt,i.generation.as_deref().ok_or_else(invalid)?)?;Ok(serde_json::json!({"checked":true}))},
             "settle"=>{
                 retire_attempt(i)?;
@@ -757,12 +818,15 @@ mod tests {
         i.bucket = Some("b2".into());
         let registered = register(&i).unwrap();
         assert_eq!(registered, register(&i).unwrap());
+        assert_eq!(registered["receipt"]["version"], 1);
+        assert!(registered["receipt"].get("bucket").is_none());
         assert_eq!(registered["receipt"]["owner"], i.owner);
         let meta = metadata::get_blob_metadata(&i.sha256).unwrap().unwrap();
         assert!(meta.archive_storage.is_some());
         assert_eq!(meta.status, BlobStatus::Pending);
         let mut second = sample("a", "d", "e");
         let admitted = admit(&second).unwrap();
+        assert_eq!(admitted["storage"], serde_json::json!({"bucket":"b2","file_id":"fixture-version"}));
         second.generation = Some(admitted["generation"].as_str().unwrap().into());
         second.bucket = i.bucket.clone();
         second.file_id = i.file_id.clone();
@@ -811,6 +875,238 @@ mod tests {
         let response = call_items(std::slice::from_ref(i), op);
         assert_eq!(response.get_status(), StatusCode::OK);
         serde_json::from_str(&response.into_body().into_string()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_gcs_replay_after_demand_rotation() {
+        let item = sample("a", "b", "c");
+        let mut registration = item.clone();
+        registration.generation =
+            Some(admit(&item).unwrap()["generation"].as_str().unwrap().into());
+        registration.bucket = Some("gcs".into());
+        registration.file_id = Some("7".into());
+        let result = call(&registration, "register-gcs");
+        assert_eq!(result["items"][0]["ok"], true);
+        // A later owner replaces the admission while the first receipt stays valid.
+        let shared = sample("a", "d", "e");
+        let mut second = shared.clone();
+        second.generation = Some(admit(&shared).unwrap()["generation"].as_str().unwrap().into());
+        second.bucket = registration.bucket.clone();
+        second.file_id = registration.file_id.clone();
+        let second_result = call(&second, "register-gcs");
+        assert_eq!(second_result["items"][0]["ok"], true);
+        let hash = &item.sha256;
+        let gate = format!("b2-sync:v1:{hash}");
+        let worker = "demand-worker";
+        let generation = parent_gate::archive_claim(hash, worker).unwrap();
+        assert_eq!(call(&shared, "admit")["items"][0]["error"], "retry");
+        assert_eq!(call(&second, "register-gcs")["items"][0]["error"], "retry");
+        assert_eq!(
+            call(&registration, "register-gcs")["items"][0]["error"],
+            "retry"
+        );
+        assert_eq!(call(&item, "admit")["items"][0]["error"], "retry");
+        assert!(admit(&sample("a", "d", "e")).is_err());
+        parent_gate::archive_check(hash, worker, &generation).unwrap();
+        parent_gate::archive_release(hash, worker, &generation).unwrap();
+        let released = fixture_origin(&gate).unwrap();
+        assert_eq!(call(&shared, "admit"), second_result);
+        assert_eq!(call(&second, "register-gcs"), second_result);
+        assert_eq!(call(&registration, "register-gcs"), result);
+        assert_eq!(call(&item, "admit"), result);
+        assert_eq!(fixture_origin(&gate).unwrap(), released);
+        let origin_gate = gate.clone();
+        with_lookup(
+            Box::new(move |key| {
+                if key == origin_gate {
+                    return Ok(Some(OriginEntry {
+                        generation: 100,
+                        body: br#"{"state":"erasing"}"#.to_vec(),
+                    }));
+                }
+                fixture_origin(key)
+            }),
+            || {
+                assert_eq!(call(&item, "admit")["items"][0]["error"], "policy_denied");
+            },
+        );
+        // A successor release is never evidence for the original settlement.
+        assert!(parent_gate::archive_release(
+            hash,
+            &item.attempt,
+            registration.generation.as_deref().unwrap()
+        )
+        .is_err());
+        parent_gate::claim_erasure(&metadata::open_store().unwrap(), hash).unwrap();
+        let erasing = fixture_origin(&gate).unwrap();
+        assert_eq!(call(&shared, "admit")["items"][0]["error"], "policy_denied");
+        assert_eq!(call(&second, "register-gcs")["items"][0]["error"], "policy_denied");
+        assert_eq!(
+            call(&registration, "register-gcs")["items"][0]["error"],
+            "policy_denied"
+        );
+        assert_eq!(call(&item, "admit")["items"][0]["error"], "policy_denied");
+        assert_eq!(fixture_origin(&gate).unwrap(), erasing);
+
+        // A retry after receipt persistence but before release must still
+        // complete its own exact CAS and leave a normal release sentinel.
+        let interrupted = "f".repeat(64);
+        let original = parent_gate::archive_claim(&interrupted, &item.attempt).unwrap();
+        parent_gate::replay_archive_registration(&interrupted, Some((&item.attempt, &original))).unwrap();
+        assert!(!parent_gate::archive_owned(&interrupted, &item.attempt).unwrap());
+        parent_gate::archive_release(&interrupted, &item.attempt, &original).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_gcs_registration_default_off_keeps_admission() {
+        let mut i = sample("a", "b", "c");
+        i.generation = Some(admit(&i).unwrap()["generation"].as_str().unwrap().into());
+        i.bucket = Some("gcs".into());
+        i.file_id = Some("7".into());
+        assert_eq!(call(&i, "register-gcs")["items"][0]["error"], "retry");
+        assert!(parent_gate::archive_owned(&i.sha256, &i.attempt).unwrap());
+        assert!(metadata::get_blob_metadata_uncached(&i.sha256)
+            .unwrap()
+            .is_none());
+        assert_eq!(call(&i, "settle")["items"][0]["ok"], true);
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV and media; scripts/run-archive-import-tests.py"]
+    fn archive_gcs_registration_ownership_and_demand() {
+        let item = sample("1", "b", "c");
+        let mut i = item.clone();
+        i.generation = Some(admit(&item).unwrap()["generation"].as_str().unwrap().into());
+        i.bucket = Some("gcs".into());
+        for version in ["0", "+7", "07", "18446744073709551616", "not-a-generation"] {
+            i.file_id = Some(version.into());
+            assert_eq!(call(&i, "register-gcs")["items"][0]["error"], "invalid");
+        }
+        i.file_id = Some("7".into());
+        let mut wrong = i.clone();
+        wrong.bucket = Some("b2".into());
+        assert_eq!(call(&wrong, "register-gcs")["items"][0]["error"], "invalid");
+        wrong = i.clone();
+        wrong.provenance = "different".into();
+        assert_eq!(call(&wrong, "register-gcs")["items"][0]["error"], "invalid");
+        let result = call(&i, "register-gcs");
+        assert_eq!(result["items"][0]["ok"], true);
+        let receipt = &result["items"][0]["result"]["receipt"];
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(
+            receipt["id"],
+            "86e9cb237a5f553a6d9546c37565e4e8a28e20b66205488158908143cb30e4dc"
+        );
+        assert_eq!(receipt["bucket"], "gcs");
+        assert_eq!(receipt["file_id"], "7");
+        assert_eq!(receipt["created"], true);
+        assert_eq!(call(&i, "register-gcs"), result);
+        assert_eq!(&admit(&item).unwrap()["receipt"], receipt);
+        assert_eq!(
+            &call(&item, "reconcile")["items"][0]["result"]["receipt"],
+            receipt
+        );
+        assert_eq!(call(&i, "register")["items"][0]["error"], "invalid");
+
+        // Replaying a receipt must not release a later compatibility write.
+        let mut copy = sample("1", "b", "f");
+        let admitted = admit_for(&copy, true).unwrap();
+        copy.generation = Some(admitted["generation"].as_str().unwrap().into());
+        copy.bucket = i.bucket.clone();
+        copy.file_id = i.file_id.clone();
+        assert_eq!(call(&copy, "register-gcs")["items"][0]["error"], "invalid");
+        assert_eq!(call(&copy, "admit")["items"][0]["error"], "retry");
+        assert!(parent_gate::archive_owned(&copy.sha256, &copy.attempt).unwrap());
+        assert_eq!(call(&copy, "settle")["items"][0]["ok"], true);
+
+        let mut second = sample("1", "d", "e");
+        let admission = admit(&second).unwrap();
+        assert_eq!(
+            admission["storage"],
+            serde_json::json!({"provider":"gcs","bucket":"gcs","file_id":"7"})
+        );
+        second.generation = Some(admission["generation"].as_str().unwrap().into());
+        second.file_id = Some("7".into());
+        second.bucket = Some("b2".into());
+        assert_eq!(call(&second, "register")["items"][0]["error"], "invalid");
+        second.bucket = i.bucket.clone();
+        second.file_id = Some("8".into());
+        assert_eq!(
+            call(&second, "register-gcs")["items"][0]["error"],
+            "invalid"
+        );
+        second.file_id = i.file_id.clone();
+        assert_eq!(call(&second, "register-gcs")["items"][0]["ok"], true);
+        let meta = metadata::get_blob_metadata_uncached(&i.sha256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.owner, i.owner);
+        assert_eq!(meta.status, BlobStatus::Pending);
+        assert!(!meta.allows_video_encoding());
+        assert!(metadata::get_blob_refs(&i.sha256)
+            .unwrap()
+            .contains(&second.owner));
+
+        let path = format!("/{}", i.sha256);
+        let store = metadata::open_store().unwrap();
+        let hint = format!("b2-demand:v1:{}", i.sha256);
+        let head = crate::handle_head_blob(&path, None).unwrap();
+        assert_eq!(head.get_header_str("X-Content-Length"), Some("9"));
+        assert!(matches!(
+            store.lookup(&hint),
+            Err(KVStoreError::ItemNotFound)
+        ));
+        let playback = || {
+            let mut req = Request::get(format!("https://fixture.invalid{path}"));
+            req.set_header("Range", "bytes=1-3");
+            crate::storage::with_uncached_storage_for_test(|| crate::handle_get_blob(req, &path))
+        };
+        let mut first_hint = None;
+        for play in 0..3 {
+            if play == 2 {
+                store.insert(&format!("b2-ready:{}", i.sha256), serde_json::json!({
+                    "version":1, "sha256":i.sha256, "key":i.sha256, "verified_sha256":i.sha256,
+                    "bucket":"b2", "size":9, "verified_at":1, "destination_version_id":"warm-1",
+                    "source_bucket":"gcs", "source_generation":"7",
+                }).to_string()).unwrap();
+            }
+            let response = playback().unwrap();
+            assert_eq!(response.get_status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                response.get_header_str("Content-Range"),
+                Some("bytes 1-3/9")
+            );
+            assert!(response.get_header_str("x-goog-generation").is_none());
+            assert_eq!(response.into_body().into_string(), "ynt");
+            let entry = store.lookup(&hint).unwrap();
+            assert_eq!(
+                *first_hint.get_or_insert(entry.current_generation()),
+                entry.current_generation()
+            );
+        }
+        unlink_owner(&i.sha256, &second.owner).unwrap();
+        assert_eq!(
+            call(&second, "register-gcs")["items"][0]["error"],
+            "policy_denied"
+        );
+        metadata::update_quarantine_holds(
+            &i.sha256,
+            "fixture",
+            1,
+            blossom_core::quarantine::QuarantineAction::Hold,
+        )
+        .unwrap();
+        assert!(playback().is_err());
+        assert!(crate::handle_head_blob(&path, None).is_err());
+        assert_eq!(
+            call(&i, "register-gcs")["items"][0]["error"],
+            "policy_denied"
+        );
+        parent_gate::claim_erasure(&store, &i.sha256).unwrap();
+        erase_record(&i.sha256).unwrap();
+        assert!(read(&i.sha256).unwrap().receipts.is_empty());
     }
 
     #[test]

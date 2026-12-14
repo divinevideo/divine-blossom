@@ -34,6 +34,64 @@ class WorkerFixture(unittest.TestCase):
 
 class DemandTests(WorkerFixture):
 
+    def test_gcs_archive_requires_demand_even_after_upload_notification(self):
+        self.kv.values["blob:" + HASH]["archive_storage"] = {
+            "provider": "gcs", "bucket": self.source.bucket, "file_id": "7",
+        }
+        self.state.queue_upload(HASH, "7")
+        for _ in range(2):  # notification, then historical discovery
+            self.worker.cycle(max_objects=3, max_bytes=200)
+            self.assertFalse(self.source.reads)
+            self.assertFalse(self.dest.versions)
+            self.assertEqual(self.state.queued_uploads(10), [])
+        self.state.queue_demand(HASH, hint())
+        self.worker.cycle(max_objects=3, max_bytes=200)
+        self.assertEqual(self.dest.versions, {"version-1": DATA})
+        self.assertEqual(self.kv.get("b2-ready:" + HASH)["source_generation"], "7")
+        self.assertIsNone(self.kv.get("b2-sync:v1:" + HASH))
+        self.assertEqual(self.state.queued_demands(10), [])
+
+    def test_partial_download_cannot_block_another_hash_after_archive_registration(self):
+        other = "c" * 64
+        for demand, registered, expected in [(False, "7", "ignored"), (True, "8", "changed")]:
+            with self.subTest(demand=demand):
+                self.state.remember(other)
+                self.state.reset(other, {"size": len(DATA), "generation": "7"})
+                self.state.spool(other).write_bytes(DATA[:4])
+                self.kv.values["blob:" + other] = dict(self.kv.values["blob:" + HASH],
+                    sha256=other, archive_storage={"provider": "gcs", "bucket": self.source.bucket,
+                                                 "file_id": registered})
+                self.assertEqual(self.worker.process(other, mirror.Budget(1000), reconcile=demand), expected)
+                self.assertFalse(self.state.spool(other).exists())
+                self.assertIsNone(self.kv.get("b2-ready:" + other))
+                self.state.reset(HASH)
+                self.kv.values.pop("b2-ready:" + HASH, None)
+                self.assertEqual(self.process(), "ready")
+
+    def test_demand_must_match_registered_archive_storage(self):
+        registered = {"provider": "gcs", "bucket": self.source.bucket, "file_id": "7"}
+        for overrides in [{"provider": "unknown"}, {"bucket": "wrong"}, {"file_id": "8"}]:
+            with self.subTest(overrides=overrides):
+                self.kv.values["blob:" + HASH]["archive_storage"] = dict(registered, **overrides)
+                self.assertEqual(self.process(), "changed")
+                self.assertFalse(self.source.reads)
+                self.assertFalse(self.dest.versions)
+                self.assertIsNone(self.kv.get("b2-ready:" + HASH))
+
+    def test_archive_demand_honors_released_and_erasing_gates(self):
+        self.kv.values["blob:" + HASH]["archive_storage"] = {
+            "provider": "gcs", "bucket": self.source.bucket, "file_id": "7",
+        }
+        gate = "b2-sync:v1:" + HASH
+        self.kv.values[gate] = {"state": "released", "version": 1,
+                                "settled_attempt_id": "archive", "released_from_generation": "1"}
+        self.assertEqual(self.process(), "locked")
+        self.kv.released_parent_gates = True
+        self.kv.values[gate] = {"state": "erasing"}
+        self.assertEqual(self.process(), "terminal")
+        self.assertEqual(self.kv.get(gate), {"state": "erasing"})
+        self.assertFalse(self.dest.versions)
+
     def test_absent_readiness_invalidation_never_claims_a_copy_gate(self):
         self.state.remember(HASH)
         self.state.spool(HASH).write_bytes(b"unfinished")

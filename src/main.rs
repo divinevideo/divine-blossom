@@ -926,9 +926,8 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
     resp.set_header("Accept-Ranges", "bytes");
 
     // Add Blossom headers and ensure correct Content-Type from metadata
-    // IMPORTANT: Don't overwrite Content-Length for 206 Partial Content responses
-    // as the backend sets it to the partial content size
-    let is_partial = resp.get_status() == StatusCode::PARTIAL_CONTENT;
+    // Preserve the validated length on partial and unsatisfiable ranges.
+    let full = resp.get_status() == StatusCode::OK;
 
     if let Some(ref meta) = metadata {
         // Set Content-Type from stored metadata (more reliable than origin server)
@@ -936,8 +935,7 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
         resp.set_header("X-Sha256", &meta.sha256);
         resp.set_header("X-Content-Length", meta.size.to_string());
 
-        // Only set Content-Length for full responses (200), not partial (206)
-        if !is_partial {
+        if full {
             resp.set_header("Content-Length", meta.size.to_string());
         }
     } else {
@@ -947,7 +945,7 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
             resp.set_header("Content-Type", mime_type);
         }
         // Try to get Content-Length from GCS response (extract first to avoid borrow issues)
-        if !is_partial {
+        if full {
             let content_length: Option<String> = resp
                 .get_header_str("content-length")
                 .map(|s| s.to_string())
@@ -970,6 +968,8 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
         if let Some(ref meta) = metadata {
             resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
         }
+    } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        add_private_cache_headers(&mut resp, &hash);
     } else {
         add_blob_response_cache_headers(&mut resp, &hash, metadata.as_ref().map(|m| m.status));
     }
@@ -2948,19 +2948,20 @@ fn serve_original_as_quality_variant(
         .or_else(|| resp.get_header_str("x-amz-meta-source-sha256"))
         .map(|s| s.to_string());
 
-    let is_partial = resp.get_status() == StatusCode::PARTIAL_CONTENT;
     resp.set_header("Content-Type", &meta.mime_type);
     resp.set_header("X-Sha256", &meta.sha256);
     resp.set_header("X-Content-Length", meta.size.to_string());
     resp.set_header("X-Blossom-Fallback", "original");
-    if !is_partial && meta.size > 0 {
+    if resp.get_status() == StatusCode::OK && meta.size > 0 {
         resp.set_header("Content-Length", meta.size.to_string());
     }
     resp.set_header("Accept-Ranges", "bytes");
     if is_admin {
         resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
         add_private_cache_headers(&mut resp, hash);
-    } else if status_requires_private_response(meta.status) {
+    } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
+        || status_requires_private_response(meta.status)
+    {
         add_private_cache_headers(&mut resp, hash);
     } else {
         add_derivative_cache_headers(&mut resp, hash);

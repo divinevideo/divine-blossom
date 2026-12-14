@@ -98,6 +98,8 @@ class Origin(BaseHTTPRequestHandler):
                 version = "unverified-version"
             self.send_response(status)
             self.send_header("x-amz-version-id", version)
+            if is_gcs and getattr(self.server, "gcs_generation", None):
+                self.send_header("x-goog-generation", self.server.gcs_generation)
             if not is_gcs:
                 for name, value in getattr(self.server, "media_extra_headers", []):
                     self.send_header(name, value)

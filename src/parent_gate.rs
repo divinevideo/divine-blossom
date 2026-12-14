@@ -651,6 +651,52 @@ pub(crate) fn archive_release(hash: &str, attempt: &str, expected: &str) -> Resu
     )
 }
 
+/// Only a persisted GCS registration receipt may outlive a later demand copy.
+/// A different release permits reading that receipt, never settling a writer.
+pub(crate) fn replay_archive_registration(
+    hash: &str,
+    admission: Option<(&str, &str)>,
+) -> Result<()> {
+    let store = crate::metadata::open_store()?;
+    let observed = match crate::kv_origin::lookup(&key(hash))? {
+        Some(entry) => entry.map(parse_origin_entry).transpose()?,
+        None => lookup(&store, hash)?,
+    };
+    match observed {
+        Some(Observed {
+            gate:
+                Gate::Released {
+                    settled_attempt_id,
+                    released_from_generation,
+                    ..
+                },
+            ..
+        }) => {
+            if let Some((attempt, expected)) = admission {
+                if (settled_attempt_id == attempt) != (released_from_generation == expected) {
+                    return Err(stale());
+                }
+            }
+            Ok(())
+        }
+        Some(Observed {
+            gate: Gate::Copying { attempt_id },
+            generation: current,
+        }) => {
+            let (attempt, expected) = admission.ok_or_else(stale)?;
+            if attempt_id != attempt || current != expected {
+                return Err(stale());
+            }
+            write_archive_release(&store, hash, attempt, generation(expected).ok_or_else(stale)?)
+        }
+        Some(Observed {
+            gate: Gate::Erasing {},
+            ..
+        }) => Err(BlossomError::Forbidden("Parent is erasing".into())),
+        _ => Err(stale()),
+    }
+}
+
 pub(crate) fn archive_owned(hash:&str,attempt:&str)->Result<bool> {
     Ok(matches!(lookup(&crate::metadata::open_store()?,hash)?,Some(Observed{gate:Gate::Copying{attempt_id},..}) if attempt_id==attempt))
 }

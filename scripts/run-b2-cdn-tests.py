@@ -63,6 +63,10 @@ blossom_secrets = [{{key="fastly_api_token",data="synthetic"}},{{key="gcs_access
                 ready = dict(version=1, sha256=HASH, verified_sha256=HASH, bucket="private-test", key=HASH, size=9, verified_at=1, destination_version_id=VERSION)
                 cases = ["missing_purge", "missing_token", "wrong_purge", "forwarded", "head", "direct", "mp4_query", "disabled", "malformed_flag", "missing_host", "missing_origin", "unknown_origin", "unknown_forwarded", "mismatched_authority", "port", "authorization", "empty_authorization", "cookie", "empty_cookie", "upload", "admin", "derivative", "uppercase", "range", "if_range_match", "if_range_mismatch", "if_range_weak", "if_range_date", "if_range_gcs_fallback", "encoded_origin", "duplicate_length", "new_version", "size_8", "size_16", "size_32", "gcs_fallback", "b2_missing_fallback", "wrong_version", "wrong_size", "native_auth", "restricted", "deleted", "vanish", "quarantine", "erasing", "copying", "missing_metadata", "forwarded_canary", "direct_canary", "configured_canary"]
                 cases += ["full_8", "full_16", "full_32", "if_range_duplicate", "range_duplicate"]
+                cases += ["archive_stale", "archive_changed", "archive_head", "archive_cold",
+                          "archive_warm", "archive_direct_stale", "archive_direct_cookie",
+                          "archive_direct_head", "archive_direct_auth", "archive_direct_strict",
+                          "archive_disabled", "archive_no_replica", "archive_missing_generation"]
                 for case in cases:
                     if os.environ.get("B2_CDN_CASE") not in (None, case):
                         continue
@@ -77,6 +81,33 @@ blossom_secrets = [{{key="fastly_api_token",data="synthetic"}},{{key="gcs_access
                     server.body_override = None
                     server.normalized_resource_ranges = False
                     server.hash = HASH
+                    server.gcs_generation = None
+                    if case.startswith("archive_"):
+                        data[f"blob:{HASH}"]["archive_storage"] = dict(provider="gcs", bucket="gcs-test", file_id="7")
+                        server.gcs_generation = "8" if case == "archive_changed" else "7"
+                        values.update(b2_demand_mirror_enabled="true", test_hint="false")
+                        if case.startswith("archive_direct_"):
+                            values.pop("test_forwarded")
+                            values.update(test_url=f"https://media-b2.divine.video/{HASH}", test_admitted="false")
+                        if case == "archive_warm":
+                            data[f"b2-ready:{HASH}"].update(source_bucket="gcs-test", source_generation="7")
+                        else:
+                            values.update(test_source="gcs", test_body="gcsbytes!", test_admitted="false")
+                            if case.endswith(("_stale", "_strict")):
+                                data[f"b2-ready:{HASH}"].update(source_bucket="gcs-test", source_generation="6")
+                            else:
+                                data.pop(f"b2-ready:{HASH}")
+                        if case.endswith("_head"): values.update(test_method="HEAD", test_body="")
+                        if case == "archive_direct_cookie": values.update(test_cookie="synthetic")
+                        if case == "archive_direct_auth": values.update(test_auth="Bearer synthetic")
+                        if case == "archive_no_replica": values.update(b2_replica_enabled="false")
+                        if case == "archive_missing_generation":
+                            server.gcs_generation = None
+                            values.update(test_status="502")
+                        if case == "archive_direct_strict": values.update(test_status="503", b2_demand_mirror_enabled="false")
+                        if case == "archive_disabled": values.update(b2_demand_mirror_enabled="false")
+                        if case == "archive_changed": values.update(test_status="502", b2_canary_cache_enabled="true")
+                        if case == "archive_cold": values.update(test_hint="true", test_range="bytes=1-3", test_status="206", test_body="csb")
                     if case == "head": values["test_method"] = "HEAD"; values["test_body"] = ""
                     if case in ("direct", "mp4_query", "port", "mismatched_authority"):
                         values.pop("test_forwarded")
@@ -159,6 +190,9 @@ blossom_secrets = [{{key="fastly_api_token",data="synthetic"}},{{key="gcs_access
                     settings.write_text(json.dumps(values))
                     kv.write_text(json.dumps({k: json.dumps(v) for k, v in data.items()}))
                     fixture.run(ROOT, env, "production_cdn_endpoint_contract")
+                    if case.startswith("archive_") and case != "archive_warm":
+                        expected = [] if case == "archive_direct_strict" else [(values.get("test_method", "GET"), f"/gcs-test/{HASH}", values.get("test_range"))]
+                        assert server.requests == expected, (case, server.requests)
                     # Entry-point/auth/routing denials must never reach an origin.
                     if denied and case not in ("restricted", "deleted", "vanish", "quarantine", "erasing", "missing_metadata"):
                         assert not server.requests, (case, server.requests)
