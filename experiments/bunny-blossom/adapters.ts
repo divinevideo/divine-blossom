@@ -1420,31 +1420,38 @@ export class B2Blobs implements Blobs {
     const authToken = authJson.authorizationToken;
     const fullPrefix = `${this.prefix}${hashPrefix}`;
 
-    const listRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_list_file_versions`, {
-      method: "POST",
-      headers: { authorization: authToken, "content-type": "application/json" },
-      body: JSON.stringify({
-        bucketId: this.eraser.bucketId,
-        prefix: fullPrefix,
-        maxFileCount: 100,
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!listRes.ok) {
-      await listRes.body?.cancel();
-      throw new Error(`b2_list_file_versions failed (${listRes.status})`);
-    }
-    const listed = await listRes.json() as {
-      files: { fileName: string; fileId: string }[];
-      nextFileName: string | null;
-    };
+    const { bucketId } = this.eraser;
+    const listVersions = async () => {
+      const listRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_list_file_versions`, {
+        method: "POST",
+        headers: { authorization: authToken, "content-type": "application/json" },
+        body: JSON.stringify({
+          bucketId,
+          prefix: fullPrefix,
+          maxFileCount: 100,
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!listRes.ok) {
+        await listRes.body?.cancel();
+        throw new Error(`b2_list_file_versions failed (${listRes.status})`);
+      }
+      const listed = await listRes.json() as {
+        files: { fileName: string; fileId: string }[];
+        nextFileName: string | null;
+      };
 
-    const matching = (listed.files ?? []).filter(
-      (f) =>
-        f.fileName === fullPrefix || f.fileName.startsWith(`${fullPrefix}/`) ||
-        f.fileName.startsWith(`${fullPrefix}.`),
-    );
+      if (!Array.isArray(listed.files)) throw new Error("invalid B2 version list");
+      const matching = listed.files.filter(
+        (f) =>
+          f.fileName === fullPrefix || f.fileName.startsWith(`${fullPrefix}/`) ||
+          f.fileName.startsWith(`${fullPrefix}.`),
+      );
+
+      return { matching, more: listed.nextFileName !== null };
+    };
+    const { matching, more } = await listVersions();
 
     // A concurrent drain may have finished cleanup and allowed a repost while we listed.
     // Revalidate after listing. The version IDs in this batch then cannot include a later repost.
@@ -1467,8 +1474,12 @@ export class B2Blobs implements Blobs {
       deleted++;
     }
 
-    const remaining = matching.length > batch.length || listed.nextFileName !== null;
-    return { deleted, remaining };
+    if (matching.length > batch.length || more) return { deleted, remaining: true };
+    // A successful delete addresses only the listed version IDs. Confirm the
+    // prefix is empty before acknowledging completion to the janitor.
+    if (!deleted) return { deleted, remaining: false };
+    const verified = await listVersions();
+    return { deleted, remaining: verified.more || verified.matching.length > 0 };
   }
 }
 

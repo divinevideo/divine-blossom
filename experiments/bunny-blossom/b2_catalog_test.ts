@@ -464,3 +464,30 @@ Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers,
   await catalog.setVanishCursor(OWNER, null, 1790000070);
   equal(await catalog.getVanishCursor(OWNER), null);
 });
+
+Deno.test("interrupted vanish marker cleanup keeps the purge retryable", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  let interrupt = true;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (
+      interrupt && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes("/vanish/")
+    ) {
+      interrupt = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return fetcher(input, init);
+  });
+  await catalog.enqueuePurge(HASH, "admin_vanish", true, 1800000000, OWNER);
+  const [item] = await catalog.listPendingVanishPurges(OWNER, 1);
+  await catalog.completePurge(item.id).catch(() => {});
+  equal(interrupt, false);
+  equal((await catalog.listPendingVanishPurges(OWNER, 1)).length, 1);
+  await catalog.completePurge(item.id);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+});

@@ -450,6 +450,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     try {
       const currentRow = await config.catalog.get(item.hash);
       const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
+      // A B2 vanish job is visible before the metadata write. It is not
+      // safe to consume it until the last owner has actually been detached.
+      if (item.vanishOwner) {
+        if (
+          !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
+          currentRow.held || currentRow.gate !== null || currentHolds.length
+        ) {
+          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+          return "deferred";
+        }
+        if (!config.purger) throw new Error("CDN purge unavailable");
+      }
       const waitingForHoldRelease = item.deleteB2 &&
         ((!currentRow && currentHolds.length > 0) ||
           (currentRow?.status === "deleted" &&
@@ -458,7 +470,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const allowB2Delete = item.deleteB2 &&
         currentHolds.length === 0 &&
         (!currentRow ||
-          (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
+          (!currentRow.held && currentRow.status === "deleted" &&
+            (currentRow.cleanupPending || Boolean(item.vanishOwner))));
       if (allowB2Delete) {
         if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
         const res = await config.blobs.deletePrefix(item.hash, async () => {
@@ -487,7 +500,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             ...currentRow,
             revision: currentRow.revision + 1,
             cleanupPending: false,
-          })
+          }, { requireUnquarantined: true })
         ) {
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
           return "deferred";
@@ -2561,31 +2574,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         startCursor = await config.catalog.getVanishCursor(pubkey);
       }
 
-      let fullyDeleted = 0;
+      if (
+        !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
+        !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
+      ) {
+        return jsonResp(503, { vanished: false, pending: 0, errors: 1 });
+      }
+      const completedHashes = new Set<string>();
       let unlinked = 0;
       let skippedHeld = 0;
       let errors = 0;
-      let queuedWithoutInlineDrain = 0;
       let casSkipped = false;
       let scanCursor: string | null = startCursor;
-      const attemptedPurgeIds = new Set<number>();
 
-      // 1. Drain any previously queued vanish erasures for this account before
-      // scanning more owned blobs.
-      if (config.catalog.listPendingVanishPurges) {
-        const existingPending = await config.catalog.listPendingVanishPurges(pubkey, 20);
-        for (const item of existingPending) {
-          attemptedPurgeIds.add(item.id);
-          const outcome = await executePurgeItem(item);
-          if (outcome === "completed") {
-            fullyDeleted++;
-          } else if (outcome === "error") {
-            errors++;
-          }
-        }
-      }
-
-      // 2. Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
+      // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
       // Explicit-cursor callers advance one page; cursorless callers (like funnelcake-janitor)
       // advance across leading empty pages within a bounded per-call budget and persist the
       // resume cursor so retries never stall on empty or held prefix pages.
@@ -2640,13 +2642,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             )
           ) {
             mutations++;
-            if (last) {
-              if (!config.catalog.listPendingVanishPurges) {
-                queuedWithoutInlineDrain++;
-              }
-            } else {
-              unlinked++;
-            }
+            if (!last) unlinked++;
           } else {
             casSkipped = true;
           }
@@ -2664,27 +2660,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         await config.catalog.setVanishCursor(pubkey, casSkipped ? startCursor : scanCursor, now());
       }
 
-      // 3. Attempt inline B2 erasure + CDN purge for newly queued vanish items
-      // so healthy accounts complete cleanly while failures remain durably pending.
-      if (config.catalog.listPendingVanishPurges) {
-        const queuedNow = await config.catalog.listPendingVanishPurges(pubkey, 20);
-        for (const item of queuedNow) {
-          if (attemptedPurgeIds.has(item.id)) continue;
-          attemptedPurgeIds.add(item.id);
-          const outcome = await executePurgeItem(item);
-          if (outcome === "completed") {
-            fullyDeleted++;
-          } else if (outcome === "error") {
-            errors++;
-          }
-        }
+      // Drain once, after validating the cursor, including work left by
+      // earlier requests. Count distinct blobs even after an interrupted CAS.
+      const queued = await config.catalog.listPendingVanishPurges(pubkey, 20);
+      for (const item of queued) {
+        const outcome = await executePurgeItem(item);
+        if (outcome === "completed") completedHashes.add(item.hash);
+        else if (outcome === "error") errors++;
       }
-
-      // 4. Account-wide completion verification: never report vanished: true / 200
-      // while any durable purge marker, held/gated blob, or earlier-page owned blob remains.
-      const pendingOutbox = config.catalog.countPendingVanish
-        ? await config.catalog.countPendingVanish(pubkey)
-        : queuedWithoutInlineDrain;
+      const fullyDeleted = completedHashes.size;
+      const pendingOutbox = await config.catalog.countPendingVanish(pubkey);
       const hasMorePages = scanCursor !== null || casSkipped;
       let remainingOwned = 0;
       if (

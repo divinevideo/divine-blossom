@@ -254,10 +254,14 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              files: [
-                { fileName: HASH, fileId: "f1" },
-                { fileName: `${HASH}/hls/master.m3u8`, fileId: "f2" },
-              ],
+              files: deletedIds.length === 2
+                ? [{ fileName: HASH, fileId: "late" }]
+                : deletedIds.length
+                ? []
+                : [
+                  { fileName: HASH, fileId: "f1" },
+                  { fileName: `${HASH}/hls/master.m3u8`, fileId: "f2" },
+                ],
               nextFileName: null,
             }),
           ),
@@ -276,8 +280,10 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
   equal(deletedIds, []);
 
   const erased = await blobs.deletePrefix(HASH);
-  equal(erased, { deleted: 2, remaining: false });
+  equal(erased, { deleted: 2, remaining: true });
   equal(deletedIds, ["f1", "f2"]);
+  equal(await blobs.deletePrefix(HASH), { deleted: 1, remaining: false });
+  equal(deletedIds, ["f1", "f2", "late"]);
 
   const purgedUrls: string[] = [];
   const purger = new BunnyPurger("synthetic-bunny-key", ["media.divine.video"], (input) => {

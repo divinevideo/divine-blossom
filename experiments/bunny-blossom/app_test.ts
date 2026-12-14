@@ -729,6 +729,7 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
         origin: ctx.origin,
         catalog,
         blobs: ctx.blobs,
+        purger: ctx.purger,
         secrets: { adminToken: ctx.adminToken },
         writesEnabled: true,
         now: () => ctx.now,
@@ -2917,6 +2918,71 @@ Deno.test("production parity: allowedHosts, variant fallback (#429), thumbnail t
     const gatedPendingApp = await pendingCachedApp(new Request(`${ctx.origin}/${gatedHash}`));
     equal(gatedPendingApp.status, 401);
     equal(gatedPendingApp.headers.get("cdn-cache-control"), "no-store");
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("vanish drain waits for the tombstone, erasure and configured CDN purge", async () => {
+  const ctx = await setup();
+  try {
+    const hash = "e".repeat(64);
+    const owner = "b".repeat(64);
+    await ctx.blobs.write(hash, new Uint8Array([1]), "video/mp4");
+    const row = {
+      hash,
+      owners: [owner],
+      revision: 1,
+      uploaded: ctx.now,
+      size: 1,
+      type: "video/mp4",
+      status: "active" as const,
+      ageRestricted: false,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+    };
+    await ctx.catalog.cas(hash, null, row);
+    // The B2 writer has persisted the job but has not published its tombstone yet.
+    await ctx.catalog.enqueuePurge(hash, "admin_vanish", true, ctx.now, owner);
+    const drain = () =>
+      ctx.app(
+        new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.drainToken}` },
+        }),
+      );
+    equal(await (await drain()).json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
+    equal(ctx.blobs.store.has(hash), true);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    await ctx.catalog.cas(hash, 1, {
+      ...row,
+      revision: 2,
+      status: "deleted",
+      owners: [],
+      cleanupPending: true,
+    });
+    const withoutPurger = createApp({
+      origin: ctx.origin,
+      catalog: ctx.catalog,
+      blobs: ctx.blobs,
+      secrets: { adminToken: ctx.adminToken },
+      writesEnabled: true,
+      now: () => ctx.now,
+    });
+    const request = () =>
+      new Request(`${ctx.origin}/admin/api/vanish`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+        body: JSON.stringify({ pubkey: owner }),
+      });
+    const failed = await withoutPurger(request());
+    equal(failed.status, 202);
+    equal((await failed.json()).fully_deleted, 0);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    equal((await ctx.app(request())).status, 200);
+    equal(ctx.blobs.store.has(hash), false);
+    equal(ctx.purger.purged, [hash]);
   } finally {
     ctx.db.close();
   }

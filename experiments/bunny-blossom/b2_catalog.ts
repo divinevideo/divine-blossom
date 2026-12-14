@@ -173,7 +173,7 @@ export class B2Catalog implements Catalog {
       redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    if (res.status === 404 || res.status === 403) {
+    if (res.status === 404) {
       await res.body?.cancel();
       return null;
     }
@@ -321,7 +321,7 @@ export class B2Catalog implements Catalog {
 
     // Write durable purge + vanish markers BEFORE mutating blob metadata so an
     // interrupted CAS never loses pending erasure/purge accountability.
-    if (options?.purge) {
+    if (options?.purge?.vanishOwner) {
       const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
       await this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt, vanishOwner);
     }
@@ -360,6 +360,10 @@ export class B2Catalog implements Catalog {
       ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
     }
 
+    if (options?.purge && !options.purge.vanishOwner) {
+      const { reason, deleteB2, createdAt } = options.purge;
+      ops.push(() => this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt));
+    }
     await mapWithConcurrency(ops, this.concurrency, (op) => op());
     return true;
   }
@@ -656,6 +660,9 @@ export class B2Catalog implements Catalog {
       this.concurrency,
       (id) => this.getJson<PurgeItem>(this.purgeKey(id)),
     )).filter((p): p is PurgeItem => p !== null);
+    if (items.some((item) => item.vanishOwner !== owner.toLowerCase())) {
+      throw new Error("inconsistent vanish marker");
+    }
     items.sort((a, b) => a.id - b.id);
     return items.slice(0, bounded);
   }
@@ -682,10 +689,11 @@ export class B2Catalog implements Catalog {
   async completePurge(id: number): Promise<void> {
     const key = this.purgeKey(id);
     const existing = await this.getJson<PurgeItem>(key);
-    await this.deleteObject(key);
+    // Keep the job available for retry until the account marker is cleared.
     if (existing?.vanishOwner) {
       await this.deleteObject(this.vanishMarkerKey(existing.vanishOwner, id));
     }
+    await this.deleteObject(key);
   }
 
   async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
