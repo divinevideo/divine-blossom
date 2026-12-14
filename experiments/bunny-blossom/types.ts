@@ -178,6 +178,8 @@ export interface Catalog {
     failedIds?: PurgeItem["id"][],
     countedDeletions?: ReadonlyMap<string, number>,
   ): Promise<number>;
+  /** Indexed catalogs can recheck both ownership and jobs after a failed mutation. */
+  countDeferredAfterFailure?(owner: string, failedHash: string): Promise<number | undefined>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;
   getVanishCursor?(owner: string): Promise<string | null>;

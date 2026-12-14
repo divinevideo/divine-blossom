@@ -2712,6 +2712,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unlinked = 0;
       let skippedHeld = 0;
       let malformed = 0;
+      let activeHash: string | undefined;
       const countedDeletions = new Map<string, number>();
       const failedHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
@@ -2790,6 +2791,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           anotherPage = page.nextCursor !== null;
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
+            activeHash = row.hash;
             outstanding.delete(row.hash);
             // A failed write can leave a marker for a still-owned blob.
             // Account for that attempt once, even if this scan finds a new
@@ -2800,6 +2802,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               (await config.catalog.getQuarantineHolds(row.hash)).length > 0
             ) {
               skippedHeld++;
+              activeHash = undefined;
               continue;
             }
             const owners = row.owners.filter((k) => k !== pubkey);
@@ -2838,12 +2841,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               outstanding.add(row.hash);
               conflicts++;
             }
+            activeHash = undefined;
           }
           if (conflicts > 0) {
             break;
           }
           scanCursor = page.nextCursor;
-          if (cursorless) {
+          if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
             const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0;
             const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
             await config.catalog.setVanishCursor(pubkey, resume, now());
@@ -2931,16 +2935,31 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
-        let queued = 0;
-        try {
-          queued =
-            await config.catalog.countPendingVanish?.(pubkey, false, failedIds, countedDeletions) ??
-              0;
-        } catch {
-          // Retain the lower bound observed locally if both reads fail.
+        let indexed: number | undefined;
+        if (activeHash) {
+          try {
+            indexed = await config.catalog.countDeferredAfterFailure?.(pubkey, activeHash);
+          } catch {
+            // Fall back to observed work and the independent queue count.
+          }
         }
-        const pending = skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
-          Number(anotherPage) + Number(unresolvedPrefix);
+        let queued = 0;
+        if (indexed === undefined) {
+          try {
+            queued = await config.catalog.countPendingVanish?.(
+              pubkey,
+              false,
+              failedIds,
+              countedDeletions,
+            ) ??
+              0;
+          } catch {
+            // Retain the lower bound observed locally if both reads fail.
+          }
+        }
+        const pending = indexed ??
+          (skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
+            Number(anotherPage) + Number(unresolvedPrefix));
         return jsonResp(pending ? 202 : 503, {
           ...initial,
           fully_deleted: completedHashes.size,

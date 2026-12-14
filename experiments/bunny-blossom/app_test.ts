@@ -3792,11 +3792,12 @@ Deno.test("SQL rolls back the deletion and owner index when queue insertion fail
 });
 
 Deno.test("explicit and cursorless SQL retries agree on failure after clean and held pages", async () => {
-  for (const held of [false, true]) {
+  for (const scenario of ["clean", "held", "explicit", "late"]) {
+    const held = scenario === "held";
     const ctx = await setup();
     try {
       const owner = "b".repeat(64);
-      for (let i = held ? -1 : 0; i <= 10; i++) {
+      for (let i = held ? -1 : 0; i <= (scenario === "explicit" ? 20 : 10); i++) {
         const hash = (i + 1).toString(16).padStart(64, "0");
         await ctx.catalog.cas(hash, null, {
           revision: 1,
@@ -3822,17 +3823,39 @@ Deno.test("explicit and cursorless SQL retries agree on failure after clean and 
         );
       const first = await post();
       equal(first.status, 202);
-      const page = await first.json();
+      let page = await first.json();
       equal(page.fully_deleted, 10);
       equal(Boolean(page.next_cursor), true);
+      if (scenario === "explicit") {
+        page = await (await post("?cursor=" + encodeURIComponent(page.next_cursor))).json();
+        equal(page.fully_deleted, 10);
+        equal(Boolean(page.next_cursor), true);
+      }
+      if (scenario === "late") {
+        const hash = "f".repeat(64);
+        await ctx.catalog.cas(hash, null, {
+          revision: 1,
+          hash,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: ctx.now + 1,
+          owners: [owner],
+          status: "active",
+          held: true,
+          ageRestricted: false,
+          gate: null,
+          cleanupPending: false,
+        });
+      }
       ctx.db.exec(`CREATE TRIGGER reject_purge BEFORE INSERT ON purge_outbox
         BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END;`);
-      for (const query of ["", "?cursor=" + encodeURIComponent(page.next_cursor)]) {
+      const deferred = held || scenario === "late";
+      for (const query of ["?cursor=" + encodeURIComponent(page.next_cursor), ""]) {
         const retry = await post(query);
         const body = await retry.json();
         equal(body.errors, 1);
-        equal(body.pending, held ? 1 : 0);
-        equal(retry.status, held ? 202 : 503);
+        equal(body.pending, deferred ? 1 : 0);
+        equal(retry.status, deferred ? 202 : 503);
       }
     } finally {
       ctx.db.close();

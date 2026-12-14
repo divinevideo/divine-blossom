@@ -672,6 +672,19 @@ export class SqlCatalog implements Catalog {
     return Number(result.rows[0]?.cnt ?? 0);
   }
 
+  async countDeferredAfterFailure(owner: string, failedHash: string): Promise<number> {
+    // A rollback leaves the failed row in the index. Count the other
+    // entries and queued work in one snapshot, including newer owners
+    // inserted ahead of the scan cursor.
+    const result = await this.client.execute({
+      sql: `SELECT
+        (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners WHERE owner = ? AND hash <> ? LIMIT 100))
+        + (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? AND hash <> ? LIMIT 100)) AS cnt`,
+      args: [owner, failedHash, owner, failedHash],
+    });
+    return Number(result.rows[0].cnt);
+  }
+
   async getVanishCursor(owner: string): Promise<string | null> {
     const result = await this.client.execute({
       sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
@@ -1279,6 +1292,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.countPendingVanish
       ? this.primary.countPendingVanish(owner, checkOwnership, failedIds, countedDeletions)
       : Promise.resolve(0);
+  }
+
+  countDeferredAfterFailure(owner: string, failedHash: string): Promise<number | undefined> {
+    return this.primary.countDeferredAfterFailure?.(owner, failedHash) ??
+      Promise.resolve(undefined);
   }
 
   ownerGeneration(owner: string): Promise<string | null> {
