@@ -4100,7 +4100,7 @@ Deno.test("SQL upgrade backfills singular-owner held rows without re-indexing ex
         size: 10,
         type: "video/mp4",
         uploaded: now,
-        owner: heldOwner,
+        owner: heldOwner.toUpperCase(),
         status: "deleted",
         ageRestricted: false,
         held: true,
@@ -4133,6 +4133,8 @@ Deno.test("SQL upgrade backfills singular-owner held rows without re-indexing ex
     db.exec(schema);
 
     const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+    equal((await catalog.get(heldHash))?.owners[0], heldOwner);
+    equal((await catalog.get(detachedHash))?.owners.length, 0);
     const app = createApp({
       origin: "https://media.divine.video",
       catalog,

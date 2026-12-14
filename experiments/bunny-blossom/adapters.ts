@@ -114,7 +114,7 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
     : "application/octet-stream";
   const rawOwners = Array.isArray(parsed.owners)
     ? parsed.owners
-    : typeof parsed.owner === "string" && HASH.test(parsed.owner)
+    : typeof parsed.owner === "string" && HASH.test(parsed.owner.toLowerCase())
     ? [parsed.owner]
     : [];
   const owners: string[] = [];

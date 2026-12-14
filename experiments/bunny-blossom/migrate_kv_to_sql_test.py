@@ -120,6 +120,31 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_preview_and_already_upgraded_catalogs_repair_missing_owner_indexes(self):
+        schema = Path(__file__).with_name("schema.sql").read_text().split("-- Repair pre-vanish")[0]
+        for preview in (True, False):
+            with self.subTest(preview=preview), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "catalog.db"
+                conn = sqlite3.connect(path)
+                with conn:
+                    conn.executescript(schema)
+                    if preview:
+                        conn.execute("ALTER TABLE purge_outbox DROP COLUMN deletion_revision")
+                    for h, body in ((H1, {"owner": OWNER}), (H2, {"owners": [], "owner": OWNER})):
+                        conn.execute(
+                            "INSERT INTO blobs(hash, revision, status, held, body) VALUES (?,1,'deleted',1,?)",
+                            (h, json.dumps(body)),
+                        )
+                conn.close()
+                migrate_entries([], sqlite_path=path)
+                migrate_entries([], sqlite_path=path)
+                conn = sqlite3.connect(path)
+                try:
+                    conn.execute("SELECT vanish_owner, deletion_revision FROM purge_outbox")
+                    self.assertEqual(conn.execute("SELECT owner, hash FROM blob_owners").fetchall(), [(OWNER, H1)])
+                finally:
+                    conn.close()
+
     def test_higher_revision_preserves_deleted_owner_removal(self) -> None:
         entries = [
             (
