@@ -3290,3 +3290,62 @@ Deno.test("admin vanish catches a held legacy row promoted during prefix verific
     ctx.db.close();
   }
 });
+
+Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload gate", async () => {
+  const ctx = await setup();
+  try {
+    const body = new Uint8Array([4, 5, 6]);
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
+    const key = generateSecretKey();
+    const upload = () =>
+      ctx.app(
+        new Request(ctx.origin + "/upload", {
+          method: "PUT",
+          body,
+          headers: {
+            authorization: blossomAuth(key, "upload", ctx.now, hash),
+            "content-type": "image/jpeg",
+          },
+        }),
+      );
+    const vanish = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: getPublicKey(key) }),
+        }),
+      );
+    equal((await upload()).status, 201);
+    equal(
+      (await ctx.app(
+        new Request(ctx.origin + "/" + hash, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(key, "delete", ctx.now, hash) },
+        }),
+      )).status,
+      202,
+    );
+    const complete = ctx.catalog.completePurge.bind(ctx.catalog);
+    ctx.catalog.completePurge = () => Promise.reject(new Error("lost acknowledgement"));
+    equal((await vanish()).status, 202);
+    ctx.catalog.completePurge = complete;
+    equal((await ctx.catalog.get(hash))?.cleanupPending, false);
+    const write = ctx.blobs.write.bind(ctx.blobs);
+    ctx.blobs.write = async (...args) => {
+      await write(...args);
+      throw new Error("lost storage reply");
+    };
+    equal((await upload()).ok, false);
+    const gate = (await ctx.catalog.get(hash))?.gate;
+    equal(Boolean(gate), true);
+    const result = await vanish();
+    equal(result.status, 200);
+    equal((await result.json()).fully_deleted, 0);
+    equal((await ctx.catalog.get(hash))?.gate, gate);
+    equal(ctx.blobs.store.has(hash), true);
+    equal(ctx.blobs.deletedPrefixes, [hash]);
+  } finally {
+    ctx.db.close();
+  }
+});

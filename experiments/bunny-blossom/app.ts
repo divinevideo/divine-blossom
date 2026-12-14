@@ -464,8 +464,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const repost = item.reason === "owner_delete" &&
           (item.deletionRevision === undefined ||
             (currentRow?.revision ?? 0) > item.deletionRevision);
+        // A new upload can reserve the hash only after owner cleanup. A
+        // lost storage reply leaves this new generation gated and ownerless.
+        const reserved = repost && currentRow?.gate && currentRow.status === "pending" &&
+          !currentRow.cleanupPending;
         if (
-          currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner))
+          reserved ||
+          (currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner)))
         ) {
           // A shared unlink or a later repost superseded this job. Never erase
           // another owner's bytes or count them as a physical deletion.
