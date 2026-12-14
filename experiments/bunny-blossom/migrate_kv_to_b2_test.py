@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import io
 import json
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import unittest
 import urllib.parse
 
@@ -11,6 +15,7 @@ from migrate_kv_to_b2 import (
     B2S3Client,
     build_b2_object_for_quarantine,
     build_b2_objects_for_record,
+    main,
     migrate_to_b2,
     rev_timestamp,
 )
@@ -106,6 +111,57 @@ class MigrateKvToB2Test(unittest.TestCase):
         qkey = f"staging/quarantine/{h1}/{enc_hold}"
         self.assertIn(qkey, store.objects)
         self.assertEqual(json.loads(store.objects[qkey])["hold_id"], "legal:hold-1")
+
+    def import_backup(self, backup, *options):
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                            key_id="synthetic", app_key="synthetic", opener=store.opener)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "backup.json"
+            path.write_text(json.dumps(backup))
+            with patch("migrate_kv_to_b2.load_b2_config", return_value={
+                "region": "us-east-005", "bucket": store.bucket, "key_id": "synthetic", "app_key": "synthetic"
+            }), patch("migrate_kv_to_b2.B2S3Client", return_value=client), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(main(["--from-backup", str(path), *options]), 0)
+        return store.objects
+
+    def test_backup_preserves_shared_owners_tombstones_and_active_holds(self):
+        h, orphan, primary, other = (c * 64 for c in "abcd")
+        data = {
+            f"blob:{h}": {"owner": primary, "uploaded": 123, "status": "active"},
+            f"refs:{h}": [primary, other.upper()],
+            "blob:" + "e" * 64: None,
+            f"tombstone:{h}": {},
+            f"tombstone:{orphan}": "deleted",
+            f"refs:{orphan}": [other],
+            f"quarantine:v1:{h}": {"version": 1, "holds": {
+                "review": {"version": 1, "active": True},
+                "released": {"version": 2, "active": False},
+            }},
+        }
+        for backup in (data, {"data": data, "count": len(data)}):
+            with self.subTest(wrapped="data" in backup):
+                objects = self.import_backup(backup)
+                self.assertNotIn("blob/" + "e" * 64 + ".json", objects)
+                row = json.loads(objects[f"blob/{h}.json"])
+                self.assertEqual(row["owners"], [primary, other])
+                self.assertTrue(row["held"])
+                self.assertEqual(row["status"], "deleted")
+                for owner in (primary, other):
+                    self.assertIn(f"owners/{owner}/{rev_timestamp(123)}_{h}", objects)
+                orphan_row = json.loads(objects[f"blob/{orphan}.json"])
+                self.assertTrue(orphan_row["held"])
+                self.assertEqual(orphan_row["owners"], [other])
+                hold = f"quarantine/{h}/review"
+                self.assertIn(hold, objects)
+                self.assertNotIn(f"quarantine/{h}/released", objects)
+                self.assertEqual(list(self.import_backup(backup, "--quarantine-only")), [hold])
+
+    def test_incomplete_or_malformed_backups_are_rejected(self):
+        h = "a" * 64
+        for bad in ({"data": {}, "count": 1}, {f"refs:{h}": {}}, {f"quarantine:v1:{h}": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.import_backup(bad)
 
     def test_build_objects_helpers_are_deterministic(self) -> None:
         h = "d" * 64

@@ -496,6 +496,56 @@ def migrate_entries(
     return summary
 
 
+def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
+    list[tuple[str, dict[str, Any]]], set[str], dict[str, list[str]], list[tuple[str, str]]
+]:
+    """Read a flat KV map or the envelope emitted by scripts/backup_kv_store.py."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("expected a KV backup object")
+    if "data" in raw and not any(k.startswith(("blob:", "refs:", "tombstone:", "quarantine:v1:")) for k in raw):
+        data = raw["data"]
+        if not isinstance(data, dict) or raw.get("count", len(data)) != len(data):
+            raise ValueError("incomplete KV backup")
+        raw = data
+
+    blobs: dict[str, dict[str, Any]] = {}
+    refs: dict[str, list[str]] = {}
+    tombstones: set[str] = set()
+    holds: list[tuple[str, str]] = []
+    for key, value in raw.items():
+        if key.startswith("quarantine:v1:"):
+            if not isinstance(value, dict):
+                raise ValueError("invalid quarantine state")
+            holds.extend(extract_active_quarantine_holds(key, value))
+            continue
+        kind, _, suffix = key.partition(":")
+        if quarantine_only or kind not in ("blob", "refs", "tombstone"):
+            continue
+        h = suffix.strip().lower()
+        if not HASH_RE.fullmatch(h):
+            raise ValueError(f"invalid {kind} hash key")
+        if kind == "tombstone":
+            tombstones.add(h)
+        elif kind == "refs":
+            if not isinstance(value, list) or any(
+                not isinstance(owner, str) or not HASH_RE.fullmatch(owner.strip().lower())
+                for owner in value
+            ):
+                raise ValueError("invalid ownership references")
+            refs.setdefault(h, []).extend(owner.strip().lower() for owner in value)
+        elif value is not None:  # JSON null is an erasure fence, as in the live importer.
+            if not isinstance(value, dict) or h in blobs:
+                raise ValueError("invalid or duplicate blob metadata")
+            blobs[h] = value
+
+    # A deleted hash may no longer have a blob entry. Preserve its hold
+    # and any remaining references through the same transform as live rows.
+    for h in sorted(tombstones):
+        blobs.setdefault(h, {"status": "deleted"})
+    return [(f"blob:{h}", meta) for h, meta in blobs.items()], tombstones, refs, holds
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Migrate Fastly blossom_metadata KV into Bunny SQL.")
     parser.add_argument("--from-backup", type=Path, help="Local JSON map of KV key -> JSON object")
@@ -514,18 +564,9 @@ def main(argv: list[str] | None = None) -> int:
     refs_by_hash: dict[str, list[str]] = {}
     quarantine_holds: list[tuple[str, str]] = []
     if args.from_backup:
-        raw = json.loads(args.from_backup.read_text())
-        for k, v in raw.items():
-            if k.startswith("tombstone:"):
-                tombstones.add(k[len("tombstone:"):].strip().lower())
-            elif k.startswith("quarantine:v1:") and isinstance(v, dict):
-                quarantine_holds.extend(extract_active_quarantine_holds(k, v))
-            elif not args.quarantine_only and k.startswith("refs:") and isinstance(v, list):
-                h = k[len("refs:"):].strip().lower()
-                if HASH_RE.fullmatch(h):
-                    refs_by_hash[h] = [str(o).strip().lower() for o in v if isinstance(o, str)]
-            elif not args.quarantine_only and k.startswith("blob:") and isinstance(v, dict):
-                entries.append((k, v))
+        entries, tombstones, refs_by_hash, quarantine_holds = read_kv_backup(
+            args.from_backup, quarantine_only=args.quarantine_only
+        )
     elif args.kv_store_id:
         token = os.environ.get("FASTLY_API_TOKEN", "").strip()
         if not token:

@@ -37,6 +37,7 @@ from migrate_kv_to_sql import (
     fetch_fastly_kv_refs,
     fetch_fastly_kv_tombstones,
     list_fastly_kv_keys,
+    read_kv_backup,
     transform_kv_blob,
 )
 
@@ -487,11 +488,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.from_backup:
-        raw_map = json.loads(args.from_backup.read_text(encoding="utf-8"))
-        entries = [(k, v) for k, v in raw_map.items() if isinstance(v, dict)]
+        entries, tombstones, refs_by_hash, holds = read_kv_backup(
+            args.from_backup, quarantine_only=args.quarantine_only
+        )
         summary = migrate_to_b2(
             entries,
             b2=b2,
+            tombstones=tombstones,
+            refs_by_hash=refs_by_hash,
+            quarantine_holds=holds,
             workers=args.workers,
             dry_run=args.dry_run,
             verify_sample=args.verify_sample,
