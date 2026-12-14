@@ -454,6 +454,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
   async function executePurgeItem(
     item: PurgeItem,
+    completedHashes?: Set<string>,
   ): Promise<"completed" | "superseded" | "deferred" | "error"> {
     try {
       const currentRow = await config.catalog.get(item.hash);
@@ -531,6 +532,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
           return "deferred";
         }
+        // The cleanup CAS is the single durable transition confirming
+        // physical absence and CDN purge. Credit it even if removing the
+        // queue entry fails. Retries see cleanupPending=false and cannot
+        // claim the same physical deletion again.
+        completedHashes?.add(item.hash);
       }
       await config.catalog.completePurge(item.id);
       // Retrying an acknowledgement after cleanup must not count (or erase)
@@ -552,14 +558,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   // An interrupted B2 tombstone PUT can leave several durable jobs for
   // one deletion revision. Never spend a second physical batch on it in
   // the same request. Each job still needs its own acknowledgement.
-  function purgeBatch() {
+  function purgeBatch(completedHashes?: Set<string>) {
     const outcomes = new Map<string, Awaited<ReturnType<typeof executePurgeItem>>>();
     return async (item: PurgeItem) => {
-      if (!item.vanishOwner || item.deletionRevision === undefined) return executePurgeItem(item);
+      if (!item.vanishOwner || item.deletionRevision === undefined) {
+        return executePurgeItem(item, completedHashes);
+      }
       const key = `${item.hash}:${item.deletionRevision}`;
       const prior = outcomes.get(key);
       if (!prior) {
-        const result = await executePurgeItem(item);
+        const result = await executePurgeItem(item, completedHashes);
         outcomes.set(key, result);
         return result;
       }
@@ -2840,14 +2848,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
         const queued = await config.catalog.listPendingVanishPurges(pubkey, maxMutations);
-        const run = purgeBatch();
+        const run = purgeBatch(completedHashes);
         for (const item of queued) outstanding.add(item.hash);
         for (const item of queued) {
           outstanding.delete(item.hash);
           const outcome = await run(item);
           if (outcome === "deferred") outstanding.add(item.hash);
-          if (outcome === "completed") completedHashes.add(item.hash);
-          else if (outcome === "error") {
+          if (outcome === "error") {
             failedIds.push(item.id);
             failedHashes.add(item.hash);
           }

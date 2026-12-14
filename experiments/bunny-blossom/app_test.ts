@@ -3718,3 +3718,52 @@ Deno.test("canonical holds and gates need no quarantine lookup and do not block 
     ctx.db.close();
   }
 });
+
+Deno.test("lost acknowledgement credits confirmed erasure exactly once without a repost", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "b".repeat(64);
+    const hash = "d".repeat(64);
+    await ctx.catalog.cas(hash, null, {
+      hash,
+      revision: 1,
+      owners: [owner],
+      uploaded: ctx.now,
+      size: 1,
+      type: "image/jpeg",
+      held: false,
+      gate: null,
+      cleanupPending: false,
+      status: "active",
+      ageRestricted: false,
+    });
+    await ctx.blobs.write(hash, new Uint8Array([1]), "image/jpeg");
+    const post = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+    const complete = ctx.catalog.completePurge.bind(ctx.catalog);
+    ctx.catalog.completePurge = () => Promise.reject(new Error("lost acknowledgement"));
+    const first = await post();
+    equal(first.status, 500);
+    const failed = await first.json();
+    equal(failed.vanished, false);
+    equal(failed.errors, 1);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    ctx.catalog.completePurge = complete;
+    const retry = await post();
+    equal(retry.status, 200);
+    const done = await retry.json();
+    equal(done.vanished, true);
+    equal(failed.fully_deleted, 1);
+    equal(done.fully_deleted, 0);
+    equal(ctx.blobs.deletedPrefixes, [hash]);
+    equal(await ctx.catalog.countPendingVanish(owner), 0);
+  } finally {
+    ctx.db.close();
+  }
+});
