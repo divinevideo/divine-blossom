@@ -803,7 +803,12 @@ pub fn put_blob_metadata(metadata: &BlobMetadata) -> Result<()> {
                     // media or erase an archive restriction recorded after its read.
                     next.video_encoding_allowed &= existing.video_encoding_allowed;
                     if existing.archive_storage.is_some() {
-                        next.archive_storage = existing.archive_storage;
+                        next.archive_storage = existing.archive_storage.clone();
+                    }
+                    // Preserve a newer inline transcode generation written by another
+                    // writer (e.g. an older POP during rolling deploy).
+                    if existing.transcode_generation > next.transcode_generation {
+                        TranscodeState::from_blob(&existing).apply_to(&mut next);
                     }
                 }
                 None => {}
@@ -845,6 +850,10 @@ pub(crate) fn restrict_video_encoding(hash: &str) -> Result<BlobMetadata> {
         },
     )?;
     invalidate_metadata_cache(hash);
+    let mut result = result;
+    if let Some(transcode) = get_transcode_state(hash)? {
+        transcode.apply_to(&mut result);
+    }
     Ok(result)
 }
 
@@ -1958,6 +1967,7 @@ pub(crate) fn sync_upload_transcode_state(
     observed_status: Option<crate::blossom::TranscodeStatus>,
     observed_generation: Option<u64>,
     sync: UploadTranscodeSync,
+    metadata: &mut BlobMetadata,
 ) -> Result<()> {
     let store = open_store()?;
     let _lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
@@ -1968,7 +1978,7 @@ pub(crate) fn sync_upload_transcode_state(
     };
     let base = TranscodeState::from_blob(&base_blob);
     let key = transcode_status_key(hash);
-    with_json_store_io(
+    let final_state = with_json_store_io(
         &key,
         "transcode status",
         JsonRead::EdgeFirst,
@@ -1985,6 +1995,9 @@ pub(crate) fn sync_upload_transcode_state(
             )
         },
     )?;
+    if let Some(state) = final_state {
+        state.apply_to(metadata);
+    }
     invalidate_metadata_cache(hash);
     Ok(())
 }
@@ -1996,13 +2009,13 @@ fn sync_upload_transcode_state_with_io(
     sync: &UploadTranscodeSync,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<TranscodeState>, String> {
     update_json_conditionally_with_io(
         8,
         "transcode status",
         |current: Option<Option<TranscodeState>>| {
             let mut state = match current {
-                Some(None) => return Ok(ConditionalJsonMutation::Complete(())),
+                Some(None) => return Ok(ConditionalJsonMutation::Complete(None)),
                 Some(Some(existing)) => {
                     if base.transcode_generation > existing.transcode_generation {
                         base.clone()
@@ -2015,7 +2028,7 @@ fn sync_upload_transcode_state_with_io(
             if state.transcode_status != observed_status
                 || state.transcode_generation != observed_generation
             {
-                return Ok(ConditionalJsonMutation::Complete(()));
+                return Ok(ConditionalJsonMutation::Complete(Some(state)));
             }
             match sync {
                 UploadTranscodeSync::RecordFailure {
@@ -2043,8 +2056,8 @@ fn sync_upload_transcode_state_with_io(
                 }
             }
             Ok(ConditionalJsonMutation::Write {
+                result: Some(state.clone()),
                 value: Some(state),
-                result: (),
                 time_to_live: None,
             })
         },
@@ -3685,13 +3698,14 @@ mod tests {
         assert_eq!(merged.transcode_error_code, None);
         assert_eq!(merged.transcode_generation, Some(20));
 
-        // If a newer Complete(30) landed before sync ran, reset must NOT downgrade it.
+        // If a newer Complete(30) landed before sync ran, reset must NOT downgrade it
+        // and must return the newer state so the caller's response and base write preserve it.
         let mut completed = base.clone();
         completed.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
         completed.transcode_generation = Some(30);
         completed.transcode_attempt_count = 0;
         completed.transcode_terminal = false;
-        super::sync_upload_transcode_state_with_io(
+        let observed = super::sync_upload_transcode_state_with_io(
             &base,
             Some(crate::blossom::TranscodeStatus::Failed),
             Some(20),
@@ -3699,7 +3713,13 @@ mod tests {
             &mut || Ok(Some((serde_json::to_string(&completed).unwrap(), 101))),
             &mut |_, _, _| panic!("stale reupload reset must not overwrite newer completion"),
         )
-        .unwrap();
+        .unwrap()
+        .expect("returns observed completion");
+        assert_eq!(observed.transcode_generation, Some(30));
+        assert_eq!(
+            observed.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
 
         // First upload failure on a zero-attempt blob uses max(1) so it never double-counts.
         let mut zero_base = base;

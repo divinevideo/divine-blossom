@@ -4678,6 +4678,7 @@ fn publish_upload_service_upload_with_policy(
                 observed_transcode_status,
                 observed_transcode_generation,
                 sync,
+                &mut metadata,
             )?;
         }
         put_blob_metadata(&metadata)?;
