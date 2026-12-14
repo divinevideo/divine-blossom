@@ -673,8 +673,17 @@ Deno.test("both vanish routes continue across empty legacy pages", async () => {
             body: isAdmin ? JSON.stringify({ pubkey: owner }) : undefined,
           }),
         );
-        equal(res.status, 202);
-        const { erased, remaining, next_cursor } = await res.json();
+        const body = await res.json();
+        const { erased, remaining, next_cursor } = body;
+        if (isAdmin) {
+          equal(res.status, remaining ? 202 : 200);
+          equal(body.vanished, !remaining);
+          equal(body.fully_deleted, erased);
+          equal(body.pending, remaining ? 1 : 0);
+          equal(body.errors, 0);
+        } else {
+          equal(res.status, 202);
+        }
         return { erased, remaining, next_cursor };
       };
       const first = await vanish();

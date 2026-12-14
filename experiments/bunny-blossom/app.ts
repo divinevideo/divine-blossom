@@ -2546,6 +2546,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const page = await listForVanish(pubkey, cursor);
       if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
+      let unlinked = 0;
       let skippedHeld = 0;
       let casSkipped = false;
       for (const row of page.items) {
@@ -2579,16 +2580,26 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         ) {
           if (last) {
             erased++;
+          } else {
+            unlinked++;
           }
         } else {
           casSkipped = true;
         }
       }
-      return jsonResp(202, {
+      const remaining = page.nextCursor !== null || casSkipped;
+      const pending = skippedHeld + (remaining ? 1 : 0);
+      const vanished = !remaining && skippedHeld === 0;
+      return jsonResp(vanished ? 200 : 202, {
         pubkey,
+        vanished,
+        fully_deleted: erased,
+        unlinked,
+        pending,
+        errors: 0,
         erased,
         skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || casSkipped,
+        remaining,
         next_cursor: casSkipped ? cursor : page.nextCursor,
       });
     }
