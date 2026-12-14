@@ -87,7 +87,7 @@ export function normalizeCachedMediaRange(
   return range;
 }
 
-function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
+export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
   if (typeof raw !== "string") throw new Error("corrupt metadata row");
   const parsed = JSON.parse(raw) as Record<string, unknown>;
   const hash = String(parsed.hash ?? parsed.sha256 ?? "").toLowerCase();

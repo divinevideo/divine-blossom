@@ -1,0 +1,603 @@
+// Backblaze B2 object-backed Catalog adapter for Bunny Blossom.
+// Stores Blossom metadata, owner indexes, quarantine holds, subtitles, and purge outbox
+// as private objects in Backblaze B2 (where Class A/B/C API calls are $0 on pay-as-you-go).
+
+import { AwsClient } from "aws4fetch";
+import { decodeRecord } from "./adapters.ts";
+import type {
+  BlobRecord,
+  CasOptions,
+  Catalog,
+  GlobalStats,
+  ListOptions,
+  ListPage,
+  PurgeItem,
+  SubtitleJob,
+  UserSummary,
+} from "./types.ts";
+
+const HASH = /^[0-9a-f]{64}$/;
+const MAX_UPLOADED_TS = 9_999_999_999;
+const DEFAULT_CONCURRENCY = 8;
+const DEFAULT_TIMEOUT_MS = 12_000;
+
+export interface B2CatalogConfig {
+  region: string;
+  bucket: string;
+  /** Optional prefix ending in "/" (e.g. "staging/"), or "" for bucket root. */
+  prefix?: string;
+  id: string;
+  key: string;
+  /** Max items per list() page to stay safely inside edge subrequest limits (default 20). */
+  maxListPageSize?: number;
+  /** Max concurrent B2 subrequests (default 8, safely below Bunny's 10-concurrent cap). */
+  concurrency?: number;
+  timeoutMs?: number;
+}
+
+interface ListObjectsResult {
+  keys: string[];
+  commonPrefixes: string[];
+  isTruncated: boolean;
+  nextContinuationToken: string | null;
+}
+
+function revTimestamp(uploaded: number): string {
+  const clamped = Math.max(0, Math.min(MAX_UPLOADED_TS, Math.trunc(uploaded)));
+  return String(MAX_UPLOADED_TS - clamped).padStart(10, "0");
+}
+
+function xmlUnescape(value: string): string {
+  return value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+function parseListObjectsV2Xml(xml: string): ListObjectsResult {
+  const keys: string[] = [];
+  for (const m of xml.matchAll(/<Contents>[\s\S]*?<Key>([\s\S]*?)<\/Key>[\s\S]*?<\/Contents>/g)) {
+    keys.push(xmlUnescape(m[1]));
+  }
+  const commonPrefixes: string[] = [];
+  for (
+    const m of xml.matchAll(
+      /<CommonPrefixes>[\s\S]*?<Prefix>([\s\S]*?)<\/Prefix>[\s\S]*?<\/CommonPrefixes>/g,
+    )
+  ) {
+    commonPrefixes.push(xmlUnescape(m[1]));
+  }
+  const truncMatch = xml.match(/<IsTruncated>(true|false)<\/IsTruncated>/);
+  const nextMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+  return {
+    keys,
+    commonPrefixes,
+    isTruncated: truncMatch?.[1] === "true",
+    nextContinuationToken: nextMatch ? xmlUnescape(nextMatch[1]) : null,
+  };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workers = Math.min(Math.max(1, limit), items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (next < items.length) {
+        const idx = next++;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+function isOwnerIndexed(rec: BlobRecord | null): rec is BlobRecord {
+  return rec !== null && rec.status !== "deleted" && !rec.held && rec.gate === null;
+}
+
+function encodeSegment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) throw new Error("invalid key segment");
+  return encodeURIComponent(trimmed);
+}
+
+/**
+ * Backblaze B2 S3-compatible KV Catalog implementation.
+ *
+ * Key layout (under optional `prefix`):
+ * - `blob/<hash>.json`                       -> canonical BlobRecord JSON
+ * - `owners/<owner>/<revTs>_<hash>`          -> 0-byte reverse-chronological owner index
+ * - `recent/<revTs>_<hash>`                  -> 0-byte reverse-chronological recent index
+ * - `quarantine/<hash>/<encHoldId>`          -> JSON `{ hold_id, created_at }`
+ * - `subtitles/by-job/<encJobId>.json`       -> SubtitleJob JSON
+ * - `subtitles/by-hash/<hash>/<encLang>.json`-> SubtitleJob JSON
+ * - `purge/<paddedId>.json`                  -> PurgeItem JSON
+ * - `stats/summary.json`                     -> optional offline GlobalStats JSON
+ */
+export class B2Catalog implements Catalog {
+  private readonly aws: AwsClient;
+  private readonly baseUrl: string;
+  private readonly prefix: string;
+  private readonly maxListPageSize: number;
+  private readonly concurrency: number;
+  private readonly timeoutMs: number;
+  private lastPurgeId = 0;
+
+  constructor(
+    config: B2CatalogConfig,
+    private readonly fetcher: typeof fetch = fetch,
+  ) {
+    if (
+      !/^(us-east|us-west|eu-central|ca-east)-\d{3}$/.test(config.region) ||
+      !/^[a-z0-9][a-z0-9-]{2,61}[a-z0-9]$/.test(config.bucket)
+    ) {
+      throw new Error("valid B2 KV region and bucket required");
+    }
+    const prefix = config.prefix ?? "";
+    if (prefix !== "" && !/^[a-z0-9][a-z0-9/_-]{0,120}\/$/.test(prefix)) {
+      throw new Error("invalid B2 KV prefix (must be empty or end with '/')");
+    }
+    this.prefix = prefix;
+    this.baseUrl = `https://s3.${config.region}.backblazeb2.com/${config.bucket}`;
+    this.aws = new AwsClient({
+      accessKeyId: config.id,
+      secretAccessKey: config.key,
+      service: "s3",
+      region: config.region,
+      retries: 0,
+    });
+    this.maxListPageSize = Math.max(1, Math.min(config.maxListPageSize ?? 20, 100));
+    this.concurrency = Math.max(1, Math.min(config.concurrency ?? DEFAULT_CONCURRENCY, 16));
+    this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  private fullKey(relKey: string): string {
+    return `${this.prefix}${relKey}`;
+  }
+
+  private objectUrl(relKey: string): string {
+    const encoded = this.fullKey(relKey)
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return `${this.baseUrl}/${encoded}`;
+  }
+
+  private async getText(relKey: string): Promise<string | null> {
+    const signed = await this.aws.sign(this.objectUrl(relKey), { method: "GET" });
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (res.status === 404 || res.status === 403) {
+      await res.body?.cancel();
+      return null;
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`B2 KV read failed (${res.status}) for ${relKey}`);
+    }
+    return await res.text();
+  }
+
+  private async getJson<T>(relKey: string): Promise<T | null> {
+    const text = await this.getText(relKey);
+    if (text === null) return null;
+    return JSON.parse(text) as T;
+  }
+
+  private async putBytes(
+    relKey: string,
+    body: string | Uint8Array<ArrayBuffer>,
+    contentType = "application/json",
+  ): Promise<void> {
+    const signed = await this.aws.sign(this.objectUrl(relKey), {
+      method: "PUT",
+      body,
+      headers: { "content-type": contentType, "cache-control": "private, no-store" },
+    });
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    await res.body?.cancel();
+    if (!res.ok) {
+      throw new Error(`B2 KV write failed (${res.status}) for ${relKey}`);
+    }
+  }
+
+  private async deleteObject(relKey: string): Promise<void> {
+    const signed = await this.aws.sign(this.objectUrl(relKey), { method: "DELETE" });
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    await res.body?.cancel();
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`B2 KV delete failed (${res.status}) for ${relKey}`);
+    }
+  }
+
+  private async listObjects(
+    relPrefix: string,
+    options?: { maxKeys?: number; startAfter?: string; delimiter?: string },
+  ): Promise<ListObjectsResult> {
+    const params = new URLSearchParams();
+    params.set("list-type", "2");
+    params.set("prefix", this.fullKey(relPrefix));
+    if (options?.maxKeys) params.set("max-keys", String(options.maxKeys));
+    if (options?.startAfter) params.set("start-after", this.fullKey(options.startAfter));
+    if (options?.delimiter) params.set("delimiter", options.delimiter);
+    const url = `${this.baseUrl}?${params.toString()}`;
+    const signed = await this.aws.sign(url, { method: "GET" });
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`B2 KV list failed (${res.status}) for ${relPrefix}`);
+    }
+    const xml = await res.text();
+    const parsed = parseListObjectsV2Xml(xml);
+    const strip = (
+      k: string,
+    ) => (this.prefix && k.startsWith(this.prefix) ? k.slice(this.prefix.length) : k);
+    return {
+      keys: parsed.keys.map(strip),
+      commonPrefixes: parsed.commonPrefixes.map(strip),
+      isTruncated: parsed.isTruncated,
+      nextContinuationToken: parsed.nextContinuationToken,
+    };
+  }
+
+  private blobKey(hash: string): string {
+    return `blob/${hash}.json`;
+  }
+
+  private ownerKey(owner: string, uploaded: number, hash: string): string {
+    return `owners/${owner}/${revTimestamp(uploaded)}_${hash}`;
+  }
+
+  private recentKey(uploaded: number, hash: string): string {
+    return `recent/${revTimestamp(uploaded)}_${hash}`;
+  }
+
+  private quarantinePrefix(hash: string): string {
+    return `quarantine/${hash}/`;
+  }
+
+  private quarantineKey(hash: string, holdId: string): string {
+    return `quarantine/${hash}/${encodeSegment(holdId)}`;
+  }
+
+  private purgeKey(id: number): string {
+    return `purge/${String(id).padStart(16, "0")}.json`;
+  }
+
+  private nextPurgeId(nowSecs: number): number {
+    const candidate = Math.max(Date.now(), nowSecs * 1000) * 1000 +
+      Math.floor(Math.random() * 1000);
+    this.lastPurgeId = candidate > this.lastPurgeId ? candidate : this.lastPurgeId + 1;
+    return this.lastPurgeId;
+  }
+
+  async get(hash: string): Promise<BlobRecord | null> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return null;
+    const raw = await this.getText(this.blobKey(normalizedHash));
+    if (raw === null) return null;
+    return decodeRecord(raw, normalizedHash);
+  }
+
+  async cas(
+    hash: string,
+    expectedRevision: number | null,
+    row: BlobRecord,
+    options?: CasOptions,
+  ): Promise<boolean> {
+    const normalizedHash = hash.toLowerCase();
+    const encoded = JSON.stringify({ ...row, hash: normalizedHash });
+    const decoded = decodeRecord(encoded, normalizedHash);
+    if (decoded.revision !== (expectedRevision ?? 0) + 1) {
+      throw new Error("invalid revision");
+    }
+
+    const [current, holds] = await Promise.all([
+      this.get(normalizedHash),
+      options?.requireUnquarantined ? this.getQuarantineHolds(normalizedHash) : Promise.resolve([]),
+    ]);
+
+    if (options?.requireUnquarantined && holds.length > 0) return false;
+    if (expectedRevision === null) {
+      if (current !== null) return false;
+    } else {
+      if (current === null || current.revision !== expectedRevision) return false;
+    }
+
+    // Write the canonical metadata object first.
+    await this.putBytes(this.blobKey(normalizedHash), encoded);
+
+    // Sync owner index keys and recent index keys.
+    const oldOwnerKeys = new Set<string>(
+      isOwnerIndexed(current)
+        ? current.owners.map((owner) => this.ownerKey(owner, current.uploaded, normalizedHash))
+        : [],
+    );
+    const newOwnerKeys = new Set<string>(
+      isOwnerIndexed(decoded)
+        ? decoded.owners.map((owner) => this.ownerKey(owner, decoded.uploaded, normalizedHash))
+        : [],
+    );
+
+    const ops: (() => Promise<void>)[] = [];
+    for (const k of oldOwnerKeys) {
+      if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
+    }
+    for (const k of newOwnerKeys) {
+      if (!oldOwnerKeys.has(k)) ops.push(() => this.putBytes(k, "", "application/octet-stream"));
+    }
+
+    const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
+    const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
+    if (oldRecent && oldRecent !== newRecent) {
+      ops.push(() => this.deleteObject(oldRecent));
+    }
+    if (oldRecent !== newRecent) {
+      ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
+    }
+
+    if (options?.purge) {
+      const { reason, deleteB2, createdAt } = options.purge;
+      ops.push(() => this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt));
+    }
+
+    await mapWithConcurrency(ops, this.concurrency, (op) => op());
+    return true;
+  }
+
+  async list(
+    owner: string,
+    limit: number,
+    cursor?: string | null,
+    options?: ListOptions,
+  ): Promise<ListPage> {
+    const normalizedOwner = owner.toLowerCase();
+    const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
+    let startAfter: string | undefined;
+    if (cursor) {
+      const [tsStr, lastHash] = cursor.split(":");
+      const ts = Number(tsStr);
+      if (!Number.isInteger(ts) || !lastHash || !HASH.test(lastHash)) {
+        throw new Error("invalid cursor");
+      }
+      startAfter = this.ownerKey(normalizedOwner, ts, lastHash);
+    }
+
+    const prefix = `owners/${normalizedOwner}/`;
+    const listed = await this.listObjects(prefix, { maxKeys: bounded + 1, startAfter });
+    const hasMore = listed.keys.length > bounded;
+    const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
+
+    const hashes = pageKeys
+      .map((k) => {
+        const suffix = k.slice(prefix.length);
+        const sep = suffix.indexOf("_");
+        return sep === -1 ? "" : suffix.slice(sep + 1).toLowerCase();
+      })
+      .filter((h) => HASH.test(h));
+
+    const fetched = await mapWithConcurrency(hashes, this.concurrency, async (h) => {
+      const [rec, holds] = await Promise.all([
+        this.get(h),
+        options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
+      ]);
+      return { rec, holds };
+    });
+
+    const items: BlobRecord[] = [];
+    let lastUploaded: number | null = null;
+    let lastHash: string | null = null;
+    for (let i = 0; i < pageKeys.length; i++) {
+      const suffix = pageKeys[i].slice(prefix.length);
+      const sep = suffix.indexOf("_");
+      if (sep !== -1) {
+        const revTs = Number(suffix.slice(0, sep));
+        const h = suffix.slice(sep + 1).toLowerCase();
+        if (Number.isInteger(revTs) && HASH.test(h)) {
+          lastUploaded = MAX_UPLOADED_TS - revTs;
+          lastHash = h;
+        }
+      }
+    }
+
+    for (const { rec, holds } of fetched) {
+      if (!rec) continue;
+      if (!rec.owners.includes(normalizedOwner)) continue;
+      if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
+        continue;
+      }
+      if (!options?.includeRestricted && rec.status === "restricted") continue;
+      if (!options?.includeQuarantined && holds.length > 0) continue;
+      items.push(rec);
+    }
+
+    const nextCursor = hasMore && lastUploaded !== null && lastHash !== null
+      ? `${lastUploaded}:${lastHash}`
+      : null;
+    return { items, nextCursor };
+  }
+
+  async recent(limit: number): Promise<BlobRecord[]> {
+    const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
+    const prefix = "recent/";
+    const listed = await this.listObjects(prefix, { maxKeys: bounded });
+    const hashes = listed.keys
+      .map((k) => {
+        const suffix = k.slice(prefix.length);
+        const sep = suffix.indexOf("_");
+        return sep === -1 ? "" : suffix.slice(sep + 1).toLowerCase();
+      })
+      .filter((h) => HASH.test(h));
+    const records = await mapWithConcurrency(hashes, this.concurrency, (h) => this.get(h));
+    return records.filter((r): r is BlobRecord => r !== null);
+  }
+
+  async stats(): Promise<GlobalStats> {
+    const summary = await this.getJson<Partial<GlobalStats>>("stats/summary.json");
+    if (summary && typeof summary.total_blobs === "number") {
+      return {
+        total_blobs: summary.total_blobs,
+        total_bytes: Number(summary.total_bytes ?? 0),
+        by_status: (summary.by_status ?? {}) as Record<string, number>,
+        cleanup_pending: Number(summary.cleanup_pending ?? 0),
+      };
+    }
+    const purges = await this.listObjects("purge/", { maxKeys: 100 });
+    return {
+      total_blobs: 0,
+      total_bytes: 0,
+      by_status: {},
+      cleanup_pending: purges.keys.length,
+    };
+  }
+
+  async users(limit: number): Promise<UserSummary[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const listed = await this.listObjects("owners/", { delimiter: "/", maxKeys: bounded });
+    const pubkeys = listed.commonPrefixes
+      .map((p) => p.slice("owners/".length).replace(/\/$/, "").toLowerCase())
+      .filter((p) => HASH.test(p));
+    return await mapWithConcurrency(pubkeys, this.concurrency, async (pubkey) => {
+      const page = await this.listObjects(`owners/${pubkey}/`, { maxKeys: 100 });
+      let latestUploaded = 0;
+      if (page.keys.length > 0) {
+        const suffix = page.keys[0].slice(`owners/${pubkey}/`.length);
+        const sep = suffix.indexOf("_");
+        if (sep !== -1) {
+          const revTs = Number(suffix.slice(0, sep));
+          if (Number.isInteger(revTs)) latestUploaded = MAX_UPLOADED_TS - revTs;
+        }
+      }
+      return {
+        pubkey,
+        blob_count: page.keys.length,
+        latest_uploaded: latestUploaded,
+      };
+    });
+  }
+
+  async getQuarantineHolds(hash: string): Promise<string[]> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return [];
+    const prefix = this.quarantinePrefix(normalizedHash);
+    const listed = await this.listObjects(prefix, { maxKeys: 100 });
+    const holds = listed.keys
+      .map((k) => {
+        const raw = k.slice(prefix.length);
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          return raw;
+        }
+      })
+      .filter((h) => h.length > 0);
+    return holds.sort();
+  }
+
+  async addQuarantineHold(hash: string, holdId: string, now: number): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) throw new Error("invalid quarantine hash");
+    await this.putBytes(
+      this.quarantineKey(normalizedHash, holdId),
+      JSON.stringify({ hash: normalizedHash, hold_id: holdId, created_at: now }),
+    );
+  }
+
+  async removeQuarantineHold(hash: string, holdId: string): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) throw new Error("invalid quarantine hash");
+    await this.deleteObject(this.quarantineKey(normalizedHash, holdId));
+  }
+
+  async getSubtitleJob(jobId: string): Promise<SubtitleJob | null> {
+    return await this.getJson<SubtitleJob>(`subtitles/by-job/${encodeSegment(jobId)}.json`);
+  }
+
+  async getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return null;
+    if (lang) {
+      return await this.getJson<SubtitleJob>(
+        `subtitles/by-hash/${normalizedHash}/${encodeSegment(lang)}.json`,
+      );
+    }
+    const listed = await this.listObjects(`subtitles/by-hash/${normalizedHash}/`, { maxKeys: 20 });
+    if (listed.keys.length === 0) return null;
+    const jobs = (await mapWithConcurrency(
+      listed.keys,
+      this.concurrency,
+      (k) => this.getJson<SubtitleJob>(k),
+    )).filter((j): j is SubtitleJob => j !== null);
+    jobs.sort((a, b) => b.updated_at - a.updated_at);
+    return jobs[0] ?? null;
+  }
+
+  async upsertSubtitleJob(job: SubtitleJob): Promise<void> {
+    const normalizedHash = job.video_sha256.toLowerCase();
+    const encoded = JSON.stringify({ ...job, video_sha256: normalizedHash });
+    await Promise.all([
+      this.putBytes(`subtitles/by-job/${encodeSegment(job.job_id)}.json`, encoded),
+      this.putBytes(
+        `subtitles/by-hash/${normalizedHash}/${encodeSegment(job.lang)}.json`,
+        encoded,
+      ),
+    ]);
+  }
+
+  async enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    const id = this.nextPurgeId(now);
+    const item: PurgeItem = {
+      id,
+      hash: normalizedHash,
+      reason,
+      deleteB2,
+      attempts: 0,
+      nextRetryAt: now,
+      createdAt: now,
+    };
+    await this.putBytes(this.purgeKey(id), JSON.stringify(item));
+  }
+
+  async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const listed = await this.listObjects("purge/", { maxKeys: 100 });
+    const items = (await mapWithConcurrency(
+      listed.keys,
+      this.concurrency,
+      (k) => this.getJson<PurgeItem>(k),
+    )).filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
+    items.sort((a, b) => a.id - b.id);
+    return items.slice(0, bounded);
+  }
+
+  async completePurge(id: number): Promise<void> {
+    await this.deleteObject(this.purgeKey(id));
+  }
+
+  async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+    const key = this.purgeKey(id);
+    const existing = await this.getJson<PurgeItem>(key);
+    if (!existing) return;
+    await this.putBytes(key, JSON.stringify({ ...existing, attempts, nextRetryAt }));
+  }
+}
