@@ -2987,3 +2987,53 @@ Deno.test("vanish drain waits for the tombstone, erasure and configured CDN purg
     ctx.db.close();
   }
 });
+
+Deno.test("cursorless vanish finishes long empty scans without forgetting earlier holds", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "c".repeat(64);
+    const held = {
+      hash: "a".repeat(64),
+      owners: [owner],
+      revision: 1,
+      uploaded: ctx.now,
+      size: 1,
+      type: "video/mp4",
+      status: "deleted" as const,
+      ageRestricted: false,
+      held: true,
+      gate: null,
+      cleanupPending: false,
+    };
+    let heldAt: number | null = 1;
+    let pages = 0;
+    ctx.catalog.list = (_owner, _limit, cursor) => {
+      pages++;
+      const offset = cursor ? Number(cursor.slice(3)) : 0;
+      return Promise.resolve({
+        items: offset === heldAt ? [held] : [],
+        nextCursor: offset < 125 ? `kv:${offset + 1}` : null,
+      });
+    };
+    const post = async () => {
+      pages = 0;
+      const res = await ctx.app(
+        new Request(`${ctx.origin}/admin/api/vanish`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+      equal(pages <= 20, true);
+      return res.status;
+    };
+    for (let i = 0; i < 13; i++) equal(await post(), 202);
+    heldAt = null;
+    let status = 202;
+    for (let i = 0; i < 30 && status === 202; i++) status = await post();
+    equal(status, 200);
+    equal(await ctx.catalog.getVanishCursor(owner), null);
+  } finally {
+    ctx.db.close();
+  }
+});

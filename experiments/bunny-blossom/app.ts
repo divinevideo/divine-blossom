@@ -2569,17 +2569,19 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
       const explicitCursor = url.searchParams.get("cursor");
       const cursorless = explicitCursor === null;
-      let startCursor = explicitCursor;
-      if (cursorless && config.catalog.getVanishCursor) {
-        startCursor = await config.catalog.getVanishCursor(pubkey);
-      }
-
       if (
         !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
         !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
       ) {
         return jsonResp(503, { vanished: false, pending: 0, errors: 1 });
       }
+      // Only a server checkpoint can attest that all previous pages were
+      // processed without skipping an owner. Never trust a client cursor for this.
+      const checkpoint = cursorless ? await config.catalog.getVanishCursor(pubkey) : null;
+      const cleanPrefix = checkpoint?.startsWith("clean:") ?? false;
+      const startCursor = cursorless
+        ? (cleanPrefix ? checkpoint!.slice("clean:".length) : checkpoint)
+        : explicitCursor;
       const completedHashes = new Set<string>();
       let unlinked = 0;
       let skippedHeld = 0;
@@ -2599,7 +2601,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const pageLimit = cursorless ? Math.max(1, maxMutations - mutations) : 100;
         const page = await listForVanish(pubkey, scanCursor, pageLimit);
         if (!page) {
-          if (cursorless && scanCursor !== null && config.catalog.setVanishCursor) {
+          if (cursorless && scanCursor !== null) {
             await config.catalog.setVanishCursor(pubkey, null, now());
             scanCursor = null;
             continue;
@@ -2656,8 +2658,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
       }
 
-      if (cursorless && config.catalog.setVanishCursor) {
-        await config.catalog.setVanishCursor(pubkey, casSkipped ? startCursor : scanCursor, now());
+      const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
+      if (cursorless && !casSkipped) {
+        const resume = scanCursor && cleanScan ? `clean:${scanCursor}` : scanCursor;
+        await config.catalog.setVanishCursor(pubkey, resume, now());
       }
 
       // Drain once, after validating the cursor, including work left by
@@ -2679,19 +2683,19 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         errors === 0 &&
         startCursor !== null
       ) {
+        // Recheck the head for new primary rows. For explicit or unverified
+        // cursors also prove the skipped prefix is empty. If it exceeds the
+        // budget, the next cursorless sweep can establish that incrementally.
         let verifyCursor: string | null = null;
-        for (let vStep = 0; vStep < 100; vStep++) {
-          const verifyPage = await listForVanish(pubkey, verifyCursor, 100);
-          if (!verifyPage) break;
-          if (verifyPage.items.length > 0) {
-            remainingOwned += verifyPage.items.length;
+        for (let step = 0; step < 10; step++) {
+          const page = await listForVanish(pubkey, verifyCursor, 100);
+          if (!page || page.items.length > 0) {
+            remainingOwned = page?.items.length ?? 1;
             break;
           }
-          if (verifyPage.nextCursor === null || verifyPage.nextCursor === startCursor) break;
-          verifyCursor = verifyPage.nextCursor;
-          if (vStep === 99) {
-            remainingOwned++;
-          }
+          if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
+          verifyCursor = page.nextCursor;
+          if (step === 9) remainingOwned = 1;
         }
       }
 
