@@ -3586,3 +3586,28 @@ Deno.test("known deferred work survives a later queue or count outage", async ()
     }
   }
 });
+
+Deno.test("drain preserves counters and later jobs when retry scheduling fails", async () => {
+  const ctx = await setup();
+  try {
+    const drain = () =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/b2-cdn-purge/drain", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.drainToken}` },
+        }),
+      );
+    await ctx.catalog.enqueuePurge("a".repeat(64), "test", true, ctx.now);
+    await ctx.catalog.enqueuePurge("b".repeat(64), "test", false, ctx.now);
+    ctx.blobs.deletePrefix = () => Promise.reject(new Error("erase failed"));
+    ctx.catalog.deferPurge = () => Promise.reject(new Error("scheduling failed"));
+    equal(await (await drain()).json(), { result: 1, pending: 1, errors: 1, unknown: 0 });
+    equal((await ctx.catalog.listDuePurges(ctx.now, 10)).map((job) => job.hash), ["a".repeat(64)]);
+    ctx.catalog.listDuePurges = () => Promise.reject(new Error("queue unavailable"));
+    const failed = await drain();
+    equal(failed.status, 503);
+    equal(await failed.json(), { result: 0, pending: 0, errors: 1, unknown: 0 });
+  } finally {
+    ctx.db.close();
+  }
+});

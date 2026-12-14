@@ -535,7 +535,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       return item.vanishOwner && !allowB2Delete ? "superseded" : "completed";
     } catch {
       const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
-      await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+      // The original job stays durable if scheduling fails. Continue the
+      // batch and report this attempt once even if the queue is unavailable.
+      try {
+        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+      } catch {
+        return "error";
+      }
       return "error";
     }
   }
@@ -2386,7 +2392,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const maxParam = Number(url.searchParams.get("max") ?? "5");
       const limit = Number.isInteger(maxParam) && maxParam > 0 ? Math.min(maxParam, 25) : 5;
-      const due = await config.catalog.listDuePurges(now(), limit);
+      let due: PurgeItem[];
+      try {
+        due = await config.catalog.listDuePurges(now(), limit);
+      } catch {
+        return jsonResp(503, { result: 0, pending: 0, errors: 1, unknown: 0 });
+      }
       let completed = 0;
       let deferred = 0;
       let errors = 0;
