@@ -16,6 +16,7 @@ import {
   type PurgeItem,
   type SubtitleJob,
   type UserSummary,
+  type VanishCountOptions,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -655,32 +656,26 @@ export class SqlCatalog implements Catalog {
     }));
   }
 
-  async countPendingVanish(
-    owner: string,
-    checkOwnership = false,
-    failedIds: PurgeItem["id"][] = [],
-  ): Promise<number> {
+  async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
+    const { failedIds = [], failedHash = null, observedOwned } = options;
     const exclude = failedIds.length ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})` : "";
-    const result = await this.client.execute({
-      // A legacy row can move into SQL after the overlay has scanned the
-      // primary. Check both SQL sources in one snapshot before certifying.
-      sql: `SELECT
-          (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? ${exclude} LIMIT 100))
-          + EXISTS (SELECT 1 FROM blob_owners WHERE owner = ?) AS cnt`,
-      args: [owner.toLowerCase(), ...failedIds, checkOwnership ? owner.toLowerCase() : null],
-    });
-    return Number(result.rows[0]?.cnt ?? 0);
-  }
-
-  async countDeferredAfterFailure(owner: string, failedHash: string): Promise<number> {
-    // A rollback leaves the failed row in the index. Count the other
-    // entries and queued work in one snapshot, including newer owners
-    // inserted ahead of the scan cursor.
+    // Count both sources in one snapshot, including owners added before
+    // the scan cursor. A rolled-back mutation remains indexed but counts
+    // only as an error. Legacy observations may exceed the primary count.
     const result = await this.client.execute({
       sql: `SELECT
-        (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners WHERE owner = ? AND hash <> ? LIMIT 100))
-        + (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? AND hash <> ? LIMIT 100)) AS cnt`,
-      args: [owner, failedHash, owner, failedHash],
+        (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox
+          WHERE vanish_owner = ? AND hash IS NOT ? ${exclude} LIMIT 100))
+        + MAX(?, (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners
+          WHERE owner = ? AND hash IS NOT ? LIMIT 100))) AS cnt`,
+      args: [
+        owner.toLowerCase(),
+        failedHash,
+        ...failedIds,
+        observedOwned ?? 0,
+        observedOwned === undefined ? null : owner.toLowerCase(),
+        failedHash,
+      ],
     });
     return Number(result.rows[0].cnt);
   }
@@ -1283,20 +1278,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve([]);
   }
 
-  countPendingVanish(
-    owner: string,
-    checkOwnership = false,
-    failedIds: PurgeItem["id"][] = [],
-    countedDeletions?: ReadonlyMap<string, number>,
-  ): Promise<number> {
+  countPendingVanish(owner: string, options?: VanishCountOptions): Promise<number> {
     return this.primary.countPendingVanish
-      ? this.primary.countPendingVanish(owner, checkOwnership, failedIds, countedDeletions)
-      : Promise.resolve(0);
-  }
-
-  countDeferredAfterFailure(owner: string, failedHash: string): Promise<number | undefined> {
-    return this.primary.countDeferredAfterFailure?.(owner, failedHash) ??
-      Promise.resolve(undefined);
+      ? this.primary.countPendingVanish(owner, options)
+      : Promise.resolve(options?.observedOwned ?? 0);
   }
 
   ownerGeneration(owner: string): Promise<string | null> {

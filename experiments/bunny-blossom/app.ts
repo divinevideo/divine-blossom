@@ -2932,12 +2932,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // the outbox. Count it after scanning, then fence B2 owner additions
         // through that count, including while another worker drains the queue.
         const pendingScan = skippedHeld + remainingOwned + conflicts + Number(anotherPage);
-        let pending = pendingScan + await config.catalog.countPendingVanish(
-          pubkey,
-          pendingScan === 0,
+        let pending = await config.catalog.countPendingVanish(pubkey, {
+          observedOwned: pendingScan,
           failedIds,
           countedDeletions,
-        );
+        });
         if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
         return jsonResp(pending > 0 ? 202 : errors > 0 ? 500 : 200, {
@@ -2960,36 +2959,24 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
-        let indexed: number | undefined;
-        if (activeHash) {
-          try {
-            indexed = await config.catalog.countDeferredAfterFailure?.(pubkey, activeHash);
-          } catch {
-            // Fall back to observed work and the independent queue count.
+        const observedOwned = skippedHeld + remainingOwned + Number(anotherPage);
+        let pending = observedOwned + outstanding.size;
+        try {
+          const counted = await config.catalog.countPendingVanish?.(pubkey, {
+            observedOwned,
+            failedIds,
+            failedHash: activeHash,
+            countedDeletions,
+          });
+          pending = Math.max(pending, counted ?? 0);
+        } catch {
+          // Keep the observed lower bound if both reads fail.
+        }
+        if (unresolvedPrefix && pending === 0) {
+          if (!activeHash || await hasOtherOwnership(pubkey, activeHash).catch(() => true)) {
+            pending = 1;
           }
         }
-        let queued = 0;
-        if (indexed === undefined) {
-          try {
-            queued = await config.catalog.countPendingVanish?.(
-              pubkey,
-              false,
-              failedIds,
-              countedDeletions,
-            ) ??
-              0;
-          } catch {
-            // Retain the lower bound observed locally if both reads fail.
-          }
-        }
-        const observed = skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
-          Number(anotherPage);
-        if (indexed === undefined && unresolvedPrefix && activeHash && observed === 0) {
-          unresolvedPrefix = await hasOtherOwnership(pubkey, activeHash).catch(() => true);
-        }
-        let pending = indexed === undefined
-          ? observed + Number(unresolvedPrefix)
-          : Math.max(indexed, observed);
         // A concurrent B2 publication can land behind the scan even if
         // this request failed before reaching the normal completion fence.
         if (pending === 0 && before !== null) {

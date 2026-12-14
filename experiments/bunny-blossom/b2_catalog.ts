@@ -14,6 +14,7 @@ import type {
   PurgeItem,
   SubtitleJob,
   UserSummary,
+  VanishCountOptions,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -875,12 +876,8 @@ export class B2Catalog implements Catalog {
     return items;
   }
 
-  async countPendingVanish(
-    owner: string,
-    _checkOwnership = false,
-    failedIds: PurgeItem["id"][] = [],
-    countedDeletions?: ReadonlyMap<string, number>,
-  ): Promise<number> {
+  async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
+    const { failedIds = [], observedOwned = 0, countedDeletions } = options;
     const prefix = `vanish/${owner.toLowerCase()}/`;
     const excluded = new Set(failedIds.map((id) => this.vanishMarkerKey(owner, id)));
     if (countedDeletions) {
@@ -895,7 +892,7 @@ export class B2Catalog implements Catalog {
     for (let page = 0; page <= excluded.size; page++) {
       const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
       const deferred = listed.keys.filter((key) => !excluded.has(key)).length;
-      if (deferred || !listed.isTruncated) return deferred;
+      if (deferred || !listed.isTruncated) return observedOwned + deferred;
       const last = listed.keys.at(-1);
       if (!last || (startAfter && last <= startAfter)) break;
       startAfter = last;

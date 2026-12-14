@@ -139,6 +139,14 @@ export interface CasOptions {
   purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
 }
 
+export interface VanishCountOptions {
+  /** When provided, include ownership and preserve this observed lower bound. */
+  observedOwned?: number;
+  failedIds?: PurgeItem["id"][];
+  failedHash?: string;
+  countedDeletions?: ReadonlyMap<string, number>;
+}
+
 export interface Catalog {
   readonly vanishImportVerified?: boolean;
   get(hash: string): Promise<BlobRecord | null>;
@@ -172,14 +180,7 @@ export interface Catalog {
   ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
   listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
-  countPendingVanish?(
-    owner: string,
-    checkOwnership?: boolean,
-    failedIds?: PurgeItem["id"][],
-    countedDeletions?: ReadonlyMap<string, number>,
-  ): Promise<number>;
-  /** Indexed catalogs can recheck both ownership and jobs after a failed mutation. */
-  countDeferredAfterFailure?(owner: string, failedHash: string): Promise<number | undefined>;
+  countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;
   getVanishCursor?(owner: string): Promise<string | null>;

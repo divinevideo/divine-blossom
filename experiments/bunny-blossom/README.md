@@ -81,6 +81,18 @@ existing storage.
     Scripting, binds runtime secrets, and configures Pull Zone `EnableCacheSlice=true` plus
     pre-cache bypass Edge Rules for `Authorization`, non-GET/HEAD, and control-plane routes.
 
+## Admin vanish retries
+
+Repeat the same account request with backoff until HTTP 200 and `vanished: true`. A 202 means
+deferred work remains. A 5xx response with only errors also requires a retry. Alert on repeated
+errors without progress. A failing catalog read can block later rows, so keep the separate purge
+drain running.
+
+Treat `pending` as a bounded count. SQL counts up to 100 owned blobs and 100 queued jobs for the
+account in one snapshot. B2 counts observed deferred entries and a bounded page of outstanding
+markers. An unscanned continuation contributes one until the scan reaches it. Failed attempts remain
+retryable and count toward `errors` only on this route.
+
 ## Upgrade existing catalogs before enabling admin vanish
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old

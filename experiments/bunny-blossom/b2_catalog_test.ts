@@ -1212,7 +1212,7 @@ Deno.test("short marker pages do not turn failed attempts into deferred jobs", a
   equal(body.errors, 2);
   const jobs = await catalog.listPendingVanishPurges(OWNER, 10);
   equal(jobs.length, 2);
-  equal(await catalog.countPendingVanish(OWNER, false, [jobs[0].id]), 1);
+  equal(await catalog.countPendingVanish(OWNER, { failedIds: [jobs[0].id] }), 1);
 });
 
 Deno.test("ownership added behind a stale key during a failed purge keeps B2 pending", async () => {

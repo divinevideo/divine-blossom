@@ -3465,6 +3465,17 @@ Deno.test("admin vanish requires verified legacy import and counts malformed lis
     equal(body.skipped_held, 1);
     equal(body.reason, "synthetic sweep");
     equal(body.malformed_hash_exceptions, 2);
+    const outage = await post(
+      new FastlyKvOverlayCatalog(ctx.catalog, {
+        storeId: "synthetic-store",
+        apiToken: "synthetic",
+        vanishImportVerified: true,
+      }, () => Promise.reject(new Error("legacy list unavailable"))),
+    );
+    equal(outage.status, 202);
+    const deferred = await outage.json();
+    equal(deferred.pending, 1);
+    equal(deferred.errors, 1);
   } finally {
     ctx.db.close();
   }
@@ -3506,12 +3517,12 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
     equal(result.errors, 1);
     equal(result.skipped_held, 1);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
-    // A second request can still discover the deferred job even when
-    // discovering the remaining ownership fails.
+    // The independent SQL count still sees the held owner and queued job
+    // when the listing fails.
     ctx.catalog.list = () => Promise.reject(new Error("unavailable"));
     const retry = await post();
     equal(retry.status, 202);
-    equal((await retry.json()).pending, 1);
+    equal((await retry.json()).pending, 2);
     ctx.catalog.countPendingVanish = () => Promise.reject(new Error("unavailable"));
     const failed = await post();
     const failure = await failed.json();
@@ -3792,12 +3803,16 @@ Deno.test("SQL rolls back the deletion and owner index when queue insertion fail
 });
 
 Deno.test("explicit and cursorless SQL retries agree on failure after clean and held pages", async () => {
-  for (const scenario of ["clean", "held", "explicit", "late"]) {
+  for (const scenario of ["clean", "held", "explicit", "late", "multiple"]) {
     const held = scenario === "held";
     const ctx = await setup();
     try {
       const owner = "b".repeat(64);
-      for (let i = held ? -1 : 0; i <= (scenario === "explicit" ? 20 : 10); i++) {
+      for (
+        let i = held ? -1 : 0;
+        i <= (scenario === "multiple" ? 24 : scenario === "explicit" ? 20 : 10);
+        i++
+      ) {
         const hash = (i + 1).toString(16).padStart(64, "0");
         await ctx.catalog.cas(hash, null, {
           revision: 1,
@@ -3826,6 +3841,10 @@ Deno.test("explicit and cursorless SQL retries agree on failure after clean and 
       let page = await first.json();
       equal(page.fully_deleted, 10);
       equal(Boolean(page.next_cursor), true);
+      if (scenario === "multiple") {
+        equal(page.pending, 15);
+        continue;
+      }
       if (scenario === "explicit") {
         page = await (await post("?cursor=" + encodeURIComponent(page.next_cursor))).json();
         equal(page.fully_deleted, 10);
