@@ -2759,7 +2759,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // A raw checkpoint can follow earlier holds. If this scan fails,
         // that prefix remains deferred until verification accounts for it.
         unresolvedPrefix = startCursor !== null && !cleanPrefix;
-        let casSkipped = false;
+        let conflicts = 0;
         let scanCursor: string | null = startCursor;
 
         // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
@@ -2826,16 +2826,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                 },
               )
             ) {
+              countedDeletions.delete(row.hash);
               mutations++;
               if (last) outstanding.add(row.hash);
               else unlinked++;
             } else {
               outstanding.add(row.hash);
-              casSkipped = true;
+              conflicts++;
             }
-            countedDeletions.delete(row.hash);
           }
-          if (casSkipped) {
+          if (conflicts > 0) {
             break;
           }
           scanCursor = page.nextCursor;
@@ -2849,7 +2849,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
         }
 
-        const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
+        const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
+          conflicts === 0;
 
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
@@ -2872,7 +2873,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // Failed attempts remain durable but only deferred work counts as pending.
         const errors = failedHashes.size;
         const fullyDeleted = completedHashes.size;
-        const hasMorePages = scanCursor !== null || casSkipped;
+        const hasMorePages = anotherPage || conflicts > 0;
         if (
           !hasMorePages &&
           skippedHeld === 0
@@ -2897,7 +2898,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // A concurrent deletion can transfer work from the owner index to
         // the outbox. Count it after scanning, then fence B2 owner additions
         // through that count, including while another worker drains the queue.
-        const pendingScan = skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
+        const pendingScan = skippedHeld + remainingOwned + conflicts + Number(anotherPage);
         let pending = pendingScan + await config.catalog.countPendingVanish(
           pubkey,
           pendingScan === 0,
@@ -2919,7 +2920,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           erased: fullyDeleted,
           skipped_held: skippedHeld,
           remaining: hasMorePages,
-          next_cursor: casSkipped ? startCursor : scanCursor,
+          next_cursor: conflicts > 0 ? startCursor : scanCursor,
         });
       } catch {
         // Ownership and the outbox are independently readable. A scan

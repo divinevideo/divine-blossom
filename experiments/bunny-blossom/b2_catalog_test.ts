@@ -1365,6 +1365,14 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
       equal(body.errors, 1);
       equal(body.pending, held ? 1 : 0);
       equal(await catalog.countPendingVanish(OWNER), 1);
+      // The uncertain writer still holds the lease. Its marker and
+      // the skipped owner mutation refer to one deferred deletion.
+      const immediate = await post();
+      equal(immediate.status, 202);
+      const waiting = await immediate.json();
+      equal(waiting.pending, held ? 2 : 1);
+      equal(waiting.errors, 0);
+      equal(waiting.fully_deleted, 0);
       for (const key of objects.keys()) if (key.startsWith("writers/")) objects.delete(key);
     }
     const lookup = catalog.getQuarantineHolds.bind(catalog);
