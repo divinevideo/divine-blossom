@@ -452,6 +452,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
   }
 
+  // After an isolated failure a client cursor alone cannot tell us
+  // whether an earlier page still contains an owner. Look for one other
+  // entry. A partial or unavailable listing leaves verification pending.
+  async function hasOtherOwnership(owner: string, failedHash: string): Promise<boolean> {
+    let cursor: string | null = null;
+    for (let step = 0; step < 10; step++) {
+      const page = await listForVanish(owner, cursor, 2);
+      if (!page || page.items.some((row) => row.hash !== failedHash)) return true;
+      if (page.nextCursor === null) return false;
+      cursor = page.nextCursor;
+    }
+    return true;
+  }
+
   async function executePurgeItem(
     item: PurgeItem,
     completedHashes?: Set<string>,
@@ -2970,6 +2984,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         const observed = skippedHeld + remainingOwned + Math.max(outstanding.size, queued) +
           Number(anotherPage);
+        if (indexed === undefined && unresolvedPrefix && activeHash && observed === 0) {
+          unresolvedPrefix = await hasOtherOwnership(pubkey, activeHash).catch(() => true);
+        }
         let pending = indexed === undefined
           ? observed + Number(unresolvedPrefix)
           : Math.max(indexed, observed);

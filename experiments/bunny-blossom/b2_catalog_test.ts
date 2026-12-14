@@ -1377,7 +1377,7 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
     }
     const lookup = catalog.getQuarantineHolds.bind(catalog);
     catalog.getQuarantineHolds = () => Promise.reject(new Error("hold lookup failed"));
-    for (const query of ["", "?cursor="]) {
+    for (const query of ["", "?cursor=", `?cursor=${ROW.uploaded + 1}:${HASH2}`]) {
       const unavailable = await post(query);
       const failure = await unavailable.json();
       equal(failure.errors, 1);
