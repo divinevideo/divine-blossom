@@ -1773,15 +1773,19 @@ pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStat
 }
 
 const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
+pub(crate) const TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR: &str =
+    "transcode admission origin read budget unavailable";
 
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
 pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
     if !crate::kv_origin::can_read_origin() {
-        // Advisory admission metadata must not fail an already-acknowledged job
-        // when the request has spent its secret-store budget, nor seed a new
-        // overlay from a potentially stale POP read.
-        return Ok(());
+        // Return a dedicated error so durable queue-acknowledged admissions treat
+        // budget exhaustion as advisory (preserving 202 + duplicate suppression)
+        // while legacy unacknowledged dispatches still fail retryably without caching.
+        return Err(BlossomError::MetadataError(
+            TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+        ));
     }
     let store = open_store()?;
     let _lock = TranscodeWriteLock::acquire(&store, &before.sha256)?.ok_or_else(|| {
@@ -1874,6 +1878,18 @@ pub(crate) fn is_transcode_admission_cas_conflict(error: &BlossomError) -> bool 
             if message.strip_suffix(" changed too many times")
                 == Some(TRANSCODE_ADMISSION_OPERATION)
     )
+}
+
+/// Returns true when `mark_transcode_admitted` hit a condition that is advisory
+/// once a durable queue acknowledgment exists (CAS retry exhaustion or spent
+/// secret-store budget for origin base seeding).
+pub(crate) fn is_transcode_admission_advisory_skip(error: &BlossomError) -> bool {
+    is_transcode_admission_cas_conflict(error)
+        || matches!(
+            error,
+            BlossomError::MetadataError(message)
+                if message == TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR
+        )
 }
 
 /// Additional metadata recorded alongside transcode status updates.

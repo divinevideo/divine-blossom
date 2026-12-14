@@ -3837,10 +3837,10 @@ fn complete_transcode_admission_metadata(
     mark_result: Result<()>,
 ) -> Result<()> {
     if let Err(error) = mark_result {
-        // Only a queue-acknowledged admission makes CAS retry exhaustion advisory.
-        // `mark_transcode_admitted` already emits `divine.blossom.transcode_cas_failure.v1`
-        // when conditional writes fail.
-        if !durably_admitted || !crate::metadata::is_transcode_admission_cas_conflict(&error) {
+        // Only a queue-acknowledged admission makes CAS retry exhaustion or spent
+        // origin-read secret budget advisory. `mark_transcode_admitted` already
+        // emits `divine.blossom.transcode_cas_failure.v1` when conditional writes fail.
+        if !durably_admitted || !crate::metadata::is_transcode_admission_advisory_skip(&error) {
             return Err(error);
         }
     }
@@ -10276,6 +10276,32 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert!(matches!(simple_cache::get(legacy_key), Ok(None)));
+
+        let budget_durable_key = "hls-admitted:test:budget-durable".to_string();
+        assert!(complete_transcode_admission_metadata(
+            budget_durable_key.clone(),
+            true,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .is_ok());
+        assert!(matches!(simple_cache::get(budget_durable_key), Ok(Some(_))));
+
+        let budget_legacy_key = "hls-admitted:test:budget-legacy".to_string();
+        let budget_legacy_err = complete_transcode_admission_metadata(
+            budget_legacy_key.clone(),
+            false,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .expect_err("legacy async dispatch must not mask exhausted origin secret budget");
+        assert_eq!(
+            error_response(&budget_legacy_err).get_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(simple_cache::get(budget_legacy_key), Ok(None)));
 
         let io_key = "hls-admitted:test:io-err".to_string();
         let io_err = complete_transcode_admission_metadata(
