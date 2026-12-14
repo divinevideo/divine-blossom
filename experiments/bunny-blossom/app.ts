@@ -466,8 +466,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             (currentRow?.revision ?? 0) > item.deletionRevision);
         // A new upload can reserve the hash only after owner cleanup. A
         // lost storage reply leaves this new generation gated and ownerless.
-        const reserved = repost && currentRow?.gate && currentRow.status === "pending" &&
-          !currentRow.cleanupPending;
+        // Earlier runtimes could moderate a reservation without clearing
+        // its gate. Its moderation status does not identify the generation.
+        const reserved = repost && currentRow?.gate && !currentRow.cleanupPending;
         if (
           reserved ||
           (currentRow?.owners.length && (repost || !currentRow.owners.includes(item.vanishOwner)))
@@ -2430,6 +2431,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
 
+      if (row.gate && !row.owners.length && (mapped === "active" || mapped === "pending")) {
+        return jsonResp(409, { error: "upload not published" });
+      }
       if (isDetachedDeletion(row)) {
         // Moderation may revoke repost permission without replacing the
         // tombstone or interrupting an outstanding owner erasure.
@@ -2550,6 +2554,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         return jsonResp(200, { success: true, sha256: hash, status: "deleted" });
       }
+      if (row.gate && !row.owners.length) {
+        return jsonResp(409, { error: "upload not published" });
+      }
       const next: BlobRecord = {
         ...row,
         revision: row.revision + 1,
@@ -2613,7 +2620,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const hash = String(raw).toLowerCase();
         if (!HASH.test(hash)) continue;
         const row = await config.catalog.get(hash);
-        if (row && row.status === "pending" && !row.held) {
+        if (row && row.status === "pending" && !row.held && !row.gate) {
           if (
             await config.catalog.cas(hash, row.revision, {
               ...row,

@@ -3339,6 +3339,28 @@ Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload
     equal((await upload()).ok, false);
     const gate = (await ctx.catalog.get(hash))?.gate;
     equal(Boolean(gate), true);
+    const admin = (path: string, payload: object) =>
+      ctx.app(
+        new Request(ctx.origin + "/admin/api/" + path, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+          body: JSON.stringify(payload),
+        }),
+      );
+    const bulk = await admin("bulk-approve", { hashes: [hash] });
+    equal((await bulk.json()).approved, 0);
+    equal((await admin("moderate", { sha256: hash, action: "approve" })).status, 409);
+    equal((await admin("restore", { sha256: hash })).status, 409);
+    // A reservation approved by an earlier runtime still belongs to the repost.
+    const row = (await ctx.catalog.get(hash))!;
+    equal(
+      await ctx.catalog.cas(hash, row.revision, {
+        ...row,
+        revision: row.revision + 1,
+        status: "active",
+      }),
+      true,
+    );
     const result = await vanish();
     equal(result.status, 200);
     equal((await result.json()).fully_deleted, 0);
