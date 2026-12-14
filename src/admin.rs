@@ -1427,6 +1427,7 @@ pub fn handle_admin_backfill(req: Request) -> Result<Response> {
 ///   "verification_requested": N,
 ///   "verification_failed": N,
 ///   "reset_pending": N,
+///   "reset_failed": N,
 ///   "skipped_not_stuck": N,
 ///   "skipped_too_recent": N,
 ///   "next_user_offset": N | null
@@ -1486,6 +1487,7 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
     let mut verification_requested: u64 = 0;
     let mut verification_failed: u64 = 0;
     let mut reset_pending: u64 = 0;
+    let mut reset_failed: u64 = 0;
     let mut skipped_not_stuck: u64 = 0;
     let mut skipped_too_recent: u64 = 0;
 
@@ -1560,16 +1562,18 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                     }
                 }
                 StuckAction::ResetPending => {
-                    reset_pending += 1;
-                    if !dry_run {
-                        if let Err(e) = crate::metadata::update_transcode_status(
-                            &hash,
-                            crate::blossom::TranscodeStatus::Pending,
-                        ) {
-                            eprintln!(
-                                "[UNSTICK] update_transcode_status(Pending) failed for {}: {}",
-                                hash, e
-                            );
+                    if dry_run {
+                        reset_pending += 1;
+                    } else {
+                        match crate::metadata::reset_stuck_transcode_to_pending(&hash) {
+                            Ok(true) => reset_pending += 1,
+                            Ok(false) => skipped_not_stuck += 1,
+                            Err(e) => {
+                                reset_failed += 1;
+                                eprintln!(
+                                    "[UNSTICK] reset_stuck_transcode_to_pending failed for {hash}: {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -1593,6 +1597,7 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
         "verification_requested": verification_requested,
         "verification_failed": verification_failed,
         "reset_pending": reset_pending,
+        "reset_failed": reset_failed,
         "skipped_not_stuck": skipped_not_stuck,
         "skipped_too_recent": skipped_too_recent,
         "next_user_offset": if has_more { Some(end) } else { None },

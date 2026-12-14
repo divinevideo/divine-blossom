@@ -188,10 +188,28 @@ Rotate forward in this order:
    For a lost transcode callback, call the authenticated
    `/admin/api/reset-stuck-transcodes` flow with `older_than_secs: 0`, the full
    affected hash as `hex_prefix`, and `dry_run: true`. Paginate through
-   `next_user_offset`; then repeat the matching page with `dry_run: false` and
-   request the derivative again if the result reset it to `Pending`. For a
-   readable master, check `verification_requested` and `verification_failed`
-   to confirm worker admission. The worker sets completion after verification.
+   `next_user_offset`; then repeat the matching page with `dry_run: false`,
+   confirm `reset_failed` is `0`, and request the derivative again if the result
+   reset it to `Pending`. For a readable master, check `verification_requested`
+   and `verification_failed` to confirm worker admission. The worker sets
+   completion after verification.
+
+### Transcode overlay rollout (`transcode_overlay_writes_enabled`)
+
+`transcode_overlay_writes_enabled` defaults to `false` so transcode overlay reads
+and vanish `"null"` fences roll out before overlay-only writes begin:
+
+1. Deploy the overlay-read-aware Compute release with
+   `transcode_overlay_writes_enabled` unset or `false`, and wait for all Fastly
+   POPs to converge.
+2. Record that overlay-read-aware Compute version as the minimum rollback target
+   before enabling overlay writes.
+3. Set `transcode_overlay_writes_enabled=true` in the Fastly config store to
+   direct new transcode lifecycle writes to `transcode:v1:<hash>`.
+4. To roll back overlay writes without hiding overlay-only completions or losing
+   retry counts, set `transcode_overlay_writes_enabled=false` (keeping an
+   overlay-read-aware Compute version active) rather than activating a pre-overlay
+   Compute version.
    For a lost
    transcript callback, confirm the affected hash in the admin dashboard and use
    its **Regenerate Transcript** action, which posts that exact hash with
