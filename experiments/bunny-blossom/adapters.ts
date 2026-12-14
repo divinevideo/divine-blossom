@@ -632,11 +632,14 @@ export class SqlCatalog implements Catalog {
     }));
   }
 
-  async countPendingVanish(owner: string): Promise<number> {
+  async countPendingVanish(owner: string, checkOwnership = false): Promise<number> {
     const result = await this.client.execute({
-      sql:
-        "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? LIMIT 100)",
-      args: [owner.toLowerCase()],
+      // A legacy row can move into SQL after the overlay has scanned the
+      // primary. Check both SQL sources in one snapshot before certifying.
+      sql: `SELECT
+          (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox WHERE vanish_owner = ? LIMIT 100))
+          + EXISTS (SELECT 1 FROM blob_owners WHERE owner = ?) AS cnt`,
+      args: [owner.toLowerCase(), checkOwnership ? owner.toLowerCase() : null],
     });
     return Number(result.rows[0]?.cnt ?? 0);
   }
@@ -1221,9 +1224,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve([]);
   }
 
-  countPendingVanish(owner: string): Promise<number> {
+  countPendingVanish(owner: string, checkOwnership = false): Promise<number> {
     return this.primary.countPendingVanish
-      ? this.primary.countPendingVanish(owner)
+      ? this.primary.countPendingVanish(owner, checkOwnership)
       : Promise.resolve(0);
   }
 

@@ -3243,3 +3243,50 @@ Deno.test("a ban before or after owner cleanup prevents repost without interrupt
     ctx.db.close();
   }
 });
+
+Deno.test("admin vanish catches a held legacy row promoted during prefix verification", async () => {
+  const ctx = await setup();
+  try {
+    const owner = "a".repeat(64);
+    const hash = "b".repeat(64);
+    let reads = 0;
+    const catalog: FastlyKvOverlayCatalog = new FastlyKvOverlayCatalog(ctx.catalog, {
+      storeId: "synthetic-store",
+      apiToken: "synthetic",
+      backfillOnRead: true,
+    }, async (input): Promise<Response> => {
+      const key = decodeURIComponent(String(input).split("/keys/")[1]);
+      if (key === `list:${owner}`) {
+        // Verification has already listed the primary when this read promotes the row.
+        if (++reads === 2) await catalog.get(hash);
+        return Response.json([hash]);
+      }
+      if (key === `blob:${hash}`) {
+        return Response.json({ owner, status: "active", uploaded: ctx.now, size: 1 });
+      }
+      if (key === `tombstone:${hash}`) return Response.json({});
+      return new Response(null, { status: 404 });
+    });
+    const app = createApp({
+      origin: ctx.origin,
+      catalog,
+      blobs: ctx.blobs,
+      purger: ctx.purger,
+      writesEnabled: true,
+      secrets: { adminToken: ctx.adminToken },
+      now: () => ctx.now,
+    });
+    const response = await app(
+      new Request(ctx.origin + "/admin/api/vanish?cursor=kv:1", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+        body: JSON.stringify({ pubkey: owner }),
+      }),
+    );
+    equal((await ctx.catalog.get(hash))?.held, true);
+    equal(response.status, 202);
+    equal((await response.json()).vanished, false);
+  } finally {
+    ctx.db.close();
+  }
+});

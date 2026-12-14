@@ -2786,8 +2786,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!hasMorePages && before !== await generation()) {
         remainingOwned = Math.max(1, remainingOwned);
       }
-      const pendingOutbox = await config.catalog.countPendingVanish(pubkey);
-      const pending = pendingOutbox + skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
+      const pendingScan = skippedHeld + remainingOwned + (hasMorePages ? 1 : 0);
+      const pending = pendingScan + await config.catalog.countPendingVanish(
+        pubkey,
+        pendingScan === 0 && errors === 0,
+      );
       const vanished = pending === 0 && errors === 0;
       return jsonResp(vanished ? 200 : 202, {
         pubkey,
