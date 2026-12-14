@@ -2712,7 +2712,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unlinked = 0;
       let skippedHeld = 0;
       let malformed = 0;
-      let activeDeletion: Pick<BlobRecord, "hash" | "revision"> | undefined;
+      const countedDeletions = new Map<string, number>();
       const failedHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
@@ -2787,16 +2787,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
             outstanding.delete(row.hash);
-            // A prior attempt may already have written a marker, even
-            // if this retry fails before reaching the catalog CAS.
-            activeDeletion = row.owners.length === 1
-              ? { hash: row.hash, revision: row.revision + 1 }
-              : undefined;
+            // A failed write can leave a marker for a still-owned blob.
+            // Account for that attempt once, even if this scan finds a new
+            // hold or fails before the catalog CAS.
+            if (row.owners.length === 1) countedDeletions.set(row.hash, row.revision + 1);
             if (
               row.held || row.gate !== null ||
               (await config.catalog.getQuarantineHolds(row.hash)).length > 0
             ) {
-              activeDeletion = undefined;
               skippedHeld++;
               continue;
             }
@@ -2835,7 +2833,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               outstanding.add(row.hash);
               casSkipped = true;
             }
-            activeDeletion = undefined;
+            countedDeletions.delete(row.hash);
           }
           if (casSkipped) {
             break;
@@ -2855,7 +2853,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
-        const queued = await config.catalog.listPendingVanishPurges(pubkey, maxMutations);
+        const queued = (await config.catalog.listPendingVanishPurges(pubkey, maxMutations)).filter(
+          (item) =>
+            item.deletionRevision === undefined ||
+            countedDeletions.get(item.hash) !== item.deletionRevision,
+        );
         const run = purgeBatch(completedHashes);
         for (const item of queued) outstanding.add(item.hash);
         for (const item of queued) {
@@ -2900,6 +2902,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           pubkey,
           pendingScan === 0,
           failedIds,
+          countedDeletions,
         );
         if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
@@ -2926,7 +2929,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         let queued = 0;
         try {
           queued =
-            await config.catalog.countPendingVanish?.(pubkey, false, failedIds, activeDeletion) ??
+            await config.catalog.countPendingVanish?.(pubkey, false, failedIds, countedDeletions) ??
               0;
         } catch {
           // Retain the lower bound observed locally if both reads fail.

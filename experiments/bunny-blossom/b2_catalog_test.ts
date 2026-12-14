@@ -1378,6 +1378,13 @@ Deno.test("failed tombstone PUTs count as errors only and remain retryable with 
       equal(await catalog.countPendingVanish(OWNER), 1);
     }
     catalog.getQuarantineHolds = lookup;
+    // A hold added between retries defers the same deletion as the
+    // interrupted marker. It must not add a second pending entry.
+    await catalog.addQuarantineHold(HASH, "review", ROW.uploaded);
+    const blocked = await post();
+    equal(blocked.status, 202);
+    equal((await blocked.json()).pending, held ? 2 : 1);
+    await catalog.removeQuarantineHold(HASH, "review");
     fail = false;
     const retry = await post();
     equal(retry.status, held ? 202 : 200);

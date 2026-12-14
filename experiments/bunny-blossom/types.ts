@@ -176,7 +176,7 @@ export interface Catalog {
     owner: string,
     checkOwnership?: boolean,
     failedIds?: PurgeItem["id"][],
-    failedDeletion?: Pick<BlobRecord, "hash" | "revision">,
+    countedDeletions?: ReadonlyMap<string, number>,
   ): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;

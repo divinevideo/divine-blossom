@@ -879,24 +879,22 @@ export class B2Catalog implements Catalog {
     owner: string,
     _checkOwnership = false,
     failedIds: PurgeItem["id"][] = [],
-    failedDeletion?: Pick<BlobRecord, "hash" | "revision">,
+    countedDeletions?: ReadonlyMap<string, number>,
   ): Promise<number> {
     const prefix = `vanish/${owner.toLowerCase()}/`;
-    const failed = new Set(failedIds.map((id) => this.vanishMarkerKey(owner.toLowerCase(), id)));
-    if (failedDeletion) {
-      const id = await deletionIntentId(
-        owner.toLowerCase(),
-        failedDeletion.hash,
-        failedDeletion.revision,
-      );
-      failed.add(this.vanishMarkerKey(owner, id));
+    const excluded = new Set(failedIds.map((id) => this.vanishMarkerKey(owner, id)));
+    if (countedDeletions) {
+      await Promise.all(Array.from(countedDeletions, async ([hash, revision]) => {
+        const id = await deletionIntentId(owner.toLowerCase(), hash, revision);
+        excluded.add(this.vanishMarkerKey(owner, id));
+      }));
     }
-    // A truncated page may contain only failed attempts. Each continuation
+    // A truncated page may contain only excluded markers. Each continuation
     // must consume at least one excluded ID, bounding the additional reads.
     let startAfter: string | undefined;
-    for (let page = 0; page <= failed.size; page++) {
+    for (let page = 0; page <= excluded.size; page++) {
       const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
-      const deferred = listed.keys.filter((key) => !failed.has(key)).length;
+      const deferred = listed.keys.filter((key) => !excluded.has(key)).length;
       if (deferred || !listed.isTruncated) return deferred;
       const last = listed.keys.at(-1);
       if (!last || (startAfter && last <= startAfter)) break;

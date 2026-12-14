@@ -1274,10 +1274,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     owner: string,
     checkOwnership = false,
     failedIds: PurgeItem["id"][] = [],
-    failedDeletion?: Pick<BlobRecord, "hash" | "revision">,
+    countedDeletions?: ReadonlyMap<string, number>,
   ): Promise<number> {
     return this.primary.countPendingVanish
-      ? this.primary.countPendingVanish(owner, checkOwnership, failedIds, failedDeletion)
+      ? this.primary.countPendingVanish(owner, checkOwnership, failedIds, countedDeletions)
       : Promise.resolve(0);
   }
 
