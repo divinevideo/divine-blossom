@@ -941,6 +941,9 @@ class JsonHTTP:
         self.headers = headers or {}
         self.opener = urllib.request.build_opener(NoRedirect)
 
+    def _http_error(self, error):
+        return ControlAPIError(error.code)
+
     def request(self, url, method="GET", value=None, missing=False, conflict=False, headers=None, include_headers=False, max_response_bytes=MIB, timeout=30):
         body = json.dumps(value).encode() if value is not None else None
         request = urllib.request.Request(url, data=body, method=method,
@@ -958,7 +961,7 @@ class JsonHTTP:
                     return None
                 if conflict and error.code in (409, 412):
                     return False
-                raise ControlAPIError(error.code) from None
+                raise self._http_error(error) from None
             finally:
                 error.close()
 

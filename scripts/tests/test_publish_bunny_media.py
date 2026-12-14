@@ -12,6 +12,7 @@ from publish_bunny_media import (
     State,
     Reconciler,
     APIRefused,
+    PublicationUncertain,
     extract_seed_hashes,
     fetch_seed_hashes,
     read_seed_file,
@@ -156,6 +157,37 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(self.kv.calls, [None, 'page2'])
         self.assertEqual(len(self.api.order), before)
         self.assertEqual(self.state.status(PARENT), 'ready')
+
+    def test_uncertain_publication_stops_before_next_parent(self):
+        later = 'b' * 64
+        self.kv.pages[0] = ([PARENT, later], 'next')
+        visited = []
+        read = self.kv.metadata
+        def record(parent):
+            visited.append(parent)
+            return read(parent)
+        self.kv.metadata = record
+        self.api.break_after = 1
+        report = self.worker.cycle(max_pages=1, page_size=2, max_parents=2,
+                                   max_bytes=2 * 1024**3)
+        self.assertEqual(report['uncertain'], 1)
+        self.assertEqual(self.state.status(PARENT), 'uncertain')
+        self.assertEqual(len(self.state.data(PARENT)['published']), 1)
+        self.assertNotIn(later, visited)
+        self.assertEqual(self.state.pending(2), [later])
+        self.assertGreater(report['reserved_media_bytes'], 0)
+
+    def test_uncertain_finalize_reports_stage_and_keeps_receipts(self):
+        def unavailable(_payload):
+            raise PublicationUncertain('finalize', 'verification')
+        self.api.finalize = unavailable
+        report = self.cycle()
+        self.assertEqual(report['uncertain_finalize_verification'], 1)
+        self.assertEqual(report['uncertain'], 1)
+        self.assertEqual(self.state.status(PARENT), 'uncertain')
+        self.assertEqual(len(self.state.data(PARENT)['published']), len(self.api.order))
+        self.assertNotIn(PARENT, json.dumps(report))
+        self.assertFalse(self.api.ready)
 
     def test_lost_reply_is_retained_and_never_automatically_retried(self):
         self.api.break_after = 1
