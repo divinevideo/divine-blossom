@@ -3011,6 +3011,7 @@ Deno.test("vanish drain waits for the tombstone, erasure and configured CDN purg
     const failed = await withoutPurger(request());
     equal(failed.status, 202);
     equal((await failed.json()).fully_deleted, 0);
+    equal(ctx.blobs.store.has(hash), false);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
     equal((await ctx.app(request())).status, 200);
     equal(ctx.blobs.store.has(hash), false);

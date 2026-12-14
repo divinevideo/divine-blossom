@@ -479,7 +479,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
           return "deferred";
         }
-        if (!config.purger) throw new Error("CDN purge unavailable");
       }
       const waitingForHoldRelease = item.deleteB2 &&
         ((!currentRow && currentHolds.length > 0) ||
@@ -507,6 +506,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       if (config.purger) {
         await config.purger.purgeHash(item.hash);
+      } else if (item.vanishOwner) {
+        throw new Error("CDN purge unavailable");
       }
       if (waitingForHoldRelease) {
         await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
@@ -2698,16 +2699,17 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           break;
         }
         scanCursor = page.nextCursor;
+        if (cursorless) {
+          const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0;
+          const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
+          await config.catalog.setVanishCursor(pubkey, resume, now());
+        }
         if (scanCursor === null || mutations >= maxMutations) {
           break;
         }
       }
 
       const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 && !casSkipped;
-      if (cursorless && !casSkipped) {
-        const resume = scanCursor && cleanScan ? prefix + scanCursor : scanCursor;
-        await config.catalog.setVanishCursor(pubkey, resume, now());
-      }
 
       // Drain once, after validating the cursor, including work left by
       // earlier requests. Count distinct blobs even after an interrupted CAS.
