@@ -81,6 +81,22 @@ existing storage.
     Scripting, binds runtime secrets, and configures Pull Zone `EnableCacheSlice=true` plus
     pre-cache bypass Edge Rules for `Authorization`, non-GET/HEAD, and control-plane routes.
 
+## Upgrade existing catalogs before enabling admin vanish
+
+Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
+purge jobs have no account attribution. New catalogs can start directly with the current schema and
+import tools.
+
+- For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once, then apply
+  `schema.sql`. The local SQLite importer runs both steps automatically.
+- For an existing B2 metadata bucket, run `deno run --allow-env --allow-net backfill_owners.ts` with
+  the runtime's metadata bucket settings. Verify the scanned count against the canonical blob
+  inventory. The idempotent backfill restores missing owner keys for held, gated and deleted records
+  without overwriting blob metadata.
+
+Verify that a synthetic held account stays pending and that a sole-owner test blob completes only
+after erasure and CDN purge. Keep admin vanish off if either check fails.
+
 ## Durability note
 
 Bunny Database is in public preview and documents possible acknowledged-write loss during primary

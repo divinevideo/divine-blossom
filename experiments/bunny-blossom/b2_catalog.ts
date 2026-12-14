@@ -346,7 +346,9 @@ export class B2Catalog implements Catalog {
       if (!newOwnerKeys.has(k)) ops.push(() => this.deleteObject(k));
     }
     for (const k of newOwnerKeys) {
-      if (!oldOwnerKeys.has(k)) ops.push(() => this.putBytes(k, "", "application/octet-stream"));
+      if (!oldOwnerKeys.has(k) || current?.held || current?.gate || current?.status === "deleted") {
+        ops.push(() => this.putBytes(k, "", "application/octet-stream"));
+      }
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
@@ -360,6 +362,35 @@ export class B2Catalog implements Catalog {
 
     await mapWithConcurrency(ops, this.concurrency, (op) => op());
     return true;
+  }
+
+  // Offline upgrade only. Read canonical records, never a stale migration snapshot.
+  async backfillOwnerIndex(): Promise<number> {
+    let startAfter: string | undefined;
+    let scanned = 0;
+    for (;;) {
+      const page = await this.listObjects("blob/", { maxKeys: 100, startAfter });
+      await mapWithConcurrency(page.keys, this.concurrency, async (key) => {
+        const hash = /^blob\/([a-f0-9]{64})\.json$/.exec(key)?.[1];
+        if (!hash) throw new Error("unexpected blob key");
+        const row = await this.get(hash);
+        if (!row) throw new Error("missing blob during backfill");
+        if (row.held || row.gate !== null || row.status === "deleted") {
+          for (const owner of row.owners) {
+            await this.putBytes(
+              this.ownerKey(owner, row.uploaded, hash),
+              "",
+              "application/octet-stream",
+            );
+          }
+        }
+      });
+      scanned += page.keys.length;
+      if (!page.isTruncated) return scanned;
+      const last = page.keys.at(-1);
+      if (!last || last === startAfter) throw new Error("incomplete blob listing");
+      startAfter = last;
+    }
   }
 
   async list(

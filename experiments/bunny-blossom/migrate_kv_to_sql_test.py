@@ -76,8 +76,32 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     (H1, "active", 0, "complete"),
                     (H2, "deleted", 1, None),
                 ])
-                owners = conn.execute("SELECT owner, hash FROM blob_owners").fetchall()
-                self.assertEqual(owners, [(OWNER, H1)])
+                owners = conn.execute("SELECT owner, hash FROM blob_owners ORDER BY hash").fetchall()
+                self.assertEqual(owners, [(OWNER, H1), (OWNER, H2)])
+            finally:
+                conn.close()
+
+    def test_upgrade_preserves_queued_work_and_indexes_existing_holds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "catalog.db"
+            conn = sqlite3.connect(path)
+            schema = Path(__file__).with_name("schema.sql").read_text()
+            conn.executescript(schema.split("CREATE TABLE IF NOT EXISTS purge_outbox")[0])
+            conn.executescript("""
+                CREATE TABLE purge_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT,
+                  reason TEXT, delete_b2 INTEGER, attempts INTEGER, next_retry_at INTEGER,
+                  created_at INTEGER);
+            """)
+            with conn:
+                conn.execute("INSERT INTO purge_outbox(hash,reason) VALUES (?, 'delete')", (H1,))
+                conn.execute("INSERT INTO blobs(hash, revision, status, held, body) VALUES (?,1,'deleted',1,?)",
+                             (H2, json.dumps({"owners": [OWNER]})))
+            conn.close()
+            migrate_entries([], sqlite_path=path)
+            conn = sqlite3.connect(path)
+            try:
+                self.assertEqual(conn.execute("SELECT hash, vanish_owner FROM purge_outbox").fetchall(), [(H1, None)])
+                self.assertEqual(conn.execute("SELECT owner, hash FROM blob_owners").fetchall(), [(OWNER, H2)])
             finally:
                 conn.close()
 

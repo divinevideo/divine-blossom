@@ -353,7 +353,7 @@ Deno.test("FastlyKvOverlayCatalog backfillOnRead auto-copies Fastly KV hits into
 });
 
 Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers, and vanish cursors", async () => {
-  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
   const catalog = new B2Catalog(
     {
       region: "us-east-005",
@@ -405,6 +405,13 @@ Deno.test("B2Catalog indexes all owned rows for includeAllOwned, vanish markers,
     }),
     true,
   );
+
+  // Recreate a pre-upgrade bucket with no owner keys for held or gated rows.
+  for (const key of objects.keys()) {
+    if (key.startsWith("owners/") && !key.endsWith(hBanned)) objects.delete(key);
+  }
+  equal(await catalog.backfillOwnerIndex(), 3);
+  equal(await catalog.backfillOwnerIndex(), 3);
 
   // Public list hides banned, held, and gated blobs.
   equal((await catalog.list(OWNER, 10)).items.length, 0);

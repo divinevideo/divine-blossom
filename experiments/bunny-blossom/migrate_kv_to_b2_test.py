@@ -98,8 +98,8 @@ class MigrateKvToB2Test(unittest.TestCase):
         self.assertEqual(summary["quarantine_holds"], 1)
         self.assertIn(f"staging/blob/{h1}.json", store.objects)
         self.assertIn(f"staging/owners/{owner}/{rev_timestamp(1800000000)}_{h1}", store.objects)
-        # Deleted blob must not be indexed under owners/
-        self.assertNotIn(f"staging/owners/{owner}/{rev_timestamp(1800000010)}_{h2}", store.objects)
+        # Hidden records remain discoverable for account erasure.
+        self.assertIn(f"staging/owners/{owner}/{rev_timestamp(1800000010)}_{h2}", store.objects)
         # Quarantine hold key is URL-encoded and verified
         enc_hold = urllib.parse.quote("legal:hold-1", safe="")
         qkey = f"staging/quarantine/{h1}/{enc_hold}"

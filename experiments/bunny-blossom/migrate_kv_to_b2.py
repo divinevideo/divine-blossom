@@ -205,9 +205,8 @@ def build_b2_objects_for_record(record: dict[str, Any]) -> list[tuple[str, bytes
         (f"blob/{h}.json", json.dumps(record, separators=(",", ":")).encode("utf-8"), "application/json"),
         (f"recent/{rev_ts}_{h}", b"", "application/octet-stream"),
     ]
-    if record.get("status") != "deleted" and not record.get("held") and record.get("gate") is None:
-        for owner in record.get("owners", []):
-            objs.append((f"owners/{owner.lower()}/{rev_ts}_{h}", b"", "application/octet-stream"))
+    for owner in record.get("owners", []):
+        objs.append((f"owners/{owner.lower()}/{rev_ts}_{h}", b"", "application/octet-stream"))
     return objs
 
 

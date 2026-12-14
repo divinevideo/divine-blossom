@@ -134,15 +134,14 @@ def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]
     encoded = json.dumps(record, separators=(",", ":"), sort_keys=True)
     primary_owner = record["owners"][0] if record["owners"] else ""
     stmts: list[tuple[str, list[Any]]] = []
-    if record["status"] != "deleted" and not record["held"]:
-        for owner in record["owners"]:
-            stmts.append((
-                """INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
-                SELECT ?, ?, ? WHERE NOT EXISTS (
-                    SELECT 1 FROM blobs WHERE hash = ?
-                )""",
-                [owner, record["hash"], record["uploaded"], record["hash"]],
-            ))
+    for owner in record["owners"]:
+        stmts.append((
+            """INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
+            SELECT ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM blobs WHERE hash = ?
+            )""",
+            [owner, record["hash"], record["uploaded"], record["hash"]],
+        ))
     stmts.append((
         """INSERT INTO blobs(
             hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner,
@@ -455,6 +454,9 @@ def migrate_entries(
             schema = (Path(__file__).parent / "schema.sql").read_text()
             conn = sqlite3.connect(str(sqlite_path))
             try:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(purge_outbox)")}
+                if columns and "vanish_owner" not in columns:
+                    conn.executescript(Path(__file__).with_name("upgrade_vanish.sql").read_text())
                 conn.executescript(schema)
                 with conn:
                     for rec in records:
