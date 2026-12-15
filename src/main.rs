@@ -4680,8 +4680,9 @@ fn publish_upload_service_upload_with_policy(
                 sync,
                 &mut metadata,
             )?;
+        } else {
+            put_blob_metadata(&metadata)?;
         }
-        put_blob_metadata(&metadata)?;
         eagerly_trigger_transcription_if_needed(
             &hash,
             &auth.pubkey,

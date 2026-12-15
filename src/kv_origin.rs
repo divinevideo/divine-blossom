@@ -4,7 +4,21 @@ use crate::error::{BlossomError, Result};
 use blossom_core::kv_origin::{interpret, key_path, OriginEntry};
 use fastly::backend::{Backend, BackendCreationError};
 use fastly::Request;
+use std::cell::Cell;
 use std::time::Duration;
+
+thread_local! {
+    static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of KV origin HTTP requests issued in this Compute execution so far.
+pub(crate) fn request_count() -> usize {
+    ORIGIN_REQUEST_COUNT.with(Cell::get)
+}
+
+fn note_origin_request() {
+    ORIGIN_REQUEST_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
 
 const HOST: &str = "api.fastly.com";
 const BACKEND_NAME: &str = "kv-origin-api";
@@ -57,6 +71,14 @@ fn backend() -> Result<Backend> {
     }
 }
 
+/// Whether a metadata KV store id is configured for KV origin reads.
+pub(crate) fn is_configured() -> bool {
+    crate::storage::optional_config(STORE_ID_CONFIG)
+        .ok()
+        .flatten()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 /// Whether origin reads are configured for this service.
 pub(crate) fn enabled() -> bool {
     matches!(settings(), Ok(Some(_)))
@@ -66,15 +88,21 @@ pub(crate) fn enabled() -> bool {
 /// Fastly secret-store budget (returns `true` when KV origin is not configured,
 /// since no secret read is required).
 pub(crate) fn can_read_origin() -> bool {
-    let store_configured = crate::storage::optional_config(STORE_ID_CONFIG)
-        .ok()
-        .flatten()
-        .is_some_and(|value| !value.trim().is_empty());
-    can_read_origin_for_store(store_configured)
+    can_read_origin_for_store(is_configured())
+}
+
+/// Whether KV origin reads are BOTH configured and within the current request's
+/// Fastly secret-store budget.
+pub(crate) fn origin_readable() -> bool {
+    origin_readable_for_store(is_configured())
 }
 
 pub(crate) fn can_read_origin_for_store(store_configured: bool) -> bool {
     !store_configured || crate::request_bindings::can_read_secret(TOKEN_SECRET)
+}
+
+pub(crate) fn origin_readable_for_store(store_configured: bool) -> bool {
+    store_configured && crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
@@ -82,6 +110,7 @@ pub(crate) fn can_read_origin_for_store(store_configured: bool) -> bool {
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     #[cfg(test)]
     if let Some(result) = test_origin::lookup(key) {
+        note_origin_request();
         return result.map(Some);
     }
     let Some(settings) = settings()? else {
@@ -90,6 +119,7 @@ pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     let mut request = Request::get(format!("https://{HOST}{}", key_path(&settings.store_id, key)))
         .with_header("Fastly-Key", settings.token);
     request.set_pass(true);
+    note_origin_request();
     let mut response = request.send(backend()?)
         .map_err(|_| BlossomError::MetadataError("KV origin read failed".into()))?;
     let status = response.get_status().as_u16();

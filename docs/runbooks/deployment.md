@@ -188,7 +188,8 @@ Rotate forward in this order:
    For a lost transcode callback, call the authenticated
    `/admin/api/reset-stuck-transcodes` flow with `older_than_secs: 0`, the full
    affected hash as `hex_prefix`, and `dry_run: true`. Paginate through
-   `next_user_offset`; then repeat the matching page with `dry_run: false`,
+   `next_user_offset` (and `next_blob_offset` as `blob_offset` if `budget_exhausted`
+   is `true`); then repeat the matching page with `dry_run: false`,
    confirm `reset_failed` is `0`, and request the derivative again if the result
    reset it to `Pending`. For a readable master, check `verification_requested`
    and `verification_failed` to confirm worker admission. The worker sets
@@ -501,7 +502,11 @@ begin:
    POPs to converge.
 2. Record that overlay-read-aware Compute version as the minimum rollback target
    before enabling overlay writes.
-3. Set `transcode_overlay_writes_enabled=true` in the Fastly config store to
+3. Confirm KV origin reads (`metadata_kv_store_id` and `kv_origin_read_token`)
+   are configured if you expect the bounded stale-generation fallback to run on
+   stuck overlay keys (without KV origin configuration, overlay writes remain
+   strictly conditional against edge KV). Then set
+   `transcode_overlay_writes_enabled=true` in the Fastly config store to
    direct new transcode lifecycle writes to `transcode:v1:<hash>`.
 4. To roll back overlay writes without hiding overlay-only completions or losing
    retry counts, set `transcode_overlay_writes_enabled=false` (keeping an
