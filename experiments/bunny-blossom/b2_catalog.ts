@@ -496,7 +496,15 @@ export class B2Catalog implements Catalog {
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
     const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
     if (oldRecent && oldRecent !== newRecent) {
-      ops.push(() => this.deleteObject(oldRecent, deadline));
+      ops.push(async () => {
+        try {
+          await this.deleteObject(oldRecent, deadline);
+        } catch (error) {
+          // The reservation has committed. A stale recent entry is ignored
+          // by readers and must not prevent the subsequent media write.
+          if (!reserving) throw error;
+        }
+      });
     }
     // Index new media only after the gate clears. A failed recent PUT must
     // never interrupt a committed reservation before the media write starts.
@@ -691,14 +699,12 @@ export class B2Catalog implements Catalog {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
     const prefix = "recent/";
     const listed = await this.listObjects(prefix, { maxKeys: bounded });
-    const hashes = listed.keys
-      .map((k) => {
-        const suffix = k.slice(prefix.length);
-        const sep = suffix.indexOf("_");
-        return sep === -1 ? "" : suffix.slice(sep + 1).toLowerCase();
-      })
-      .filter((h) => HASH.test(h));
-    const records = await mapWithConcurrency(hashes, this.concurrency, (h) => this.get(h));
+    const records = await mapWithConcurrency(listed.keys, this.concurrency, async (key) => {
+      const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
+      if (!hash) return null;
+      const row = await this.get(hash);
+      return row && this.recentKey(row.uploaded, hash) === key ? row : null;
+    });
     return records.filter((r): r is BlobRecord => r !== null);
   }
 

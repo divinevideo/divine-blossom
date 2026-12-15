@@ -1630,3 +1630,42 @@ Deno.test("an expired B2 writer cannot recreate a completed vanish marker", asyn
     Date.now = clock;
   }
 });
+
+Deno.test("a failed old recent index deletion cannot strand a B2 repost reservation", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  let failed = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (input instanceof Request && input.method === "DELETE" && input.url.includes("/recent/")) {
+      failed = true;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return fetcher(input, init);
+  });
+  equal(
+    await catalog.cas(HASH, null, { ...ROW, status: "deleted", owners: [], ownerDeleted: true }),
+    true,
+  );
+  const publication = { gate: crypto.randomUUID() };
+  const repost = {
+    ...ROW,
+    uploaded: ROW.uploaded + 5,
+    revision: 2,
+    owners: [],
+    gate: publication.gate,
+  };
+  equal(await catalog.cas(HASH, 1, repost, { publication }), true);
+  equal(failed, true);
+  equal(
+    await catalog.cas(HASH, 2, { ...repost, revision: 3, gate: null, owners: [OWNER] }, {
+      publication,
+    }),
+    true,
+  );
+  equal((await catalog.get(HASH))?.gate, null);
+  equal((await catalog.recent(10)).map((row) => row.hash), [HASH]);
+});
