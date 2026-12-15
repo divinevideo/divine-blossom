@@ -7,14 +7,17 @@ use fastly::Request;
 use std::cell::Cell;
 use std::time::Duration;
 
-/// Maximum KV origin HTTP lookups allowed within one Compute execution so
-/// independent CAS retry loops never exhaust Fastly's 32-backend-request ceiling
-/// (leaving headroom for up to 4 non-KV backend requests such as upload proxy,
-/// HLS probes, or eager transcription).
-pub(crate) const MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION: usize = 28;
+/// Maximum KV origin HTTP lookups allowed within a scoped duplicate-upload
+/// execution so independent CAS retry loops never exhaust Fastly's
+/// 32-backend-request ceiling (leaving headroom for up to 4 non-KV backend
+/// requests such as upload proxy and eager transcription). Unscoped callers
+/// such as `archive_import` (30 origin reads) and `parent_gate` retain Fastly's
+/// native request ceiling.
+pub(crate) const DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS: usize = 28;
 
 thread_local! {
     static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
+    static SCOPED_REQUEST_CAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 /// Number of KV origin HTTP requests issued in this Compute execution so far.
@@ -24,10 +27,46 @@ pub(crate) fn request_count() -> usize {
 
 pub(crate) fn reset_request_count() {
     ORIGIN_REQUEST_COUNT.with(|count| count.set(0));
+    SCOPED_REQUEST_CAP.with(|cap| cap.set(None));
 }
 
-pub(crate) fn remaining_request_budget() -> usize {
-    MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION.saturating_sub(request_count())
+pub(crate) struct OriginRequestCapGuard {
+    previous: Option<(usize, usize)>,
+}
+
+impl Drop for OriginRequestCapGuard {
+    fn drop(&mut self) {
+        SCOPED_REQUEST_CAP.with(|cap| cap.set(self.previous));
+    }
+}
+
+/// Cap KV origin HTTP lookups for the lifetime of the returned guard.
+/// Nested scopes keep the tighter remaining bound so an inner guard can never
+/// widen an outer cap.
+pub(crate) fn scope_request_cap(limit: usize) -> OriginRequestCapGuard {
+    let now = request_count();
+    let previous = SCOPED_REQUEST_CAP.with(|cap| {
+        let prev = cap.get();
+        let effective_limit = match prev {
+            Some((prev_start, prev_limit)) => {
+                let prev_remaining = prev_limit.saturating_sub(now.saturating_sub(prev_start));
+                limit.min(prev_remaining)
+            }
+            None => limit,
+        };
+        cap.set(Some((now, effective_limit)));
+        prev
+    });
+    OriginRequestCapGuard { previous }
+}
+
+/// Remaining KV origin HTTP requests permitted by the active scoped cap, or
+/// `None` when no scoped cap is active.
+pub(crate) fn remaining_scoped_request_budget() -> Option<usize> {
+    SCOPED_REQUEST_CAP.with(|cap| {
+        cap.get()
+            .map(|(start, limit)| limit.saturating_sub(request_count().saturating_sub(start)))
+    })
 }
 
 fn note_origin_request() {
@@ -123,7 +162,7 @@ pub(crate) fn origin_readable_for_config(store_configured: bool, token_present: 
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
-    if remaining_request_budget() == 0 {
+    if remaining_scoped_request_budget() == Some(0) {
         return Err(BlossomError::MetadataError(
             "KV origin backend request budget exhausted".into(),
         ));

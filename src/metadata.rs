@@ -643,8 +643,8 @@ impl TranscodeWriteLock {
     }
 
     /// Record an ambiguous inline storage write error: prevents cross-key migration
-    /// to a new overlay for `TRANSCODE_FALLBACK_MIN_QUIET_SECS` while KV origin
-    /// settles, without blocking atomic inline CAS writes on `blob:<hash>`.
+    /// to a new overlay for the full `TRANSCODE_RELEASE_RECORD_TTL` (180s) origin
+    /// visibility window, without blocking atomic inline CAS writes on `blob:<hash>`.
     fn mark_uncertain_inline_write(&mut self, now: u64) {
         self.uncertain_write = true;
         self.committed_uncertain_inline_at = Some(now);
@@ -750,11 +750,12 @@ impl TranscodeWriteLock {
     }
 
     /// Returns true when a recent ambiguous inline write has not yet cleared the
-    /// quiet settle margin, so a flag-on writer must defer creating a brand-new
-    /// overlay from a potentially lagging `blob:<hash>` origin read.
+    /// full documented 180s KV origin visibility window (`TRANSCODE_RELEASE_RECORD_TTL`),
+    /// so a flag-on writer must defer creating a brand-new overlay from a potentially
+    /// lagging `blob:<hash>` origin read.
     fn blocks_new_overlay_migration(&self, now: u64) -> bool {
         self.prev_uncertain_inline_at.is_some_and(|at| {
-            now.saturating_sub(at) < TRANSCODE_FALLBACK_MIN_QUIET_SECS
+            now.saturating_sub(at) < TRANSCODE_RELEASE_RECORD_TTL.as_secs()
         })
     }
 
@@ -1867,8 +1868,48 @@ pub(crate) fn put_blob_metadata_returning(metadata: &BlobMetadata) -> Result<Blo
     Ok(committed)
 }
 
+/// Store inline duplicate-upload metadata while revalidating the caller's
+/// pre-lock `(transcode_status, transcode_generation)` on every CAS attempt.
+/// If a concurrent writer (such as same-generation viewer admission to
+/// `Processing` or a newer callback) changed `blob:<hash>`'s transcode state,
+/// preserve the existing transcode state while still persisting non-transcode
+/// metadata updates. Reject lagging reads older than `observed_generation`.
+fn put_blob_metadata_with_observed_transcode_returning(
+    metadata: &BlobMetadata,
+    observed_status: Option<crate::blossom::TranscodeStatus>,
+    observed_generation: Option<u64>,
+) -> Result<BlobMetadata> {
+    let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
+    let committed = with_json_store_io(
+        &key,
+        "blob metadata",
+        JsonRead::EdgeFirst,
+        None,
+        None,
+        |lookup, write, _| {
+            put_blob_metadata_with_observed_transcode_io(
+                metadata,
+                Some((observed_status, observed_generation)),
+                lookup,
+                write,
+            )
+        },
+    )?;
+    invalidate_metadata_cache(&metadata.sha256);
+    Ok(committed)
+}
+
 fn put_blob_metadata_with_io(
     metadata: &BlobMetadata,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<BlobMetadata, String> {
+    put_blob_metadata_with_observed_transcode_io(metadata, None, lookup, write)
+}
+
+fn put_blob_metadata_with_observed_transcode_io(
+    metadata: &BlobMetadata,
+    observed_transcode: Option<(Option<crate::blossom::TranscodeStatus>, Option<u64>)>,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
@@ -1886,7 +1927,32 @@ fn put_blob_metadata_with_io(
                     if existing.archive_storage.is_some() {
                         next.archive_storage = existing.archive_storage.clone();
                     }
-                    preserve_newer_inline_transcode(&mut next, &existing);
+                    if let Some((obs_status, obs_gen)) = observed_transcode {
+                        if obs_gen.is_some_and(|obs| {
+                            existing.transcode_generation.is_none_or(|seen| seen < obs)
+                        }) {
+                            return Err(
+                                "blob metadata lagging behind observed upload state".into(),
+                            );
+                        }
+                        if existing.transcode_status != obs_status
+                            || existing.transcode_generation != obs_gen
+                        {
+                            TranscodeState::from_blob_with_media(&existing).apply_to(&mut next);
+                        } else {
+                            if next.transcode_status
+                                == Some(crate::blossom::TranscodeStatus::Failed)
+                            {
+                                next.transcode_terminal |= existing.transcode_terminal;
+                                next.transcode_attempt_count = next
+                                    .transcode_attempt_count
+                                    .max(existing.transcode_attempt_count);
+                            }
+                            preserve_newer_inline_transcode(&mut next, &existing);
+                        }
+                    } else {
+                        preserve_newer_inline_transcode(&mut next, &existing);
+                    }
                 }
                 None => {}
             }
@@ -3796,6 +3862,9 @@ pub(crate) fn sync_upload_transcode_state(
     sync: UploadTranscodeSync,
     metadata: &mut BlobMetadata,
 ) -> Result<()> {
+    let _origin_cap = crate::kv_origin::scope_request_cap(
+        crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+    );
     let store = open_store()?;
     // Duplicate-upload sync uses edge-only lock acquisition (0 KV origin HTTP requests)
     // and verifies remaining KV origin budget before mutating the overlay so cumulative
@@ -3805,16 +3874,28 @@ pub(crate) fn sync_upload_transcode_state(
     })?;
     let can_origin = crate::kv_origin::can_read_origin();
     let origin_readable = crate::kv_origin::origin_readable();
+    let remaining_budget = crate::kv_origin::remaining_scoped_request_budget()
+        .unwrap_or(crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS);
     execute_sync_upload_transcode_with_io(
         transcode_overlay_writes_enabled(),
         can_origin,
-        crate::kv_origin::remaining_request_budget(),
+        remaining_budget,
         unix_now(),
         &mut lock,
         metadata,
         || transcode_overlay_exists_on_edge(hash),
         || transcode_overlay_exists_at_origin(hash),
-        put_blob_metadata_returning,
+        |meta, inline_target| {
+            if inline_target {
+                put_blob_metadata_with_observed_transcode_returning(
+                    meta,
+                    observed_status,
+                    observed_generation,
+                )
+            } else {
+                put_blob_metadata_returning(meta)
+            }
+        },
         || get_base_blob_metadata_origin_preferred(hash),
         |base, expect_existing, min_write_seq, written_generation, written_seq| {
             let key = transcode_status_key(hash);
@@ -3860,7 +3941,7 @@ fn execute_sync_upload_transcode_with_io(
     metadata: &mut BlobMetadata,
     edge_overlay_exists: impl FnMut() -> Result<bool>,
     origin_overlay_exists: impl FnMut() -> Result<Option<bool>>,
-    mut persist_base: impl FnMut(&BlobMetadata) -> Result<BlobMetadata>,
+    mut persist_base: impl FnMut(&BlobMetadata, bool) -> Result<BlobMetadata>,
     load_base: impl FnOnce() -> Result<Option<BlobMetadata>>,
     run_overlay: impl FnOnce(
         &TranscodeState,
@@ -3879,10 +3960,10 @@ fn execute_sync_upload_transcode_with_io(
         origin_overlay_exists,
     )? {
         TranscodeWriteTarget::Inline => {
-            // Serialize the actual inline base-blob write under `TranscodeWriteLock`
-            // and use the actual committed state (after preserving any newer inline
-            // generation) for both the caller response and the lock watermark.
-            let committed = match persist_base(metadata) {
+            // Serialize the actual inline base-blob write under `TranscodeWriteLock`,
+            // revalidating observed `(status, generation)` on every CAS attempt, and
+            // use the actual committed state for both the caller response and watermark.
+            let committed = match persist_base(metadata, true) {
                 Ok(committed) => committed,
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
@@ -3956,7 +4037,7 @@ fn execute_sync_upload_transcode_with_io(
             if let Some(state) = &final_state {
                 state.apply_to(metadata);
             }
-            let committed = persist_base(metadata)?;
+            let committed = persist_base(metadata, false)?;
             *metadata = committed;
             if let Some(state) = &final_state {
                 state.apply_to(metadata);
@@ -7594,40 +7675,43 @@ mod tests {
             .expect("acquires released lock")
         };
 
-        // At t0 + 5 (inside 60s settle window): flag-ON writer refuses to seed a brand-new
-        // overlay from potentially lagging origin gen=10.
-        let mut lock_early = take_lock(t0 + 5);
-        lock_early.disarm_drop();
-        let early_err = super::execute_transcode_status_update_with_io(
-            true,
-            true,
-            t0 + 5,
-            &mut lock_early,
-            || Ok(false),
-            || Ok(Some(false)),
-            |_| panic!("flag-on targets overlay"),
-            || panic!("must defer migration before reading lagging base"),
-            |_, _, _, _, _, _| panic!("must defer migration"),
-        )
-        .unwrap_err();
-        assert!(early_err.to_string().contains("has not settled"));
-        // Releasing this no-op keeps uncertain_inline_at=t0 without extending it.
-        lock_early
-            .release_with_io(
-                || t0 + 6,
-                |val, _| {
-                    let g = lock_gen.get();
-                    lock_gen.set(g + 1);
-                    *lock_store.borrow_mut() = Some((val.into_bytes(), g));
-                    Ok(())
-                },
-                || panic!("watermark still live"),
+        // Inside the full 180s KV origin visibility window (both at t0 + 5 and at t0 + 61,
+        // beyond the 60s fallback quiet margin): flag-ON writer still refuses to seed a
+        // brand-new overlay from potentially lagging origin gen=10.
+        for elapsed in [5u64, TRANSCODE_FALLBACK_MIN_QUIET_SECS + 1] {
+            let mut lock_early = take_lock(t0 + elapsed);
+            lock_early.disarm_drop();
+            let early_err = super::execute_transcode_status_update_with_io(
+                true,
+                true,
+                t0 + elapsed,
+                &mut lock_early,
+                || Ok(false),
+                || Ok(Some(false)),
+                |_| panic!("flag-on targets overlay"),
+                || panic!("must defer migration before reading lagging base"),
+                |_, _, _, _, _, _| panic!("must defer migration"),
             )
-            .unwrap();
+            .unwrap_err();
+            assert!(early_err.to_string().contains("has not settled"));
+            // Releasing this no-op keeps uncertain_inline_at=t0 without extending it.
+            lock_early
+                .release_with_io(
+                    || t0 + elapsed + 1,
+                    |val, _| {
+                        let g = lock_gen.get();
+                        lock_gen.set(g + 1);
+                        *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                        Ok(())
+                    },
+                    || panic!("watermark still live"),
+                )
+                .unwrap();
+        }
 
-        // After 60s settle window:
+        // After the full 180s origin visibility window (TRANSCODE_RELEASE_RECORD_TTL):
         // Outcome A (committed): origin shows gen=20 (attempts=2) -> migrates to attempts=3.
-        let t_settled = t0 + TRANSCODE_FALLBACK_MIN_QUIET_SECS + 1;
+        let t_settled = t0 + super::TRANSCODE_RELEASE_RECORD_TTL.as_secs();
         let overlay_committed: RefCell<Option<(String, u64)>> = RefCell::new(None);
         let mut lock_committed = take_lock(t_settled);
         lock_committed.disarm_drop();
@@ -7758,16 +7842,18 @@ mod tests {
         super::execute_sync_upload_transcode_with_io(
             false,
             true,
-            crate::kv_origin::MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION,
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
             t0,
             &mut lock_sync,
             &mut caller_meta,
             || Ok(false),
             || Ok(Some(false)),
-            |meta| {
-                // Exercise the actual production `put_blob_metadata_with_io` closure!
-                super::put_blob_metadata_with_io(
+            |meta, inline_target| {
+                assert!(inline_target);
+                // Exercise the actual production observed-transcode guard!
+                super::put_blob_metadata_with_observed_transcode_io(
                     meta,
+                    Some((Some(crate::blossom::TranscodeStatus::Failed), Some(20))),
                     &mut || Ok(base_store.borrow().clone()),
                     &mut |json, expected, _| {
                         let mut slot = base_store.borrow_mut();
@@ -8121,27 +8207,59 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_upload_origin_budget_bounds_cumulative_retries_within_fastly_limit() {
+    fn duplicate_upload_origin_budget_bounds_cumulative_retries_without_capping_unscoped_callers() {
         let _scope = crate::request_bindings::begin();
         let t0 = 1_700_000_000u64;
 
-        // 1. Cumulative KV origin lookups across independent retry loops stop strictly at
-        //    MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION (28), preserving headroom for non-KV backends
-        //    within Fastly's 32-backend-request ceiling.
+        // 1. Unscoped callers (such as archive_import's 30-read worst-case settlement)
+        //    are NOT throttled by the duplicate-upload 28-request cap.
         crate::kv_origin::test_origin::with_lookup(Box::new(|_| Ok(None)), || {
-            for _ in 0..crate::kv_origin::MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION {
-                assert!(crate::kv_origin::lookup("blob:test").is_ok());
+            assert_eq!(crate::kv_origin::remaining_scoped_request_budget(), None);
+            for _ in 0..30 {
+                assert!(crate::kv_origin::lookup("archive:test").is_ok());
             }
-            assert_eq!(
-                crate::kv_origin::request_count(),
-                crate::kv_origin::MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION
-            );
-            assert_eq!(crate::kv_origin::remaining_request_budget(), 0);
-            let err = crate::kv_origin::lookup("blob:test").unwrap_err();
-            assert!(err.to_string().contains("request budget exhausted"));
+            assert_eq!(crate::kv_origin::request_count(), 30);
+
+            // 2. Inside a duplicate-upload cap scope, cumulative KV origin lookups stop
+            //    strictly at DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS (28), and nested scopes
+            //    cannot widen the remaining budget.
+            {
+                let _outer = crate::kv_origin::scope_request_cap(
+                    crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+                );
+                for _ in 0..10 {
+                    assert!(crate::kv_origin::lookup("blob:test").is_ok());
+                }
+                assert_eq!(
+                    crate::kv_origin::remaining_scoped_request_budget(),
+                    Some(crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS - 10)
+                );
+                {
+                    let _inner = crate::kv_origin::scope_request_cap(
+                        crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+                    );
+                    assert_eq!(
+                        crate::kv_origin::remaining_scoped_request_budget(),
+                        Some(crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS - 10)
+                    );
+                    for _ in 0..(crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS - 10) {
+                        assert!(crate::kv_origin::lookup("blob:test").is_ok());
+                    }
+                    assert_eq!(crate::kv_origin::remaining_scoped_request_budget(), Some(0));
+                    let err = crate::kv_origin::lookup("blob:test").unwrap_err();
+                    assert!(err.to_string().contains("request budget exhausted"));
+                }
+                // After inner drop, outer scope is also exhausted (all 28 spent).
+                assert_eq!(crate::kv_origin::remaining_scoped_request_budget(), Some(0));
+                let err = crate::kv_origin::lookup("blob:test").unwrap_err();
+                assert!(err.to_string().contains("request budget exhausted"));
+            }
+            // After outer drop, unscoped callers work normally again.
+            assert_eq!(crate::kv_origin::remaining_scoped_request_budget(), None);
+            assert!(crate::kv_origin::lookup("archive:after").is_ok());
         });
 
-        // 2. When prior duplicate-upload retries leave fewer than MIN_UPLOAD_SYNC_ORIGIN_BUDGET
+        // 3. When prior duplicate-upload retries leave fewer than MIN_UPLOAD_SYNC_ORIGIN_BUDGET
         //    (8) origin requests, overlay sync fails retryably BEFORE mutating the overlay.
         let mut meta = status_fixture();
         let mut lock = super::TranscodeWriteLock::fresh("transcode-lock:v1:dup-b".into(), t0);
@@ -8155,12 +8273,148 @@ mod tests {
             &mut meta,
             || Ok(false),
             || Ok(Some(false)),
-            |_| panic!("must fail before persisting base"),
+            |_, _| panic!("must fail before persisting base"),
             || panic!("must fail before reading base or mutating overlay"),
             |_, _, _, _, _| panic!("must fail before mutating overlay"),
         )
         .unwrap_err();
         assert!(err.to_string().contains("request budget low"));
+    }
+
+    #[test]
+    fn inline_upload_sync_preserves_same_generation_viewer_admission_and_rejects_lagging_base() {
+        use std::cell::RefCell;
+
+        let t0 = 1_700_000_000u64;
+
+        // Case A (ResetPending): clean reupload observed Failed(20) and prepared Pending(20),
+        // while viewer admission concurrently committed Processing(20) (SAME generation 20).
+        let mut admitted = status_fixture();
+        admitted.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        admitted.transcode_generation = Some(20);
+        admitted.transcode_attempt_count = 1;
+        let store_reset: RefCell<Option<(String, u64)>> =
+            RefCell::new(Some((serde_json::to_string(&admitted).unwrap(), 4)));
+
+        let mut clean_reupload_meta = status_fixture();
+        clean_reupload_meta.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        clean_reupload_meta.transcode_generation = Some(20);
+        clean_reupload_meta.transcode_attempt_count = 0;
+        clean_reupload_meta.dim = Some("1080x1920".into());
+
+        let mut lock_a = super::TranscodeWriteLock::fresh("transcode-lock:v1:adm-a".into(), t0);
+        lock_a.disarm_drop();
+        super::execute_sync_upload_transcode_with_io(
+            false,
+            true,
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+            t0,
+            &mut lock_a,
+            &mut clean_reupload_meta,
+            || Ok(false),
+            || Ok(Some(false)),
+            |meta, inline_target| {
+                assert!(inline_target);
+                super::put_blob_metadata_with_observed_transcode_io(
+                    meta,
+                    Some((Some(crate::blossom::TranscodeStatus::Failed), Some(20))),
+                    &mut || Ok(store_reset.borrow().clone()),
+                    &mut |json, expected, _| {
+                        let mut slot = store_reset.borrow_mut();
+                        if slot.as_ref().map(|(_, g)| *g) != expected {
+                            return Ok(false);
+                        }
+                        *slot = Some((json, expected.unwrap_or(0) + 1));
+                        Ok(true)
+                    },
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+            || panic!("flag-off stays inline"),
+            |_, _, _, _, _| panic!("flag-off stays inline"),
+        )
+        .unwrap();
+        assert_eq!(
+            clean_reupload_meta.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Processing),
+            "clean reupload must not overwrite same-generation viewer admission back to Pending"
+        );
+        assert_eq!(clean_reupload_meta.transcode_generation, Some(20));
+        assert_eq!(clean_reupload_meta.transcode_attempt_count, 1);
+        assert_eq!(clean_reupload_meta.dim.as_deref(), Some("1080x1920"));
+        let stored_a: crate::blossom::BlobMetadata =
+            serde_json::from_str(&store_reset.borrow().as_ref().unwrap().0).unwrap();
+        assert_eq!(
+            stored_a.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Processing)
+        );
+        assert_eq!(
+            lock_a.committed_inline_status,
+            Some(crate::blossom::TranscodeStatus::Processing)
+        );
+
+        // Case B (RecordFailure): duplicate upload observed Pending(20) and prepared Failed(20),
+        // while viewer admission concurrently committed Processing(20) (SAME generation 20).
+        let store_fail: RefCell<Option<(String, u64)>> =
+            RefCell::new(Some((serde_json::to_string(&admitted).unwrap(), 4)));
+        let mut fail_meta = status_fixture();
+        fail_meta.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
+        fail_meta.transcode_generation = Some(20);
+        fail_meta.transcode_error_code = Some("upload_failed".into());
+        fail_meta.transcode_attempt_count = 1;
+
+        let mut lock_b = super::TranscodeWriteLock::fresh("transcode-lock:v1:adm-b".into(), t0);
+        lock_b.disarm_drop();
+        super::execute_sync_upload_transcode_with_io(
+            false,
+            true,
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+            t0,
+            &mut lock_b,
+            &mut fail_meta,
+            || Ok(false),
+            || Ok(Some(false)),
+            |meta, inline_target| {
+                assert!(inline_target);
+                super::put_blob_metadata_with_observed_transcode_io(
+                    meta,
+                    Some((Some(crate::blossom::TranscodeStatus::Pending), Some(20))),
+                    &mut || Ok(store_fail.borrow().clone()),
+                    &mut |json, expected, _| {
+                        let mut slot = store_fail.borrow_mut();
+                        if slot.as_ref().map(|(_, g)| *g) != expected {
+                            return Ok(false);
+                        }
+                        *slot = Some((json, expected.unwrap_or(0) + 1));
+                        Ok(true)
+                    },
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+            || panic!("flag-off stays inline"),
+            |_, _, _, _, _| panic!("flag-off stays inline"),
+        )
+        .unwrap();
+        assert_eq!(
+            fail_meta.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Processing),
+            "upload failure sync must not overwrite same-generation viewer admission"
+        );
+        assert_eq!(fail_meta.transcode_error_code, None);
+
+        // Case C (lagging read): inline base returns gen=10 < observed gen=20 -> fails closed.
+        let mut lagging = status_fixture();
+        lagging.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        lagging.transcode_generation = Some(10);
+        let lagging_json = serde_json::to_string(&lagging).unwrap();
+        let err = super::put_blob_metadata_with_observed_transcode_io(
+            &clean_reupload_meta,
+            Some((Some(crate::blossom::TranscodeStatus::Failed), Some(20))),
+            &mut || Ok(Some((lagging_json.clone(), 2))),
+            &mut |_, _, _| panic!("lagging inline base must fail closed before writing"),
+        )
+        .unwrap_err();
+        assert!(err.contains("lagging behind observed upload state"));
     }
 
     #[test]
@@ -8191,13 +8445,14 @@ mod tests {
         super::execute_sync_upload_transcode_with_io(
             false,
             true,
-            crate::kv_origin::MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION,
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
             t0,
             &mut lock_clean,
             &mut reset_blob,
             || Ok(false),
             || Ok(Some(false)),
-            |meta| {
+            |meta, inline_target| {
+                assert!(inline_target);
                 *persisted_base.borrow_mut() = Some(meta.clone());
                 Ok(meta.clone())
             },

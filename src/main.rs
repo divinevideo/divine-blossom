@@ -4579,6 +4579,9 @@ fn publish_upload_service_upload_with_policy(
 
     // Reuse the authoritative metadata read from the eligibility check.
     if let Some(mut metadata) = existing_metadata {
+        let _origin_cap = crate::kv_origin::scope_request_cap(
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+        );
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
