@@ -1073,6 +1073,41 @@ type JsonOverwrite<'a> =
 type JsonFallback<'a, 'b> =
     StaleGenerationFallback<&'b mut JsonConfirm<'a>, &'b mut JsonOverwrite<'a>>;
 
+/// Resolve a `JsonRead::OriginPreferred` lookup: use the KV origin entry when
+/// present (including explicit `"null"` fences), propagate origin errors, and fall
+/// through to edge KV when origin is unconfigured or returns HTTP 404 (so an
+/// established edge-visible overlay carrying its real KV generation can still be
+/// updated via generation-conditional CAS while origin read-after-write lags).
+fn resolve_origin_preferred_lookup(
+    operation: &str,
+    origin_lookup: impl FnOnce() -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
+    edge_lookup: impl FnOnce() -> std::result::Result<Option<(String, u64)>, String>,
+    origin_reads: &std::cell::Cell<u32>,
+    origin_unconfigured: &std::cell::Cell<u32>,
+    origin_errors: &std::cell::Cell<u32>,
+) -> std::result::Result<Option<(String, u64)>, String> {
+    match origin_lookup() {
+        Ok(Some(Some(entry))) => {
+            origin_reads.set(origin_reads.get() + 1);
+            let body = String::from_utf8(entry.body)
+                .map_err(|_| format!("Invalid UTF-8 for {operation}"))?;
+            Ok(Some((body, entry.generation)))
+        }
+        Ok(Some(None)) => {
+            origin_reads.set(origin_reads.get() + 1);
+            edge_lookup()
+        }
+        Ok(None) => {
+            origin_unconfigured.set(origin_unconfigured.get() + 1);
+            edge_lookup()
+        }
+        Err(error) => {
+            origin_errors.set(origin_errors.get() + 1);
+            Err(format!("Failed to load {operation}: {error}"))
+        }
+    }
+}
+
 /// Keep provider I/O separate from the read-modify-write transaction so tests can
 /// deterministically interleave a concurrent writer at the storage boundary.
 fn with_json_store_io<R>(
@@ -1155,29 +1190,25 @@ fn with_json_store_io<R>(
                 return Ok(read);
             }
             if matches!(read, JsonRead::OriginPreferred) {
-                match crate::kv_origin::lookup(key) {
-                    Ok(Some(origin)) => {
-                        origin_reads.set(origin_reads.get() + 1);
-                        let read = origin
-                            .map(|entry| {
-                                String::from_utf8(entry.body)
-                                    .map(|body| (body, entry.generation))
-                                    .map_err(|_| format!("Invalid UTF-8 for {operation}"))
-                            })
-                            .transpose()?;
-                        tracker
-                            .borrow_mut()
-                            .read(read.as_ref().map(|(_, generation)| *generation));
-                        return Ok(read);
-                    }
-                    Ok(None) => {
-                        origin_unconfigured.set(origin_unconfigured.get() + 1);
-                    }
-                    Err(error) => {
-                        origin_errors.set(origin_errors.get() + 1);
-                        return Err(format!("Failed to load {operation}: {error}"));
-                    }
-                }
+                let read = resolve_origin_preferred_lookup(
+                    operation,
+                    || crate::kv_origin::lookup(key),
+                    || match observe_kv(KvOperation::Lookup, store.lookup(key)) {
+                        Ok(mut lookup) => {
+                            let generation = lookup.current_generation();
+                            Ok(Some((lookup.take_body().into_string(), generation)))
+                        }
+                        Err(KVStoreError::ItemNotFound) => Ok(None),
+                        Err(error) => Err(format!("Failed to load {operation}: {error}")),
+                    },
+                    &origin_reads,
+                    &origin_unconfigured,
+                    &origin_errors,
+                )?;
+                tracker
+                    .borrow_mut()
+                    .read(read.as_ref().map(|(_, generation)| *generation));
+                return Ok(read);
             }
             // After a lost write the edge copy may be stale, so re-read from the origin when it is
             // configured and reachable; otherwise keep reading the edge as before.
@@ -1663,7 +1694,7 @@ fn decide_transcode_write_target_with_io(
     }
     if abandoned_guard_active {
         return Err(BlossomError::MetadataError(
-            "abandoned transcode lock holder has not settled; retry".into(),
+            TRANSCODE_ABANDONED_LOCK_DEFER_ERROR.into(),
         ));
     }
     Ok(TranscodeWriteTarget::Inline)
@@ -2928,6 +2959,10 @@ pub fn update_transcode_status(hash: &str, status: crate::blossom::TranscodeStat
 const TRANSCODE_ADMISSION_OPERATION: &str = "transcode admission";
 pub(crate) const TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR: &str =
     "transcode admission origin read budget unavailable";
+const TRANSCODE_ABANDONED_LOCK_DEFER_ERROR: &str =
+    "abandoned transcode lock holder has not settled; retry";
+const TRANSCODE_UNCERTAIN_INLINE_DEFER_ERROR: &str =
+    "recent uncertain inline transcode write has not settled; retry";
 
 /// Record admission only while the status observed before dispatch is unchanged.
 /// A fast worker callback must not be overwritten by its slower admission response.
@@ -3183,14 +3218,16 @@ pub(crate) fn is_transcode_admission_cas_conflict(error: &BlossomError) -> bool 
 }
 
 /// Returns true when `mark_transcode_admitted` hit a condition that is advisory
-/// once a durable queue acknowledgment exists (CAS retry exhaustion or spent
-/// secret-store budget for origin base seeding).
+/// once a durable queue acknowledgment exists (CAS retry exhaustion, spent
+/// secret-store budget for origin base seeding, or lock deferral windows).
 pub(crate) fn is_transcode_admission_advisory_skip(error: &BlossomError) -> bool {
     is_transcode_admission_cas_conflict(error)
         || matches!(
             error,
             BlossomError::MetadataError(message)
                 if message == TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR
+                    || message == TRANSCODE_ABANDONED_LOCK_DEFER_ERROR
+                    || message == TRANSCODE_UNCERTAIN_INLINE_DEFER_ERROR
         )
 }
 
@@ -8193,6 +8230,140 @@ mod tests {
             .unwrap();
             assert_eq!(outcome, StatusUpdateOutcome::Applied);
         }
+
+        // 3b. Established edge-visible overlay when configured KV origin still returns 404:
+        //     Exercises the actual production `resolve_origin_preferred_lookup` path so both
+        //     flag-ON and flag-OFF commit a generation-conditional CAS against the edge record,
+        //     preserve explicit `"null"` fences, and still reject absent overlays.
+        for overlay_flag in [true, false] {
+            let mut edge_processing = super::TranscodeState::from_blob_with_media(&base_blob);
+            edge_processing.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+            edge_processing.transcode_generation = Some(10);
+            let edge_store: RefCell<Option<(String, u64)>> = RefCell::new(Some((
+                serde_json::to_string(&edge_processing).unwrap(),
+                7,
+            )));
+            let origin_reads = std::cell::Cell::new(0u32);
+            let origin_unconfigured = std::cell::Cell::new(0u32);
+            let origin_errors = std::cell::Cell::new(0u32);
+            let mut lock_edge_hit = make_abandoned_lock(t_takeover);
+            let outcome = super::execute_transcode_status_update_with_io(
+                overlay_flag,
+                true,
+                t_takeover,
+                &mut lock_edge_hit,
+                || Ok(edge_store.borrow().is_some()),
+                || Ok(Some(false)),
+                |_| panic!("edge-visible overlay must not write inline"),
+                || Ok(Some(base_blob.clone())),
+                |base, expect_existing, min_seq, lock, written_gen, written_seq| {
+                    assert!(expect_existing);
+                    assert!(!lock.permits_stale_fallback(t_takeover, Some(10), 1));
+                    let mut confirm = || None;
+                    let mut overwrite = |_, _| Ok(false);
+                    let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+                    super::update_transcode_status_with_io_tracked(
+                        base,
+                        crate::blossom::TranscodeStatus::Complete,
+                        None,
+                        None,
+                        super::TranscodeMetadataUpdate {
+                            generation: Some(20),
+                            ..Default::default()
+                        },
+                        expect_existing,
+                        min_seq,
+                        &mut || {
+                            super::resolve_origin_preferred_lookup(
+                                "transcode status",
+                                || Ok(Some(None)), // configured KV origin returns 404
+                                || Ok(edge_store.borrow().clone()),
+                                &origin_reads,
+                                &origin_unconfigured,
+                                &origin_errors,
+                            )
+                        },
+                        &mut |json, expected, _| {
+                            assert_eq!(expected, Some(7));
+                            let mut slot = edge_store.borrow_mut();
+                            if slot.as_ref().map(|(_, g)| *g) != expected {
+                                return Ok(false);
+                            }
+                            *slot = Some((json, 8));
+                            Ok(true)
+                        },
+                        &mut fallback,
+                        written_gen,
+                        written_seq,
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, StatusUpdateOutcome::Applied);
+            assert_eq!(origin_reads.get(), 1);
+            let updated: super::TranscodeState =
+                serde_json::from_str(&edge_store.borrow().as_ref().unwrap().0).unwrap();
+            assert_eq!(
+                updated.transcode_status,
+                Some(crate::blossom::TranscodeStatus::Complete)
+            );
+            assert_eq!(updated.transcode_generation, Some(20));
+        }
+
+        // Edge `"null"` fence + origin 404 preserves the erasure fence without writing.
+        {
+            let origin_reads = std::cell::Cell::new(0u32);
+            let origin_unconfigured = std::cell::Cell::new(0u32);
+            let origin_errors = std::cell::Cell::new(0u32);
+            let written_gen = std::cell::Cell::new(None::<Option<u64>>);
+            let written_seq = std::cell::Cell::new(0u64);
+            let mut confirm = || None;
+            let mut overwrite = |_, _| Ok(false);
+            let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+            let base = super::TranscodeState::from_blob_with_media(&base_blob);
+            let outcome = super::update_transcode_status_with_io_tracked(
+                &base,
+                crate::blossom::TranscodeStatus::Complete,
+                None,
+                None,
+                super::TranscodeMetadataUpdate {
+                    generation: Some(20),
+                    ..Default::default()
+                },
+                true,
+                0,
+                &mut || {
+                    super::resolve_origin_preferred_lookup(
+                        "transcode status",
+                        || Ok(Some(None)),
+                        || Ok(Some(("null".to_string(), 9))),
+                        &origin_reads,
+                        &origin_unconfigured,
+                        &origin_errors,
+                    )
+                },
+                &mut |_, _, _| panic!("edge null fence must never be overwritten"),
+                &mut fallback,
+                &written_gen,
+                &written_seq,
+            )
+            .unwrap();
+            assert_eq!(outcome, None);
+        }
+
+        // Admission advisory-skip classifier covers abandoned-lock and uncertain-inline deferrals
+        // so durable queue-acknowledged admissions return 202 instead of HTTP 500.
+        assert!(super::is_transcode_admission_advisory_skip(
+            &crate::error::BlossomError::MetadataError(
+                super::TRANSCODE_ABANDONED_LOCK_DEFER_ERROR.into()
+            )
+        ));
+        assert!(super::is_transcode_admission_advisory_skip(
+            &crate::error::BlossomError::MetadataError(
+                super::TRANSCODE_UNCERTAIN_INLINE_DEFER_ERROR.into()
+            )
+        ));
 
         // 4. Once t0 + 360 elapses, both flag-ON migration and flag-OFF inline writes resume.
         let mut lock_settled_on = make_abandoned_lock(t_settled);
