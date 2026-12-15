@@ -4171,3 +4171,157 @@ Deno.test("SQL upgrade backfills singular-owner held rows without re-indexing ex
     db.close();
   }
 });
+
+async function mirrorFixture() {
+  const ctx = await setup();
+  const { origin, catalog, blobs, purger, adminToken, now } = ctx;
+  const bytes = new Uint8Array([9, 7, 3]);
+  const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  const sk = generateSecretKey();
+  const owner = getPublicKey(sk);
+  const app = createApp({
+    origin,
+    catalog,
+    blobs,
+    purger,
+    secrets: { adminToken },
+    now: () => now,
+    writesEnabled: true,
+    upstreams: {
+      fetcher: () =>
+        Promise.resolve(new Response(bytes, { headers: { "content-type": "image/jpeg" } })),
+    },
+  });
+  const mirror = () =>
+    app(
+      new Request(origin + "/mirror", {
+        method: "PUT",
+        headers: {
+          authorization: blossomAuth(sk, "mirror", now),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ url: "https://cdn.example.com/clip.jpg" }),
+      }),
+    );
+  const vanish = () =>
+    app(
+      new Request(origin + "/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+        body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+      }),
+    );
+  return { ...ctx, app, mirror, vanish, bytes, hash, sk, owner };
+}
+
+Deno.test("a delayed mirror cannot write bytes behind a completed account erasure", async () => {
+  const { db, blobs, purger, catalog, app, mirror, vanish, origin, now, sk, owner, bytes, hash } =
+    await mirrorFixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const write = blobs.write.bind(blobs);
+  let writes = 0;
+  blobs.write = async (...args) => {
+    if (++writes === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    await write(...args);
+  };
+  try {
+    const first = mirror();
+    await entered.promise;
+    const reserved = await catalog.get(hash);
+    const competing = await mirror();
+    const during = await vanish();
+    const pending = await during.json();
+    equal(competing.status, 409);
+    equal(during.status, 202);
+    equal([pending.vanished, pending.pending, pending.fully_deleted], [false, 1, 0]);
+    equal(reserved?.owners, [owner]);
+    equal(Boolean(reserved?.gate), true);
+    equal((await app(new Request(origin + "/" + hash))).status, 404);
+    equal(
+      (await app(
+        new Request(origin + "/upload", {
+          method: "PUT",
+          body: bytes,
+          headers: { authorization: blossomAuth(sk, "upload", now, hash) },
+        }),
+      )).status,
+      503,
+    );
+    equal(
+      (await app(
+        new Request(origin + "/" + hash, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(sk, "delete", now, hash) },
+        }),
+      )).status,
+      409,
+    );
+    equal(blobs.deletedPrefixes, []);
+    release.resolve();
+    equal((await first).status, 200);
+    equal((await catalog.get(hash))?.gate, null);
+    equal((await mirror()).status, 200);
+    equal(writes, 1);
+    const done = await vanish();
+    equal(done.status, 200);
+    const result = await done.json();
+    equal([result.vanished, result.fully_deleted, result.pending, result.errors], [true, 1, 0, 0]);
+    equal(blobs.deletedPrefixes, [hash]);
+    equal(purger.purged, [hash]);
+    equal((await (await vanish()).json()).fully_deleted, 0);
+    equal(blobs.store.has(hash), false);
+  } finally {
+    release.resolve();
+    db.close();
+  }
+});
+
+Deno.test("a lost mirror write reply keeps the hash gated and erasure pending", async () => {
+  const { db, blobs, catalog, mirror, vanish, hash } = await mirrorFixture();
+  const write = blobs.write.bind(blobs);
+  blobs.write = async (...args) => {
+    await write(...args);
+    throw new Error("lost mirror write reply");
+  };
+  try {
+    equal((await mirror()).status, 503);
+    equal(blobs.store.has(hash), true);
+    equal(Boolean((await catalog.get(hash))?.gate), true);
+    equal((await mirror()).status, 409);
+    equal((await vanish()).status, 202);
+    equal(blobs.deletedPrefixes, []);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("a mirror checks quarantine before storage and again before publication", async () => {
+  const { db, blobs, catalog, mirror, vanish, hash, now } = await mirrorFixture();
+  const cas = catalog.cas.bind(catalog);
+  const write = blobs.write.bind(blobs);
+  try {
+    catalog.cas = async (...args) => {
+      await catalog.addQuarantineHold(hash, "before-reservation", now);
+      return await cas(...args);
+    };
+    equal((await mirror()).status, 409);
+    equal(blobs.store.has(hash), false);
+    equal(await catalog.get(hash), null);
+    catalog.cas = cas;
+    await catalog.removeQuarantineHold(hash, "before-reservation");
+    blobs.write = async (...args) => {
+      await write(...args);
+      await catalog.addQuarantineHold(hash, "during-write", now);
+    };
+    equal((await mirror()).status, 409);
+    equal(Boolean((await catalog.get(hash))?.gate), true);
+    equal((await vanish()).status, 202);
+    equal(blobs.deletedPrefixes, []);
+  } finally {
+    db.close();
+  }
+});

@@ -147,6 +147,11 @@ The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authoriz
 Unrestricted keys without a bucket mapping and mismatched configurations leave erasure pending
 without listing or deleting versions.
 
+A new `PUT /mirror` reserves the hash and indexes its owner before writing media. During the write,
+a competing mirror or owner delete returns `409` and admin vanish returns `202`. If storage loses
+the write acknowledgement, the reservation stays in place. Reconcile the object and catalog before
+retrying erasure. The writer claim expiring does not clear this reservation.
+
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.
 Measure subrequests and duration for an admin vanish request that scans held pages, detaches owners

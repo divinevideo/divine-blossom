@@ -326,7 +326,7 @@ export class B2Catalog implements Catalog {
       throw new Error("invalid revision");
     }
 
-    // Retain the sole writer's claim while a direct upload stores its
+    // Retain the sole writer's claim while an upload or mirror stores its
     // bytes. A stale creation attempt cannot obstruct the final CAS.
     const token = options?.publication;
     const reservation = token && this.reservations.get(token);
@@ -369,7 +369,7 @@ export class B2Catalog implements Catalog {
     // so an ambiguous write retains the claim for the rest of its lease.
     const written = exclusive &&
       await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
-    if (written === true && token && decoded.gate === token.gate && !decoded.owners.length) {
+    if (written === true && token && decoded.gate === token.gate) {
       this.reservations.set(token, {
         hash: normalizedHash,
         revision: decoded.revision,

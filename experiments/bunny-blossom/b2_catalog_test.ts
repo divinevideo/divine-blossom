@@ -1064,7 +1064,7 @@ Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async
   equal(await catalog.ownerGeneration(OWNER) !== before, true);
 });
 
-Deno.test("direct B2 publication survives a competing stale claim and a lost release", async () => {
+async function checkB2Publication(action: "upload" | "mirror") {
   const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
   let lost = false;
   const catalog = new B2Catalog({
@@ -1087,8 +1087,8 @@ Deno.test("direct B2 publication survives a competing stale claim and a lost rel
   const event = finalizeEvent({
     kind: 24242,
     created_at: ROW.uploaded,
-    content: "upload",
-    tags: [["t", "upload"], ["expiration", String(ROW.uploaded + 60)], ["x", hash]],
+    content: action,
+    tags: [["t", action], ["expiration", String(ROW.uploaded + 60)], ["x", hash]],
   }, generateSecretKey());
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
@@ -1114,10 +1114,15 @@ Deno.test("direct B2 publication survives a competing stale claim and a lost rel
     catalog,
     writesEnabled: true,
     secrets: {},
+    upstreams: {
+      fetcher: () =>
+        Promise.resolve(new Response(body, { headers: { "content-type": "image/jpeg" } })),
+    },
     now: () => ROW.uploaded,
     blobs: {
       read: () => Promise.resolve(new Response(body)),
       write: () => {
+        equal(lost, false);
         writes++;
         stale = contender.cas(hash, null, { ...ROW, hash });
         return paused.promise;
@@ -1126,24 +1131,31 @@ Deno.test("direct B2 publication survives a competing stale claim and a lost rel
   });
   const post = () =>
     app(
-      new Request("https://media.invalid/upload", {
+      new Request("https://media.invalid/" + action, {
         method: "PUT",
-        body,
+        body: action === "mirror"
+          ? JSON.stringify({ url: "https://cdn.example.com/pic.jpg" })
+          : body,
         headers: {
           authorization: `Nostr ${btoa(JSON.stringify(event))}`,
-          "content-type": "image/jpeg",
+          "content-type": action === "mirror" ? "application/json" : "image/jpeg",
         },
       }),
     );
   const first = await post();
   resume.resolve();
   equal(await stale, false);
-  equal(first.status, 201);
+  equal(first.status, action === "mirror" ? 200 : 201);
   equal(lost, true);
   equal((await catalog.get(hash))?.gate, null);
   equal((await post()).status, 200);
   equal(writes, 1);
-});
+}
+
+for (const action of ["upload", "mirror"] as const) {
+  Deno.test(`B2 ${action} publication survives a competing stale claim and a lost release`, () =>
+    checkB2Publication(action));
+}
 
 Deno.test("malformed B2 owner entries inside and at the page boundary do not hide holds", async () => {
   const { objects, fetcher } = createFakeS3Fetcher("divine-blossom-kv");

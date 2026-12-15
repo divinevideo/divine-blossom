@@ -80,6 +80,10 @@ function isDetachedDeletion(row: BlobRecord | null): boolean {
   return row?.status === "deleted" && row.owners.length === 0;
 }
 
+function isUnpublished(row: BlobRecord): boolean {
+  return Boolean(row.gate && (!row.owners.length || row.gate.startsWith("mirror:")));
+}
+
 function isUploadUnavailable(row: BlobRecord | null): boolean {
   return Boolean(row?.gate || (row?.status === "deleted" && !canReplaceOwnerDeletion(row)));
 }
@@ -1234,17 +1238,42 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
 
     const contentType = req.headers.get("content-type")?.trim() || "application/octet-stream";
+    return await publishStoredBlob(
+      "upload",
+      hash,
+      owner,
+      body,
+      contentType,
+      encodingRequested,
+      old?.revision ?? null,
+    );
+  }
+
+  async function publishStoredBlob(
+    source: "upload" | "mirror",
+    hash: string,
+    owner: string,
+    body: Uint8Array<ArrayBuffer>,
+    contentType: string,
+    encodingRequested: boolean,
+    previousRevision: number | null,
+  ): Promise<Response> {
     const isVideo = isVideoMimeType(contentType);
     const isTranscribable = isTranscribableMimeType(contentType);
-    const gate = crypto.randomUUID();
+    const mirror = source === "mirror";
+    const unavailable = (error: string) =>
+      mirror ? jsonResp(409, { error }) : uploadUnavailable(error);
+    const gate = mirror ? `mirror:${crypto.randomUUID()}` : crypto.randomUUID();
     const publication = { gate };
     const row: BlobRecord = {
-      revision: (old?.revision ?? 0) + 1,
+      revision: (previousRevision ?? 0) + 1,
       hash,
       size: body.length,
       type: contentType,
       uploaded: now(),
-      owners: [],
+      // Index the mirror owner before writing so vanish remains pending
+      // until the write settles. The gate hides it from ordinary readers.
+      owners: mirror ? [owner] : [],
       status: "pending",
       ageRestricted: false,
       held: false,
@@ -1256,12 +1285,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     };
 
     if (
-      !await config.catalog.cas(hash, old?.revision ?? null, row, {
+      !await config.catalog.cas(hash, previousRevision, row, {
         requireUnquarantined: true,
         publication,
       })
     ) {
-      return uploadUnavailable("concurrent parent change");
+      return unavailable("concurrent parent change");
     }
 
     // Any lost storage reply retains the gate — never silently cleared.
@@ -1272,7 +1301,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       !current || current.revision !== row.revision || current.gate !== gate ||
       current.status === "deleted" || current.held
     ) {
-      return uploadUnavailable("publication withdrawn");
+      return unavailable("publication withdrawn");
     }
 
     const ready: BlobRecord = {
@@ -1287,12 +1316,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         publication,
       })
     ) {
-      return uploadUnavailable("publication changed");
+      return unavailable("publication changed");
     }
-    if (isVideo) {
+    if (!mirror && isVideo) {
       await triggerModerationScan(hash, owner);
     }
-    return jsonResp(201, buildDescriptor(ready, origin));
+    return jsonResp(mirror ? 200 : 201, buildDescriptor(ready, origin));
   }
 
   async function route(req: Request): Promise<Response> {
@@ -2091,6 +2120,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "not found" });
       if (!row.owners.includes(owner)) return jsonResp(403, { error: "owner mismatch" });
+      // A live mirror can still land after a delete. Legacy gated rows
+      // remain eligible for explicit cleanup.
+      if (isUnpublished(row)) return jsonResp(409, { error: "publication pending" });
       const holds = await config.catalog.getQuarantineHolds(hash);
       if (row.held || holds.length > 0) {
         return jsonResp(403, { error: "content under legal hold or quarantine" });
@@ -2266,29 +2298,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       if (!existing) {
         const mime = remote.headers.get("content-type")?.trim() || "application/octet-stream";
-        const isVideo = isVideoMimeType(mime);
-        const isTranscribable = isTranscribableMimeType(mime);
-        await config.blobs.write(hash, bytes, mime);
-        const rec: BlobRecord = {
-          revision: 1,
-          hash,
-          size: bytes.length,
-          type: mime,
-          uploaded: now(),
-          owners: [owner],
-          status: "pending",
-          ageRestricted: false,
-          held: false,
-          gate: null,
-          cleanupPending: false,
-          videoEncodingAllowed: encodingRequested && isVideo,
-          transcodeStatus: isVideo ? "pending" : undefined,
-          transcriptStatus: isTranscribable ? "pending" : undefined,
-        };
-        if (!await config.catalog.cas(hash, null, rec, { requireUnquarantined: true })) {
-          return jsonResp(409, { error: "concurrent parent change" });
-        }
-        return jsonResp(200, buildDescriptor(rec, origin));
+        return await publishStoredBlob("mirror", hash, owner, bytes, mime, encodingRequested, null);
       }
       const needsOwner = !existing.owners.includes(owner);
       const needsRestrict = !encodingRequested && existing.videoEncodingAllowed !== false;
@@ -2508,7 +2518,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
 
-      if (row.gate && !row.owners.length && (mapped === "active" || mapped === "pending")) {
+      if (
+        isUnpublished(row) &&
+        (mapped === "active" || mapped === "pending")
+      ) {
         return jsonResp(409, { error: "upload not published" });
       }
       if (isDetachedDeletion(row)) {
@@ -2631,7 +2644,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         return jsonResp(200, { success: true, sha256: hash, status: "deleted" });
       }
-      if (row.gate && !row.owners.length) {
+      if (isUnpublished(row)) {
         return jsonResp(409, { error: "upload not published" });
       }
       const next: BlobRecord = {
