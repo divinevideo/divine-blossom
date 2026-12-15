@@ -568,14 +568,16 @@ impl TranscodeWriteLock {
             .filter(|&until| now < until);
 
             let raw_released_at = if record.state == "released" {
-                record.released_at.or(Some(record.acquired_at))
+                record.released_at
             } else {
                 Some(record.acquired_at)
             };
             // Expire watermark fields by in-value `released_at` age so no-op releases
             // (or Fastly retaining expired items before eviction) can never extend a
-            // watermark past `TRANSCODE_RELEASE_RECORD_TTL`.
-            let watermark_expired = raw_released_at.is_some_and(|released_at| {
+            // watermark past `TRANSCODE_RELEASE_RECORD_TTL`. A guard-only `"released"`
+            // record (`released_at: None`) carries no commit watermark and must not
+            // fabricate one from `acquired_at`.
+            let watermark_expired = raw_released_at.is_none_or(|released_at| {
                 now.saturating_sub(released_at) >= TRANSCODE_RELEASE_RECORD_TTL.as_secs()
             });
             let (
@@ -785,14 +787,22 @@ impl TranscodeWriteLock {
         self.committed_uncertain_inline = false;
     }
 
-    /// Returns true when a recent ambiguous inline write has not yet cleared the
-    /// full documented 180s KV origin visibility window (`TRANSCODE_RELEASE_RECORD_TTL`),
-    /// so a flag-on writer must defer creating a brand-new overlay from a potentially
+    /// Returns true while a lapsed `"held"` lock's post-commit KV origin visibility
+    /// window (`acquired_at + 360s`) is still live.
+    fn abandoned_guard_active(&self, now: u64) -> bool {
+        self.prev_abandoned_fallback_until
+            .is_some_and(|until| now < until)
+    }
+
+    /// Returns true when a recent ambiguous inline write or abandoned lock holder has
+    /// not yet cleared the full documented 180s KV origin visibility window, so a
+    /// flag-on writer must defer creating a brand-new overlay from a potentially
     /// lagging `blob:<hash>` origin read.
     fn blocks_new_overlay_migration(&self, now: u64) -> bool {
-        self.prev_uncertain_inline_at.is_some_and(|at| {
-            now.saturating_sub(at) < TRANSCODE_RELEASE_RECORD_TTL.as_secs()
-        })
+        self.abandoned_guard_active(now)
+            || self.prev_uncertain_inline_at.is_some_and(|at| {
+                now.saturating_sub(at) < TRANSCODE_RELEASE_RECORD_TTL.as_secs()
+            })
     }
 
     /// Returns true if a base `blob:<hash>` read appears to lag behind the previous
@@ -1608,6 +1618,7 @@ fn decide_transcode_write_target_with_io(
     overlay_flag: bool,
     lock_overlay_migrated: bool,
     lock_uncertain_overlay_create: bool,
+    abandoned_guard_active: bool,
     allow_origin_read: bool,
     mut edge_overlay_exists: impl FnMut() -> Result<bool>,
     mut origin_overlay_exists: impl FnMut() -> Result<Option<bool>>,
@@ -1617,7 +1628,12 @@ fn decide_transcode_write_target_with_io(
             expect_existing: true,
         });
     }
-    if lock_uncertain_overlay_create || overlay_flag {
+    if lock_uncertain_overlay_create {
+        return Ok(TranscodeWriteTarget::Overlay {
+            expect_existing: false,
+        });
+    }
+    if overlay_flag && !abandoned_guard_active {
         return Ok(TranscodeWriteTarget::Overlay {
             expect_existing: false,
         });
@@ -1636,11 +1652,19 @@ fn decide_transcode_write_target_with_io(
             }
             Ok(Some(false)) | Ok(None) => {}
             Err(error) => {
+                if abandoned_guard_active {
+                    return Err(error);
+                }
                 eprintln!(
                     "[TRANSCODE] origin overlay probe failed with flag disabled; using edge: {error}"
                 );
             }
         }
+    }
+    if abandoned_guard_active {
+        return Err(BlossomError::MetadataError(
+            "abandoned transcode lock holder has not settled; retry".into(),
+        ));
     }
     Ok(TranscodeWriteTarget::Inline)
 }
@@ -1654,6 +1678,7 @@ fn decide_transcode_write_target(
         transcode_overlay_writes_enabled(),
         lock.overlay_migrated(),
         lock.uncertain_overlay_create(),
+        lock.abandoned_guard_active(unix_now()),
         allow_origin_read && crate::kv_origin::can_read_origin(),
         || transcode_overlay_exists_on_edge(hash),
         || transcode_overlay_exists_at_origin(hash),
@@ -3415,6 +3440,7 @@ fn execute_transcode_status_update_with_io(
         overlay_flag,
         lock.overlay_migrated(),
         lock.uncertain_overlay_create(),
+        lock.abandoned_guard_active(now),
         allow_origin_read,
         edge_overlay_exists,
         origin_overlay_exists,
@@ -3572,10 +3598,12 @@ fn update_transcode_status_inline_with_io(
 ///
 /// Works even when the caller has already spent Fastly's 5-secret request budget
 /// (for example admin auth + B2 miss + GCS fallback during HLS probing): when
-/// `kv_origin::can_read_origin()` is false, an existing edge overlay is updated via
+/// `kv_origin::origin_readable()` is false (unconfigured origin, missing token, or
+/// exhausted secret budget), an existing edge overlay is updated via
 /// strictly conditional CAS; if no overlay exists yet, the reset updates `blob:<hash>`
 /// via strictly conditional CAS rather than creating an unverified overlay from a
-/// possibly stale edge base (and fails closed if the lock marks an unseen migration).
+/// possibly stale edge base (and fails closed if the lock marks an unseen migration
+/// or unsettled abandoned holder).
 /// Returns `Ok(true)` if the record was reset, `Ok(false)` if it was already
 /// missing or no longer `Processing`.
 pub fn reset_stuck_transcode_to_pending(hash: &str) -> Result<bool> {
@@ -3675,6 +3703,7 @@ fn execute_reset_stuck_transcode_with_io(
             overlay_flag,
             lock.overlay_migrated(),
             lock.uncertain_overlay_create(),
+            lock.abandoned_guard_active(now),
             true,
             || Ok(edge_overlay_state()?.is_some()),
             origin_overlay_exists,
@@ -3791,9 +3820,13 @@ fn execute_reset_stuck_transcode_with_io(
             lock.mark_overlay_committed(written_generation.get().flatten(), written_seq.get());
         }
         Ok(reset)
-    } else if lock.overlay_migrated() || lock.uncertain_overlay_create() {
+    } else if lock.overlay_migrated()
+        || lock.uncertain_overlay_create()
+        || lock.abandoned_guard_active(now)
+    {
         Err(BlossomError::MetadataError(
-            "KV origin read budget unavailable to verify migrated transcode overlay".into(),
+            "KV origin read budget unavailable to verify migrated or abandoned transcode overlay"
+                .into(),
         ))
     } else {
         // Without origin budget, never create a brand-new overlay via Add from an
@@ -4033,6 +4066,7 @@ fn execute_sync_upload_transcode_with_io(
         overlay_flag,
         lock.overlay_migrated(),
         lock.uncertain_overlay_create(),
+        lock.abandoned_guard_active(now),
         allow_origin_read,
         edge_overlay_exists,
         origin_overlay_exists,
@@ -7985,11 +8019,50 @@ mod tests {
             .unwrap();
         assert_eq!(released_ttl, Duration::from_secs(179));
 
-        // 3. Holder C acquires the released record at t0 + 250 -> fallback still blocked at
-        //    t0 + 359, and allowed once the full 360s window elapses at t0 + 360.
+        // 3. Guard-only no-op releases at t0 + 350 and t0 + 355 must NOT fabricate
+        //    `released_at` from `acquired_at` or restart the 60s quiet window past t0 + 360.
+        let mut lock_late_noop = super::TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:aband".into(),
+            t0 + 350,
+            |_, _| Err(KVStoreError::ItemPreconditionFailed),
+            || Ok(lock_store.borrow().clone()),
+            || Ok(None),
+            |expected, val, _| {
+                let mut slot = lock_store.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                    return Err(KVStoreError::ItemPreconditionFailed);
+                }
+                let g = lock_gen.get() + 1;
+                lock_gen.set(g);
+                *slot = Some((val.into_bytes(), g));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("acquires guard-only released record at t0 + 350");
+        lock_late_noop.disarm_drop();
+        assert_eq!(lock_late_noop.prev_released_at, None);
+        let mut late_noop_ttl = Duration::ZERO;
+        lock_late_noop
+            .release_with_io(
+                || t0 + 355,
+                |val, ttl| {
+                    late_noop_ttl = ttl;
+                    let g = lock_gen.get() + 1;
+                    lock_gen.set(g);
+                    *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                    Ok(())
+                },
+                || panic!("abandoned guard still has 5s remaining"),
+            )
+            .unwrap();
+        assert_eq!(late_noop_ttl, Duration::from_secs(5));
+
+        // 4. Holder C acquires at t0 + 356 -> fallback still blocked at t0 + 359,
+        //    and immediately permitted at t0 + 360 (no spurious quiet window until t0 + 410).
         let mut lock_c = super::TranscodeWriteLock::acquire_with_io(
             "transcode-lock:v1:aband".into(),
-            t0 + 250,
+            t0 + 356,
             |_, _| Err(KVStoreError::ItemPreconditionFailed),
             || Ok(lock_store.borrow().clone()),
             || Ok(None),
@@ -8007,8 +8080,187 @@ mod tests {
         .unwrap()
         .expect("holder C acquires released record");
         lock_c.disarm_drop();
+        assert_eq!(lock_c.prev_released_at, None);
         assert!(!lock_c.permits_stale_fallback(t0 + 359, Some(10), 1));
         assert!(lock_c.permits_stale_fallback(t0 + 360, Some(10), 1));
+    }
+
+    #[test]
+    fn abandoned_lock_defers_unverified_cross_key_writes_while_allowing_established_overlays() {
+        use std::cell::RefCell;
+
+        let t0 = 1_700_000_000u64;
+        let t_takeover = t0 + super::TRANSCODE_WRITE_LOCK_TTL.as_secs();
+        let t_settled = t0 + super::TRANSCODE_LOCK_HELD_RECORD_TTL.as_secs();
+
+        let make_abandoned_lock = |now: u64| {
+            let mut lock =
+                super::TranscodeWriteLock::fresh("transcode-lock:v1:aband-route".into(), now);
+            lock.prev_abandoned_fallback_until = Some(t_settled);
+            lock.disarm_drop();
+            lock
+        };
+
+        // 1. Direction A (abandoned inline writer -> flag-ON callback):
+        //    While abandoned guard is live and no overlay is visible, flag-ON defers creating
+        //    a new overlay instead of seeding from lagging inline Failed(10, attempts=1).
+        let mut lock_flag_on = make_abandoned_lock(t_takeover);
+        let err_on = super::execute_transcode_status_update_with_io(
+            true,
+            true,
+            t_takeover,
+            &mut lock_flag_on,
+            || Ok(false),
+            || Ok(Some(false)),
+            |_| panic!("flag-on must not write inline"),
+            || panic!("must defer before seeding from lagging inline base"),
+            |_, _, _, _, _, _| panic!("must defer new overlay creation during abandoned window"),
+        )
+        .unwrap_err();
+        assert!(err_on.to_string().contains("abandoned transcode lock holder"));
+
+        // 2. Direction B (abandoned first overlay creation -> flag-OFF callback):
+        //    While abandoned guard is live and no overlay is visible, flag-OFF defers inline
+        //    writes so it cannot split onto blob:<hash> before the overlay materializes.
+        let mut lock_flag_off = make_abandoned_lock(t_takeover);
+        let err_off = super::execute_transcode_status_update_with_io(
+            false,
+            true,
+            t_takeover,
+            &mut lock_flag_off,
+            || Ok(false),
+            || Ok(Some(false)),
+            |_| panic!("flag-off must defer inline write during abandoned window"),
+            || panic!("flag-off must not seed new overlay"),
+            |_, _, _, _, _, _| panic!("flag-off must not write overlay when absent"),
+        )
+        .unwrap_err();
+        assert!(err_off.to_string().contains("abandoned transcode lock holder"));
+
+        // 3. Established overlay (visible on edge or origin):
+        //    Both flag-ON and flag-OFF immediately update the existing overlay via conditional
+        //    CAS during the abandoned window (only unconditional fallback stays suppressed).
+        let base_blob = status_fixture();
+        let existing_overlay = super::TranscodeState::from_blob_with_media(&base_blob);
+        for overlay_flag in [true, false] {
+            let overlay_store: RefCell<Option<(String, u64)>> = RefCell::new(Some((
+                serde_json::to_string(&existing_overlay).unwrap(),
+                3,
+            )));
+            let mut lock_existing = make_abandoned_lock(t_takeover);
+            let outcome = super::execute_transcode_status_update_with_io(
+                overlay_flag,
+                true,
+                t_takeover,
+                &mut lock_existing,
+                || Ok(false),
+                || Ok(Some(true)),
+                |_| panic!("established overlay must not write inline"),
+                || Ok(Some(base_blob.clone())),
+                |base, expect_existing, min_seq, lock, written_gen, written_seq| {
+                    assert!(expect_existing);
+                    assert!(!lock.permits_stale_fallback(t_takeover, Some(10), 1));
+                    let mut confirm = || None;
+                    let mut overwrite = |_, _| Ok(false);
+                    let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+                    super::update_transcode_status_with_io_tracked(
+                        base,
+                        crate::blossom::TranscodeStatus::Complete,
+                        None,
+                        None,
+                        super::TranscodeMetadataUpdate {
+                            generation: Some(30),
+                            ..Default::default()
+                        },
+                        expect_existing,
+                        min_seq,
+                        &mut || Ok(overlay_store.borrow().clone()),
+                        &mut |json, expected, _| {
+                            let mut slot = overlay_store.borrow_mut();
+                            if slot.as_ref().map(|(_, g)| *g) != expected {
+                                return Ok(false);
+                            }
+                            *slot = Some((json, expected.unwrap_or(0) + 1));
+                            Ok(true)
+                        },
+                        &mut fallback,
+                        written_gen,
+                        written_seq,
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        }
+
+        // 4. Once t0 + 360 elapses, both flag-ON migration and flag-OFF inline writes resume.
+        let mut lock_settled_on = make_abandoned_lock(t_settled);
+        let mut base_gen20 = status_fixture();
+        base_gen20.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
+        base_gen20.transcode_generation = Some(20);
+        base_gen20.transcode_attempt_count = 2;
+        let overlay_after: RefCell<Option<(String, u64)>> = RefCell::new(None);
+        let out_on = super::execute_transcode_status_update_with_io(
+            true,
+            true,
+            t_settled,
+            &mut lock_settled_on,
+            || Ok(false),
+            || Ok(Some(false)),
+            |_| panic!("flag-on targets overlay"),
+            || Ok(Some(base_gen20.clone())),
+            |base, expect_existing, min_seq, _, written_gen, written_seq| {
+                assert!(!expect_existing);
+                let mut confirm = || None;
+                let mut overwrite = |_, _| Ok(false);
+                let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+                super::update_transcode_status_with_io_tracked(
+                    base,
+                    crate::blossom::TranscodeStatus::Failed,
+                    None,
+                    None,
+                    super::TranscodeMetadataUpdate {
+                        generation: Some(30),
+                        increment_attempt_count: true,
+                        error_code: Some("err3".into()),
+                        ..Default::default()
+                    },
+                    expect_existing,
+                    min_seq,
+                    &mut || Ok(overlay_after.borrow().clone()),
+                    &mut |json, expected, _| {
+                        assert_eq!(expected, None);
+                        *overlay_after.borrow_mut() = Some((json, 1));
+                        Ok(true)
+                    },
+                    &mut fallback,
+                    written_gen,
+                    written_seq,
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        )
+        .unwrap();
+        assert_eq!(out_on, StatusUpdateOutcome::Applied);
+        let migrated: super::TranscodeState =
+            serde_json::from_str(&overlay_after.borrow().as_ref().unwrap().0).unwrap();
+        assert_eq!(migrated.transcode_attempt_count, 3);
+
+        let mut lock_settled_off = make_abandoned_lock(t_settled);
+        let out_off = super::execute_transcode_status_update_with_io(
+            false,
+            true,
+            t_settled,
+            &mut lock_settled_off,
+            || Ok(false),
+            || Ok(Some(false)),
+            |_| Ok(Some(StatusUpdateOutcome::Applied)),
+            || panic!("flag-off resumes inline"),
+            |_, _, _, _, _, _| panic!("flag-off resumes inline"),
+        )
+        .unwrap();
+        assert_eq!(out_off, StatusUpdateOutcome::Applied);
     }
 
     #[test]
