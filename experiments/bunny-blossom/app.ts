@@ -81,7 +81,10 @@ function isDetachedDeletion(row: BlobRecord | null): boolean {
 }
 
 function isUnpublished(row: BlobRecord): boolean {
-  return Boolean(row.gate && (!row.owners.length || row.gate.startsWith("mirror:")));
+  return Boolean(
+    row.gate &&
+      (!row.owners.length || row.gate.startsWith("mirror:") || row.gate.startsWith("upload:")),
+  );
 }
 
 function isUploadUnavailable(row: BlobRecord | null): boolean {
@@ -1262,7 +1265,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     const mirror = source === "mirror";
     const unavailable = (error: string) =>
       mirror ? jsonResp(409, { error }) : uploadUnavailable(error);
-    const gate = mirror ? `mirror:${crypto.randomUUID()}` : crypto.randomUUID();
+    const gate = `${source}:${crypto.randomUUID()}`;
     const publication = { gate };
     const row: BlobRecord = {
       revision: (previousRevision ?? 0) + 1,
@@ -1270,9 +1273,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       size: body.length,
       type: contentType,
       uploaded: now(),
-      // Index the mirror owner before writing so vanish remains pending
+      // Index the owner before writing so vanish remains pending
       // until the write settles. The gate hides it from ordinary readers.
-      owners: mirror ? [owner] : [],
+      owners: [owner],
       status: "pending",
       ageRestricted: false,
       held: false,
@@ -2120,7 +2123,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "not found" });
       if (!row.owners.includes(owner)) return jsonResp(403, { error: "owner mismatch" });
-      // A live mirror can still land after a delete. Legacy gated rows
+      // A live write can still land after a delete. Legacy gated rows
       // remain eligible for explicit cleanup.
       if (isUnpublished(row)) return jsonResp(409, { error: "publication pending" });
       const holds = await config.catalog.getQuarantineHolds(hash);

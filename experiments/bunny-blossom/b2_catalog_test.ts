@@ -1121,8 +1121,11 @@ async function checkB2Publication(action: "upload" | "mirror") {
     now: () => ROW.uploaded,
     blobs: {
       read: () => Promise.resolve(new Response(body)),
-      write: () => {
+      write: async () => {
         equal(lost, false);
+        const pending = await catalog.list(event.pubkey, 1, null, { includeAllOwned: true });
+        equal(pending.items[0]?.hash, hash);
+        equal((await catalog.list(event.pubkey, 1)).items, []);
         writes++;
         stale = contender.cas(hash, null, { ...ROW, hash });
         return paused.promise;
@@ -1144,8 +1147,8 @@ async function checkB2Publication(action: "upload" | "mirror") {
     );
   const first = await post();
   resume.resolve();
-  equal(await stale, false);
   equal(first.status, action === "mirror" ? 200 : 201);
+  equal(await stale, false);
   equal(lost, true);
   equal((await catalog.get(hash))?.gate, null);
   equal((await post()).status, 200);

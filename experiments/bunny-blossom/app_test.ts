@@ -3278,7 +3278,7 @@ Deno.test("admin vanish catches a held legacy row promoted during prefix verific
   }
 });
 
-Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload gate", async () => {
+Deno.test("a lost acknowledgement clears the old purge but keeps a same-owner upload pending", async () => {
   const ctx = await setup();
   try {
     const body = new Uint8Array([4, 5, 6]);
@@ -3349,8 +3349,10 @@ Deno.test("lost acknowledgements do not strand owner cleanup behind a new upload
       true,
     );
     const result = await vanish();
-    equal(result.status, 200);
-    equal((await result.json()).fully_deleted, 0);
+    equal(result.status, 202);
+    const pending = await result.json();
+    equal([pending.vanished, pending.pending, pending.fully_deleted], [false, 1, 0]);
+    equal(await ctx.catalog.countPendingVanish(getPublicKey(key)), 0);
     equal((await ctx.catalog.get(hash))?.gate, gate);
     equal(ctx.blobs.store.has(hash), true);
     equal(ctx.blobs.deletedPrefixes, [hash]);
@@ -4172,7 +4174,9 @@ Deno.test("SQL upgrade backfills singular-owner held rows without re-indexing ex
   }
 });
 
-async function mirrorFixture() {
+type PublicationSource = "upload" | "mirror";
+
+async function publicationFixture() {
   const ctx = await setup();
   const { origin, catalog, blobs, purger, adminToken, now } = ctx;
   const bytes = new Uint8Array([9, 7, 3]);
@@ -4196,6 +4200,17 @@ async function mirrorFixture() {
         Promise.resolve(new Response(bytes, { headers: { "content-type": "image/jpeg" } })),
     },
   });
+  const upload = () =>
+    app(
+      new Request(origin + "/upload", {
+        method: "PUT",
+        body: bytes,
+        headers: {
+          authorization: blossomAuth(sk, "upload", now, hash),
+          "content-type": "image/jpeg",
+        },
+      }),
+    );
   const mirror = () =>
     app(
       new Request(origin + "/mirror", {
@@ -4223,26 +4238,38 @@ async function mirrorFixture() {
         body: JSON.stringify({ video_sha256: hash }),
       }),
     );
-  return { ...ctx, app, mirror, vanish, subtitles, bytes, hash, sk, owner };
+  return { ...ctx, app, upload, mirror, vanish, subtitles, bytes, hash, sk, owner };
 }
 
-Deno.test("a delayed mirror cannot write bytes behind a completed account erasure", async () => {
+for (const source of ["upload", "mirror"] as const) {
+  Deno.test(`a delayed ${source} keeps account erasure pending until publication`, () =>
+    checkDelayedWrite(source));
+  Deno.test(`a lost ${source} write reply keeps the hash gated and erasure pending`, () =>
+    checkLostReply(source));
+  Deno.test(`status callbacks cannot invalidate the ${source} reservation during storage`, () =>
+    checkCallbacks(source));
+  Deno.test(`a moderation purge cannot finish ahead of the ${source} storage write`, () =>
+    checkModerationPurge(source));
+}
+
+async function checkDelayedWrite(source: PublicationSource) {
   const {
     db,
     blobs,
     purger,
     catalog,
     app,
+    [source]: publish,
     mirror,
+    upload,
     vanish,
     subtitles,
     origin,
     now,
     sk,
     owner,
-    bytes,
     hash,
-  } = await mirrorFixture();
+  } = await publicationFixture();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const write = blobs.write.bind(blobs);
@@ -4255,7 +4282,7 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     await write(...args);
   };
   try {
-    const first = mirror();
+    const first = publish();
     await entered.promise;
     const reserved = await catalog.get(hash);
     const competing = await mirror();
@@ -4265,20 +4292,11 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     equal(during.status, 202);
     equal([pending.vanished, pending.pending, pending.fully_deleted], [false, 1, 0]);
     equal(reserved?.owners, [owner]);
-    equal(Boolean(reserved?.gate), true);
+    equal(reserved?.gate?.startsWith(`${source}:`), true);
     equal((await subtitles()).status, 404);
     equal(await catalog.getSubtitleByHash(hash, "en"), null);
     equal((await app(new Request(origin + "/" + hash))).status, 404);
-    equal(
-      (await app(
-        new Request(origin + "/upload", {
-          method: "PUT",
-          body: bytes,
-          headers: { authorization: blossomAuth(sk, "upload", now, hash) },
-        }),
-      )).status,
-      503,
-    );
+    equal((await upload()).status, 503);
     equal(
       (await app(
         new Request(origin + "/" + hash, {
@@ -4290,7 +4308,7 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     );
     equal(blobs.deletedPrefixes, []);
     release.resolve();
-    equal((await first).status, 200);
+    equal((await first).status, source === "mirror" ? 200 : 201);
     equal((await catalog.get(hash))?.gate, null);
     equal((await subtitles()).status, 202);
     equal((await mirror()).status, 200);
@@ -4307,30 +4325,36 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     release.resolve();
     db.close();
   }
-});
+}
 
-Deno.test("a lost mirror write reply keeps the hash gated and erasure pending", async () => {
-  const { db, blobs, catalog, mirror, vanish, subtitles, hash } = await mirrorFixture();
+async function checkLostReply(source: PublicationSource) {
+  const { db, blobs, catalog, [source]: publish, vanish, subtitles, hash, owner } =
+    await publicationFixture();
   const write = blobs.write.bind(blobs);
   blobs.write = async (...args) => {
     await write(...args);
-    throw new Error("lost mirror write reply");
+    throw new Error("lost storage reply");
   };
   try {
-    equal((await mirror()).status, 503);
+    equal((await publish()).status, 503);
     equal((await subtitles()).status, 404);
     equal(blobs.store.has(hash), true);
-    equal(Boolean((await catalog.get(hash))?.gate), true);
-    equal((await mirror()).status, 409);
-    equal((await vanish()).status, 202);
+    equal((await publish()).status, source === "mirror" ? 409 : 503);
+    const during = await vanish();
+    equal(during.status, 202);
+    const pending = await during.json();
+    equal([pending.vanished, pending.pending, pending.fully_deleted], [false, 1, 0]);
+    const reserved = await catalog.get(hash);
+    equal(reserved?.owners, [owner]);
+    equal(reserved?.gate?.startsWith(`${source}:`), true);
     equal(blobs.deletedPrefixes, []);
   } finally {
     db.close();
   }
-});
+}
 
 Deno.test("a mirror checks quarantine before storage and again before publication", async () => {
-  const { db, blobs, catalog, mirror, vanish, hash, now } = await mirrorFixture();
+  const { db, blobs, catalog, mirror, vanish, hash, now } = await publicationFixture();
   const cas = catalog.cas.bind(catalog);
   const write = blobs.write.bind(blobs);
   try {
@@ -4356,9 +4380,9 @@ Deno.test("a mirror checks quarantine before storage and again before publicatio
   }
 });
 
-Deno.test("status callbacks cannot invalidate a mirror reservation during storage", async () => {
-  const { app, db, blobs, catalog, origin, mirror, vanish, hash, webhookSecret } =
-    await mirrorFixture();
+async function checkCallbacks(source: PublicationSource) {
+  const { app, db, blobs, catalog, origin, [source]: publish, vanish, hash, webhookSecret } =
+    await publicationFixture();
   const callback = (kind: string) =>
     app(
       new Request(origin + "/admin/" + kind + "-status", {
@@ -4374,9 +4398,9 @@ Deno.test("status callbacks cannot invalidate a mirror reservation during storag
     await write(...args);
   };
   try {
-    const result = await mirror();
+    const result = await publish();
     equal(statuses, [503, 503]);
-    equal(result.status, 200);
+    equal(result.status, source === "mirror" ? 200 : 201);
     equal((await catalog.get(hash))?.gate, null);
     for (const kind of ["transcode", "transcript"]) equal((await callback(kind)).status, 200);
     equal((await vanish()).status, 200);
@@ -4384,11 +4408,22 @@ Deno.test("status callbacks cannot invalidate a mirror reservation during storag
   } finally {
     db.close();
   }
-});
+}
 
-Deno.test("a moderation purge cannot finish ahead of a mirror storage write", async () => {
-  const { app, db, blobs, catalog, mirror, vanish, hash, now, origin, adminToken, drainToken } =
-    await mirrorFixture();
+async function checkModerationPurge(source: PublicationSource) {
+  const {
+    app,
+    db,
+    blobs,
+    catalog,
+    [source]: publish,
+    vanish,
+    hash,
+    now,
+    origin,
+    adminToken,
+    drainToken,
+  } = await publicationFixture();
   const write = blobs.write.bind(blobs);
   let moderationStatus = 0;
   let counters: unknown;
@@ -4410,7 +4445,7 @@ Deno.test("a moderation purge cannot finish ahead of a mirror storage write", as
     await write(...args);
   };
   try {
-    equal((await mirror()).status, 409);
+    equal((await publish()).status, source === "mirror" ? 409 : 503);
     equal(moderationStatus, 200);
     equal(counters, { result: 0, pending: 1, errors: 0, unknown: 0 });
     equal(blobs.deletedPrefixes, []);
@@ -4420,4 +4455,4 @@ Deno.test("a moderation purge cannot finish ahead of a mirror storage write", as
   } finally {
     db.close();
   }
-});
+}
