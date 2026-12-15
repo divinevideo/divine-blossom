@@ -3838,10 +3838,10 @@ fn complete_transcode_admission_metadata(
     mark_result: Result<()>,
 ) -> Result<()> {
     if let Err(error) = mark_result {
-        // Only a queue-acknowledged admission makes CAS retry exhaustion advisory.
-        // `mark_transcode_admitted` already emits `divine.blossom.transcode_cas_failure.v1`
-        // when conditional writes fail.
-        if !durably_admitted || !crate::metadata::is_transcode_admission_cas_conflict(&error) {
+        // Only a queue-acknowledged admission makes CAS retry exhaustion or spent
+        // origin-read secret budget advisory. `mark_transcode_admitted` already
+        // emits `divine.blossom.transcode_cas_failure.v1` when conditional writes fail.
+        if !durably_admitted || !crate::metadata::is_transcode_admission_advisory_skip(&error) {
             return Err(error);
         }
     }
@@ -4580,6 +4580,9 @@ fn publish_upload_service_upload_with_policy(
 
     // Reuse the authoritative metadata read from the eligibility check.
     if let Some(mut metadata) = existing_metadata {
+        let _origin_cap = crate::kv_origin::scope_request_cap(
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+        );
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
@@ -4607,6 +4610,9 @@ fn publish_upload_service_upload_with_policy(
         if dim.is_some() && metadata.dim.is_none() {
             metadata.dim = dim.clone();
         }
+        let observed_transcode_status = metadata.transcode_status;
+        let observed_transcode_generation = metadata.transcode_generation;
+        let mut transcode_overlay_sync: Option<crate::metadata::UploadTranscodeSync> = None;
         if should_record_upload_service_transcode_failure(
             metadata.transcode_status,
             transcode_error_code.as_deref(),
@@ -4622,6 +4628,12 @@ fn publish_upload_service_upload_with_policy(
             // webhook) stays terminal — a reupload of the same bytes is not
             // evidence that the media became transcodable.
             metadata.transcode_terminal = metadata.transcode_terminal || transcode_terminal;
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::RecordFailure {
+                error_code: error_code.clone(),
+                error_message: transcode_error_message.clone(),
+                last_attempt_at: derivative_failure_recorded_at.clone(),
+                terminal: transcode_terminal,
+            });
         } else if metadata.allows_video_encoding() && should_reset_transcode_failure_on_clean_upload(
             &metadata.mime_type,
             metadata.transcode_status,
@@ -4635,6 +4647,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcode_retry_after = None;
             metadata.transcode_attempt_count = 0;
             metadata.transcode_terminal = false;
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
@@ -4663,7 +4676,17 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
         }
-        put_blob_metadata(&metadata)?;
+        if let Some(sync) = transcode_overlay_sync {
+            crate::metadata::sync_upload_transcode_state(
+                &hash,
+                observed_transcode_status,
+                observed_transcode_generation,
+                sync,
+                &mut metadata,
+            )?;
+        } else {
+            put_blob_metadata(&metadata)?;
+        }
         eagerly_trigger_transcription_if_needed(
             &hash,
             &auth.pubkey,
@@ -10258,6 +10281,32 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert!(matches!(simple_cache::get(legacy_key), Ok(None)));
+
+        let budget_durable_key = "hls-admitted:test:budget-durable".to_string();
+        assert!(complete_transcode_admission_metadata(
+            budget_durable_key.clone(),
+            true,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .is_ok());
+        assert!(matches!(simple_cache::get(budget_durable_key), Ok(Some(_))));
+
+        let budget_legacy_key = "hls-admitted:test:budget-legacy".to_string();
+        let budget_legacy_err = complete_transcode_admission_metadata(
+            budget_legacy_key.clone(),
+            false,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .expect_err("legacy async dispatch must not mask exhausted origin secret budget");
+        assert_eq!(
+            error_response(&budget_legacy_err).get_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(simple_cache::get(budget_legacy_key), Ok(None)));
 
         let io_key = "hls-admitted:test:io-err".to_string();
         let io_err = complete_transcode_admission_metadata(

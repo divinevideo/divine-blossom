@@ -227,7 +227,10 @@ fn policy(i: &Item) -> Result<()> {
     {
         return Err(denied());
     }
-    media_policy(i, metadata::get_blob_metadata_uncached(&i.sha256)?)
+    // Compare the archive item against the base `blob:<hash>` record (matching
+    // `archive_copy_policy_metadata` and `register`) rather than the transcode
+    // overlay, so callback-supplied `new_size` cannot cause admit/settle drift.
+    media_policy(i, metadata::get_base_blob_metadata_uncached(&i.sha256)?)
 }
 
 fn copy_settlement_policy(i: &Item) -> Result<()> {

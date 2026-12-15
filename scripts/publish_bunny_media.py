@@ -587,8 +587,35 @@ class FastlyCatalog:
     def metadata(self, parent):
         if not HEX.fullmatch(parent):
             raise ValueError('invalid parent')
-        return self.http.request(self.base + urllib.parse.quote('blob:' + parent, safe=''), missing=True,
-                                 max_response_bytes=64 * 1024)
+        record = self.http.request(self.base + urllib.parse.quote('blob:' + parent, safe=''), missing=True,
+                                   max_response_bytes=64 * 1024)
+        if not isinstance(record, dict):
+            return record
+        overlay = self.http.request(self.base + urllib.parse.quote('transcode:v1:' + parent, safe=''), missing=True,
+                                    max_response_bytes=16 * 1024)
+        if isinstance(overlay, dict):
+            base_gen = record.get('transcode_generation')
+            overlay_gen = overlay.get('transcode_generation')
+            base_is_newer = (
+                type(base_gen) is int and (type(overlay_gen) is not int or base_gen > overlay_gen)
+            )
+            if not base_is_newer:
+                merged = dict(record)
+                for field in (
+                    'transcode_status', 'transcode_error_code', 'transcode_error_message',
+                    'transcode_last_attempt_at', 'transcode_retry_after',
+                    'transcode_attempt_count', 'transcode_terminal', 'transcode_generation',
+                ):
+                    if field in overlay:
+                        merged[field] = overlay[field]
+                    else:
+                        merged.pop(field, None)
+                if overlay.get('size') is not None:
+                    merged['size'] = overlay['size']
+                if overlay.get('dim') is not None:
+                    merged['dim'] = overlay['dim']
+                return merged
+        return record
 
 
 class PublicationUncertain(ConnectionError):

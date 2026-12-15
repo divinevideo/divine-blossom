@@ -1427,13 +1427,19 @@ pub fn handle_admin_backfill(req: Request) -> Result<Response> {
 ///   "verification_requested": N,
 ///   "verification_failed": N,
 ///   "reset_pending": N,
+///   "reset_failed": N,
 ///   "skipped_not_stuck": N,
 ///   "skipped_too_recent": N,
-///   "next_user_offset": N | null
+///   "budget_exhausted": false,
+///   "next_user_offset": N | null,
+///   "next_blob_offset": N | null
 /// }
 /// ```
 pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response> {
-    use crate::admin_sweep::{classify_stuck_record, iso_timestamp_seconds_ago, StuckAction};
+    use crate::admin_sweep::{
+        classify_stuck_record, finalize_sweep_cursor, iso_timestamp_seconds_ago, StuckAction,
+        SweepBudget, DRY_RUN_CANDIDATE_RESERVE,
+    };
 
     validate_admin_auth(&req)?;
 
@@ -1457,6 +1463,10 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
         .get("user_offset")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
+    let blob_offset = payload
+        .get("blob_offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
     let user_limit = payload
         .get("user_limit")
         .and_then(|v| v.as_u64())
@@ -1468,8 +1478,7 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
 
     let threshold_iso = iso_timestamp_seconds_ago(older_than_secs);
     eprintln!(
-        "[UNSTICK] sweep start dry_run={} older_than_secs={} threshold={} user_offset={} user_limit={} hex_prefix={:?}",
-        dry_run, older_than_secs, threshold_iso, user_offset, user_limit, hex_prefix
+        "[UNSTICK] sweep start dry_run={dry_run} older_than_secs={older_than_secs} threshold={threshold_iso} user_offset={user_offset} blob_offset={blob_offset} user_limit={user_limit} hex_prefix={hex_prefix:?}"
     );
 
     let user_index = get_user_index()?;
@@ -1481,23 +1490,30 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
         &[]
     };
 
+    let mut users_scanned: usize = 0;
     let mut blobs_scanned: u64 = 0;
     let mut candidates: u64 = 0;
     let mut verification_requested: u64 = 0;
     let mut verification_failed: u64 = 0;
     let mut reset_pending: u64 = 0;
+    let mut reset_failed: u64 = 0;
     let mut skipped_not_stuck: u64 = 0;
     let mut skipped_too_recent: u64 = 0;
+    let mut budget = SweepBudget::new(dry_run);
+    let mut paused_at: Option<(usize, usize)> = None;
 
-    for pubkey in pubkeys_to_process {
+    'users: for (rel_user_idx, pubkey) in pubkeys_to_process.iter().enumerate() {
+        let abs_user_idx = user_offset + rel_user_idx;
         let hashes = match get_user_blobs(pubkey) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("[UNSTICK] get_user_blobs failed for {}: {}", pubkey, e);
+                users_scanned += 1;
                 continue;
             }
         };
-        for hash in hashes {
+        let start_blob_idx = if rel_user_idx == 0 { blob_offset } else { 0 };
+        for (blob_idx, hash) in hashes.into_iter().enumerate().skip(start_blob_idx) {
             if let Some(prefix) = &hex_prefix {
                 if !hash.to_lowercase().starts_with(prefix.as_str()) {
                     continue;
@@ -1523,6 +1539,10 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                 skipped_too_recent += 1;
                 continue;
             }
+            if !budget.can_start_candidate() {
+                paused_at = Some((abs_user_idx, blob_idx));
+                break 'users;
+            }
             candidates += 1;
 
             // Probe GCS for {hash}/hls/master.m3u8. Treat any error other than
@@ -1535,6 +1555,8 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                     status == 200 || status == 206
                 })
                 .unwrap_or(false);
+            // Conservatively charge up to 2 backend requests for a B2-to-GCS fallback probe.
+            budget.record(DRY_RUN_CANDIDATE_RESERVE);
 
             let is_processing =
                 meta.transcode_status == Some(crate::blossom::TranscodeStatus::Processing);
@@ -1550,6 +1572,7 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                     if dry_run {
                         verification_requested += 1;
                     } else {
+                        let origin_before = crate::kv_origin::request_count();
                         match crate::queue_transcode(&hash, &meta.owner) {
                             Ok(true) => verification_requested += 1,
                             result => {
@@ -1557,20 +1580,29 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                                 eprintln!("[UNSTICK] HLS verification was not admitted for {hash}: {result:?}");
                             }
                         }
+                        budget.record(
+                            1 + crate::kv_origin::request_count().saturating_sub(origin_before),
+                        );
                     }
                 }
                 StuckAction::ResetPending => {
-                    reset_pending += 1;
-                    if !dry_run {
-                        if let Err(e) = crate::metadata::update_transcode_status(
-                            &hash,
-                            crate::blossom::TranscodeStatus::Pending,
-                        ) {
-                            eprintln!(
-                                "[UNSTICK] update_transcode_status(Pending) failed for {}: {}",
-                                hash, e
-                            );
+                    if dry_run {
+                        reset_pending += 1;
+                    } else {
+                        let origin_before = crate::kv_origin::request_count();
+                        match crate::metadata::reset_stuck_transcode_to_pending(&hash) {
+                            Ok(true) => reset_pending += 1,
+                            Ok(false) => skipped_not_stuck += 1,
+                            Err(e) => {
+                                reset_failed += 1;
+                                eprintln!(
+                                    "[UNSTICK] reset_stuck_transcode_to_pending failed for {hash}: {e}"
+                                );
+                            }
                         }
+                        budget.record(
+                            crate::kv_origin::request_count().saturating_sub(origin_before),
+                        );
                     }
                 }
                 // Already filtered above — unreachable but handled for completeness.
@@ -1578,24 +1610,28 @@ pub fn handle_admin_reset_stuck_transcodes(mut req: Request) -> Result<Response>
                 StuckAction::SkipTooRecent => skipped_too_recent += 1,
             }
         }
+        users_scanned += 1;
     }
 
-    let has_more = end < total_users;
+    let cursor = finalize_sweep_cursor(paused_at, end, total_users);
     let response = serde_json::json!({
         "dry_run": dry_run,
         "older_than_secs": older_than_secs,
         "threshold": threshold_iso,
         "hex_prefix": hex_prefix,
-        "users_scanned": pubkeys_to_process.len(),
+        "users_scanned": users_scanned,
         "blobs_scanned": blobs_scanned,
         "candidates": candidates,
         "marked_complete": 0,
         "verification_requested": verification_requested,
         "verification_failed": verification_failed,
         "reset_pending": reset_pending,
+        "reset_failed": reset_failed,
         "skipped_not_stuck": skipped_not_stuck,
         "skipped_too_recent": skipped_too_recent,
-        "next_user_offset": if has_more { Some(end) } else { None },
+        "budget_exhausted": cursor.budget_exhausted,
+        "next_user_offset": cursor.next_user_offset,
+        "next_blob_offset": cursor.next_blob_offset,
         "total_users": total_users,
     });
     eprintln!("[UNSTICK] sweep done: {}", response);

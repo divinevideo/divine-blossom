@@ -1902,8 +1902,9 @@ mod tests {
     #[test]
     fn bunny_gate_readback_subrequest_budgets_fit_fastly_limit() {
         const FASTLY_MAX_BACKEND_REQUESTS: usize = 32;
-        // Publish/finalize worst-case body (3 uploaders) = 19 HTTP requests (21 total with 2 base claim reads).
-        let publish_body = 19;
+        // Publish/finalize worst-case body (3 uploaders + 2 transcode:v1 origin lookups)
+        // = 21 HTTP requests; plus claim (8) and release (3) = 32 total.
+        let publish_body = 21;
         let publish_claim =
             1 + BUNNY_PUBLISH_REFRESH_DELAYS_MS.len() + 1 + BUNNY_PUBLISH_CLAIM_READBACK_DELAYS_MS.len();
         let publish_release = BUNNY_PUBLISH_RELEASE_VISIBLE_DELAYS_MS.len();

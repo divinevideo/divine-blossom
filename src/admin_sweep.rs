@@ -2,6 +2,93 @@
 // ABOUTME: Exposed via lib.rs so classification + timestamp logic can be
 // ABOUTME: unit-tested natively (the binary crate can't link Fastly SDK on host)
 
+/// Fastly Compute allows at most 32 backend HTTP requests per execution.
+pub const FASTLY_MAX_BACKEND_REQUESTS: usize = 32;
+/// Worst-case backend requests for a dry-run HLS probe (B2 miss + GCS fallback).
+pub const DRY_RUN_CANDIDATE_RESERVE: usize = 2;
+/// Exact worst-case backend requests for a single apply candidate:
+/// 2 (HLS B2 miss + GCS fallback) + 4 (lock acquire origin retries) +
+/// 1 (overlay origin probe) + 3 (base origin + 2 lag retries) +
+/// 8 (overlay CAS loop origin reads) + 2 (fallback confirm + base exists) = 20.
+pub const APPLY_CANDIDATE_RESERVE: usize = 20;
+
+/// Tracks remaining Fastly backend-request budget during `/admin/api/reset-stuck-transcodes`
+/// so a single sweep execution pauses cleanly mid-user before exceeding 32 backend requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepBudget {
+    limit: usize,
+    used: usize,
+    reserve_per_candidate: usize,
+}
+
+impl SweepBudget {
+    pub fn new(dry_run: bool) -> Self {
+        Self::with_limits(
+            FASTLY_MAX_BACKEND_REQUESTS,
+            if dry_run {
+                DRY_RUN_CANDIDATE_RESERVE
+            } else {
+                APPLY_CANDIDATE_RESERVE
+            },
+        )
+    }
+
+    pub fn with_limits(limit: usize, reserve_per_candidate: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            reserve_per_candidate,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    #[cfg(test)]
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    pub fn can_start_candidate(&self) -> bool {
+        self.remaining() >= self.reserve_per_candidate
+    }
+
+    pub fn record(&mut self, requests: usize) {
+        self.used = self.used.saturating_add(requests);
+    }
+}
+
+/// Resumable cursor for `/admin/api/reset-stuck-transcodes` across users and within
+/// a single user's blob list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepResumeCursor {
+    pub next_user_offset: Option<usize>,
+    pub next_blob_offset: Option<usize>,
+    pub budget_exhausted: bool,
+}
+
+/// Compute the final resume cursor after a sweep stops early on budget or reaches
+/// the end of the current user slice (`end` out of `total_users`).
+pub fn finalize_sweep_cursor(
+    paused_at: Option<(usize, usize)>,
+    end: usize,
+    total_users: usize,
+) -> SweepResumeCursor {
+    match paused_at {
+        Some((user_idx, blob_idx)) => SweepResumeCursor {
+            next_user_offset: Some(user_idx),
+            next_blob_offset: Some(blob_idx),
+            budget_exhausted: true,
+        },
+        None => SweepResumeCursor {
+            next_user_offset: (end < total_users).then_some(end),
+            next_blob_offset: None,
+            budget_exhausted: false,
+        },
+    }
+}
+
 /// Action to take on a single candidate during the stuck-transcode sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StuckAction {
@@ -195,5 +282,81 @@ mod tests {
         assert_eq!(&s[10..11], "T");
         assert_eq!(&s[13..14], ":");
         assert_eq!(&s[16..17], ":");
+    }
+
+    #[test]
+    fn sweep_budget_bounds_multi_candidate_migrated_resets_and_resumes_mid_user() {
+        // Simulate one user with 12 migrated Processing candidates, including a worst-case
+        // 20-request candidate (2 HLS probes + 4 lock origin retries + 1 overlay probe +
+        // 3 base lag retries + 8 CAS origin reads + 2 fallback checks) admitted right at
+        // remaining == 20, alongside ordinary 4-request migrated resets. Every execution
+        // must stay strictly <= 32 backend requests and resume mid-user without skipping.
+        let users: Vec<Vec<usize>> = vec![
+            vec![4, 4, 4, 20, 4, 4, 4, 4, 4, 4, 4, 4], // 12 candidates in user 0
+            vec![4, 4],                                 // 2 candidates in user 1
+        ];
+        let mut processed = Vec::new();
+        let mut user_offset = 0usize;
+        let mut blob_offset = 0usize;
+        let mut executions = 0usize;
+        let mut peak_used = 0usize;
+
+        loop {
+            executions += 1;
+            let mut budget = SweepBudget::new(false);
+            let mut paused_at = None;
+            let end = users.len();
+            'outer: for (rel_u, blobs) in users[user_offset..end].iter().enumerate() {
+                let abs_u = user_offset + rel_u;
+                let start_b = if rel_u == 0 { blob_offset } else { 0 };
+                for (b_idx, &cost) in blobs.iter().enumerate().skip(start_b) {
+                    if !budget.can_start_candidate() {
+                        paused_at = Some((abs_u, b_idx));
+                        break 'outer;
+                    }
+                    budget.record(cost);
+                    processed.push((abs_u, b_idx));
+                }
+            }
+            peak_used = peak_used.max(budget.used());
+            assert!(
+                budget.used() <= FASTLY_MAX_BACKEND_REQUESTS,
+                "execution {executions} exceeded 32 backend requests: {}",
+                budget.used()
+            );
+            let cursor = finalize_sweep_cursor(paused_at, end, users.len());
+            match cursor.next_user_offset {
+                Some(next_u) => {
+                    assert!(cursor.budget_exhausted);
+                    user_offset = next_u;
+                    blob_offset = cursor.next_blob_offset.unwrap_or(0);
+                }
+                None => {
+                    assert!(!cursor.budget_exhausted);
+                    assert_eq!(cursor.next_blob_offset, None);
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(peak_used, FASTLY_MAX_BACKEND_REQUESTS);
+        assert!(executions >= 4, "12+ migrated candidates must paginate across runs");
+        let expected: Vec<(usize, usize)> = (0..12)
+            .map(|b| (0, b))
+            .chain((0..2).map(|b| (1, b)))
+            .collect();
+        assert_eq!(processed, expected);
+    }
+
+    #[test]
+    fn dry_run_budget_respects_two_request_probe_reserve() {
+        let mut budget = SweepBudget::new(true);
+        let mut started = 0usize;
+        while budget.can_start_candidate() {
+            budget.record(DRY_RUN_CANDIDATE_RESERVE);
+            started += 1;
+        }
+        assert_eq!(started, 16);
+        assert_eq!(budget.used(), FASTLY_MAX_BACKEND_REQUESTS);
     }
 }
