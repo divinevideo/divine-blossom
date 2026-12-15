@@ -217,12 +217,16 @@ export class B2Catalog implements Catalog {
     relKey: string,
     body: string | Uint8Array<ArrayBuffer>,
     contentType = "application/json",
+    deadline?: number,
   ): Promise<void> {
     const signed = await this.aws.sign(this.objectUrl(relKey), {
       method: "PUT",
       body,
       headers: { "content-type": contentType, "cache-control": "private, no-store" },
     });
+    if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) {
+      throw new Error("catalog writer expired");
+    }
     const res = await this.fetcher(signed, {
       redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
@@ -233,8 +237,11 @@ export class B2Catalog implements Catalog {
     }
   }
 
-  private async deleteObject(relKey: string): Promise<void> {
+  private async deleteObject(relKey: string, deadline?: number): Promise<void> {
     const signed = await this.aws.sign(this.objectUrl(relKey), { method: "DELETE" });
+    // After signing, leave a full request timeout before another writer
+    // can reuse the same index key. A stale index is safer than a late DELETE.
+    if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return;
     const res = await this.fetcher(signed, {
       redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
@@ -460,8 +467,7 @@ export class B2Catalog implements Catalog {
         "application/octet-stream",
       );
     });
-    if (Date.now() + this.timeoutMs >= deadline) throw new Error("catalog writer expired");
-    await this.putBytes(this.blobKey(normalizedHash), encoded);
+    await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
     // The reservation is durable. A failed cleanup of this writer's unique
     // intent can delay a clean scan until expiry, but must not strand the gate.
     const reserving = options?.publication?.gate === decoded.gate;
@@ -479,7 +485,7 @@ export class B2Catalog implements Catalog {
     for (const k of oldOwnerKeys) {
       if (!newOwnerKeys.has(k)) {
         ops.push(() =>
-          this.deleteObject(k).catch(() => {
+          this.deleteObject(k, deadline).catch(() => {
             retainClaim = true;
           })
         );
@@ -489,7 +495,7 @@ export class B2Catalog implements Catalog {
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
     const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
     if (oldRecent && oldRecent !== newRecent) {
-      ops.push(() => this.deleteObject(oldRecent));
+      ops.push(() => this.deleteObject(oldRecent, deadline));
     }
     // Index new media only after the gate clears. A failed recent PUT must
     // never interrupt a committed reservation before the media write starts.

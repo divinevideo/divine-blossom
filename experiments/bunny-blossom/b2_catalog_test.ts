@@ -1546,3 +1546,41 @@ for (const failure of ["owner_writes", "recent"]) {
     equal((await catalog.list(event.pubkey, 1)).items[0]?.hash, hash);
   });
 }
+
+Deno.test("an expired B2 unlink cannot delete an owner index restored by a newer writer", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const current = new B2Catalog(config, fetcher);
+  const shared = { ...ROW, owners: [OWNER, "c".repeat(64)] };
+  equal(await current.cas(HASH, null, shared), true);
+  const clock = Date.now;
+  let advanced = false;
+  let lateDelete = false;
+  const slow = new B2Catalog(config, async (input, init) => {
+    const response = await fetcher(input, init);
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/blob/")) {
+      // The canonical unlink is visible. Pause the original writer until a
+      // new lease can restore this owner's key with the same upload timestamp.
+      Date.now = () => clock() + 121_000;
+      advanced = await current.cas(HASH, 2, { ...shared, revision: 3, held: true });
+    }
+    if (input instanceof Request && input.method === "DELETE" && input.url.includes("/owners/")) {
+      lateDelete = true;
+    }
+    return response;
+  });
+  try {
+    equal(await slow.cas(HASH, 1, { ...shared, revision: 2, owners: [shared.owners[1]] }), true);
+    equal(advanced, true);
+    equal(lateDelete, false);
+    equal((await current.list(OWNER, 1, null, { includeAllOwned: true })).items[0]?.hash, HASH);
+    equal((await requestAdminVanish(current)).status, 202);
+  } finally {
+    Date.now = clock;
+  }
+});
