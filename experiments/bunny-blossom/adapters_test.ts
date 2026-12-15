@@ -257,12 +257,13 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              files: deletedIds.length === 2
-                ? [{ fileName: HASH, fileId: "late" }]
+              files: deletedIds.length === 3
+                ? [{ fileName: `${HASH}-thumbnail.jpg`, fileId: "late", action: "hide" }]
                 : deletedIds.length
                 ? []
                 : [
                   { fileName: HASH, fileId: "f1" },
+                  { fileName: `${HASH}-thumbnail.jpg`, fileId: "f3" },
                   { fileName: `${HASH}/hls/master.m3u8`, fileId: "f2" },
                 ],
               nextFileName: null,
@@ -283,10 +284,10 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
   equal(deletedIds, []);
 
   const erased = await blobs.deletePrefix(HASH);
-  equal(erased, { deleted: 2, remaining: true });
-  equal(deletedIds, ["f1", "f2"]);
+  equal(erased, { deleted: 3, remaining: true });
+  equal(deletedIds, ["f1", "f3", "f2"]);
   equal(await blobs.deletePrefix(HASH), { deleted: 1, remaining: false });
-  equal(deletedIds, ["f1", "f2", "late"]);
+  equal(deletedIds, ["f1", "f3", "f2", "late"]);
 
   const purgedUrls: string[] = [];
   const purger = new BunnyPurger("synthetic-bunny-key", ["media.divine.video"], (input) => {
@@ -605,4 +606,30 @@ Deno.test("B2 erasure rejects unverified bucket pairs before any listing or dele
     await rejects(() => blobs.deletePrefix(HASH));
     equal(calls, 1);
   }
+});
+
+Deno.test("B2 erasure refuses a version outside the configured hash prefix", async () => {
+  const target = { id: "bucket-1", name: B2_CONFIG.bucket };
+  let deletes = 0;
+  const blobs = new B2Blobs({
+    ...B2_CONFIG,
+    eraser: { id: "synthetic", key: "synthetic", bucketId: target.id },
+  }, (input) => {
+    if (String(input).endsWith("/b2_authorize_account")) {
+      return Promise.resolve(Response.json({
+        authorizationToken: "synthetic",
+        apiInfo: { storageApi: { apiUrl: "https://api.invalid", allowed: { buckets: [target] } } },
+      }));
+    }
+    if (String(input).endsWith("/b2_delete_file_version")) deletes++;
+    return Promise.resolve(Response.json({
+      files: [{ fileName: B2_CONFIG.prefix + HASH, fileId: "f1" }, {
+        fileName: HASH,
+        fileId: "wrong-prefix",
+      }],
+      nextFileName: null,
+    }));
+  });
+  await rejects(() => blobs.deletePrefix(HASH));
+  equal(deletes, 0);
 });

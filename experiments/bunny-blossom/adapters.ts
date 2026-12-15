@@ -1526,14 +1526,18 @@ export class B2Blobs implements Blobs {
         nextFileName: string | null;
       };
 
-      if (!Array.isArray(listed.files)) throw new Error("invalid B2 version list");
-      const matching = listed.files.filter(
-        (f) =>
-          f.fileName === fullPrefix || f.fileName.startsWith(`${fullPrefix}/`) ||
-          f.fileName.startsWith(`${fullPrefix}.`),
-      );
+      // Every version under this exact bucket prefix belongs to the hash,
+      // including hide markers and derivatives with nonstandard suffixes.
+      // Reject a malformed page before deleting any of its versions.
+      if (
+        !Array.isArray(listed.files) ||
+        listed.files.some((file) =>
+          typeof file?.fileName !== "string" || !file.fileName.startsWith(fullPrefix) ||
+          typeof file.fileId !== "string" || !file.fileId
+        )
+      ) throw new Error("invalid B2 version list");
 
-      return { matching, more: listed.nextFileName !== null };
+      return { matching: listed.files, more: listed.nextFileName !== null };
     };
     const { matching, more } = await listVersions();
 
