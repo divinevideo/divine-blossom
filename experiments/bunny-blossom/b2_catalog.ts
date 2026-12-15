@@ -422,6 +422,20 @@ export class B2Catalog implements Catalog {
       ) return false;
     }
 
+    const reserving = options?.publication?.gate === decoded.gate;
+    const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
+    if (reserving) {
+      // Seed the index before committing a gate or writing media. Readers
+      // check the canonical timestamp and gate. Exhausted retries leave the
+      // upload safe to retry, with no post-publication failure before a scan.
+      const index = () => this.putBytes(newRecent, "", "application/octet-stream", deadline);
+      try {
+        await index().catch(index);
+      } catch {
+        return false;
+      }
+    }
+
     // Write durable purge + vanish markers BEFORE mutating blob metadata so an
     // interrupted CAS never loses pending erasure/purge accountability.
     if (options?.purge?.vanishOwner) {
@@ -469,16 +483,12 @@ export class B2Catalog implements Catalog {
       );
     });
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
-    // The reservation is durable. A failed cleanup of this writer's unique
-    // intent can delay a clean scan until expiry, but must not strand the gate.
-    const reserving = options?.publication?.gate === decoded.gate;
+    // The canonical PUT committed. A leftover writer-specific intent
+    // delays a clean scan until expiry. It must not strand a reservation
+    // or interrupt moderation dispatch for an already published video.
     const ops: (() => Promise<void>)[] = added.map((owner) => async () => {
-      try {
-        await this.deleteObject(intent(owner));
-      } catch (error) {
-        if (!reserving) throw error;
-        await this.deleteObject(intent(owner)).catch(() => {});
-      }
+      const cleanup = () => this.deleteObject(intent(owner));
+      await cleanup().catch(cleanup).catch(() => {});
     });
     // The canonical PUT already committed the unlink. Readers validate
     // ownership and timestamp, so a stale secondary key cannot undo it.
@@ -494,7 +504,6 @@ export class B2Catalog implements Catalog {
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
-    const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
     if (oldRecent && oldRecent !== newRecent) {
       ops.push(async () => {
         try {
@@ -506,14 +515,7 @@ export class B2Catalog implements Catalog {
         }
       });
     }
-    // Index new media only after the gate clears. A failed recent PUT must
-    // never interrupt a committed reservation before the media write starts.
-    if (options?.publication && !reserving) {
-      ops.push(async () => {
-        const index = () => this.putBytes(newRecent, "", "application/octet-stream");
-        await index().catch(index);
-      });
-    } else if (!reserving && oldRecent !== newRecent) {
+    if (!options?.publication && oldRecent !== newRecent) {
       ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
     }
 
@@ -703,7 +705,7 @@ export class B2Catalog implements Catalog {
       const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
       if (!hash) return null;
       const row = await this.get(hash);
-      return row && this.recentKey(row.uploaded, hash) === key ? row : null;
+      return row && !row.gate && this.recentKey(row.uploaded, hash) === key ? row : null;
     });
     return records.filter((r): r is BlobRecord => r !== null);
   }

@@ -1659,6 +1659,7 @@ Deno.test("a failed old recent index deletion cannot strand a B2 repost reservat
     gate: publication.gate,
   };
   equal(await catalog.cas(HASH, 1, repost, { publication }), true);
+  equal(await catalog.recent(10), []);
   equal(failed, true);
   equal(
     await catalog.cas(HASH, 2, { ...repost, revision: 3, gate: null, owners: [OWNER] }, {
@@ -1669,3 +1670,84 @@ Deno.test("a failed old recent index deletion cannot strand a B2 repost reservat
   equal((await catalog.get(HASH))?.gate, null);
   equal((await catalog.recent(10)).map((row) => row.hash), [HASH]);
 });
+
+for (const failure of ["owner_writes", "recent"]) {
+  Deno.test(`B2 direct video keeps moderation consistent when ${failure} retries fail`, async () => {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+    let failures = 0;
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (
+        failures < 2 && input instanceof Request &&
+        input.method === (failure === "recent" ? "PUT" : "DELETE") &&
+        input.url.includes("/" + failure + "/")
+      ) {
+        failures++;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetcher(input, init);
+    });
+    const bytes = new Uint8Array([3, 4, 5]);
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+    const event = finalizeEvent({
+      kind: 24242,
+      created_at: ROW.uploaded,
+      content: "upload",
+      tags: [["t", "upload"], ["expiration", String(ROW.uploaded + 60)], ["x", hash]],
+    }, generateSecretKey());
+    let writes = 0;
+    const scans: string[] = [];
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      now: () => ROW.uploaded,
+      upstreams: {
+        moderationApiUrl: "https://moderation.invalid",
+        moderationApiToken: "synthetic",
+        fetcher: async (input, init) => {
+          const req = new Request(input, init);
+          if (req.url.endsWith("/api/v1/scan")) scans.push((await req.json()).sha256);
+          return new Response(null, { status: 202 });
+        },
+      },
+      blobs: {
+        read: () => Promise.resolve(new Response(bytes)),
+        write: () => {
+          writes++;
+          return Promise.resolve();
+        },
+      },
+    });
+    const upload = () =>
+      app(
+        new Request("https://media.invalid/upload", {
+          method: "PUT",
+          headers: {
+            authorization: `Nostr ${btoa(JSON.stringify(event))}`,
+            "content-type": "video/mp4",
+          },
+          body: bytes,
+        }),
+      );
+    if (failure === "recent") {
+      equal((await upload()).status, 503);
+      equal(await catalog.get(hash), null);
+      equal(writes, 0);
+      equal(scans, []);
+    }
+    equal((await upload()).status, 201);
+    equal(failures, 2);
+    equal((await catalog.get(hash))?.gate, null);
+    equal((await catalog.list(event.pubkey, 1)).items[0]?.hash, hash);
+    equal((await catalog.recent(1))[0]?.hash, hash);
+    equal(scans, [hash]);
+    equal((await upload()).status, 200);
+    equal(writes, 1);
+    equal(scans, [hash]);
+  });
+}
