@@ -1064,7 +1064,7 @@ Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async
   equal(await catalog.ownerGeneration(OWNER) !== before, true);
 });
 
-async function checkB2Publication(action: "upload" | "mirror") {
+async function checkB2Publication(action: "upload" | "mirror", lateHold = false) {
   const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
   let lost = false;
   const catalog = new B2Catalog({
@@ -1122,13 +1122,14 @@ async function checkB2Publication(action: "upload" | "mirror") {
     blobs: {
       read: () => Promise.resolve(new Response(body)),
       write: async () => {
+        if (++writes > 1) return;
         equal(lost, false);
         const pending = await catalog.list(event.pubkey, 1, null, { includeAllOwned: true });
         equal(pending.items[0]?.hash, hash);
         equal((await catalog.list(event.pubkey, 1)).items, []);
-        writes++;
         stale = contender.cas(hash, null, { ...ROW, hash });
-        return paused.promise;
+        await paused.promise;
+        if (lateHold) await catalog.addQuarantineHold(hash, "late", ROW.uploaded);
       },
     },
   });
@@ -1147,17 +1148,28 @@ async function checkB2Publication(action: "upload" | "mirror") {
     );
   const first = await post();
   resume.resolve();
-  equal(first.status, action === "mirror" ? 200 : 201);
   equal(await stale, false);
   equal(lost, true);
+  const success = action === "mirror" ? 200 : 201;
+  if (lateHold) {
+    equal(first.status, action === "mirror" ? 409 : 503);
+    equal((await catalog.get(hash))?.gate?.startsWith(`withdrawn:${action}:`), true);
+    equal((await post()).status, 403);
+    await catalog.removeQuarantineHold(hash, "late");
+    equal((await post()).status, success);
+  } else {
+    equal(first.status, success);
+  }
   equal((await catalog.get(hash))?.gate, null);
   equal((await post()).status, 200);
-  equal(writes, 1);
+  equal(writes, lateHold ? 2 : 1);
 }
 
 for (const action of ["upload", "mirror"] as const) {
   Deno.test(`B2 ${action} publication survives a competing stale claim and a lost release`, () =>
     checkB2Publication(action));
+  Deno.test(`B2 ${action} withdraws under its original claim when a hold races a stale writer`, () =>
+    checkB2Publication(action, true));
 }
 
 Deno.test("malformed B2 owner entries inside and at the page boundary do not hide holds", async () => {

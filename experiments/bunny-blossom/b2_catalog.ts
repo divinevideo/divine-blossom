@@ -388,14 +388,15 @@ export class B2Catalog implements Catalog {
       });
       return true;
     }
-    // A late obsolete-key DELETE must not race another writer, even after
-    // publication. If a hold prevented publication, the same request still
-    // needs its claim to withdraw the settled write.
-    if (reservation?.retainLease && token) {
-      if (!written && decoded.gate === null) this.reservations.set(token, reservation);
-      return written !== false;
+    // A hold can prevent publication. Keep the original claim through
+    // withdrawal so a stale contender cannot strand the settled write.
+    if (!written && reservation && token && decoded.gate === null) {
+      this.reservations.set(token, reservation);
+      return false;
     }
-    if (written === "committed-with-lease") return true;
+    // A late obsolete-key DELETE must not race another writer, even after
+    // successful publication or withdrawal.
+    if (reservation?.retainLease || written === "committed-with-lease") return written !== false;
     try {
       await this.deleteObject(claim);
     } catch {
