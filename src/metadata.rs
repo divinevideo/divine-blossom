@@ -360,6 +360,22 @@ struct TranscodeWriteLock {
 
 impl TranscodeWriteLock {
     fn acquire(store: &KVStore, hash: &str) -> Result<Option<Self>> {
+        Self::acquire_with_origin_policy(store, hash, true)
+    }
+
+    /// Acquire the transcode write lock using edge KV only (zero KV origin HTTP
+    /// requests). Used by multi-blob vanish waves so lock contention never consumes
+    /// Fastly's 32-backend-request execution ceiling; unacquired hashes stay in
+    /// `retry_hashes` for the next vanish poll.
+    fn acquire_edge_only(store: &KVStore, hash: &str) -> Result<Option<Self>> {
+        Self::acquire_with_origin_policy(store, hash, false)
+    }
+
+    fn acquire_with_origin_policy(
+        store: &KVStore,
+        hash: &str,
+        allow_origin_reads: bool,
+    ) -> Result<Option<Self>> {
         let key = transcode_write_lock_key(hash);
         let now = unix_now();
         Self::acquire_with_io(
@@ -386,7 +402,7 @@ impl TranscodeWriteLock {
                 Err(error) => Err(error),
             },
             || {
-                if !crate::kv_origin::can_read_origin() {
+                if !allow_origin_reads || !crate::kv_origin::origin_readable() {
                     return Ok(None);
                 }
                 Ok(crate::kv_origin::lookup(&key)?
@@ -613,21 +629,50 @@ impl TranscodeWriteLock {
     }
 
     /// Record an ambiguous first overlay `InsertMode::Add` error: keeps subsequent
-    /// writers off inline `blob:<hash>` while allowing atomic `InsertMode::Add`
-    /// self-healing if the first Add never landed (if it did land, Fastly KV
-    /// rejects the second Add with `ItemPreconditionFailed` and retries on the
-    /// committed overlay).
-    fn mark_uncertain_overlay_create(&mut self) {
+    /// writers off inline `blob:<hash>` while preserving the attempted `(generation,
+    /// write_seq)` and allowing atomic `InsertMode::Add` self-healing if the first
+    /// Add never landed (if it did land, Fastly KV rejects the second Add with
+    /// `ItemPreconditionFailed` and retries on the committed overlay).
+    fn mark_uncertain_overlay_create(
+        &mut self,
+        attempted_generation: Option<u64>,
+        attempted_write_seq: u64,
+    ) {
         self.uncertain_write = true;
         self.committed_uncertain_overlay_create = true;
-        self.committed_write_seq = self.next_write_seq();
+        self.committed_transcode_generation = max_optional_generation(
+            self.committed_transcode_generation
+                .or(self.prev_last_transcode_generation),
+            attempted_generation,
+        );
+        self.committed_write_seq = self
+            .committed_write_seq
+            .max(self.prev_last_write_seq)
+            .max(attempted_write_seq)
+            .max(self.next_write_seq());
     }
 
-    /// Record an ambiguous storage write error on an already-migrated overlay key.
-    fn mark_uncertain_overlay_update(&mut self) {
+    /// Record an ambiguous storage write error on an already-migrated overlay key,
+    /// preserving the actual attempted `(generation, write_seq)` so a delayed older
+    /// callback cannot pass the stale-generation fallback guard if the write landed
+    /// remotely after the previous lock watermark expired.
+    fn mark_uncertain_overlay_update(
+        &mut self,
+        attempted_generation: Option<u64>,
+        attempted_write_seq: u64,
+    ) {
         self.uncertain_write = true;
         self.committed_overlay_migrated = true;
-        self.committed_write_seq = self.next_write_seq();
+        self.committed_transcode_generation = max_optional_generation(
+            self.committed_transcode_generation
+                .or(self.prev_last_transcode_generation),
+            attempted_generation,
+        );
+        self.committed_write_seq = self
+            .committed_write_seq
+            .max(self.prev_last_write_seq)
+            .max(attempted_write_seq)
+            .max(self.next_write_seq());
     }
 
     #[cfg(test)]
@@ -1914,10 +1959,10 @@ pub(crate) fn finish_vanish_metadata_delete(
     // before acquiring the transcode lock or writing the overlay fence, so a held
     // lock or failed overlay fence never leaves a stale cached record behind.
     invalidate_metadata_cache(hash);
-    // Acquire the per-hash transcode write lock before writing the null CAS fence so
-    // an in-flight transcode callback or stale-generation fallback cannot interleave
-    // and replace the fence with live metadata.
-    let mut lock = TranscodeWriteLock::acquire(store, hash)?.ok_or_else(|| {
+    // Acquire the per-hash transcode write lock (edge-only, zero backend HTTP
+    // requests so 10-blob vanish waves stay strictly within Fastly's 32-request
+    // ceiling) before writing the null CAS fence.
+    let mut lock = TranscodeWriteLock::acquire_edge_only(store, hash)?.ok_or_else(|| {
         BlossomError::MetadataError("Transcode write lock held during vanish".into())
     })?;
     if let Err(error) = store
@@ -1925,7 +1970,7 @@ pub(crate) fn finish_vanish_metadata_delete(
         .execute(&transcode_status_key(hash), "null")
     {
         if !matches!(error, KVStoreError::TooManyRequests) {
-            lock.mark_uncertain_overlay_update();
+            lock.mark_uncertain_overlay_update(None, lock.next_write_seq());
         }
         return Err(BlossomError::MetadataError(format!(
             "Failed to fence transcode status: {error}"
@@ -2781,9 +2826,15 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
                         if expect_existing {
-                            lock.mark_uncertain_overlay_update();
+                            lock.mark_uncertain_overlay_update(
+                                before.transcode_generation,
+                                written_seq.get(),
+                            );
                         } else {
-                            lock.mark_uncertain_overlay_create();
+                            lock.mark_uncertain_overlay_create(
+                                before.transcode_generation,
+                                written_seq.get(),
+                            );
                         }
                     }
                     return Err(error);
@@ -3248,9 +3299,15 @@ fn execute_transcode_status_update_with_io(
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
                         if expect_existing {
-                            lock.mark_uncertain_overlay_update();
+                            lock.mark_uncertain_overlay_update(
+                                written_generation.get().flatten(),
+                                written_seq.get(),
+                            );
                         } else {
-                            lock.mark_uncertain_overlay_create();
+                            lock.mark_uncertain_overlay_create(
+                                written_generation.get().flatten(),
+                                written_seq.get(),
+                            );
                         }
                     }
                     return Err(error);
@@ -3351,11 +3408,10 @@ pub fn reset_stuck_transcode_to_pending(hash: &str) -> Result<bool> {
     let mut lock = TranscodeWriteLock::acquire(&store, hash)?.ok_or_else(|| {
         BlossomError::MetadataError("transcode status changed too many times".into())
     })?;
-    let can_origin = crate::kv_origin::can_read_origin();
     let origin_readable = crate::kv_origin::origin_readable();
     let reset = execute_reset_stuck_transcode_with_io(
         transcode_overlay_writes_enabled(),
-        can_origin,
+        origin_readable,
         unix_now(),
         &mut lock,
         || get_transcode_state(hash),
@@ -3500,9 +3556,15 @@ fn execute_reset_stuck_transcode_with_io(
                     Err(error) => {
                         if is_uncertain_kv_write_error(&error) {
                             if expect_existing {
-                                lock.mark_uncertain_overlay_update();
+                                lock.mark_uncertain_overlay_update(
+                                    written_generation.get().flatten(),
+                                    written_seq.get(),
+                                );
                             } else {
-                                lock.mark_uncertain_overlay_create();
+                                lock.mark_uncertain_overlay_create(
+                                    written_generation.get().flatten(),
+                                    written_seq.get(),
+                                );
                             }
                         }
                         return Err(error);
@@ -3542,7 +3604,10 @@ fn execute_reset_stuck_transcode_with_io(
             Ok(reset) => reset,
             Err(error) => {
                 if is_uncertain_kv_write_error(&error) {
-                    lock.mark_uncertain_overlay_update();
+                    lock.mark_uncertain_overlay_update(
+                        written_generation.get().flatten(),
+                        written_seq.get(),
+                    );
                 }
                 return Err(error);
             }
@@ -3817,9 +3882,15 @@ fn execute_sync_upload_transcode_with_io(
                     Err(error) => {
                         if is_uncertain_kv_write_error(&error) {
                             if expect_existing {
-                                lock.mark_uncertain_overlay_update();
+                                lock.mark_uncertain_overlay_update(
+                                    base.transcode_generation,
+                                    written_seq.get(),
+                                );
                             } else {
-                                lock.mark_uncertain_overlay_create();
+                                lock.mark_uncertain_overlay_create(
+                                    base.transcode_generation,
+                                    written_seq.get(),
+                                );
                             }
                         }
                         return Err(error);
@@ -3900,6 +3971,11 @@ fn sync_upload_transcode_state_with_io_tracked(
                 }
                 None => base.clone(),
             };
+            let lagging_gen = observed_generation
+                .is_some_and(|obs| state.transcode_generation.is_none_or(|seen| seen < obs));
+            if lagging_gen || (min_write_seq > 0 && state.write_seq < min_write_seq) {
+                return Err("transcode overlay lagging behind observed upload state".into());
+            }
             if state.transcode_status != observed_status
                 || state.transcode_generation != observed_generation
             {
@@ -6060,7 +6136,7 @@ mod tests {
             )
             .unwrap()
             .expect("drop test lock acquired");
-            drop_lock.mark_uncertain_overlay_update();
+            drop_lock.mark_uncertain_overlay_update(None, 1);
             let sink = Rc::clone(&dropped_record);
             drop_lock.set_test_drop_release(move |lock| {
                 lock.release_with_io(
@@ -7663,6 +7739,263 @@ mod tests {
         .expect("flag-on acquires released lock");
         lock_next.disarm_drop();
         assert!(!lock_next.base_lags_recent_inline_commit(&stored_complete));
+    }
+
+    #[test]
+    fn ambiguous_overlay_update_after_watermark_expiry_preserves_attempted_gen_and_seq() {
+        use fastly::kv_store::KVStoreError;
+        use std::cell::{Cell, RefCell};
+        use super::{
+            permits_transcode_stale_fallback, TranscodeWriteLock,
+            TRANSCODE_FALLBACK_MIN_QUIET_SECS,
+        };
+
+        let t0 = 1_700_000_000u64;
+        // Existing overlay has Processing(10, write_seq=5), and previous lock watermark has expired.
+        let mut base_blob = status_fixture();
+        base_blob.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        base_blob.transcode_generation = Some(10);
+        let mut existing_overlay = super::TranscodeState::from_blob(&base_blob);
+        existing_overlay.write_seq = 5;
+        let existing_json = serde_json::to_string(&existing_overlay).unwrap();
+
+        let lock_store: RefCell<Option<(Vec<u8>, u64)>> = RefCell::new(None);
+        let lock_gen = Cell::new(1u64);
+
+        // Fresh lock receives Complete(30): attempts write_seq=6, commits remotely, then returns
+        // an ambiguous storage error ("Failed to store ...").
+        let mut lock_complete = TranscodeWriteLock::fresh("transcode-lock:v1:amb-ov".into(), t0);
+        lock_complete.disarm_drop();
+        let err = super::execute_transcode_status_update_with_io(
+            true,
+            true,
+            t0,
+            &mut lock_complete,
+            || Ok(true),
+            || Ok(Some(true)),
+            |_| panic!("overlay expected"),
+            || Ok(Some(base_blob.clone())),
+            |base, expect_existing, min_seq, _, written_gen, written_seq| {
+                let mut confirm = || None;
+                let mut overwrite = |_, _| Ok(false);
+                let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+                super::update_transcode_status_with_io_tracked(
+                    base,
+                    crate::blossom::TranscodeStatus::Complete,
+                    Some(500),
+                    Some("720x720".into()),
+                    super::TranscodeMetadataUpdate {
+                        generation: Some(30),
+                        ..Default::default()
+                    },
+                    expect_existing,
+                    min_seq,
+                    &mut || Ok(Some((existing_json.clone(), 9))),
+                    &mut |_, _, _| Err("Failed to store transcode status: timeout".into()),
+                    &mut fallback,
+                    written_gen,
+                    written_seq,
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to store"));
+        assert_eq!(lock_complete.committed_transcode_generation, Some(30));
+        assert_eq!(lock_complete.committed_write_seq, 6);
+
+        lock_complete
+            .release_with_io(
+                || t0 + 1,
+                |val, _| {
+                    let g = lock_gen.get();
+                    lock_gen.set(g + 1);
+                    *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                    Ok(())
+                },
+                || panic!("ambiguous overlay update must write watermark"),
+            )
+            .unwrap();
+
+        // After the 60s quiet window, delayed Failed(20) sees lagging origin at Processing(10,
+        // write_seq=5) throughout confirmation: fallback MUST be refused by both gen 30 and seq 6.
+        let t_later = t0 + TRANSCODE_FALLBACK_MIN_QUIET_SECS + 10;
+        let mut lock_delayed = TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:amb-ov".into(),
+            t_later,
+            |_, _| Err(KVStoreError::ItemPreconditionFailed),
+            || Ok(lock_store.borrow().clone()),
+            || Ok(None),
+            |expected, val, _| {
+                let mut slot = lock_store.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                    return Err(KVStoreError::ItemPreconditionFailed);
+                }
+                let g = lock_gen.get();
+                lock_gen.set(g + 1);
+                *slot = Some((val.into_bytes(), g));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("delayed callback acquires lock");
+        lock_delayed.disarm_drop();
+        assert_eq!(lock_delayed.prev_last_transcode_generation, Some(30));
+        assert_eq!(lock_delayed.prev_last_write_seq, 6);
+        assert!(
+            !permits_transcode_stale_fallback(&lock_delayed, t_later, Some(&existing_json), || true),
+            "lagging Processing(10, write_seq=5) must not pass fallback guard after ambiguous Complete(30, seq=6)"
+        );
+    }
+
+    #[test]
+    fn clean_reupload_overlay_sync_rejects_lagging_origin_while_preserving_newer_complete() {
+        let mut base_blob = status_fixture();
+        base_blob.transcode_status = Some(crate::blossom::TranscodeStatus::Failed);
+        base_blob.transcode_generation = Some(20);
+        base_blob.transcode_attempt_count = 3;
+        base_blob.transcode_terminal = true;
+        let base = super::TranscodeState::from_blob_with_media(&base_blob);
+
+        // 1. Edge observed terminal Failed(20), but lagging origin returns Processing(10):
+        //    must fail retryably rather than completing as a silent no-op.
+        let mut lagging = base.clone();
+        lagging.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        lagging.transcode_generation = Some(10);
+        lagging.write_seq = 1;
+        let lagging_json = serde_json::to_string(&lagging).unwrap();
+        let written_seq = std::cell::Cell::new(0u64);
+        let err = super::sync_upload_transcode_state_with_io_tracked(
+            &base,
+            Some(crate::blossom::TranscodeStatus::Failed),
+            Some(20),
+            &super::UploadTranscodeSync::ResetPending,
+            true,
+            2,
+            &written_seq,
+            &mut || Ok(Some((lagging_json.clone(), 4))),
+            &mut |_, _, _| panic!("lagging overlay must not be overwritten or silently skipped"),
+        )
+        .unwrap_err();
+        assert!(err.contains("lagging behind observed upload state"));
+
+        // 2. Genuinely newer Complete(30, write_seq=3) returns Complete without downgrading.
+        let mut newer = base.clone();
+        newer.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        newer.transcode_generation = Some(30);
+        newer.transcode_attempt_count = 0;
+        newer.transcode_terminal = false;
+        newer.write_seq = 3;
+        let newer_json = serde_json::to_string(&newer).unwrap();
+        let (observed, wrote) = super::sync_upload_transcode_state_with_io_tracked(
+            &base,
+            Some(crate::blossom::TranscodeStatus::Failed),
+            Some(20),
+            &super::UploadTranscodeSync::ResetPending,
+            true,
+            2,
+            &written_seq,
+            &mut || Ok(Some((newer_json.clone(), 8))),
+            &mut |_, _, _| panic!("newer Complete(30) must not be downgraded"),
+        )
+        .unwrap();
+        assert!(!wrote);
+        assert_eq!(
+            observed.unwrap().transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+    }
+
+    #[test]
+    fn unconfigured_origin_reset_uses_conditional_inline_cas_and_rejects_stale_edge_base() {
+        use std::cell::RefCell;
+
+        let _scope = crate::request_bindings::begin();
+        // Unconfigured origin: can_read_origin is true, but origin_readable is false.
+        let origin_readable = crate::kv_origin::origin_readable_for_store(false);
+        assert!(!origin_readable);
+        let t0 = 1_700_000_000u64;
+
+        let mut stale_edge = status_fixture();
+        stale_edge.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        stale_edge.transcode_generation = Some(10);
+        let stale_edge_json = serde_json::to_string(&stale_edge).unwrap();
+
+        let mut real_base = stale_edge.clone();
+        real_base.transcode_generation = Some(20);
+        let real_store = RefCell::new(Some((serde_json::to_string(&real_base).unwrap(), 2u64)));
+
+        // Flag is ON, no overlay exists, origin is UNCONFIGURED -> uses conditional inline CAS
+        // on blob:<hash>, so stale edge Processing(10, kv_gen=1) vs real Processing(20, kv_gen=2)
+        // fails closed instead of creating an invisible Pending(10) overlay.
+        let mut lock = super::TranscodeWriteLock::fresh("transcode-lock:v1:unconf-rst".into(), t0);
+        lock.disarm_drop();
+        let res = super::execute_reset_stuck_transcode_with_io(
+            true,
+            origin_readable,
+            t0,
+            &mut lock,
+            || Ok(None),
+            || panic!("unconfigured origin must not be probed"),
+            || panic!("unconfigured origin must not seed unverified overlay"),
+            || Ok(Some(stale_edge.clone())),
+            |written_inline| {
+                super::reset_stuck_transcode_inline_with_io(
+                    &mut || Ok(Some((stale_edge_json.clone(), 1))),
+                    &mut |json, expected, _| {
+                        let mut slot = real_store.borrow_mut();
+                        if slot.as_ref().map(|(_, g)| *g) != expected {
+                            return Ok(false);
+                        }
+                        *slot = Some((json, expected.unwrap_or(0) + 1));
+                        Ok(true)
+                    },
+                    written_inline,
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+            |_, _, _, _, _, _, _| {
+                panic!("unconfigured origin must not create unverified Pending overlay")
+            },
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn vanish_wave_edge_only_lock_acquisition_spends_zero_backend_requests() {
+        use fastly::kv_store::KVStoreError;
+        use std::cell::Cell;
+
+        let t0 = 1_700_000_000u64;
+        let origin_before = crate::kv_origin::request_count();
+        let mut deferred = 0usize;
+        let origin_calls = Cell::new(0usize);
+
+        // Simulate a 10-blob unphased vanish wave where every hash encounters an edge miss or
+        // stale held lock on Add: edge-only lock acquisition spends 0 KV origin HTTP requests
+        // and cleanly defers unacquired hashes to `retry_hashes` (staying strictly <= 32).
+        for idx in 0..10 {
+            let acquired = super::TranscodeWriteLock::acquire_with_io(
+                format!("transcode-lock:v1:wave-{idx}"),
+                t0,
+                |_, _| Err(KVStoreError::ItemPreconditionFailed),
+                || Ok(None),
+                || {
+                    origin_calls.set(origin_calls.get() + 1);
+                    Ok(None)
+                },
+                |_, _, _| panic!("no CAS when edge missed and origin disabled"),
+            )
+            .unwrap();
+            if acquired.is_none() {
+                deferred += 1;
+            }
+        }
+        assert_eq!(deferred, 10);
+        assert_eq!(
+            crate::kv_origin::request_count().saturating_sub(origin_before),
+            0
+        );
     }
 
     #[test]

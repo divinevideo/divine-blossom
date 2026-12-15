@@ -507,11 +507,15 @@ begin:
    stuck overlay keys (without KV origin configuration, overlay writes remain
    strictly conditional against edge KV; when KV origin is configured, migrated
    callbacks rely on origin availability and fail retryably during origin
-   outages so Cloud Tasks retries them). Then set
+   outages — retried automatically by Cloud Tasks when
+   `STATUS_QUEUE_ENABLED=true`, or recovered via
+   `/admin/api/reset-stuck-transcodes` on the direct callback path). Then set
    `transcode_overlay_writes_enabled=true` in the Fastly config store to
    direct new transcode lifecycle writes to `transcode:v1:<hash>`.
 4. To roll back overlay writes without hiding overlay-only completions or losing
    retry counts, set `transcode_overlay_writes_enabled=false` (keeping an
    overlay-read-aware Compute version active) rather than activating a pre-overlay
-   Compute version. Disabling the flag stops **new overlay creation** while
-   existing `transcode:v1:<hash>` overlays remain readable and writable.
+   Compute version. Disabling the flag stops **new overlay creation** for
+   unmigrated hashes (except atomic recovery of an in-flight uncertain overlay
+   Add) while existing `transcode:v1:<hash>` overlays remain readable and
+   writable.
