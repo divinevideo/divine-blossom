@@ -505,7 +505,9 @@ begin:
 3. Confirm KV origin reads (`metadata_kv_store_id` and `kv_origin_read_token`)
    are configured if you expect the bounded stale-generation fallback to run on
    stuck overlay keys (without KV origin configuration, overlay writes remain
-   strictly conditional against edge KV). Then set
+   strictly conditional against edge KV; when KV origin is configured, migrated
+   callbacks rely on origin availability and fail retryably during origin
+   outages so Cloud Tasks retries them). Then set
    `transcode_overlay_writes_enabled=true` in the Fastly config store to
    direct new transcode lifecycle writes to `transcode:v1:<hash>`.
 4. To roll back overlay writes without hiding overlay-only completions or losing

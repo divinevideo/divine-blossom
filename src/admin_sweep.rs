@@ -6,9 +6,11 @@
 pub const FASTLY_MAX_BACKEND_REQUESTS: usize = 32;
 /// Worst-case backend requests for a dry-run HLS probe (B2 miss + GCS fallback).
 pub const DRY_RUN_CANDIDATE_RESERVE: usize = 2;
-/// Conservative backend-request reserve before starting another apply candidate
-/// (up to 2 HLS probes plus lock/base/overlay KV origin reads and contention retries).
-pub const APPLY_CANDIDATE_RESERVE: usize = 16;
+/// Exact worst-case backend requests for a single apply candidate:
+/// 2 (HLS B2 miss + GCS fallback) + 4 (lock acquire origin retries) +
+/// 1 (overlay origin probe) + 3 (base origin + 2 lag retries) +
+/// 8 (overlay CAS loop origin reads) + 2 (fallback confirm + base exists) = 20.
+pub const APPLY_CANDIDATE_RESERVE: usize = 20;
 
 /// Tracks remaining Fastly backend-request budget during `/admin/api/reset-stuck-transcodes`
 /// so a single sweep execution pauses cleanly mid-user before exceeding 32 backend requests.
@@ -284,18 +286,20 @@ mod tests {
 
     #[test]
     fn sweep_budget_bounds_multi_candidate_migrated_resets_and_resumes_mid_user() {
-        // Simulate one user with 12 migrated Processing candidates, including a contended
-        // candidate (16 requests) and ordinary migrated resets (3 requests each: HLS probe +
-        // base origin + overlay origin). Every execution must stay <= 32 backend requests and
-        // resume cleanly via (next_user_offset, next_blob_offset) without skipping a blob.
+        // Simulate one user with 12 migrated Processing candidates, including a worst-case
+        // 20-request candidate (2 HLS probes + 4 lock origin retries + 1 overlay probe +
+        // 3 base lag retries + 8 CAS origin reads + 2 fallback checks) admitted right at
+        // remaining == 20, alongside ordinary 4-request migrated resets. Every execution
+        // must stay strictly <= 32 backend requests and resume mid-user without skipping.
         let users: Vec<Vec<usize>> = vec![
-            vec![3, 3, 3, 3, 3, 16, 3, 3, 3, 3, 3, 3], // 12 candidates in user 0
-            vec![3, 3],                                // 2 candidates in user 1
+            vec![4, 4, 4, 20, 4, 4, 4, 4, 4, 4, 4, 4], // 12 candidates in user 0
+            vec![4, 4],                                 // 2 candidates in user 1
         ];
         let mut processed = Vec::new();
         let mut user_offset = 0usize;
         let mut blob_offset = 0usize;
         let mut executions = 0usize;
+        let mut peak_used = 0usize;
 
         loop {
             executions += 1;
@@ -314,6 +318,7 @@ mod tests {
                     processed.push((abs_u, b_idx));
                 }
             }
+            peak_used = peak_used.max(budget.used());
             assert!(
                 budget.used() <= FASTLY_MAX_BACKEND_REQUESTS,
                 "execution {executions} exceeded 32 backend requests: {}",
@@ -334,7 +339,8 @@ mod tests {
             }
         }
 
-        assert!(executions >= 3, "12+ migrated candidates must paginate across runs");
+        assert_eq!(peak_used, FASTLY_MAX_BACKEND_REQUESTS);
+        assert!(executions >= 4, "12+ migrated candidates must paginate across runs");
         let expected: Vec<(usize, usize)> = (0..12)
             .map(|b| (0, b))
             .chain((0..2).map(|b| (1, b)))
