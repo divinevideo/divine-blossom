@@ -1790,3 +1790,49 @@ Deno.test("withdrawal releases only the matching B2 claim and never publishes th
   );
   equal(await catalog.countPendingVanish(OWNER), 1);
 });
+
+for (const held of [false, true]) {
+  const outcome = held ? "withdraws" : "publishes";
+  Deno.test(`B2 retry ${outcome} under its retained lease after obsolete owner deletion fails`, async () => {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+    const config = {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    };
+    let failed = false;
+    const catalog = new B2Catalog(config, (input, init) => {
+      if (input instanceof Request && input.method === "DELETE" && input.url.includes("/owners/")) {
+        failed = true;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetcher(input, init);
+    });
+    const old = { ...ROW, gate: `withdrawn:upload:${crypto.randomUUID()}` };
+    equal(await catalog.cas(HASH, null, old), true);
+    const publication = { gate: `upload:${crypto.randomUUID()}` };
+    const retry = { ...ROW, revision: 2, uploaded: ROW.uploaded + 1, gate: publication.gate };
+    equal(await catalog.cas(HASH, 1, retry, { publication, requireUnquarantined: true }), true);
+    equal(failed, true);
+
+    if (held) await catalog.addQuarantineHold(HASH, "during-write", retry.uploaded);
+    const ready = { ...retry, revision: 3, gate: null };
+    equal(await catalog.cas(HASH, 2, ready, { publication, requireUnquarantined: true }), !held);
+    if (held) equal(await withdrawSettledWrite(catalog, HASH, publication), true);
+    const settled = (await catalog.get(HASH))!;
+    equal(settled.gate, held ? "withdrawn:" + publication.gate : null);
+    equal(settled.revision, 3);
+    // No other writer may reuse the old key while a late DELETE could still land.
+    const other = new B2Catalog(config, fetcher);
+    const next = { ...settled, revision: 4, held: true };
+    equal(await other.cas(HASH, 3, next), false);
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 121_000;
+      equal(await other.cas(HASH, 3, next), true);
+    } finally {
+      Date.now = clock;
+    }
+  });
+}

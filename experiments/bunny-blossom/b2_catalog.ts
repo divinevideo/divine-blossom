@@ -140,6 +140,7 @@ export class B2Catalog implements Catalog {
     revision: number;
     claim: string;
     deadline: number;
+    retainLease: boolean;
   }>();
   private readonly baseUrl: string;
   private readonly prefix: string;
@@ -377,17 +378,23 @@ export class B2Catalog implements Catalog {
     // so an ambiguous write retains the claim for the rest of its lease.
     const written = exclusive &&
       await this.writeRevision(decoded, encoded, expectedRevision, deadline, options);
-    if (written === true && token && decoded.gate === token.gate) {
+    if (written !== false && token && decoded.gate === token.gate) {
       this.reservations.set(token, {
         hash: normalizedHash,
         revision: decoded.revision,
         claim,
         deadline,
+        retainLease: written === "committed-with-lease",
       });
       return true;
     }
-    // An obsolete key deletion can still land after its reply is lost.
-    // Keep the lease in that case. A failed release also expires naturally.
+    // A late obsolete-key DELETE must not race another writer, even after
+    // publication. If a hold prevented publication, the same request still
+    // needs its claim to withdraw the settled write.
+    if (reservation?.retainLease && token) {
+      if (!written && decoded.gate === null) this.reservations.set(token, reservation);
+      return written !== false;
+    }
     if (written === "committed-with-lease") return true;
     try {
       await this.deleteObject(claim);

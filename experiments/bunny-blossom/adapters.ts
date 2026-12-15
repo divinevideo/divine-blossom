@@ -1546,13 +1546,16 @@ export class B2Blobs implements Blobs {
     };
     const { matching, more } = await listVersions();
 
-    // A concurrent drain may have finished cleanup and allowed a repost while we listed.
-    // Revalidate after listing. The version IDs in this batch then cannot include a later repost.
+    // Check after listing, including when the prefix appears empty.
     if (stillDeletable && !await stillDeletable()) return { deleted: 0, remaining: true };
 
     let deleted = 0;
     const batch = matching.slice(0, 20);
     for (const file of batch) {
+      // A hold or catalog change can land while the previous delete is in flight.
+      if (deleted > 0 && stillDeletable && !await stillDeletable()) {
+        return { deleted, remaining: true };
+      }
       const delRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_delete_file_version`, {
         method: "POST",
         headers: { authorization: authToken, "content-type": "application/json" },

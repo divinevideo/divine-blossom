@@ -224,7 +224,7 @@ Deno.test("S3 read signs fixed key and range, strips viewer credentials and prov
   equal(calls, 1);
 });
 
-Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exact + wildcard URLs", async () => {
+function versionedB2Fixture() {
   const deletedIds: string[] = [];
   const blobs = new B2Blobs(
     {
@@ -279,6 +279,21 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
       throw new Error(`unexpected fetch ${url}`);
     },
   );
+  return { blobs, deletedIds };
+}
+
+Deno.test("B2 stops a version batch when a hold arrives after the first deletion", async () => {
+  const { blobs, deletedIds } = versionedB2Fixture();
+  const interrupted = await blobs.deletePrefix(
+    HASH,
+    () => Promise.resolve(deletedIds.length === 0),
+  );
+  equal(deletedIds, ["f1"]);
+  equal(interrupted, { deleted: 1, remaining: true });
+});
+
+Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exact + wildcard URLs", async () => {
+  const { blobs, deletedIds } = versionedB2Fixture();
   const withdrawn = await blobs.deletePrefix(HASH, () => Promise.resolve(false));
   equal(withdrawn, { deleted: 0, remaining: true });
   equal(deletedIds, []);
