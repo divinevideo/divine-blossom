@@ -120,6 +120,32 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_null_fence_rejects_case_aliases_before_backup_or_live_import(self):
+        fence = (f"blob:{H1}", None)
+        stale = (f"blob:{H1.upper()}", {"owner": OWNER, "status": "active"})
+        for pairs in ((fence, stale), (stale, fence)):
+            values = dict(pairs)
+            for backup in (values, {"data": values, "count": 2}):
+                with self.subTest(keys=list(values), wrapped="data" in backup), tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder) / "backup.json"
+                    path.write_text(json.dumps(backup))
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        migrate_kv_to_sql.read_kv_backup(path, quarantine_only=False)
+            responses = [io.BytesIO(json.dumps(value).encode()) for value in values.values()]
+            with self.subTest(live=list(values)), mock.patch.object(
+                migrate_kv_to_sql, "list_fastly_kv_keys", return_value=list(values)
+            ), mock.patch("urllib.request.urlopen", side_effect=responses):
+                with self.assertRaisesRegex(ValueError, "duplicate|noncanonical"):
+                    fetch_fastly_kv_entries("store", "synthetic")
+
+    def test_reject_exact_duplicate_json_keys_before_discarding_fence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "backup.json"
+            key = json.dumps(f"blob:{H1}")
+            path.write_text("{" + key + ":null," + key + ":{}}")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                migrate_kv_to_sql.read_kv_backup(path, quarantine_only=False)
+
     def test_reject_duplicate_normalized_blob_keys_before_sql_writes(self):
         entries = [(f"blob:{H1}", {"owner": OWNER, "status": "active"}),
                    (f"blob:{H1.upper()}", {"owner": "d" * 64, "status": "active"})]

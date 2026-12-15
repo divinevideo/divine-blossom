@@ -317,6 +317,12 @@ def fetch_fastly_kv_entries(
         page_size=page_size,
         allow_truncated=allow_truncated,
     )
+    # Validate the complete key inventory before discarding null erasure fences.
+    if prefix == "blob:":
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate Fastly blob key")
+        if any(not HASH_RE.fullmatch(key[len(prefix):]) for key in keys):
+            raise ValueError("invalid or noncanonical Fastly blob key")
     for key in keys:
         kreq = urllib.request.Request(
             f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
@@ -567,11 +573,18 @@ def migrate_entries(
     return summary
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key in KV backup")
+    return result
+
+
 def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
     list[tuple[str, dict[str, Any]]], set[str], dict[str, list[str]], list[tuple[str, str]]
 ]:
     """Read a flat KV map or the envelope emitted by scripts/backup_kv_store.py."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
     if not isinstance(raw, dict):
         raise ValueError("expected a KV backup object")
     if "data" in raw and not any(k.startswith(("blob:", "refs:", "tombstone:", "quarantine:v1:")) for k in raw):
@@ -581,6 +594,7 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
         raw = data
 
     blobs: dict[str, dict[str, Any]] = {}
+    seen_blobs: set[str] = set()
     refs: dict[str, list[str]] = {}
     tombstones: set[str] = set()
     holds: list[tuple[str, str]] = []
@@ -600,9 +614,15 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
             tombstones.add(h)
         elif kind == "refs":
             refs.setdefault(h, []).extend(parse_owner_refs(value))
-        elif value is not None:  # JSON null is an erasure fence, as in the live importer.
-            if not isinstance(value, dict) or h in blobs:
-                raise ValueError("invalid or duplicate blob metadata")
+        else:
+            # A null fence still reserves the hash against stale aliases.
+            if h in seen_blobs:
+                raise ValueError("duplicate normalized blob hash in KV backup")
+            seen_blobs.add(h)
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError("invalid blob metadata")
             blobs[h] = value
 
     # A deleted hash may no longer have a blob entry. Preserve its hold
