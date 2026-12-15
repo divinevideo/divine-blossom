@@ -1967,12 +1967,19 @@ pub fn invalidate_metadata_cache(hash: &str) {
     let _ = simple_cache::purge(cache_key);
 }
 
-/// Preserve a newer inline transcode generation (including callback-updated
-/// size and dimensions) when a full `blob:<hash>` write runs concurrently with
-/// another writer during rolling deploy.
+/// Preserve existing inline transcode lifecycle state (at the same or newer
+/// generation, including callback-updated size and dimensions) when an ordinary
+/// full-record `blob:<hash>` write without an intentional transcode mutation
+/// runs concurrently with a transcode writer.
 fn preserve_newer_inline_transcode(next: &mut BlobMetadata, existing: &BlobMetadata) {
-    if existing.transcode_generation > next.transcode_generation {
-        TranscodeState::from_blob_with_media(existing).apply_to(next);
+    if existing.transcode_generation >= next.transcode_generation {
+        let mut state = TranscodeState::from_blob_with_media(existing);
+        // Preserve caller-discovered dimensions on equal generation if the
+        // existing record had none (e.g. duplicate upload enriching `dim`).
+        if existing.transcode_generation == next.transcode_generation && existing.dim.is_none() {
+            state.dim = next.dim.clone();
+        }
+        state.apply_to(next);
     }
 }
 
@@ -2068,17 +2075,20 @@ fn put_blob_metadata_with_observed_transcode_io(
                         if existing.transcode_status != obs_status
                             || existing.transcode_generation != obs_gen
                         {
-                            TranscodeState::from_blob_with_media(&existing).apply_to(&mut next);
-                        } else {
-                            if next.transcode_status
-                                == Some(crate::blossom::TranscodeStatus::Failed)
+                            let mut state = TranscodeState::from_blob_with_media(&existing);
+                            if existing.transcode_generation == next.transcode_generation
+                                && existing.dim.is_none()
                             {
-                                next.transcode_terminal |= existing.transcode_terminal;
-                                next.transcode_attempt_count = next
-                                    .transcode_attempt_count
-                                    .max(existing.transcode_attempt_count);
+                                state.dim = next.dim.clone();
                             }
-                            preserve_newer_inline_transcode(&mut next, &existing);
+                            state.apply_to(&mut next);
+                        } else if next.transcode_status
+                            == Some(crate::blossom::TranscodeStatus::Failed)
+                        {
+                            next.transcode_terminal |= existing.transcode_terminal;
+                            next.transcode_attempt_count = next
+                                .transcode_attempt_count
+                                .max(existing.transcode_attempt_count);
                         }
                     } else {
                         preserve_newer_inline_transcode(&mut next, &existing);
@@ -9092,6 +9102,130 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("lagging behind observed upload state"));
+
+        // Case D (ordinary put_blob_metadata with no transcode mutation):
+        // Duplicate upload reads Pending(20); flag-off viewer admission commits Processing(20)
+        // and records it in the lock watermark; ordinary `put_blob_metadata_with_io` writes
+        // non-transcode metadata (dim) without regressing Processing(20) back to Pending(20);
+        // subsequent flag-on Complete(30) migrates immediately without triggering the lag guard.
+        let mut admitted_20 = status_fixture();
+        admitted_20.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        admitted_20.transcode_generation = Some(20);
+        admitted_20.transcode_attempt_count = 0;
+        admitted_20.dim = None;
+        let base_kv: RefCell<Option<(String, u64)>> =
+            RefCell::new(Some((serde_json::to_string(&admitted_20).unwrap(), 10)));
+
+        let mut lock_admit = super::TranscodeWriteLock::fresh("transcode-lock:v1:ord-put".into(), t0);
+        lock_admit.disarm_drop();
+        lock_admit.mark_inline_committed(
+            Some(20),
+            Some(crate::blossom::TranscodeStatus::Processing),
+            Some(0),
+        );
+        let lock_store: RefCell<Option<(Vec<u8>, u64)>> = RefCell::new(None);
+        lock_admit
+            .release_with_io(
+                || t0 + 1,
+                |val, _| {
+                    *lock_store.borrow_mut() = Some((val.into_bytes(), 1));
+                    Ok(())
+                },
+                || panic!("committed admission must persist watermark"),
+            )
+            .unwrap();
+
+        let mut stale_dup_upload = status_fixture();
+        stale_dup_upload.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        stale_dup_upload.transcode_generation = Some(20);
+        stale_dup_upload.dim = Some("1080x1920".into());
+        let committed_dup = super::put_blob_metadata_with_io(
+            &stale_dup_upload,
+            &mut || Ok(base_kv.borrow().clone()),
+            &mut |json, expected, _| {
+                let mut slot = base_kv.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != expected {
+                    return Ok(false);
+                }
+                *slot = Some((json, expected.unwrap_or(0) + 1));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            committed_dup.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Processing),
+            "ordinary put_blob_metadata must preserve equal-generation inline Processing"
+        );
+        assert_eq!(committed_dup.dim.as_deref(), Some("1080x1920"));
+
+        let mut lock_cb = super::TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:ord-put".into(),
+            t0 + 2,
+            |_, _| Err(fastly::kv_store::KVStoreError::ItemPreconditionFailed),
+            || Ok(lock_store.borrow().clone()),
+            || Ok(None),
+            |expected, val, _| {
+                let mut slot = lock_store.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                    return Err(fastly::kv_store::KVStoreError::ItemPreconditionFailed);
+                }
+                *slot = Some((val.into_bytes(), expected + 1));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("acquires watermarked lock");
+        lock_cb.disarm_drop();
+        let current_base: crate::blossom::BlobMetadata =
+            serde_json::from_str(&base_kv.borrow().as_ref().unwrap().0).unwrap();
+        let overlay_kv: RefCell<Option<(String, u64)>> = RefCell::new(None);
+        let outcome = super::execute_transcode_status_update_with_io(
+            true,
+            true,
+            t0 + 2,
+            &mut lock_cb,
+            || Ok(false),
+            || Ok(Some(false)),
+            |_| panic!("flag-on targets overlay"),
+            || Ok(Some(current_base.clone())),
+            |base, expect_existing, min_seq, _, written_gen, written_seq| {
+                let mut confirm = || None;
+                let mut overwrite = |_, _| Ok(false);
+                let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+                super::update_transcode_status_with_io_tracked(
+                    base,
+                    crate::blossom::TranscodeStatus::Complete,
+                    None,
+                    None,
+                    super::TranscodeMetadataUpdate {
+                        generation: Some(30),
+                        ..Default::default()
+                    },
+                    expect_existing,
+                    min_seq,
+                    &mut || Ok(overlay_kv.borrow().clone()),
+                    &mut |json, expected, _| {
+                        assert_eq!(expected, None);
+                        *overlay_kv.borrow_mut() = Some((json, 1));
+                        Ok(true)
+                    },
+                    &mut fallback,
+                    written_gen,
+                    written_seq,
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        let migrated: super::TranscodeState =
+            serde_json::from_str(&overlay_kv.borrow().as_ref().unwrap().0).unwrap();
+        assert_eq!(
+            migrated.transcode_status,
+            Some(crate::blossom::TranscodeStatus::Complete)
+        );
+        assert_eq!(migrated.transcode_generation, Some(30));
     }
 
     #[test]
