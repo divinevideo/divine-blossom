@@ -2340,6 +2340,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !body.status) return jsonResp(400, { error: "invalid payload" });
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "blob not found" });
+      if (isUnpublished(row)) return uploadUnavailable("publication pending");
       if (
         typeof row.transcodeGeneration === "number" &&
         typeof body.generation === "number" &&
@@ -2382,6 +2383,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !body.status) return jsonResp(400, { error: "invalid payload" });
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "blob not found" });
+      if (isUnpublished(row)) return uploadUnavailable("publication pending");
       if (
         typeof row.transcriptGeneration === "number" &&
         typeof body.generation === "number" &&

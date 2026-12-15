@@ -148,9 +148,11 @@ Unrestricted keys without a bucket mapping and mismatched configurations leave e
 without listing or deleting versions.
 
 A new `PUT /mirror` reserves the hash and indexes its owner before writing media. During the write,
-a competing mirror or owner delete returns `409` and admin vanish returns `202`. If storage loses
-the write acknowledgement, the reservation stays in place. Reconcile the object and catalog before
-retrying erasure. The writer claim expiring does not clear this reservation.
+a competing mirror or owner delete returns `409` and admin vanish returns `202`. Status callbacks
+receive a retryable `503` until publication. If storage loses the write acknowledgement, a hold or
+moderation change withdraws publication, or the B2 claim expires before publication, the reservation
+stays in place. Reconcile the object, catalog and any holds before retrying erasure. Expiration of
+the writer claim alone does not clear this reservation.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.

@@ -462,9 +462,17 @@ export class B2Catalog implements Catalog {
     });
     if (Date.now() + this.timeoutMs >= deadline) throw new Error("catalog writer expired");
     await this.putBytes(this.blobKey(normalizedHash), encoded);
-    const ops: (() => Promise<void>)[] = added.map((owner) => () =>
-      this.deleteObject(intent(owner))
-    );
+    // The reservation is durable. A failed cleanup of this writer's unique
+    // intent can delay a clean scan until expiry, but must not strand the gate.
+    const reserving = options?.publication?.gate === decoded.gate;
+    const ops: (() => Promise<void>)[] = added.map((owner) => async () => {
+      try {
+        await this.deleteObject(intent(owner));
+      } catch (error) {
+        if (!reserving) throw error;
+        await this.deleteObject(intent(owner)).catch(() => {});
+      }
+    });
     // The canonical PUT already committed the unlink. Readers validate
     // ownership and timestamp, so a stale secondary key cannot undo it.
     let retainClaim = false;
@@ -483,7 +491,14 @@ export class B2Catalog implements Catalog {
     if (oldRecent && oldRecent !== newRecent) {
       ops.push(() => this.deleteObject(oldRecent));
     }
-    if (oldRecent !== newRecent) {
+    // Index new media only after the gate clears. A failed recent PUT must
+    // never interrupt a committed reservation before the media write starts.
+    if (options?.publication && !reserving) {
+      ops.push(async () => {
+        const index = () => this.putBytes(newRecent, "", "application/octet-stream");
+        await index().catch(index);
+      });
+    } else if (!reserving && oldRecent !== newRecent) {
       ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
     }
 

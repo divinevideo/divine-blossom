@@ -4184,7 +4184,7 @@ async function mirrorFixture() {
     catalog,
     blobs,
     purger,
-    secrets: { adminToken },
+    secrets: { adminToken, transcoderWebhookSecret: ctx.webhookSecret },
     now: () => now,
     writesEnabled: true,
     upstreams: {
@@ -4321,6 +4321,36 @@ Deno.test("a mirror checks quarantine before storage and again before publicatio
     equal(Boolean((await catalog.get(hash))?.gate), true);
     equal((await vanish()).status, 202);
     equal(blobs.deletedPrefixes, []);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("status callbacks cannot invalidate a mirror reservation during storage", async () => {
+  const { app, db, blobs, catalog, origin, mirror, vanish, hash, webhookSecret } =
+    await mirrorFixture();
+  const callback = (kind: string) =>
+    app(
+      new Request(origin + "/admin/" + kind + "-status", {
+        method: "POST",
+        headers: { authorization: "Bearer " + webhookSecret },
+        body: JSON.stringify({ sha256: hash, status: "complete", generation: 1 }),
+      }),
+    );
+  const write = blobs.write.bind(blobs);
+  const statuses: number[] = [];
+  blobs.write = async (...args) => {
+    for (const kind of ["transcode", "transcript"]) statuses.push((await callback(kind)).status);
+    await write(...args);
+  };
+  try {
+    const result = await mirror();
+    equal(statuses, [503, 503]);
+    equal(result.status, 200);
+    equal((await catalog.get(hash))?.gate, null);
+    for (const kind of ["transcode", "transcript"]) equal((await callback(kind)).status, 200);
+    equal((await vanish()).status, 200);
+    equal(blobs.store.has(hash), false);
   } finally {
     db.close();
   }

@@ -1483,3 +1483,66 @@ Deno.test("a new B2 hold during a failed owner mutation keeps the account pendin
   equal(body.errors, 1);
   equal(body.vanished, false);
 });
+
+for (const failure of ["owner_writes", "recent"]) {
+  Deno.test(`B2 mirror publication survives an interrupted ${failure} update`, async () => {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+    let failed = false;
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (
+        !failed && input instanceof Request &&
+        input.method === (failure === "recent" ? "PUT" : "DELETE") &&
+        input.url.includes("/" + failure + "/")
+      ) {
+        failed = true;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetcher(input, init);
+    });
+    const bytes = new Uint8Array([9, 8, 7]);
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+    const event = finalizeEvent({
+      kind: 24242,
+      created_at: ROW.uploaded,
+      content: "mirror",
+      tags: [["t", "mirror"], ["expiration", String(ROW.uploaded + 60)]],
+    }, generateSecretKey());
+    let writes = 0;
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      now: () => ROW.uploaded,
+      upstreams: { fetcher: () => Promise.resolve(new Response(bytes)) },
+      blobs: {
+        read: () => Promise.resolve(new Response(bytes)),
+        write: () => {
+          writes++;
+          return Promise.resolve();
+        },
+      },
+    });
+    const result = await app(
+      new Request("https://media.invalid/mirror", {
+        method: "PUT",
+        headers: {
+          authorization: `Nostr ${btoa(JSON.stringify(event))}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ url: "https://cdn.example.com/pic.jpg" }),
+      }),
+    );
+    equal(failed, true);
+    equal(result.status, 200);
+    equal(writes, 1);
+    equal((await catalog.ownerGeneration(event.pubkey)) !== null, true);
+    equal((await catalog.get(hash))?.gate, null);
+    equal((await catalog.recent(1))[0]?.hash, hash);
+    equal((await catalog.list(event.pubkey, 1)).items[0]?.hash, hash);
+  });
+}
