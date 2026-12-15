@@ -35,10 +35,15 @@ const BLOB_PREFIX: &str = "blob:";
 const QUARANTINE_PREFIX: &str = "quarantine:v1:";
 const TRANSCODE_STATUS_PREFIX: &str = "transcode:v1:";
 const TRANSCODE_WRITE_LOCK_PREFIX: &str = "transcode-lock:v1:";
-/// Lifetime of the per-hash transcode write lock. Must outlive the 120-second
-/// Fastly Compute request ceiling (docs/service-levels/media-pipeline.md) so a
-/// lock can lapse only once its holder can no longer be running.
+/// Lifetime of the per-hash transcode write lock lease. Must outlive the
+/// 120-second Fastly Compute request ceiling (docs/service-levels/media-pipeline.md)
+/// so a lock can lapse only once its holder can no longer be running.
 const TRANSCODE_WRITE_LOCK_TTL: Duration = Duration::from_secs(180);
+/// KV storage TTL for a `"held"` lock record: covers the 180-second active lease
+/// plus the full 180-second KV origin visibility window after the latest possible
+/// commit so an abandoned lock cannot physically expire while an unlogged commit
+/// might still lag at KV origin.
+const TRANSCODE_LOCK_HELD_RECORD_TTL: Duration = Duration::from_secs(360);
 /// Minimum quiet interval after a prior committed `TranscodeWriteLock` release
 /// before a subsequent writer may use the unconditional stale-generation fallback.
 /// Prevents Fastly KV origin read-after-write lag from letting a delayed callback
@@ -198,6 +203,8 @@ struct TranscodeLockRecord {
     last_inline_attempt_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncertain_inline_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    abandoned_fallback_until: Option<u64>,
 }
 
 fn default_transcode_lock_state() -> String {
@@ -226,6 +233,7 @@ fn transcode_lock_value(acquired_at: u64) -> String {
         last_inline_status: None,
         last_inline_attempt_count: None,
         uncertain_inline_at: None,
+        abandoned_fallback_until: None,
     })
     .unwrap_or_else(|_| {
         serde_json::json!({"version": 1, "state": "held", "acquired_at": acquired_at}).to_string()
@@ -244,6 +252,7 @@ fn transcode_lock_held_value(
     prev_inline_status: Option<crate::blossom::TranscodeStatus>,
     prev_inline_attempt_count: Option<u32>,
     prev_uncertain_inline_at: Option<u64>,
+    prev_abandoned_fallback_until: Option<u64>,
 ) -> String {
     serde_json::to_string(&TranscodeLockRecord {
         version: 1,
@@ -258,6 +267,7 @@ fn transcode_lock_held_value(
         last_inline_status: prev_inline_status,
         last_inline_attempt_count: prev_inline_attempt_count,
         uncertain_inline_at: prev_uncertain_inline_at,
+        abandoned_fallback_until: prev_abandoned_fallback_until,
     })
     .unwrap_or_else(|_| transcode_lock_value(acquired_at))
 }
@@ -274,6 +284,7 @@ fn transcode_lock_released_value(
     last_inline_status: Option<crate::blossom::TranscodeStatus>,
     last_inline_attempt_count: Option<u32>,
     uncertain_inline_at: Option<u64>,
+    abandoned_fallback_until: Option<u64>,
 ) -> String {
     serde_json::to_string(&TranscodeLockRecord {
         version: 1,
@@ -288,6 +299,7 @@ fn transcode_lock_released_value(
         last_inline_status,
         last_inline_attempt_count,
         uncertain_inline_at,
+        abandoned_fallback_until,
     })
     .unwrap_or_else(|_| {
         serde_json::json!({
@@ -303,6 +315,7 @@ fn transcode_lock_released_value(
             "last_inline_status": last_inline_status,
             "last_inline_attempt_count": last_inline_attempt_count,
             "uncertain_inline_at": uncertain_inline_at,
+            "abandoned_fallback_until": abandoned_fallback_until,
         })
         .to_string()
     })
@@ -358,6 +371,7 @@ struct TranscodeWriteLock {
     prev_inline_status: Option<crate::blossom::TranscodeStatus>,
     prev_inline_attempt_count: Option<u32>,
     prev_uncertain_inline_at: Option<u64>,
+    prev_abandoned_fallback_until: Option<u64>,
     uncertain_write: bool,
     committed: bool,
     committed_transcode_generation: Option<u64>,
@@ -367,7 +381,7 @@ struct TranscodeWriteLock {
     committed_inline_generation: Option<u64>,
     committed_inline_status: Option<crate::blossom::TranscodeStatus>,
     committed_inline_attempt_count: Option<u32>,
-    committed_uncertain_inline_at: Option<u64>,
+    committed_uncertain_inline: bool,
     skip_drop_release: bool,
     #[cfg(test)]
     test_drop_release: Option<TranscodeLockDropHook>,
@@ -451,6 +465,7 @@ impl TranscodeWriteLock {
             prev_inline_status: None,
             prev_inline_attempt_count: None,
             prev_uncertain_inline_at: None,
+            prev_abandoned_fallback_until: None,
             uncertain_write: false,
             committed: false,
             committed_transcode_generation: None,
@@ -460,7 +475,7 @@ impl TranscodeWriteLock {
             committed_inline_generation: None,
             committed_inline_status: None,
             committed_inline_attempt_count: None,
-            committed_uncertain_inline_at: None,
+            committed_uncertain_inline: false,
             skip_drop_release: false,
             #[cfg(test)]
             test_drop_release: None,
@@ -479,7 +494,7 @@ impl TranscodeWriteLock {
             BlossomError::MetadataError(format!("Failed to acquire transcode write lock: {error}"))
         };
         let fresh_value = transcode_lock_value(now);
-        match add(fresh_value.clone(), TRANSCODE_WRITE_LOCK_TTL) {
+        match add(fresh_value.clone(), TRANSCODE_LOCK_HELD_RECORD_TTL) {
             Ok(()) => return Ok(Some(Self::fresh(key, now))),
             Err(KVStoreError::ItemPreconditionFailed) => {}
             Err(error) => return Err(failed(error)),
@@ -509,7 +524,7 @@ impl TranscodeWriteLock {
 
             let Some((body, generation)) = current else {
                 // Origin confirmed the lock was deleted or expired; retry Add.
-                match add(fresh_value.clone(), TRANSCODE_WRITE_LOCK_TTL) {
+                match add(fresh_value.clone(), TRANSCODE_LOCK_HELD_RECORD_TTL) {
                     Ok(()) => return Ok(Some(Self::fresh(key, now))),
                     Err(KVStoreError::ItemPreconditionFailed) => {
                         use_origin = true;
@@ -522,8 +537,8 @@ impl TranscodeWriteLock {
             let Some(record) = parse_transcode_lock_record(&body) else {
                 return Ok(None);
             };
-            let can_take =
-                record.state == "released" || transcode_lock_record_lapsed(&record, now);
+            let lapsed_held = transcode_lock_record_lapsed(&record, now);
+            let can_take = record.state == "released" || lapsed_held;
             if !can_take {
                 if !use_origin {
                     // Edge still shows an active "held" lock; recheck KV origin so
@@ -533,6 +548,24 @@ impl TranscodeWriteLock {
                 }
                 return Ok(None);
             }
+
+            // Taking over a lapsed `"held"` lease suppresses the unconditional
+            // stale-generation fallback until the holder's latest possible valid
+            // commit (`acquired_at + 180s`) plus the 180s KV origin visibility
+            // window (`acquired_at + 360s`) has elapsed.
+            let prev_abandoned_fallback_until = max_optional_generation(
+                record.abandoned_fallback_until,
+                if lapsed_held {
+                    Some(
+                        record
+                            .acquired_at
+                            .saturating_add(TRANSCODE_LOCK_HELD_RECORD_TTL.as_secs()),
+                    )
+                } else {
+                    None
+                },
+            )
+            .filter(|&until| now < until);
 
             let raw_released_at = if record.state == "released" {
                 record.released_at.or(Some(record.acquired_at))
@@ -581,8 +614,9 @@ impl TranscodeWriteLock {
                 prev_inline_status,
                 prev_inline_attempt_count,
                 prev_uncertain_inline_at,
+                prev_abandoned_fallback_until,
             );
-            match cas(generation, next_value, TRANSCODE_WRITE_LOCK_TTL) {
+            match cas(generation, next_value, TRANSCODE_LOCK_HELD_RECORD_TTL) {
                 Ok(()) => {
                     return Ok(Some(Self {
                         key,
@@ -596,6 +630,7 @@ impl TranscodeWriteLock {
                         prev_inline_status,
                         prev_inline_attempt_count,
                         prev_uncertain_inline_at,
+                        prev_abandoned_fallback_until,
                         uncertain_write: false,
                         committed: false,
                         committed_transcode_generation: None,
@@ -605,7 +640,7 @@ impl TranscodeWriteLock {
                         committed_inline_generation: prev_inline_generation,
                         committed_inline_status: prev_inline_status,
                         committed_inline_attempt_count: prev_inline_attempt_count,
-                        committed_uncertain_inline_at: prev_uncertain_inline_at,
+                        committed_uncertain_inline: false,
                         skip_drop_release: false,
                         #[cfg(test)]
                         test_drop_release: None,
@@ -644,10 +679,11 @@ impl TranscodeWriteLock {
 
     /// Record an ambiguous inline storage write error: prevents cross-key migration
     /// to a new overlay for the full `TRANSCODE_RELEASE_RECORD_TTL` (180s) origin
-    /// visibility window, without blocking atomic inline CAS writes on `blob:<hash>`.
-    fn mark_uncertain_inline_write(&mut self, now: u64) {
+    /// visibility window measured from release (strictly after the failed write),
+    /// without blocking atomic inline CAS writes on `blob:<hash>`.
+    fn mark_uncertain_inline_write(&mut self) {
         self.uncertain_write = true;
-        self.committed_uncertain_inline_at = Some(now);
+        self.committed_uncertain_inline = true;
     }
 
     /// Record an ambiguous first overlay `InsertMode::Add` error: keeps subsequent
@@ -726,7 +762,7 @@ impl TranscodeWriteLock {
         );
         self.committed_inline_status = inline_status;
         self.committed_inline_attempt_count = inline_attempt_count;
-        self.committed_uncertain_inline_at = None;
+        self.committed_uncertain_inline = false;
     }
 
     fn mark_overlay_committed(
@@ -746,7 +782,7 @@ impl TranscodeWriteLock {
             .max(committed_write_seq);
         self.committed_overlay_migrated = true;
         self.committed_uncertain_overlay_create = false;
-        self.committed_uncertain_inline_at = None;
+        self.committed_uncertain_inline = false;
     }
 
     /// Returns true when a recent ambiguous inline write has not yet cleared the
@@ -807,6 +843,9 @@ impl TranscodeWriteLock {
         if !transcode_lock_still_valid(self.acquired_at, now) {
             return false;
         }
+        if self.prev_abandoned_fallback_until.is_some_and(|until| now < until) {
+            return false;
+        }
         if self.prev_released_at.is_some_and(|released_at| {
             now.saturating_sub(released_at) < TRANSCODE_FALLBACK_MIN_QUIET_SECS
         }) {
@@ -833,7 +872,11 @@ impl TranscodeWriteLock {
         if !transcode_lock_still_valid(self.acquired_at, now) {
             return Ok(());
         }
-        let prior_watermark_live = (self.prev_released_at.is_some()
+        let live_abandoned_until = self.prev_abandoned_fallback_until.filter(|&until| now < until);
+        let remaining_abandoned_ttl = live_abandoned_until.map(|until| {
+            Duration::from_secs(until.saturating_sub(now)).max(Duration::from_secs(1))
+        });
+        let released_watermark_live = (self.prev_released_at.is_some()
             || self.prev_last_transcode_generation.is_some()
             || self.prev_last_write_seq > 0
             || self.prev_overlay_migrated
@@ -845,7 +888,10 @@ impl TranscodeWriteLock {
             && self.prev_released_at.is_none_or(|released_at| {
                 now.saturating_sub(released_at) < TRANSCODE_RELEASE_RECORD_TTL.as_secs()
             });
-        let preserve_watermark = self.committed || self.uncertain_write || prior_watermark_live;
+        let preserve_watermark = self.committed
+            || self.uncertain_write
+            || released_watermark_live
+            || live_abandoned_until.is_some();
         if preserve_watermark {
             let (
                 released_at,
@@ -859,6 +905,9 @@ impl TranscodeWriteLock {
                 uncertain_inline_at,
                 ttl,
             ) = if self.committed || self.uncertain_write {
+                let ttl = remaining_abandoned_ttl.map_or(TRANSCODE_RELEASE_RECORD_TTL, |rem| {
+                    TRANSCODE_RELEASE_RECORD_TTL.max(rem)
+                });
                 (
                     Some(now),
                     self.committed_transcode_generation
@@ -879,13 +928,19 @@ impl TranscodeWriteLock {
                     } else {
                         self.prev_inline_attempt_count
                     },
-                    self.committed_uncertain_inline_at,
-                    TRANSCODE_RELEASE_RECORD_TTL,
+                    if self.committed_uncertain_inline {
+                        // Timestamp strictly at release (after the failed inline write)
+                        // so the 180s origin-visibility window never starts early.
+                        Some(now)
+                    } else {
+                        None
+                    },
+                    ttl,
                 )
-            } else {
+            } else if released_watermark_live {
                 // Known no-op exit: preserve the existing watermark with only its
                 // remaining TTL so repeated no-op retries can never extend its lifetime.
-                let remaining_ttl = self.prev_released_at.map_or(
+                let remaining_released_ttl = self.prev_released_at.map_or(
                     TRANSCODE_RELEASE_RECORD_TTL,
                     |t| {
                         TRANSCODE_RELEASE_RECORD_TTL
@@ -893,6 +948,9 @@ impl TranscodeWriteLock {
                             .max(Duration::from_secs(1))
                     },
                 );
+                let ttl = remaining_abandoned_ttl.map_or(remaining_released_ttl, |rem| {
+                    remaining_released_ttl.max(rem)
+                });
                 (
                     self.prev_released_at,
                     self.prev_last_transcode_generation,
@@ -903,7 +961,22 @@ impl TranscodeWriteLock {
                     self.prev_inline_status,
                     self.prev_inline_attempt_count,
                     self.prev_uncertain_inline_at,
-                    remaining_ttl,
+                    ttl,
+                )
+            } else {
+                // Prior released watermark expired, but an abandoned-lease fallback
+                // guard is still live: preserve only the remaining guard window.
+                (
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    remaining_abandoned_ttl.unwrap_or(Duration::from_secs(1)),
                 )
             };
             let released_value = transcode_lock_released_value(
@@ -917,6 +990,7 @@ impl TranscodeWriteLock {
                 inline_status,
                 inline_attempts,
                 uncertain_inline_at,
+                live_abandoned_until,
             );
             retry_throttled_write(|| {
                 if !transcode_lock_still_valid(self.acquired_at, now_fn()) {
@@ -2862,7 +2936,7 @@ pub(crate) fn mark_transcode_admitted(before: &BlobMetadata) -> Result<()> {
                 Ok(wrote) => wrote,
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
-                        lock.mark_uncertain_inline_write(unix_now());
+                        lock.mark_uncertain_inline_write();
                     }
                     return Err(error);
                 }
@@ -3353,7 +3427,7 @@ fn execute_transcode_status_update_with_io(
                 }
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
-                        lock.mark_uncertain_inline_write(now);
+                        lock.mark_uncertain_inline_write();
                     }
                     return Err(error);
                 }
@@ -3611,7 +3685,7 @@ fn execute_reset_stuck_transcode_with_io(
                     Ok(reset) => reset,
                     Err(error) => {
                         if is_uncertain_kv_write_error(&error) {
-                            lock.mark_uncertain_inline_write(now);
+                            lock.mark_uncertain_inline_write();
                         }
                         return Err(error);
                     }
@@ -3730,7 +3804,7 @@ fn execute_reset_stuck_transcode_with_io(
             Ok(reset) => reset,
             Err(error) => {
                 if is_uncertain_kv_write_error(&error) {
-                    lock.mark_uncertain_inline_write(now);
+                    lock.mark_uncertain_inline_write();
                 }
                 return Err(error);
             }
@@ -3799,6 +3873,7 @@ fn reset_stuck_transcode_overlay_with_io(
         8,
         "transcode status",
         |current: Option<Option<TranscodeState>>| {
+            let from_existing_overlay = matches!(current, Some(Some(_)));
             let mut state = match current {
                 Some(None) => return Ok(ConditionalJsonMutation::Complete(false)),
                 Some(Some(existing)) => {
@@ -3815,6 +3890,9 @@ fn reset_stuck_transcode_overlay_with_io(
                 }
                 None => base.clone(),
             };
+            if from_existing_overlay && min_write_seq > 0 && state.write_seq < min_write_seq {
+                return Err("transcode overlay lagging behind recent commit".into());
+            }
             if state.transcode_status != Some(crate::blossom::TranscodeStatus::Processing) {
                 return Ok(ConditionalJsonMutation::Complete(false));
             }
@@ -3967,7 +4045,7 @@ fn execute_sync_upload_transcode_with_io(
                 Ok(committed) => committed,
                 Err(error) => {
                     if is_uncertain_kv_write_error(&error) {
-                        lock.mark_uncertain_inline_write(now);
+                        lock.mark_uncertain_inline_write();
                     }
                     return Err(error);
                 }
@@ -6361,6 +6439,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .into_bytes();
         let mut lock_b = TranscodeWriteLock::acquire_with_io(
@@ -7098,6 +7177,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .into_bytes(),
             1,
@@ -7561,6 +7641,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .into_bytes();
         *lock_store.borrow_mut() = Some((phantom_watermark, 50));
@@ -7640,9 +7721,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("Failed to store"));
+        // Request started at t0, but the ambiguous inline write finished and released at t0 + 5.
+        let t_release = t0 + 5;
         lock_inline
             .release_with_io(
-                || t0 + 1,
+                || t_release,
                 |val, _| {
                     let g = lock_gen.get();
                     lock_gen.set(g + 1);
@@ -7675,16 +7758,20 @@ mod tests {
             .expect("acquires released lock")
         };
 
-        // Inside the full 180s KV origin visibility window (both at t0 + 5 and at t0 + 61,
-        // beyond the 60s fallback quiet margin): flag-ON writer still refuses to seed a
-        // brand-new overlay from potentially lagging origin gen=10.
-        for elapsed in [5u64, TRANSCODE_FALLBACK_MIN_QUIET_SECS + 1] {
-            let mut lock_early = take_lock(t0 + elapsed);
+        // Inside the full 180s KV origin visibility window measured from release (t_release = t0 + 5):
+        // at t0 + 10, t0 + 61, AND t0 + 180 (request-start + 180s, only 175s after release),
+        // a flag-ON writer still refuses to seed a brand-new overlay from lagging origin gen=10.
+        for check_at in [
+            t0 + 10,
+            t0 + TRANSCODE_FALLBACK_MIN_QUIET_SECS + 1,
+            t0 + super::TRANSCODE_RELEASE_RECORD_TTL.as_secs(),
+        ] {
+            let mut lock_early = take_lock(check_at);
             lock_early.disarm_drop();
             let early_err = super::execute_transcode_status_update_with_io(
                 true,
                 true,
-                t0 + elapsed,
+                check_at,
                 &mut lock_early,
                 || Ok(false),
                 || Ok(Some(false)),
@@ -7694,10 +7781,10 @@ mod tests {
             )
             .unwrap_err();
             assert!(early_err.to_string().contains("has not settled"));
-            // Releasing this no-op keeps uncertain_inline_at=t0 without extending it.
+            // Releasing this no-op keeps uncertain_inline_at=t_release without extending it.
             lock_early
                 .release_with_io(
-                    || t0 + elapsed + 1,
+                    || check_at + 1,
                     |val, _| {
                         let g = lock_gen.get();
                         lock_gen.set(g + 1);
@@ -7709,9 +7796,9 @@ mod tests {
                 .unwrap();
         }
 
-        // After the full 180s origin visibility window (TRANSCODE_RELEASE_RECORD_TTL):
+        // After the full 180s origin visibility window from release (t_release + 180):
         // Outcome A (committed): origin shows gen=20 (attempts=2) -> migrates to attempts=3.
-        let t_settled = t0 + super::TRANSCODE_RELEASE_RECORD_TTL.as_secs();
+        let t_settled = t_release + super::TRANSCODE_RELEASE_RECORD_TTL.as_secs();
         let overlay_committed: RefCell<Option<(String, u64)>> = RefCell::new(None);
         let mut lock_committed = take_lock(t_settled);
         lock_committed.disarm_drop();
@@ -7810,6 +7897,173 @@ mod tests {
         let state_b: super::TranscodeState =
             serde_json::from_str(&overlay_uncommitted.borrow().as_ref().unwrap().0).unwrap();
         assert_eq!(state_b.transcode_attempt_count, 2);
+    }
+
+    #[test]
+    fn abandoned_lock_blocks_stale_fallback_across_full_post_commit_visibility_window() {
+        use fastly::kv_store::KVStoreError;
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+
+        let t0 = 1_700_000_000u64;
+        let lock_store: RefCell<Option<(Vec<u8>, u64)>> = RefCell::new(None);
+        let stored_ttl: Cell<Duration> = Cell::new(Duration::ZERO);
+        let lock_gen = Cell::new(1u64);
+
+        // 1. Holder A acquires the lock at t0. Its KV storage TTL is 360s
+        //    (180s lease + 180s visibility window) so the key cannot physically
+        //    disappear at t0 + 180 if release persistently fails after a late commit.
+        let mut lock_a = super::TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:aband".into(),
+            t0,
+            |val, ttl| {
+                stored_ttl.set(ttl);
+                *lock_store.borrow_mut() = Some((val.into_bytes(), 1));
+                Ok(())
+            },
+            || Ok(None),
+            || Ok(None),
+            |_, _, _| panic!("fresh Add succeeds"),
+        )
+        .unwrap()
+        .expect("holder A acquires lock");
+        assert_eq!(stored_ttl.get(), super::TRANSCODE_LOCK_HELD_RECORD_TTL);
+        lock_a.disarm_drop();
+
+        // Suppose holder A committed Complete(30) at t0 + 100 and its release failed
+        // persistently (so the lock stays `"held"` with acquired_at=t0).
+        // 2. At t0 + 180, delayed Failed(20) takes over the lapsed held lock.
+        let t_takeover = t0 + super::TRANSCODE_WRITE_LOCK_TTL.as_secs();
+        let mut lock_b = super::TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:aband".into(),
+            t_takeover,
+            |_, _| Err(KVStoreError::ItemPreconditionFailed),
+            || Ok(lock_store.borrow().clone()),
+            || Ok(None),
+            |expected, val, ttl| {
+                let mut slot = lock_store.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                    return Err(KVStoreError::ItemPreconditionFailed);
+                }
+                stored_ttl.set(ttl);
+                let g = lock_gen.get() + 1;
+                lock_gen.set(g);
+                *slot = Some((val.into_bytes(), g));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("holder B takes over lapsed lock");
+        assert_eq!(stored_ttl.get(), super::TRANSCODE_LOCK_HELD_RECORD_TTL);
+        lock_b.disarm_drop();
+
+        // Stale-generation fallback is blocked throughout [t0 + 180, t0 + 360).
+        assert!(
+            !lock_b.permits_stale_fallback(t_takeover, Some(10), 1),
+            "abandoned lock takeover must block unconditional fallback at t0 + 180"
+        );
+        assert!(
+            !lock_b.permits_stale_fallback(t0 + 359, Some(10), 1),
+            "abandoned lock takeover must keep blocking fallback until t0 + 360"
+        );
+
+        // Even after holder B exits as a no-op at t0 + 181, the released record preserves
+        // the abandoned-fallback guard (remaining TTL = 179s) for subsequent writers.
+        let mut released_ttl = Duration::ZERO;
+        lock_b
+            .release_with_io(
+                || t_takeover + 1,
+                |val, ttl| {
+                    released_ttl = ttl;
+                    let g = lock_gen.get() + 1;
+                    lock_gen.set(g);
+                    *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                    Ok(())
+                },
+                || panic!("live abandoned-fallback guard must not delete lock"),
+            )
+            .unwrap();
+        assert_eq!(released_ttl, Duration::from_secs(179));
+
+        // 3. Holder C acquires the released record at t0 + 250 -> fallback still blocked at
+        //    t0 + 359, and allowed once the full 360s window elapses at t0 + 360.
+        let mut lock_c = super::TranscodeWriteLock::acquire_with_io(
+            "transcode-lock:v1:aband".into(),
+            t0 + 250,
+            |_, _| Err(KVStoreError::ItemPreconditionFailed),
+            || Ok(lock_store.borrow().clone()),
+            || Ok(None),
+            |expected, val, _| {
+                let mut slot = lock_store.borrow_mut();
+                if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                    return Err(KVStoreError::ItemPreconditionFailed);
+                }
+                let g = lock_gen.get() + 1;
+                lock_gen.set(g);
+                *slot = Some((val.into_bytes(), g));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("holder C acquires released record");
+        lock_c.disarm_drop();
+        assert!(!lock_c.permits_stale_fallback(t0 + 359, Some(10), 1));
+        assert!(lock_c.permits_stale_fallback(t0 + 360, Some(10), 1));
+    }
+
+    #[test]
+    fn stuck_transcode_overlay_reset_rejects_lagging_pending_and_skips_current_complete() {
+        let base = super::TranscodeState::from_blob_with_media(&status_fixture());
+
+        // 1. Viewer admission bumped Pending(seq=1) -> Processing(seq=2) on the overlay,
+        //    so the lock watermark requires min_write_seq=2. A lagging origin read returning
+        //    Pending(seq=1) must fail retryably instead of returning Ok(false) (`skipped_not_stuck`).
+        let mut stale_pending = base.clone();
+        stale_pending.transcode_status = Some(crate::blossom::TranscodeStatus::Pending);
+        stale_pending.write_seq = 1;
+        let stale_json = serde_json::to_string(&stale_pending).unwrap();
+
+        let written_gen = std::cell::Cell::new(None::<Option<u64>>);
+        let written_seq = std::cell::Cell::new(0u64);
+        let mut confirm = || None;
+        let mut overwrite = |_, _| Ok(false);
+        let mut fallback = fallback_io(&mut confirm, &mut overwrite);
+        let err = super::reset_stuck_transcode_overlay_with_io(
+            &base,
+            true,
+            2,
+            &mut || Ok(Some((stale_json.clone(), 4))),
+            &mut |_, _, _| panic!("lagging overlay must fail closed before writing"),
+            &mut fallback,
+            &written_gen,
+            &written_seq,
+        )
+        .unwrap_err();
+        assert!(err.contains("lagging behind recent commit"));
+
+        // 2. A genuinely current Complete(seq=2) satisfies min_write_seq=2 and cleanly
+        //    returns Ok(false) (`skipped_not_stuck`).
+        let mut current_complete = base.clone();
+        current_complete.transcode_status = Some(crate::blossom::TranscodeStatus::Complete);
+        current_complete.transcode_generation = Some(30);
+        current_complete.write_seq = 2;
+        let complete_json = serde_json::to_string(&current_complete).unwrap();
+
+        let mut confirm2 = || None;
+        let mut overwrite2 = |_, _| Ok(false);
+        let mut fallback2 = fallback_io(&mut confirm2, &mut overwrite2);
+        let reset = super::reset_stuck_transcode_overlay_with_io(
+            &base,
+            true,
+            2,
+            &mut || Ok(Some((complete_json.clone(), 5))),
+            &mut |_, _, _| panic!("current Complete must skip without writing"),
+            &mut fallback2,
+            &written_gen,
+            &written_seq,
+        )
+        .unwrap();
+        assert!(!reset);
     }
 
     #[test]
