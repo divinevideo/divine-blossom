@@ -35,23 +35,30 @@ const BLOB_PREFIX: &str = "blob:";
 const QUARANTINE_PREFIX: &str = "quarantine:v1:";
 const TRANSCODE_STATUS_PREFIX: &str = "transcode:v1:";
 const TRANSCODE_WRITE_LOCK_PREFIX: &str = "transcode-lock:v1:";
+/// Extra second added to whole-second `unix_now()` deadline comparisons and KV
+/// storage TTLs so integer-second truncation (e.g. `.950` -> `.050`) never
+/// shortens a documented lease, quiet, or visibility window by up to ~1 second.
+const WHOLE_SECOND_CLOCK_MARGIN_SECS: u64 = 1;
 /// Lifetime of the per-hash transcode write lock lease. Must outlive the
 /// 120-second Fastly Compute request ceiling (docs/service-levels/media-pipeline.md)
 /// so a lock can lapse only once its holder can no longer be running.
 const TRANSCODE_WRITE_LOCK_TTL: Duration = Duration::from_secs(180);
 /// KV storage TTL for a `"held"` lock record: covers the 180-second active lease
 /// plus the full 180-second KV origin visibility window after the latest possible
-/// commit so an abandoned lock cannot physically expire while an unlogged commit
-/// might still lag at KV origin.
-const TRANSCODE_LOCK_HELD_RECORD_TTL: Duration = Duration::from_secs(360);
+/// commit (plus conservative whole-second rounding margin) so an abandoned lock
+/// cannot physically expire while an unlogged commit might still lag at KV origin.
+const TRANSCODE_LOCK_HELD_RECORD_TTL: Duration =
+    Duration::from_secs(360 + 2 * WHOLE_SECOND_CLOCK_MARGIN_SECS);
 /// Minimum quiet interval after a prior committed `TranscodeWriteLock` release
-/// before a subsequent writer may use the unconditional stale-generation fallback.
-/// Prevents Fastly KV origin read-after-write lag from letting a delayed callback
-/// overwrite a recently committed newer callback.
-const TRANSCODE_FALLBACK_MIN_QUIET_SECS: u64 = 60;
-/// Retain the released lock watermark for the same 180s window as an active lease
-/// so subsequent writers observe the last committed timestamp and generation.
-const TRANSCODE_RELEASE_RECORD_TTL: Duration = Duration::from_secs(180);
+/// before a subsequent writer may use the unconditional stale-generation fallback
+/// (60s + 1s whole-second truncation margin = 61s).
+const TRANSCODE_FALLBACK_MIN_QUIET_SECS: u64 = 60 + WHOLE_SECOND_CLOCK_MARGIN_SECS;
+/// Retain the released lock watermark for the documented 180s KV origin visibility
+/// window plus `WHOLE_SECOND_CLOCK_MARGIN_SECS` (181s) so whole-second `unix_now()`
+/// truncation never expires a watermark (including `erasure_fenced` or
+/// `uncertain_inline_at`) before a full 180.0s of wall-clock time has elapsed.
+const TRANSCODE_RELEASE_RECORD_TTL: Duration =
+    Duration::from_secs(180 + WHOLE_SECOND_CLOCK_MARGIN_SECS);
 /// Bounded attempts to take over a released/lapsed lock when an edge copy lags
 /// behind KV origin.
 const MAX_TRANSCODE_LOCK_ACQUIRE_ATTEMPTS: usize = 4;
@@ -334,7 +341,8 @@ fn transcode_lock_released_value(
 /// the item TTL — decides when an abandoned lock can be taken over.
 fn transcode_lock_record_lapsed(record: &TranscodeLockRecord, now: u64) -> bool {
     record.state == "held"
-        && now.saturating_sub(record.acquired_at) >= TRANSCODE_WRITE_LOCK_TTL.as_secs()
+        && now.saturating_sub(record.acquired_at)
+            >= TRANSCODE_WRITE_LOCK_TTL.as_secs() + WHOLE_SECOND_CLOCK_MARGIN_SECS
 }
 
 #[cfg(test)]
@@ -6209,10 +6217,15 @@ mod tests {
         // Active holder: not lapsed, still valid for overwrite and release.
         assert!(!transcode_lock_lapsed(body.as_bytes(), acquired + lease - 1));
         assert!(transcode_lock_still_valid(acquired, acquired + lease - 1));
-        // Abandoned or delayed holder at/past lease boundary: takeover permitted,
-        // and the delayed holder refuses overwrite and skips deleting the lock.
-        assert!(transcode_lock_lapsed(body.as_bytes(), acquired + lease));
+        // At exact truncated `acquired + lease`, the delayed holder already stops acting
+        // while takeover waits one extra second (`WHOLE_SECOND_CLOCK_MARGIN_SECS`) so
+        // whole-second truncation can never overlap a live holder.
         assert!(!transcode_lock_still_valid(acquired, acquired + lease));
+        assert!(!transcode_lock_lapsed(body.as_bytes(), acquired + lease));
+        assert!(transcode_lock_lapsed(
+            body.as_bytes(),
+            acquired + lease + super::WHOLE_SECOND_CLOCK_MARGIN_SECS
+        ));
         // Unparseable lock body never permits blind takeover.
         assert!(!transcode_lock_lapsed(b"1", u64::MAX));
     }
@@ -6452,8 +6465,9 @@ mod tests {
         .unwrap();
         assert!(unavailable.is_none());
 
-        // 7. Lapsed held lock (>= 180s) on stale edge recovers via origin re-read + CAS.
-        let lapsed_at = t0 + 4 + TRANSCODE_WRITE_LOCK_TTL.as_secs();
+        // 7. Lapsed held lock (>= 180s + 1s clock margin) on stale edge recovers via origin re-read + CAS.
+        let lapsed_at =
+            t0 + 4 + TRANSCODE_WRITE_LOCK_TTL.as_secs() + super::WHOLE_SECOND_CLOCK_MARGIN_SECS;
         let mut lock_c = TranscodeWriteLock::acquire_with_io(
             "transcode-lock:v1:abc".into(),
             lapsed_at,
@@ -6797,15 +6811,42 @@ mod tests {
                 )
             );
 
-            // 4. A second delayed callback at t0 + 179 is still refused by the preserved guard.
-            let mut lock_cb2 = take_lock(t0 + 179);
+            // 4. Fractional-second truncation boundary: release at 1700000000.950 truncates to
+            //    t0, and acquire at 1700000180.050 (only 179.100s elapsed!) truncates to t0 + 180.
+            //    Conservative whole-second rounding (181s) keeps the erasure guard live at t0 + 180
+            //    and preserves the original deadline across no-op releases without extending it.
+            let mut lock_cb2 = take_lock(t0 + 180);
             lock_cb2.disarm_drop();
-            assert!(!super::permits_transcode_stale_fallback(
-                &lock_cb2,
-                t0 + 179,
-                Some(&stale_origin_json),
-                || true,
-            ));
+            assert!(
+                !super::permits_transcode_stale_fallback(
+                    &lock_cb2,
+                    t0 + 180,
+                    Some(&stale_origin_json),
+                    || true,
+                ),
+                "179.1s fractional-second boundary (truncated diff == 180) must still block fallback"
+            );
+            let mut boundary_ttl = Duration::ZERO;
+            lock_cb2
+                .release_with_io(
+                    || t0 + 180,
+                    |val, ttl| {
+                        boundary_ttl = ttl;
+                        let g = lock_gen.get();
+                        lock_gen.set(g + 1);
+                        *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                        Ok(())
+                    },
+                    || panic!("erasure guard still has 1s conservative margin at t0 + 180"),
+                )
+                .unwrap();
+            assert_eq!(boundary_ttl, Duration::from_secs(1));
+
+            // 5. At t0 + 181 (guaranteed >= 180.001s elapsed for any fractional release in [t0, t0+1)),
+            //    the guard expires cleanly.
+            let mut lock_cb3 = take_lock(t0 + super::TRANSCODE_RELEASE_RECORD_TTL.as_secs());
+            lock_cb3.disarm_drop();
+            assert!(!lock_cb3.prev_erasure_fenced);
         }
     }
 
@@ -7914,7 +7955,10 @@ mod tests {
                 || panic!("still inside 180s"),
             )
             .unwrap();
-        assert_eq!(remaining_ttl.get(), std::time::Duration::from_secs(79));
+        assert_eq!(
+            remaining_ttl.get(),
+            TRANSCODE_RELEASE_RECORD_TTL - std::time::Duration::from_secs(101)
+        );
 
         // At t0 + 180: watermark expires by in-value `released_at` even if KV still retains the key.
         let mut lock_expired = take_lock(t0 + TRANSCODE_RELEASE_RECORD_TTL.as_secs())
@@ -8180,8 +8224,10 @@ mod tests {
 
         // Suppose holder A committed Complete(30) at t0 + 100 and its release failed
         // persistently (so the lock stays `"held"` with acquired_at=t0).
-        // 2. At t0 + 180, delayed Failed(20) takes over the lapsed held lock.
-        let t_takeover = t0 + super::TRANSCODE_WRITE_LOCK_TTL.as_secs();
+        // 2. At t0 + 181 (180s lease + 1s whole-second clock margin), delayed Failed(20) takes over.
+        let t_takeover =
+            t0 + super::TRANSCODE_WRITE_LOCK_TTL.as_secs() + super::WHOLE_SECOND_CLOCK_MARGIN_SECS;
+        let t_guard_end = t0 + super::TRANSCODE_LOCK_HELD_RECORD_TTL.as_secs();
         let mut lock_b = super::TranscodeWriteLock::acquire_with_io(
             "transcode-lock:v1:aband".into(),
             t_takeover,
@@ -8205,18 +8251,18 @@ mod tests {
         assert_eq!(stored_ttl.get(), super::TRANSCODE_LOCK_HELD_RECORD_TTL);
         lock_b.disarm_drop();
 
-        // Stale-generation fallback is blocked throughout [t0 + 180, t0 + 360).
+        // Stale-generation fallback is blocked throughout [t_takeover, t_guard_end).
         assert!(
             !lock_b.permits_stale_fallback(t_takeover, Some(10), 1),
-            "abandoned lock takeover must block unconditional fallback at t0 + 180"
+            "abandoned lock takeover must block unconditional fallback at takeover"
         );
         assert!(
-            !lock_b.permits_stale_fallback(t0 + 359, Some(10), 1),
-            "abandoned lock takeover must keep blocking fallback until t0 + 360"
+            !lock_b.permits_stale_fallback(t_guard_end - 1, Some(10), 1),
+            "abandoned lock takeover must keep blocking fallback until guard expires"
         );
 
-        // Even after holder B exits as a no-op at t0 + 181, the released record preserves
-        // the abandoned-fallback guard (remaining TTL = 179s) for subsequent writers.
+        // Even after holder B exits as a no-op at t_takeover + 1, the released record preserves
+        // the abandoned-fallback guard for the exact remaining window.
         let mut released_ttl = Duration::ZERO;
         lock_b
             .release_with_io(
@@ -8231,13 +8277,16 @@ mod tests {
                 || panic!("live abandoned-fallback guard must not delete lock"),
             )
             .unwrap();
-        assert_eq!(released_ttl, Duration::from_secs(179));
+        assert_eq!(
+            released_ttl,
+            Duration::from_secs(t_guard_end - (t_takeover + 1))
+        );
 
-        // 3. Guard-only no-op releases at t0 + 350 and t0 + 355 must NOT fabricate
-        //    `released_at` from `acquired_at` or restart the 60s quiet window past t0 + 360.
+        // 3. Guard-only no-op releases near the end of the guard window must NOT fabricate
+        //    `released_at` from `acquired_at` or restart the 60s quiet window past t_guard_end.
         let mut lock_late_noop = super::TranscodeWriteLock::acquire_with_io(
             "transcode-lock:v1:aband".into(),
-            t0 + 350,
+            t_guard_end - 10,
             |_, _| Err(KVStoreError::ItemPreconditionFailed),
             || Ok(lock_store.borrow().clone()),
             || Ok(None),
@@ -8253,13 +8302,13 @@ mod tests {
             },
         )
         .unwrap()
-        .expect("acquires guard-only released record at t0 + 350");
+        .expect("acquires guard-only released record near end of window");
         lock_late_noop.disarm_drop();
         assert_eq!(lock_late_noop.prev_released_at, None);
         let mut late_noop_ttl = Duration::ZERO;
         lock_late_noop
             .release_with_io(
-                || t0 + 355,
+                || t_guard_end - 5,
                 |val, ttl| {
                     late_noop_ttl = ttl;
                     let g = lock_gen.get() + 1;
@@ -8272,11 +8321,11 @@ mod tests {
             .unwrap();
         assert_eq!(late_noop_ttl, Duration::from_secs(5));
 
-        // 4. Holder C acquires at t0 + 356 -> fallback still blocked at t0 + 359,
-        //    and immediately permitted at t0 + 360 (no spurious quiet window until t0 + 410).
+        // 4. Holder C acquires at t_guard_end - 4 -> fallback still blocked at t_guard_end - 1,
+        //    and immediately permitted at t_guard_end (no spurious quiet window extension).
         let mut lock_c = super::TranscodeWriteLock::acquire_with_io(
             "transcode-lock:v1:aband".into(),
-            t0 + 356,
+            t_guard_end - 4,
             |_, _| Err(KVStoreError::ItemPreconditionFailed),
             || Ok(lock_store.borrow().clone()),
             || Ok(None),
@@ -8295,8 +8344,8 @@ mod tests {
         .expect("holder C acquires released record");
         lock_c.disarm_drop();
         assert_eq!(lock_c.prev_released_at, None);
-        assert!(!lock_c.permits_stale_fallback(t0 + 359, Some(10), 1));
-        assert!(lock_c.permits_stale_fallback(t0 + 360, Some(10), 1));
+        assert!(!lock_c.permits_stale_fallback(t_guard_end - 1, Some(10), 1));
+        assert!(lock_c.permits_stale_fallback(t_guard_end, Some(10), 1));
     }
 
     #[test]
