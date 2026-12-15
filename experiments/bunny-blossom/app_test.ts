@@ -4184,7 +4184,11 @@ async function mirrorFixture() {
     catalog,
     blobs,
     purger,
-    secrets: { adminToken, transcoderWebhookSecret: ctx.webhookSecret },
+    secrets: {
+      adminToken,
+      transcoderWebhookSecret: ctx.webhookSecret,
+      purgeDrainToken: ctx.drainToken,
+    },
     now: () => now,
     writesEnabled: true,
     upstreams: {
@@ -4211,12 +4215,34 @@ async function mirrorFixture() {
         body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
       }),
     );
-  return { ...ctx, app, mirror, vanish, bytes, hash, sk, owner };
+  const subtitles = () =>
+    app(
+      new Request(origin + "/v1/subtitles/jobs", {
+        method: "POST",
+        headers: { authorization: blossomAuth(sk, "media", now) },
+        body: JSON.stringify({ video_sha256: hash }),
+      }),
+    );
+  return { ...ctx, app, mirror, vanish, subtitles, bytes, hash, sk, owner };
 }
 
 Deno.test("a delayed mirror cannot write bytes behind a completed account erasure", async () => {
-  const { db, blobs, purger, catalog, app, mirror, vanish, origin, now, sk, owner, bytes, hash } =
-    await mirrorFixture();
+  const {
+    db,
+    blobs,
+    purger,
+    catalog,
+    app,
+    mirror,
+    vanish,
+    subtitles,
+    origin,
+    now,
+    sk,
+    owner,
+    bytes,
+    hash,
+  } = await mirrorFixture();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const write = blobs.write.bind(blobs);
@@ -4240,6 +4266,8 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     equal([pending.vanished, pending.pending, pending.fully_deleted], [false, 1, 0]);
     equal(reserved?.owners, [owner]);
     equal(Boolean(reserved?.gate), true);
+    equal((await subtitles()).status, 404);
+    equal(await catalog.getSubtitleByHash(hash, "en"), null);
     equal((await app(new Request(origin + "/" + hash))).status, 404);
     equal(
       (await app(
@@ -4264,6 +4292,7 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
     release.resolve();
     equal((await first).status, 200);
     equal((await catalog.get(hash))?.gate, null);
+    equal((await subtitles()).status, 202);
     equal((await mirror()).status, 200);
     equal(writes, 1);
     const done = await vanish();
@@ -4281,7 +4310,7 @@ Deno.test("a delayed mirror cannot write bytes behind a completed account erasur
 });
 
 Deno.test("a lost mirror write reply keeps the hash gated and erasure pending", async () => {
-  const { db, blobs, catalog, mirror, vanish, hash } = await mirrorFixture();
+  const { db, blobs, catalog, mirror, vanish, subtitles, hash } = await mirrorFixture();
   const write = blobs.write.bind(blobs);
   blobs.write = async (...args) => {
     await write(...args);
@@ -4289,6 +4318,7 @@ Deno.test("a lost mirror write reply keeps the hash gated and erasure pending", 
   };
   try {
     equal((await mirror()).status, 503);
+    equal((await subtitles()).status, 404);
     equal(blobs.store.has(hash), true);
     equal(Boolean((await catalog.get(hash))?.gate), true);
     equal((await mirror()).status, 409);
@@ -4351,6 +4381,42 @@ Deno.test("status callbacks cannot invalidate a mirror reservation during storag
     for (const kind of ["transcode", "transcript"]) equal((await callback(kind)).status, 200);
     equal((await vanish()).status, 200);
     equal(blobs.store.has(hash), false);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("a moderation purge cannot finish ahead of a mirror storage write", async () => {
+  const { app, db, blobs, catalog, mirror, vanish, hash, now, origin, adminToken, drainToken } =
+    await mirrorFixture();
+  const write = blobs.write.bind(blobs);
+  let moderationStatus = 0;
+  let counters: unknown;
+  blobs.write = async (...args) => {
+    moderationStatus = (await app(
+      new Request(origin + "/admin/api/moderate", {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+        body: JSON.stringify({ sha256: hash, action: "DELETE" }),
+      }),
+    )).status;
+    const drain = await app(
+      new Request(origin + "/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: "Bearer " + drainToken },
+      }),
+    );
+    counters = await drain.json();
+    await write(...args);
+  };
+  try {
+    equal((await mirror()).status, 409);
+    equal(moderationStatus, 200);
+    equal(counters, { result: 0, pending: 1, errors: 0, unknown: 0 });
+    equal(blobs.deletedPrefixes, []);
+    equal((await catalog.get(hash))?.cleanupPending, true);
+    equal((await catalog.listDuePurges(now + 60, 10)).length, 1);
+    equal((await vanish()).status, 202);
   } finally {
     db.close();
   }

@@ -516,15 +516,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           return "deferred";
         }
       }
-      const waitingForHoldRelease = item.deleteB2 &&
-        ((!currentRow && currentHolds.length > 0) ||
-          (currentRow?.status === "deleted" &&
-            currentRow.cleanupPending &&
-            (currentRow.held || currentHolds.length > 0)));
-      const allowB2Delete = item.deleteB2 &&
-        currentHolds.length === 0 &&
-        (!currentRow ||
-          (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
+      // Moderation can request cleanup while a storage write is in flight.
+      // Purge the CDN now, but keep the physical deletion queued until the
+      // write is reconciled. Explicit owner jobs already checked gates above.
+      const needsErasure = item.deleteB2 &&
+        (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
+      const deferErasure = needsErasure && (currentHolds.length > 0 || currentRow?.held ||
+        (!item.vanishOwner && currentRow && isUnpublished(currentRow)));
+      const allowB2Delete = needsErasure && !deferErasure;
       if (allowB2Delete) {
         if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
         const res = await config.blobs.deletePrefix(item.hash, async () => {
@@ -542,7 +541,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       if (!config.purger) throw new Error("CDN purge unavailable");
       await config.purger.purgeHash(item.hash);
-      if (waitingForHoldRelease) {
+      if (deferErasure) {
         await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
         return "deferred";
       }
@@ -2000,7 +1999,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const blob = await config.catalog.get(hash);
       const holds = blob ? await config.catalog.getQuarantineHolds(hash) : [];
       if (
-        !blob || blob.status === "deleted" || blob.status === "banned" || blob.held ||
+        !blob || blob.gate !== null || blob.status === "deleted" || blob.status === "banned" ||
+        blob.held ||
         holds.length > 0
       ) {
         return jsonResp(404, { error: "video not found" });

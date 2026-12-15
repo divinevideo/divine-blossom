@@ -149,10 +149,11 @@ without listing or deleting versions.
 
 A new `PUT /mirror` reserves the hash and indexes its owner before writing media. During the write,
 a competing mirror or owner delete returns `409` and admin vanish returns `202`. Status callbacks
-receive a retryable `503` until publication. If storage loses the write acknowledgement, a hold or
-moderation change withdraws publication, or the B2 claim expires before publication, the reservation
-stays in place. Reconcile the object, catalog and any holds before retrying erasure. Expiration of
-the writer claim alone does not clear this reservation.
+receive a retryable `503` until publication. Subtitle jobs cannot start and physical deletion stays
+queued while the write is outstanding. If storage rejects the write or loses the acknowledgement, a
+hold or moderation change withdraws publication, or the B2 claim expires, the reservation stays in
+place. Reconcile the object, catalog and any holds before retrying erasure. Expiration of the writer
+claim alone does not clear this reservation.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.
