@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { sqliteExecutor } from "./sql_test_support.ts";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { B2Blobs, FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
-import { createApp, hex } from "./app.ts";
+import { createApp, hex, withdrawSettledWrite } from "./app.ts";
 import type { Blobs, CdnPurger } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
@@ -4183,6 +4183,8 @@ async function publicationFixture() {
   const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
   const sk = generateSecretKey();
   const owner = getPublicKey(sk);
+  let clock = now;
+  const advance = (seconds: number) => clock += seconds;
   const app = createApp({
     origin,
     catalog,
@@ -4193,7 +4195,7 @@ async function publicationFixture() {
       transcoderWebhookSecret: ctx.webhookSecret,
       purgeDrainToken: ctx.drainToken,
     },
-    now: () => now,
+    now: () => clock,
     writesEnabled: true,
     upstreams: {
       fetcher: () =>
@@ -4238,7 +4240,7 @@ async function publicationFixture() {
         body: JSON.stringify({ video_sha256: hash }),
       }),
     );
-  return { ...ctx, app, upload, mirror, vanish, subtitles, bytes, hash, sk, owner };
+  return { ...ctx, app, advance, upload, mirror, vanish, subtitles, bytes, hash, sk, owner };
 }
 
 for (const source of ["upload", "mirror"] as const) {
@@ -4348,6 +4350,19 @@ async function checkLostReply(source: PublicationSource) {
     equal(reserved?.owners, [owner]);
     equal(reserved?.gate?.startsWith(`${source}:`), true);
     equal(blobs.deletedPrefixes, []);
+    // Only offline evidence that the writer stopped permits this transition.
+    const ticket = { gate: reserved!.gate! };
+    equal(await withdrawSettledWrite(catalog, hash, ticket, reserved!.revision + 1), false);
+    equal(
+      await withdrawSettledWrite(catalog, hash, { gate: source + ":stale" }, reserved!.revision),
+      false,
+    );
+    equal((await vanish()).status, 202);
+    equal(await withdrawSettledWrite(catalog, hash, ticket, reserved!.revision), true);
+    equal((await subtitles()).status, 404);
+    equal((await vanish()).status, 200);
+    equal(blobs.deletedPrefixes, [hash]);
+    equal(blobs.store.has(hash), false);
   } finally {
     db.close();
   }
@@ -4375,6 +4390,9 @@ Deno.test("a mirror checks quarantine before storage and again before publicatio
     equal(Boolean((await catalog.get(hash))?.gate), true);
     equal((await vanish()).status, 202);
     equal(blobs.deletedPrefixes, []);
+    await catalog.removeQuarantineHold(hash, "during-write");
+    equal((await vanish()).status, 200);
+    equal(blobs.store.has(hash), false);
   } finally {
     db.close();
   }
@@ -4420,6 +4438,7 @@ async function checkModerationPurge(source: PublicationSource) {
     vanish,
     hash,
     now,
+    advance,
     origin,
     adminToken,
     drainToken,
@@ -4427,6 +4446,15 @@ async function checkModerationPurge(source: PublicationSource) {
   const write = blobs.write.bind(blobs);
   let moderationStatus = 0;
   let counters: unknown;
+  const drainOnce = async () => {
+    const drain = await app(
+      new Request(origin + "/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: "Bearer " + drainToken },
+      }),
+    );
+    return await drain.json();
+  };
   blobs.write = async (...args) => {
     moderationStatus = (await app(
       new Request(origin + "/admin/api/moderate", {
@@ -4435,13 +4463,7 @@ async function checkModerationPurge(source: PublicationSource) {
         body: JSON.stringify({ sha256: hash, action: "DELETE" }),
       }),
     )).status;
-    const drain = await app(
-      new Request(origin + "/admin/api/b2-cdn-purge/drain", {
-        method: "POST",
-        headers: { authorization: "Bearer " + drainToken },
-      }),
-    );
-    counters = await drain.json();
+    counters = await drainOnce();
     await write(...args);
   };
   try {
@@ -4451,8 +4473,66 @@ async function checkModerationPurge(source: PublicationSource) {
     equal(blobs.deletedPrefixes, []);
     equal((await catalog.get(hash))?.cleanupPending, true);
     equal((await catalog.listDuePurges(now + 60, 10)).length, 1);
-    equal((await vanish()).status, 202);
+    advance(61);
+    equal(await drainOnce(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(blobs.deletedPrefixes, [hash]);
+    equal(blobs.store.has(hash), false);
+    equal((await vanish()).status, 200);
   } finally {
     db.close();
   }
 }
+
+Deno.test("a rejected storage write allows erasure but an uncertain one stays pending", async () => {
+  for (const status of [403, 503]) {
+    const { db, blobs, catalog, upload, vanish, app, origin, hash } = await publicationFixture();
+    const store = new B2Blobs({
+      region: "us-east-005",
+      bucket: "synthetic-bucket",
+      prefix: "blossom-runtime-spike/00000000-0000-4000-8000-000000000001/",
+      id: "test",
+      key: "test",
+    }, () => Promise.resolve(new Response(null, { status })));
+    blobs.write = store.write.bind(store);
+    try {
+      equal((await upload()).status, 503);
+      equal((await app(new Request(origin + "/" + hash))).status, 404);
+      equal((await vanish()).status, status === 403 ? 200 : 202);
+      equal(blobs.deletedPrefixes, status === 403 ? [hash] : []);
+      equal((await catalog.get(hash))?.owners.length, status === 403 ? 0 : 1);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+Deno.test("withdrawing an upload preserves a legal hold and never restores unpublished bytes", async () => {
+  const { db, app, blobs, catalog, hash, origin, adminToken, upload, vanish } =
+    await publicationFixture();
+  const admin = (action: string) =>
+    app(
+      new Request(origin + "/admin/api/" + action, {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+        body: JSON.stringify({ sha256: hash, legal_hold: true }),
+      }),
+    );
+  const write = blobs.write.bind(blobs);
+  blobs.write = async (...args) => {
+    await write(...args);
+    equal((await admin("delete")).status, 200);
+  };
+  try {
+    equal((await upload()).status, 503);
+    equal((await vanish()).status, 202);
+    equal((await catalog.get(hash))?.held, true);
+    equal(blobs.deletedPrefixes, []);
+    equal((await admin("restore")).status, 200);
+    equal((await catalog.get(hash))?.status, "deleted");
+    equal((await app(new Request(origin + "/" + hash))).status, 404);
+    equal((await vanish()).status, 200);
+    equal(blobs.store.has(hash), false);
+  } finally {
+    db.close();
+  }
+});

@@ -150,11 +150,24 @@ without listing or deleting versions.
 Direct `PUT /upload` and `PUT /mirror` reserve the hash and index its owner before writing media.
 During the write, admin vanish returns `202`, a competing upload returns `503`, and a competing
 mirror or owner delete returns `409`. Status callbacks receive a retryable `503` until publication.
-Subtitle jobs cannot start and physical deletion stays queued while the write is outstanding. If
-storage rejects the write or loses the acknowledgement, a hold or moderation change withdraws
-publication, or the B2 claim expires, the reservation stays in place. Reconcile the object, catalog
-and any holds before retrying erasure. Expiration of the writer claim alone does not clear this
-reservation.
+Subtitle jobs cannot start and physical deletion stays queued while the write is outstanding.
+
+A storage refusal (400, 401, 403 or 413) or a completed write whose publication was withdrawn leaves
+a hidden `withdrawn:` record. Cleanup can proceed once any holds are released. This transition does
+not publish the bytes or authorize a repost.
+
+For a lost reply, expired writer claim or interrupted catalog update, keep erasure pending until the
+write is reconciled. To reconcile a single reservation offline:
+
+1. Pause writers. Read the hash, revision and full `upload:` or `mirror:` gate from the primary
+   catalog. Verify the exact writer has stopped and no outstanding storage or catalog request can
+   still commit. Lease expiry alone is insufficient. If uncertain, leave the reservation intact.
+2. From a trusted maintenance session using that primary `SqlCatalog` or `B2Catalog`, import
+   `withdrawSettledWrite` from `./app.ts`. Call
+   `await withdrawSettledWrite(catalog, hash, { gate }, revision)` with the verified values. On
+   false or error, recheck the record and writer before any retry. Never clear a gate by hand.
+3. Confirm the record is still hidden and its owners and holds are unchanged. Retry the original
+   erasure or purge through the normal runtime and verify completion before resuming writes.
 
 B2 writer claims last two minutes. Before cutover, check that bucket listings reflect completed
 writes and that delayed storage operations settle within the claim window, including clock skew.

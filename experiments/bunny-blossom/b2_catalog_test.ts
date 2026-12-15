@@ -1,7 +1,7 @@
 // Unit tests for B2Catalog (S3-compatible Backblaze B2 KV store) and FastlyKvOverlayCatalog composition.
 
 import { FastlyKvOverlayCatalog } from "./adapters.ts";
-import { createApp, hex } from "./app.ts";
+import { createApp, hex, withdrawSettledWrite } from "./app.ts";
 import { finalizeEvent, generateSecretKey } from "nostr-tools/pure";
 import { B2Catalog } from "./b2_catalog.ts";
 import type { BlobRecord } from "./types.ts";
@@ -1754,3 +1754,39 @@ for (const failure of ["owner_writes", "recent"]) {
     equal(scans, [hash]);
   });
 }
+
+Deno.test("withdrawal releases only the matching B2 claim and never publishes the upload", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  const publication = { gate: `upload:${crypto.randomUUID()}` };
+  equal(await catalog.cas(HASH, null, { ...ROW, gate: publication.gate }, { publication }), true);
+  equal(await withdrawSettledWrite(catalog, HASH, publication), true);
+  equal((await catalog.list(OWNER, 1)).items, []);
+  equal(await catalog.recent(1), []);
+  const withdrawn = (await catalog.get(HASH))!;
+  equal(withdrawn.gate, "withdrawn:" + publication.gate);
+  equal(await withdrawSettledWrite(catalog, HASH, publication), false);
+  equal(
+    await catalog.cas(HASH, withdrawn.revision, {
+      ...withdrawn,
+      revision: withdrawn.revision + 1,
+      status: "deleted",
+      owners: [],
+      cleanupPending: true,
+    }, {
+      purge: {
+        reason: "admin_vanish",
+        deleteB2: true,
+        createdAt: ROW.uploaded,
+        vanishOwner: OWNER,
+      },
+    }),
+    true,
+  );
+  equal(await catalog.countPendingVanish(OWNER), 1);
+});

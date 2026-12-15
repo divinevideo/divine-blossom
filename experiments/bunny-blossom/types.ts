@@ -189,6 +189,9 @@ export interface Catalog {
   deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
 }
 
+/** The storage service explicitly refused the write. Timeouts are not rejections. */
+export class StorageWriteRejected extends Error {}
+
 export interface Blobs {
   read(key: string, request: Request, options?: { expectedSize?: number }): Promise<Response>;
   write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void>;

@@ -19,10 +19,12 @@ import {
   type BlobRecord,
   type BlobStatus,
   buildDescriptor,
+  type Catalog,
   type Config,
   evaluateAccess,
   normalizeStatus,
   type PurgeItem,
+  StorageWriteRejected,
   type SubtitleJob,
 } from "./types.ts";
 
@@ -80,11 +82,46 @@ function isDetachedDeletion(row: BlobRecord | null): boolean {
   return row?.status === "deleted" && row.owners.length === 0;
 }
 
-function isUnpublished(row: BlobRecord): boolean {
+function isReservation(gate: string): boolean {
+  return gate.startsWith("mirror:") || gate.startsWith("upload:");
+}
+
+// Withdrawn bytes stay hidden, but no write can land after erasure.
+function isWithdrawn(row: BlobRecord): boolean {
   return Boolean(
-    row.gate &&
-      (!row.owners.length || row.gate.startsWith("mirror:") || row.gate.startsWith("upload:")),
+    row.gate?.startsWith("withdrawn:") && isReservation(row.gate.slice("withdrawn:".length)),
   );
+}
+
+function mayStillWrite(row: BlobRecord): boolean {
+  return Boolean(row.gate && !isWithdrawn(row) && (!row.owners.length || isReservation(row.gate)));
+}
+
+function isUnpublished(row: BlobRecord): boolean {
+  return mayStillWrite(row) || isWithdrawn(row);
+}
+
+function gateBlocksErasure(row: BlobRecord): boolean {
+  return row.gate !== null && !isWithdrawn(row);
+}
+
+/** Only after the exact writer has stopped. Never infer this from an expired lease. */
+export async function withdrawSettledWrite(
+  catalog: Catalog,
+  hash: string,
+  publication: { gate: string },
+  expectedRevision?: number,
+): Promise<boolean> {
+  const current = await catalog.get(hash);
+  if (
+    !current || current.gate !== publication.gate || !isReservation(publication.gate) ||
+    (expectedRevision !== undefined && current.revision !== expectedRevision)
+  ) return false;
+  return await catalog.cas(hash, current.revision, {
+    ...current,
+    revision: current.revision + 1,
+    gate: `withdrawn:${publication.gate}`,
+  }, { publication });
 }
 
 function isUploadUnavailable(row: BlobRecord | null): boolean {
@@ -490,7 +527,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return "superseded";
       }
       const currentHolds = currentRow?.held ||
-          (item.vanishOwner && currentRow?.gate && item.reason !== "owner_delete")
+          (item.vanishOwner && currentRow && gateBlocksErasure(currentRow) &&
+            item.reason !== "owner_delete")
         ? []
         : await config.catalog.getQuarantineHolds(item.hash);
       // A B2 vanish job is visible before the metadata write. It is not
@@ -513,7 +551,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           currentRow.held || currentHolds.length ||
           // An explicit owner DELETE may detach an old gated row. Keep
           // its publication gate intact while draining that deletion.
-          (currentRow.gate !== null && item.reason !== "owner_delete")
+          (gateBlocksErasure(currentRow) && item.reason !== "owner_delete")
         ) {
           await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
           return "deferred";
@@ -525,7 +563,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const needsErasure = item.deleteB2 &&
         (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
       const deferErasure = needsErasure && (currentHolds.length > 0 || currentRow?.held ||
-        (!item.vanishOwner && currentRow && isUnpublished(currentRow)));
+        (!item.vanishOwner && currentRow && mayStillWrite(currentRow)));
       const allowB2Delete = needsErasure && !deferErasure;
       if (allowB2Delete) {
         if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
@@ -1295,14 +1333,25 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       return unavailable("concurrent parent change");
     }
 
-    // Any lost storage reply retains the gate — never silently cleared.
-    await config.blobs.write(hash, body, row.type);
+    // Only a confirmed outcome lets cleanup proceed. An ambiguous reply
+    // retains the live gate for offline reconciliation.
+    try {
+      await config.blobs.write(hash, body, row.type);
+    } catch (error) {
+      if (error instanceof StorageWriteRejected) {
+        await withdrawSettledWrite(config.catalog, hash, publication);
+      }
+      throw error;
+    }
 
     const current = await config.catalog.get(hash);
     if (
       !current || current.revision !== row.revision || current.gate !== gate ||
       current.status === "deleted" || current.held
     ) {
+      if (current?.gate === gate) {
+        await withdrawSettledWrite(config.catalog, hash, publication, current.revision);
+      }
       return unavailable("publication withdrawn");
     }
 
@@ -1318,6 +1367,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         publication,
       })
     ) {
+      await withdrawSettledWrite(config.catalog, hash, publication);
       return unavailable("publication changed");
     }
     if (!mirror && isVideo) {
@@ -2125,7 +2175,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!row.owners.includes(owner)) return jsonResp(403, { error: "owner mismatch" });
       // A live write can still land after a delete. Legacy gated rows
       // remain eligible for explicit cleanup.
-      if (isUnpublished(row)) return jsonResp(409, { error: "publication pending" });
+      if (mayStillWrite(row)) {
+        return jsonResp(409, { error: "publication pending" });
+      }
       const holds = await config.catalog.getQuarantineHolds(hash);
       if (row.held || holds.length > 0) {
         return jsonResp(403, { error: "content under legal hold or quarantine" });
@@ -2176,7 +2228,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let casSkipped = false;
       for (const row of page.items) {
         if (
-          row.held || row.gate !== null ||
+          row.held || gateBlocksErasure(row) ||
           (await config.catalog.getQuarantineHolds(row.hash)).length > 0
         ) {
           skippedHeld++;
@@ -2635,8 +2687,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
-      if (isDetachedDeletion(row)) {
-        // Release a subsequent legal hold without restoring erased media.
+      if (isDetachedDeletion(row) || (row.status === "deleted" && isWithdrawn(row))) {
+        // Release the hold without restoring erased or unpublished media.
         if (!row.held) return jsonResp(409, { error: "owner removed" });
         if (
           !await config.catalog.cas(hash, row.revision, {
@@ -2840,7 +2892,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             outstanding.delete(row.hash);
             countOwner(row);
             if (
-              row.held || row.gate !== null ||
+              row.held || gateBlocksErasure(row) ||
               (await config.catalog.getQuarantineHolds(row.hash)).length > 0
             ) {
               skippedHeld++;

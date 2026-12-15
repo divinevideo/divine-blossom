@@ -344,7 +344,8 @@ export class B2Catalog implements Catalog {
       this.reservations.delete(token);
       if (
         reservation.hash !== normalizedHash || reservation.revision !== expectedRevision ||
-        decoded.gate !== null || Date.now() + this.timeoutMs >= reservation.deadline
+        (decoded.gate !== null && decoded.gate !== `withdrawn:${token.gate}`) ||
+        Date.now() + this.timeoutMs >= reservation.deadline
       ) return false;
       ({ claim, deadline } = reservation);
       exclusive = true;
@@ -417,7 +418,7 @@ export class B2Catalog implements Catalog {
     } else {
       if (current === null || current.revision !== expectedRevision) return false;
       if (
-        options?.publication && decoded.gate === null &&
+        options?.publication && decoded.gate !== options.publication.gate &&
         current.gate !== options.publication.gate
       ) return false;
     }

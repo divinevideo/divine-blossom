@@ -14,6 +14,7 @@ import {
   type ListPage,
   normalizeStatus,
   type PurgeItem,
+  StorageWriteRejected,
   type SubtitleJob,
   type UserSummary,
   type VanishCountOptions,
@@ -1449,7 +1450,11 @@ export class B2Blobs implements Blobs {
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
-    await result.body?.cancel();
+    await result.body?.cancel().catch(() => {});
+    // A timeout, transport failure or upstream error can still leave a live write.
+    if ([400, 401, 403, 413].includes(result.status)) {
+      throw new StorageWriteRejected(`storage write rejected (${result.status})`);
+    }
     if (!result.ok) throw new Error(`storage write not confirmed (${result.status})`);
   }
 
