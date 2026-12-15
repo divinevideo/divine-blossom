@@ -433,6 +433,7 @@ export class B2Catalog implements Catalog {
         createdAt,
         vanishOwner,
         decoded.revision,
+        deadline,
       );
     }
 
@@ -827,6 +828,7 @@ export class B2Catalog implements Catalog {
     now: number,
     vanishOwner?: string | null,
     deletionRevision?: number,
+    deadline?: number,
   ): Promise<void> {
     const normalizedHash = hash.toLowerCase();
     const normalizedOwner = vanishOwner ? vanishOwner.toLowerCase() : null;
@@ -844,12 +846,15 @@ export class B2Catalog implements Catalog {
       vanishOwner: normalizedOwner,
       deletionRevision,
     };
-    await this.putBytes(this.purgeKey(id), JSON.stringify(item));
+    // Retried detachments share an intent ID. Neither write may outlive
+    // the lease and recreate work already completed by the next writer.
+    await this.putBytes(this.purgeKey(id), JSON.stringify(item), "application/json", deadline);
     if (normalizedOwner) {
       await this.putBytes(
         this.vanishMarkerKey(normalizedOwner, id),
         "",
         "application/octet-stream",
+        deadline,
       );
     }
   }

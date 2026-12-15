@@ -1584,3 +1584,49 @@ Deno.test("an expired B2 unlink cannot delete an owner index restored by a newer
     Date.now = clock;
   }
 });
+
+Deno.test("an expired B2 writer cannot recreate a completed vanish marker", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const current = new B2Catalog(config, fetcher);
+  equal(await current.cas(HASH, null, ROW), true);
+  const detached: BlobRecord = {
+    ...ROW,
+    revision: 2,
+    owners: [],
+    status: "deleted",
+    cleanupPending: true,
+  };
+  const options = {
+    purge: { reason: "admin_vanish", deleteB2: true, createdAt: ROW.uploaded, vanishOwner: OWNER },
+  };
+  const clock = Date.now;
+  const slow = new B2Catalog(config, async (input, init) => {
+    const response = await fetcher(input, init);
+    if (input instanceof Request && input.method === "PUT" && input.url.includes("/purge/")) {
+      Date.now = () => clock() + 121_000;
+      equal(await current.cas(HASH, 1, detached, options), true);
+      const [job] = await current.listPendingVanishPurges(OWNER, 1);
+      equal(await current.cas(HASH, 2, { ...detached, revision: 3, cleanupPending: false }), true);
+      await current.completePurge(job.id);
+      equal(await current.countPendingVanish(OWNER), 0);
+    }
+    return response;
+  });
+  try {
+    equal(
+      await slow.cas(HASH, 1, detached, options).catch((error) => error.message),
+      "catalog writer expired",
+    );
+    equal((await current.get(HASH))?.revision, 3);
+    equal(await current.countPendingVanish(OWNER), 0);
+    equal((await requestAdminVanish(current)).status, 200);
+  } finally {
+    Date.now = clock;
+  }
+});
