@@ -125,6 +125,7 @@ pub(crate) struct RequestScope;
 
 pub(crate) fn begin() -> RequestScope {
     CURRENT.with(|slot| *slot.borrow_mut() = Some(Bindings::default()));
+    crate::kv_origin::reset_request_count();
     RequestScope
 }
 

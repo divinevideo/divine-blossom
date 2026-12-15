@@ -509,7 +509,10 @@ begin:
    callbacks rely on origin availability and fail retryably during origin
    outages — retried automatically by Cloud Tasks when
    `STATUS_QUEUE_ENABLED=true`, or recovered via
-   `/admin/api/reset-stuck-transcodes` on the direct callback path). Then set
+   `/admin/api/reset-stuck-transcodes` on the direct callback path). The
+   stale-generation fallback requires a 60-second quiet margin after the last
+   committed or uncertain write and relies on prior writes becoming visible at
+   KV origin within the 180-second watermark window. Then set
    `transcode_overlay_writes_enabled=true` in the Fastly config store to
    direct new transcode lifecycle writes to `transcode:v1:<hash>`.
 4. To roll back overlay writes without hiding overlay-only completions or losing

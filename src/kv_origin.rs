@@ -7,6 +7,12 @@ use fastly::Request;
 use std::cell::Cell;
 use std::time::Duration;
 
+/// Maximum KV origin HTTP lookups allowed within one Compute execution so
+/// independent CAS retry loops never exhaust Fastly's 32-backend-request ceiling
+/// (leaving headroom for up to 4 non-KV backend requests such as upload proxy,
+/// HLS probes, or eager transcription).
+pub(crate) const MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION: usize = 28;
+
 thread_local! {
     static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
 }
@@ -14,6 +20,14 @@ thread_local! {
 /// Number of KV origin HTTP requests issued in this Compute execution so far.
 pub(crate) fn request_count() -> usize {
     ORIGIN_REQUEST_COUNT.with(Cell::get)
+}
+
+pub(crate) fn reset_request_count() {
+    ORIGIN_REQUEST_COUNT.with(|count| count.set(0));
+}
+
+pub(crate) fn remaining_request_budget() -> usize {
+    MAX_KV_ORIGIN_REQUESTS_PER_EXECUTION.saturating_sub(request_count())
 }
 
 fn note_origin_request() {
@@ -91,23 +105,29 @@ pub(crate) fn can_read_origin() -> bool {
     can_read_origin_for_store(is_configured())
 }
 
-/// Whether KV origin reads are BOTH configured and within the current request's
-/// Fastly secret-store budget.
+/// Whether KV origin reads are BOTH fully configured (non-empty store id AND
+/// non-empty read token) and within the current request's Fastly secret-store budget.
 pub(crate) fn origin_readable() -> bool {
-    origin_readable_for_store(is_configured())
+    enabled()
 }
 
 pub(crate) fn can_read_origin_for_store(store_configured: bool) -> bool {
     !store_configured || crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 
-pub(crate) fn origin_readable_for_store(store_configured: bool) -> bool {
-    store_configured && crate::request_bindings::can_read_secret(TOKEN_SECRET)
+#[cfg(test)]
+pub(crate) fn origin_readable_for_config(store_configured: bool, token_present: bool) -> bool {
+    store_configured && token_present && crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
+    if remaining_request_budget() == 0 {
+        return Err(BlossomError::MetadataError(
+            "KV origin backend request budget exhausted".into(),
+        ));
+    }
     #[cfg(test)]
     if let Some(result) = test_origin::lookup(key) {
         note_origin_request();
