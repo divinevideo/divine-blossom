@@ -4208,7 +4208,7 @@ async function publicationFixture() {
         method: "PUT",
         body: bytes,
         headers: {
-          authorization: blossomAuth(sk, "upload", now, hash),
+          authorization: blossomAuth(sk, "upload", clock, hash),
           "content-type": "image/jpeg",
         },
       }),
@@ -4218,7 +4218,7 @@ async function publicationFixture() {
       new Request(origin + "/mirror", {
         method: "PUT",
         headers: {
-          authorization: blossomAuth(sk, "mirror", now),
+          authorization: blossomAuth(sk, "mirror", clock),
           "content-type": "application/json",
         },
         body: JSON.stringify({ url: "https://cdn.example.com/clip.jpg" }),
@@ -4236,7 +4236,7 @@ async function publicationFixture() {
     app(
       new Request(origin + "/v1/subtitles/jobs", {
         method: "POST",
-        headers: { authorization: blossomAuth(sk, "media", now) },
+        headers: { authorization: blossomAuth(sk, "media", clock) },
         body: JSON.stringify({ video_sha256: hash }),
       }),
     );
@@ -4472,11 +4472,13 @@ async function checkModerationPurge(source: PublicationSource) {
     equal(counters, { result: 0, pending: 1, errors: 0, unknown: 0 });
     equal(blobs.deletedPrefixes, []);
     equal((await catalog.get(hash))?.cleanupPending, true);
+    equal((await publish()).status, source === "mirror" ? 409 : 503);
     equal((await catalog.listDuePurges(now + 60, 10)).length, 1);
     advance(61);
     equal(await drainOnce(), { result: 1, pending: 0, errors: 0, unknown: 0 });
     equal(blobs.deletedPrefixes, [hash]);
     equal(blobs.store.has(hash), false);
+    equal((await publish()).status, source === "mirror" ? 409 : 503);
     equal((await vanish()).status, 200);
   } finally {
     db.close();
@@ -4536,3 +4538,42 @@ Deno.test("withdrawing an upload preserves a legal hold and never restores unpub
     db.close();
   }
 });
+
+for (const source of ["mirror", "upload"] as const) {
+  Deno.test(`a refused ${source} permits a fresh write after storage recovers`, async () => {
+    const { db, blobs, app, catalog, origin, hash, [source]: publish, vanish } =
+      await publicationFixture();
+    const store = new B2Blobs({
+      region: "us-east-005",
+      bucket: "synthetic-bucket",
+      prefix: "blossom-runtime-spike/00000000-0000-4000-8000-000000000001/",
+      id: "test",
+      key: "test",
+    }, () => Promise.resolve(new Response(null, { status: 403 })));
+    const write = blobs.write.bind(blobs);
+    try {
+      blobs.write = store.write.bind(store);
+      equal((await publish()).status, 503);
+      const reserved = (await catalog.get(hash))!;
+      equal(reserved.gate?.startsWith("withdrawn:"), true);
+      blobs.write = write;
+      await catalog.addQuarantineHold(hash, "retry-hold", reserved.uploaded);
+      equal((await publish()).status, 403);
+      equal(blobs.store.has(hash), false);
+      await catalog.removeQuarantineHold(hash, "retry-hold");
+      const head = await app(
+        new Request(origin + "/upload", { method: "HEAD", headers: { "x-sha256": hash } }),
+      );
+      equal(head.status, 200);
+      equal(head.headers.get("x-exists"), null);
+      equal((await publish()).status, source === "mirror" ? 200 : 201);
+      equal(blobs.store.has(hash), true);
+      equal((await catalog.get(hash))?.gate, null);
+      equal((await catalog.get(hash))?.revision, reserved.revision + 2);
+      equal((await vanish()).status, 200);
+      equal(blobs.store.has(hash), false);
+    } finally {
+      db.close();
+    }
+  });
+}

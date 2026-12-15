@@ -124,7 +124,15 @@ export async function withdrawSettledWrite(
   }, { publication });
 }
 
-function isUploadUnavailable(row: BlobRecord | null): boolean {
+// A withdrawn, never-published write may be retried with authenticated,
+// hash-verified bytes and a new revision CAS. Never dedupe it as live media.
+function canRetryWithdrawal(row: BlobRecord): boolean {
+  return isWithdrawn(row) && row.status === "pending" && !row.held &&
+    !row.cleanupPending && !row.ageRestricted && row.owners.length === 1;
+}
+
+function isUploadUnavailable(row: BlobRecord | null, direct = false): boolean {
+  if (row && direct && canRetryWithdrawal(row)) return false;
   return Boolean(row?.gate || (row?.status === "deleted" && !canReplaceOwnerDeletion(row)));
 }
 
@@ -465,6 +473,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     ...(config.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
   ]);
   const fixture = config.fixture;
+  const directUpload = !config.upstreams?.uploadServiceUrl || Boolean(fixture);
   if (
     fixture &&
     (!HASH.test(fixture.hash) || !fixture.owners.length || fixture.owners.length > 4 ||
@@ -883,7 +892,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     return out;
   }
 
-  async function checkUpload(hash: string, actorPubkey: string): Promise<{
+  async function checkUpload(hash: string, actorPubkey: string, direct = false): Promise<{
     existing: BlobRecord | null;
     blocked: "forbidden" | "unavailable" | null;
   }> {
@@ -900,7 +909,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     ) {
       return { existing, blocked: "forbidden" };
     }
-    return { existing, blocked: isUploadUnavailable(existing) ? "unavailable" : null };
+    return { existing, blocked: isUploadUnavailable(existing, direct) ? "unavailable" : null };
   }
 
   async function triggerModerationScan(hash: string, pubkey: string): Promise<void> {
@@ -1259,12 +1268,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     if (old?.status === "restricted" && !old.owners.includes(owner)) {
       return jsonResp(403, { error: "content blocked" });
     }
-    if (isUploadUnavailable(old)) {
+    if (isUploadUnavailable(old, true)) {
       return uploadUnavailable("parent unavailable");
     }
 
     // Deduplicate existing live blobs without rewriting storage bytes.
-    if (old && old.status !== "deleted") {
+    if (old && old.status !== "deleted" && !old.gate) {
       const deduped: BlobRecord = {
         ...old,
         revision: old.revision + 1,
@@ -1536,14 +1545,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               },
             });
           }
-          if (isUploadUnavailable(existing)) {
+          if (isUploadUnavailable(existing, directUpload)) {
             return new Response(null, {
               status: 409,
               headers: { ...capHeaders, "x-reason": "Parent unavailable" },
             });
           }
           if (
-            existing &&
+            existing && !existing.gate &&
             existing.status !== "deleted" &&
             existing.status !== "restricted"
           ) {
@@ -1651,7 +1660,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const deletionRevisions = new Map<string, number>();
       for (const candidate of precheckHashes) {
-        const { existing, blocked } = await checkUpload(candidate, auth.pubkey);
+        const { existing, blocked } = await checkUpload(
+          candidate,
+          auth.pubkey,
+          directUpload,
+        );
         if (blocked === "forbidden") {
           return jsonResp(403, { error: "content blocked" });
         }
@@ -2348,12 +2361,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       ) {
         return jsonResp(403, { error: "content blocked" });
       }
-      if (existing?.status === "deleted" || existing?.gate) {
-        return jsonResp(409, { error: "parent unavailable" });
-      }
-      if (!existing) {
+      if (!existing || canRetryWithdrawal(existing)) {
         const mime = remote.headers.get("content-type")?.trim() || "application/octet-stream";
-        return await publishStoredBlob("mirror", hash, owner, bytes, mime, encodingRequested, null);
+        return await publishStoredBlob(
+          "mirror",
+          hash,
+          owner,
+          bytes,
+          mime,
+          encodingRequested,
+          existing?.revision ?? null,
+        );
+      }
+      if (existing.status === "deleted" || existing.gate) {
+        return jsonResp(409, { error: "parent unavailable" });
       }
       const needsOwner = !existing.owners.includes(owner);
       const needsRestrict = !encodingRequested && existing.videoEncodingAllowed !== false;

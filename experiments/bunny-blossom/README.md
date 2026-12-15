@@ -147,14 +147,22 @@ The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authoriz
 Unrestricted keys without a bucket mapping and mismatched configurations leave erasure pending
 without listing or deleting versions.
 
+The reservation below covers writes made by this runtime. With `BLOSSOM_UPLOAD_SERVICE_URL` set,
+delegated uploads and resumable completions can store bytes before this catalog sees the owner.
+Block those operations for the account and wait for in-flight requests to finish before relying on
+admin vanish. Otherwise a delegated publication could arrive after a successful erasure response.
+
 Direct `PUT /upload` and `PUT /mirror` reserve the hash and index its owner before writing media.
 During the write, admin vanish returns `202`, a competing upload returns `503`, and a competing
 mirror or owner delete returns `409`. Status callbacks receive a retryable `503` until publication.
 Subtitle jobs cannot start and physical deletion stays queued while the write is outstanding.
 
 A storage refusal (400, 401, 403 or 413) or a completed write whose publication was withdrawn leaves
-a hidden `withdrawn:` record. Cleanup can proceed once any holds are released. This transition does
-not publish the bytes or authorize a repost.
+a hidden `withdrawn:` record. Cleanup can proceed once any holds are released. Only a pending,
+unheld and unrestricted withdrawal can be retried with a new authenticated write of the same hash.
+The retry must reserve the current revision and write the bytes again. Deleted or moderated media
+remain blocked. A competing moderation request can receive `409` during a B2 writer claim and must
+retry after the claim releases.
 
 For a lost reply, expired writer claim or interrupted catalog update, keep erasure pending until the
 write is reconciled. To reconcile a single reservation offline:
