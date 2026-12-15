@@ -75,10 +75,11 @@ def transform_kv_blob(
     primary_owner = str(raw_meta.get("owner", "")).strip().lower()
     if HASH_RE.fullmatch(primary_owner):
         owners.append(primary_owner)
-    for o in extra_owners:
-        low = str(o).strip().lower()
-        if HASH_RE.fullmatch(low) and low not in owners:
-            owners.append(low)
+    # Fastly KV can embed co-owners as well as storing separate refs.
+    # Match parseFastlyKvBlob's primary, embedded, then external order.
+    owners.extend(parse_owner_refs(raw_meta.get("owners", [])))
+    owners.extend(parse_owner_refs(list(extra_owners)))
+    owners = list(dict.fromkeys(owners))
 
     uploaded = parse_unix_ts(raw_meta.get("uploaded"))
     size = int(raw_meta.get("size") or 0)

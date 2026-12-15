@@ -206,6 +206,26 @@ class MigrateKvToSqlTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "reconcile"):
                 migrate_entries([], **options)
 
+    def test_index_embedded_owners_alongside_primary_and_refs(self):
+        shared, ref = "d" * 64, "e" * 64
+        raw = {"owner": OWNER, "owners": [shared.upper(), OWNER], "status": "active"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.db"
+            migrate_entries([(f"blob:{h}", raw) for h in (H1, H2)], sqlite_path=path,
+                            tombstones={H2}, refs_by_hash={H2: [shared, ref]})
+            conn = sqlite3.connect(path)
+            try:
+                for h, expected in ((H1, [OWNER, shared]), (H2, [OWNER, shared, ref])):
+                    row = conn.execute("SELECT body FROM blobs WHERE hash = ?", (h,)).fetchone()
+                    self.assertEqual(json.loads(row[0])["owners"], expected)
+                    indexed = conn.execute("SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner", (h,))
+                    self.assertEqual([r[0] for r in indexed], expected)
+            finally:
+                conn.close()
+        for bad in (shared, ["invalid"], [None]):
+            with self.assertRaisesRegex(ValueError, "ownership references"):
+                transform_kv_blob(f"blob:{H1}", {"owners": bad})
+
     def test_reconcile_older_sql_import_missing_tombstone_owners_without_reattaching(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "catalog.db"

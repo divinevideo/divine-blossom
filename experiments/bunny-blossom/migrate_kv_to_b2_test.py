@@ -202,6 +202,18 @@ class MigrateKvToB2Test(unittest.TestCase):
         self.assertEqual(only_row["owners"], [other])
         self.assertIn(f"owners/{other}/{rev_timestamp(0)}_{h_only}", store.objects)
 
+    def test_embedded_owner_survives_ordinary_and_tombstoned_b2_imports(self):
+        h1, h2, primary, shared, ref = (c * 64 for c in "12abc")
+        raw = {"owner": primary, "owners": [primary, shared.upper()], "uploaded": 42}
+        objects = self.import_backup({
+            f"blob:{h1}": raw, f"blob:{h2}": raw, f"tombstone:{h2}": {}, f"refs:{h2}": [ref],
+        })
+        for h, owners in ((h1, [primary, shared]), (h2, [primary, shared, ref])):
+            row = json.loads(objects[f"blob/{h}.json"])
+            self.assertEqual(row["owners"], owners)
+            self.assertEqual(row["held"], h == h2)
+            self.assertIn(f"owners/{shared}/{rev_timestamp(42)}_{h}", objects)
+
     def test_live_tombstones_survive_missing_blobs_and_resumed_scans(self):
         orphan, fence, stale, ordinary, primary, shared = (c * 64 for c in "1234ab")
         source = {
