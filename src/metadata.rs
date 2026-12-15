@@ -205,6 +205,8 @@ struct TranscodeLockRecord {
     uncertain_inline_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     abandoned_fallback_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    erasure_fenced: bool,
 }
 
 fn default_transcode_lock_state() -> String {
@@ -234,6 +236,7 @@ fn transcode_lock_value(acquired_at: u64) -> String {
         last_inline_attempt_count: None,
         uncertain_inline_at: None,
         abandoned_fallback_until: None,
+        erasure_fenced: false,
     })
     .unwrap_or_else(|_| {
         serde_json::json!({"version": 1, "state": "held", "acquired_at": acquired_at}).to_string()
@@ -253,6 +256,7 @@ fn transcode_lock_held_value(
     prev_inline_attempt_count: Option<u32>,
     prev_uncertain_inline_at: Option<u64>,
     prev_abandoned_fallback_until: Option<u64>,
+    prev_erasure_fenced: bool,
 ) -> String {
     serde_json::to_string(&TranscodeLockRecord {
         version: 1,
@@ -268,6 +272,7 @@ fn transcode_lock_held_value(
         last_inline_attempt_count: prev_inline_attempt_count,
         uncertain_inline_at: prev_uncertain_inline_at,
         abandoned_fallback_until: prev_abandoned_fallback_until,
+        erasure_fenced: prev_erasure_fenced,
     })
     .unwrap_or_else(|_| transcode_lock_value(acquired_at))
 }
@@ -285,6 +290,7 @@ fn transcode_lock_released_value(
     last_inline_attempt_count: Option<u32>,
     uncertain_inline_at: Option<u64>,
     abandoned_fallback_until: Option<u64>,
+    erasure_fenced: bool,
 ) -> String {
     serde_json::to_string(&TranscodeLockRecord {
         version: 1,
@@ -300,6 +306,7 @@ fn transcode_lock_released_value(
         last_inline_attempt_count,
         uncertain_inline_at,
         abandoned_fallback_until,
+        erasure_fenced,
     })
     .unwrap_or_else(|_| {
         serde_json::json!({
@@ -316,6 +323,7 @@ fn transcode_lock_released_value(
             "last_inline_attempt_count": last_inline_attempt_count,
             "uncertain_inline_at": uncertain_inline_at,
             "abandoned_fallback_until": abandoned_fallback_until,
+            "erasure_fenced": erasure_fenced,
         })
         .to_string()
     })
@@ -372,6 +380,7 @@ struct TranscodeWriteLock {
     prev_inline_attempt_count: Option<u32>,
     prev_uncertain_inline_at: Option<u64>,
     prev_abandoned_fallback_until: Option<u64>,
+    prev_erasure_fenced: bool,
     uncertain_write: bool,
     committed: bool,
     committed_transcode_generation: Option<u64>,
@@ -382,6 +391,7 @@ struct TranscodeWriteLock {
     committed_inline_status: Option<crate::blossom::TranscodeStatus>,
     committed_inline_attempt_count: Option<u32>,
     committed_uncertain_inline: bool,
+    committed_erasure_fenced: bool,
     skip_drop_release: bool,
     #[cfg(test)]
     test_drop_release: Option<TranscodeLockDropHook>,
@@ -466,6 +476,7 @@ impl TranscodeWriteLock {
             prev_inline_attempt_count: None,
             prev_uncertain_inline_at: None,
             prev_abandoned_fallback_until: None,
+            prev_erasure_fenced: false,
             uncertain_write: false,
             committed: false,
             committed_transcode_generation: None,
@@ -476,6 +487,7 @@ impl TranscodeWriteLock {
             committed_inline_status: None,
             committed_inline_attempt_count: None,
             committed_uncertain_inline: false,
+            committed_erasure_fenced: false,
             skip_drop_release: false,
             #[cfg(test)]
             test_drop_release: None,
@@ -590,8 +602,9 @@ impl TranscodeWriteLock {
                 prev_inline_status,
                 prev_inline_attempt_count,
                 prev_uncertain_inline_at,
+                prev_erasure_fenced,
             ) = if watermark_expired {
-                (None, None, 0, false, false, None, None, None, None)
+                (None, None, 0, false, false, None, None, None, None, false)
             } else {
                 (
                     raw_released_at,
@@ -603,6 +616,7 @@ impl TranscodeWriteLock {
                     record.last_inline_status,
                     record.last_inline_attempt_count,
                     record.uncertain_inline_at,
+                    record.erasure_fenced,
                 )
             };
             let next_value = transcode_lock_held_value(
@@ -617,6 +631,7 @@ impl TranscodeWriteLock {
                 prev_inline_attempt_count,
                 prev_uncertain_inline_at,
                 prev_abandoned_fallback_until,
+                prev_erasure_fenced,
             );
             match cas(generation, next_value, TRANSCODE_LOCK_HELD_RECORD_TTL) {
                 Ok(()) => {
@@ -633,6 +648,7 @@ impl TranscodeWriteLock {
                         prev_inline_attempt_count,
                         prev_uncertain_inline_at,
                         prev_abandoned_fallback_until,
+                        prev_erasure_fenced,
                         uncertain_write: false,
                         committed: false,
                         committed_transcode_generation: None,
@@ -643,6 +659,7 @@ impl TranscodeWriteLock {
                         committed_inline_status: prev_inline_status,
                         committed_inline_attempt_count: prev_inline_attempt_count,
                         committed_uncertain_inline: false,
+                        committed_erasure_fenced: prev_erasure_fenced,
                         skip_drop_release: false,
                         #[cfg(test)]
                         test_drop_release: None,
@@ -787,6 +804,26 @@ impl TranscodeWriteLock {
         self.committed_uncertain_inline = false;
     }
 
+    /// Record a committed or ambiguous `"null"` overlay erasure fence so
+    /// unconditional stale-generation fallback is prohibited for the full 180s
+    /// KV origin visibility window even when the previous lock watermark expired
+    /// and a pre-erasure overlay had a higher `write_seq`.
+    fn mark_erasure_fenced(&mut self, committed: bool) {
+        if committed {
+            self.committed = true;
+        } else {
+            self.uncertain_write = true;
+        }
+        self.committed_erasure_fenced = true;
+        self.committed_overlay_migrated = true;
+        self.committed_uncertain_overlay_create = false;
+        self.committed_uncertain_inline = false;
+        self.committed_write_seq = self
+            .committed_write_seq
+            .max(self.prev_last_write_seq)
+            .max(self.next_write_seq());
+    }
+
     /// Returns true while a lapsed `"held"` lock's post-commit KV origin visibility
     /// window (`acquired_at + 360s`) is still live.
     fn abandoned_guard_active(&self, now: u64) -> bool {
@@ -853,6 +890,9 @@ impl TranscodeWriteLock {
         if !transcode_lock_still_valid(self.acquired_at, now) {
             return false;
         }
+        if self.prev_erasure_fenced {
+            return false;
+        }
         if self.prev_abandoned_fallback_until.is_some_and(|until| now < until) {
             return false;
         }
@@ -894,7 +934,8 @@ impl TranscodeWriteLock {
             || self.prev_inline_generation.is_some()
             || self.prev_inline_status.is_some()
             || self.prev_inline_attempt_count.is_some()
-            || self.prev_uncertain_inline_at.is_some())
+            || self.prev_uncertain_inline_at.is_some()
+            || self.prev_erasure_fenced)
             && self.prev_released_at.is_none_or(|released_at| {
                 now.saturating_sub(released_at) < TRANSCODE_RELEASE_RECORD_TTL.as_secs()
             });
@@ -913,6 +954,7 @@ impl TranscodeWriteLock {
                 inline_status,
                 inline_attempts,
                 uncertain_inline_at,
+                erasure_fenced,
                 ttl,
             ) = if self.committed || self.uncertain_write {
                 let ttl = remaining_abandoned_ttl.map_or(TRANSCODE_RELEASE_RECORD_TTL, |rem| {
@@ -945,6 +987,7 @@ impl TranscodeWriteLock {
                     } else {
                         None
                     },
+                    self.committed_erasure_fenced || self.prev_erasure_fenced,
                     ttl,
                 )
             } else if released_watermark_live {
@@ -971,6 +1014,7 @@ impl TranscodeWriteLock {
                     self.prev_inline_status,
                     self.prev_inline_attempt_count,
                     self.prev_uncertain_inline_at,
+                    self.prev_erasure_fenced,
                     ttl,
                 )
             } else {
@@ -986,6 +1030,7 @@ impl TranscodeWriteLock {
                     None,
                     None,
                     None,
+                    false,
                     remaining_abandoned_ttl.unwrap_or(Duration::from_secs(1)),
                 )
             };
@@ -1001,6 +1046,7 @@ impl TranscodeWriteLock {
                 inline_attempts,
                 uncertain_inline_at,
                 live_abandoned_until,
+                erasure_fenced,
             );
             retry_throttled_write(|| {
                 if !transcode_lock_still_valid(self.acquired_at, now_fn()) {
@@ -2211,13 +2257,13 @@ pub(crate) fn finish_vanish_metadata_delete(
         .execute(&transcode_status_key(hash), "null")
     {
         if !matches!(error, KVStoreError::TooManyRequests) {
-            lock.mark_uncertain_overlay_update(None, lock.next_write_seq());
+            lock.mark_erasure_fenced(false);
         }
         return Err(BlossomError::MetadataError(format!(
             "Failed to fence transcode status: {error}"
         )));
     }
-    lock.mark_overlay_committed(None, lock.next_write_seq());
+    lock.mark_erasure_fenced(true);
     Ok(())
 }
 
@@ -6521,6 +6567,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .into_bytes();
         let mut lock_b = TranscodeWriteLock::acquire_with_io(
@@ -6642,6 +6689,124 @@ mod tests {
             Some(&fresh_json),
             || true,
         ));
+    }
+
+    #[test]
+    fn erasure_fence_watermark_blocks_stale_fallback_past_quiet_window_even_with_higher_pre_erasure_seq()
+    {
+        use fastly::kv_store::KVStoreError;
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+
+        let t0 = 1_700_000_000u64;
+        // Pre-erasure overlay had Processing(10) with write_seq=5, and the previous lock
+        // watermark has already expired.
+        let mut pre_erasure_overlay = super::TranscodeState::from_blob_with_media(&status_fixture());
+        pre_erasure_overlay.transcode_status = Some(crate::blossom::TranscodeStatus::Processing);
+        pre_erasure_overlay.transcode_generation = Some(10);
+        pre_erasure_overlay.write_seq = 5;
+        let stale_origin_json = serde_json::to_string(&pre_erasure_overlay).unwrap();
+
+        for committed_fence in [true, false] {
+            let lock_store: RefCell<Option<(Vec<u8>, u64)>> = RefCell::new(None);
+            let lock_gen = Cell::new(1u64);
+
+            // 1. Vanish acquires a fresh lock (expired previous watermark -> next_write_seq = 1),
+            //    writes (or ambiguously fails to write) `"null"` fence, and releases at t0.
+            let mut lock_vanish =
+                super::TranscodeWriteLock::fresh("transcode-lock:v1:erase-guard".into(), t0);
+            lock_vanish.disarm_drop();
+            lock_vanish.mark_erasure_fenced(committed_fence);
+            let mut vanish_ttl = Duration::ZERO;
+            lock_vanish
+                .release_with_io(
+                    || t0,
+                    |val, ttl| {
+                        vanish_ttl = ttl;
+                        let g = lock_gen.get();
+                        lock_gen.set(g + 1);
+                        *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                        Ok(())
+                    },
+                    || panic!("erasure fence must persist lock guard"),
+                )
+                .unwrap();
+            assert_eq!(vanish_ttl, super::TRANSCODE_RELEASE_RECORD_TTL);
+
+            let take_lock = |now: u64| {
+                super::TranscodeWriteLock::acquire_with_io(
+                    "transcode-lock:v1:erase-guard".into(),
+                    now,
+                    |_, _| Err(KVStoreError::ItemPreconditionFailed),
+                    || Ok(lock_store.borrow().clone()),
+                    || Ok(None),
+                    |expected, val, _| {
+                        let mut slot = lock_store.borrow_mut();
+                        if slot.as_ref().map(|(_, g)| *g) != Some(expected) {
+                            return Err(KVStoreError::ItemPreconditionFailed);
+                        }
+                        let g = lock_gen.get();
+                        lock_gen.set(g + 1);
+                        *slot = Some((val.into_bytes(), g));
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .expect("acquires released erasure-fenced lock")
+            };
+
+            // 2. At t0 + 61 (past the 60s quiet margin, still inside 180s origin visibility
+            //    window), a delayed Complete(20) callback sees stale origin Processing(10,
+            //    write_seq=5 > last_write_seq=1) and a lagging live base. The production
+            //    `permits_transcode_stale_fallback` predicate MUST refuse unconditional overwrite.
+            let t_delayed = t0 + super::TRANSCODE_FALLBACK_MIN_QUIET_SECS + 1;
+            let mut lock_cb = take_lock(t_delayed);
+            lock_cb.disarm_drop();
+            assert!(
+                !super::permits_transcode_stale_fallback(
+                    &lock_cb,
+                    t_delayed,
+                    Some(&stale_origin_json),
+                    || true,
+                ),
+                "erasure fence guard must block unconditional fallback even when stale write_seq=5 > 1"
+            );
+
+            // 3. Releasing this failed callback as a no-op preserves `erasure_fenced=true`
+            //    with only the remaining TTL (118s), never extending past t0 + 180.
+            let mut noop_ttl = Duration::ZERO;
+            lock_cb
+                .release_with_io(
+                    || t_delayed + 1,
+                    |val, ttl| {
+                        noop_ttl = ttl;
+                        let g = lock_gen.get();
+                        lock_gen.set(g + 1);
+                        *lock_store.borrow_mut() = Some((val.into_bytes(), g));
+                        Ok(())
+                    },
+                    || panic!("live erasure fence guard must not delete lock"),
+                )
+                .unwrap();
+            assert_eq!(
+                noop_ttl,
+                Duration::from_secs(
+                    super::TRANSCODE_RELEASE_RECORD_TTL
+                        .as_secs()
+                        .saturating_sub(super::TRANSCODE_FALLBACK_MIN_QUIET_SECS + 2)
+                )
+            );
+
+            // 4. A second delayed callback at t0 + 179 is still refused by the preserved guard.
+            let mut lock_cb2 = take_lock(t0 + 179);
+            lock_cb2.disarm_drop();
+            assert!(!super::permits_transcode_stale_fallback(
+                &lock_cb2,
+                t0 + 179,
+                Some(&stale_origin_json),
+                || true,
+            ));
+        }
     }
 
     #[test]
@@ -7259,6 +7424,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
             )
             .into_bytes(),
             1,
@@ -7723,6 +7889,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .into_bytes();
         *lock_store.borrow_mut() = Some((phantom_watermark, 50));
