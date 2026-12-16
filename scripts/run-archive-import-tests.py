@@ -74,6 +74,7 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                     'archive_copy_settlement_rechecks_origin_policy_and_bounds_batches',
                     'archive_metadata_less_erasure_finalizes_private_records',
                     'archive_legacy_settlement_drains_origin_owner_on_cold_edge',
+                    'archive_admit_and_register_batches_coalesce_owner_list_and_bound_origin_requests',
                 ]:
                     kv.write_text('{}')
                     values = dict(defaults)

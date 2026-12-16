@@ -11,9 +11,14 @@ use std::time::Duration;
 /// execution so independent CAS retry loops never exhaust Fastly's
 /// 32-backend-request ceiling (leaving headroom for up to 4 non-KV backend
 /// requests such as upload proxy and eager transcription). Unscoped callers
-/// such as `archive_import` (30 origin reads) and `parent_gate` retain Fastly's
-/// native request ceiling.
+/// such as `parent_gate` retain Fastly's native request ceiling.
 pub(crate) const DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS: usize = 28;
+
+/// Maximum KV origin HTTP lookups allowed within one archive-control batch
+/// invocation so multi-item retries stay strictly below Fastly's
+/// 32-backend-request ceiling while preserving the 30-request worst-case
+/// budget used by `settle-copy`.
+pub(crate) const ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS: usize = 30;
 
 thread_local! {
     static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };

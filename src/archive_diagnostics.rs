@@ -194,6 +194,15 @@ pub(crate) fn note(reason: Reason) {
         }
     });
 }
+/// Restore a static diagnostic captured earlier in the same request (for
+/// example, a coalesced pre-batch owner-list failure) into the active item scope.
+pub(crate) fn restore(diagnostic: Option<Diagnostic>) {
+    ACTIVE.with(|state| {
+        if let Some(context) = state.borrow_mut().as_mut() {
+            context.diagnostic = diagnostic;
+        }
+    });
+}
 /// Observe the typed provider result at the actual I/O boundary, then return it unchanged.
 /// No key, owner, source, token, body, generation, or raw error text enters this state.
 pub(crate) fn observe_kv<T>(

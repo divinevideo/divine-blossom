@@ -1183,6 +1183,7 @@ fn with_json_store_io<R>(
     let origin_errors = std::cell::Cell::new(0u32);
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
+    let budget_exhausted = std::cell::Cell::new(false);
     let confirmed_body = std::cell::RefCell::new(None::<String>);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
     // Paths that did not opt in never confirm, so they can never overwrite.
@@ -1282,7 +1283,16 @@ fn with_json_store_io<R>(
                         return Ok(read);
                     }
                     Ok(None) => origin_unconfigured.set(origin_unconfigured.get() + 1),
-                    Err(_) => origin_errors.set(origin_errors.get() + 1),
+                    Err(error) => {
+                        origin_errors.set(origin_errors.get() + 1);
+                        // Stop retrying against a known-stale edge once this invocation's
+                        // scoped origin budget is spent; falling through to edge would burn
+                        // doomed writes and misclassify exhaustion as `cas_stale_read`.
+                        if crate::kv_origin::remaining_scoped_request_budget() == Some(0) {
+                            budget_exhausted.set(true);
+                            return Err(format!("Failed to load {operation}: {error}"));
+                        }
+                    }
                 }
             }
             match observe_kv(KvOperation::Lookup, store.lookup(key)) {
@@ -1339,14 +1349,26 @@ fn with_json_store_io<R>(
     }
     if result.is_err() {
         if let Some(route) = diagnostic_route {
-            crate::request_log::emit_transcode_cas_failure(
-                route,
-                tracker.borrow().pattern(),
-                conflicts.get(),
-                origin_reads.get(),
-                origin_errors.get(),
-                origin_unconfigured.get(),
-            );
+            if route.starts_with("archive_") {
+                crate::request_log::emit_archive_cas_failure(
+                    route,
+                    tracker.borrow().pattern(),
+                    conflicts.get(),
+                    origin_reads.get(),
+                    origin_errors.get(),
+                    origin_unconfigured.get(),
+                    budget_exhausted.get(),
+                );
+            } else {
+                crate::request_log::emit_transcode_cas_failure(
+                    route,
+                    tracker.borrow().pattern(),
+                    conflicts.get(),
+                    origin_reads.get(),
+                    origin_errors.get(),
+                    origin_unconfigured.get(),
+                );
+            }
         }
         match tracker.borrow().pattern() {
             Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
@@ -2892,17 +2914,58 @@ pub fn add_to_user_list(pubkey: &str, hash: &str) -> Result<()> {
 }
 
 /// Coalesce archive admissions for a creator into one generation-conditional write.
-pub(crate) fn add_archive_user_hashes(owner:&str, hashes:&[String])->Result<()> {
-    let key=format!("list:{}",owner.to_lowercase());
-    update_json_conditionally(&key,5,"archive user list",|current| {
-        let mut list:Vec<String>=current.unwrap_or_default();let before=list.len();
-        for hash in hashes {
-            crate::archive_import::owner_allowed(hash,owner).map_err(|e| e.to_string())?;
-            if !list.contains(hash){list.push(hash.clone());}
-        }
-        if list.len()==before {return Ok(ConditionalJsonMutation::Complete(()));}
-        Ok(ConditionalJsonMutation::Write{value:list,result:(),time_to_live:None})
-    })
+pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<()> {
+    add_archive_user_hashes_observing(owner, hashes, &[]).map(|_| ())
+}
+
+/// Like [`add_archive_user_hashes`], and also returns which hashes from
+/// `observe_present` are present in the confirmed `list:<owner>` entry so a
+/// multi-item batch can skip redundant lookups for sibling items of the same owner.
+pub(crate) fn add_archive_user_hashes_observing(
+    owner: &str,
+    hashes: &[String],
+    observe_present: &[String],
+) -> Result<Vec<String>> {
+    let key = format!("list:{}", owner.to_lowercase());
+    with_json_store_io(
+        &key,
+        "archive user list",
+        JsonRead::EdgeFirst,
+        Some("archive_owner_list"),
+        None,
+        |lookup, write, _| {
+            update_json_conditionally_with_io(
+                5,
+                "archive user list",
+                |current: Option<Vec<String>>| {
+                    let mut list: Vec<String> = current.unwrap_or_default();
+                    let before = list.len();
+                    for hash in hashes {
+                        crate::archive_import::owner_allowed(hash, owner)
+                            .map_err(|e| e.to_string())?;
+                        if !list.contains(hash) {
+                            list.push(hash.clone());
+                        }
+                    }
+                    let present: Vec<String> = observe_present
+                        .iter()
+                        .filter(|hash| list.contains(hash))
+                        .cloned()
+                        .collect();
+                    if list.len() == before {
+                        return Ok(ConditionalJsonMutation::Complete(present));
+                    }
+                    Ok(ConditionalJsonMutation::Write {
+                        value: list,
+                        result: present,
+                        time_to_live: None,
+                    })
+                },
+                lookup,
+                write,
+            )
+        },
+    )
 }
 
 /// Remove a blob hash from user's list with retry for concurrent writes

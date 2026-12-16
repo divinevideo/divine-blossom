@@ -491,19 +491,33 @@ fn archive_claim_with_io(
     }
     // Our insert succeeded, but edge reads can miss it or still serve the pre-write
     // state for a long time; the origin cannot.
-    let current = match edge_lookup()? {
-        Some(observed) if hold_reason(Some(&observed), attempt, None).is_none() => observed,
-        _ if origin_enabled => origin_lookup()?.ok_or_else(|| {
-            note(Reason::MissingAfterWrite);
-            unavailable()
-        })?,
-        Some(observed) => observed,
+    let (current, from_origin) = match edge_lookup()? {
+        Some(observed) if hold_reason(Some(&observed), attempt, None).is_none() => {
+            (observed, false)
+        }
+        _ if origin_enabled => (
+            origin_lookup()?.ok_or_else(|| {
+                note(Reason::MissingAfterWrite);
+                unavailable()
+            })?,
+            true,
+        ),
+        Some(observed) => (observed, false),
         None => {
             note(Reason::MissingAfterWrite);
             return Err(unavailable());
         }
     };
-    check_claim(&current.generation)?;
+    if from_origin {
+        // `current` came directly from the authoritative KV origin; validate it
+        // here instead of issuing a second redundant origin lookup via `check_claim`.
+        if let Some(reason) = hold_reason(Some(&current), attempt, None) {
+            note(reason);
+            return Err(stale());
+        }
+    } else {
+        check_claim(&current.generation)?;
+    }
     Ok(current.generation)
 }
 
@@ -642,6 +656,56 @@ pub(crate) fn archive_release(hash: &str, attempt: &str, expected: &str) -> Resu
         released_from_generation: expected.to_owned(),
     };
     archive_release_with_io(
+        attempt,
+        expected,
+        || lookup(&store, hash),
+        crate::kv_origin::enabled(),
+        || lookup_origin(hash),
+        |expected_gen| insert(&store, hash, &gate, Some(expected_gen)),
+    )
+}
+
+fn archive_release_verified_with_io(
+    attempt: &str,
+    expected: &str,
+    mut edge_lookup: impl FnMut() -> Result<Option<Observed>>,
+    origin_enabled: bool,
+    mut origin_lookup: impl FnMut() -> Result<Option<Observed>>,
+    mut write_release: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let parsed_expected = generation(expected).ok_or_else(stale)?;
+    match write_release(parsed_expected) {
+        Ok(()) => Ok(()),
+        Err(BlossomError::StorageError(_)) => {
+            let observed = if origin_enabled {
+                origin_lookup()?
+            } else {
+                edge_lookup()?
+            };
+            if is_already_released(observed.as_ref(), attempt, expected) {
+                return Ok(());
+            }
+            if let Some(reason) = hold_reason(observed.as_ref(), attempt, Some(expected)) {
+                note(reason);
+            }
+            Err(stale())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Release a parent gate whose `(attempt, expected)` ownership was already
+/// verified earlier in the same request. Uses the generation-conditional CAS
+/// directly so lagging edge POPs do not spend an extra origin read before the
+/// write, falling back to origin/edge inspection only on precondition conflict.
+pub(crate) fn archive_release_verified(hash: &str, attempt: &str, expected: &str) -> Result<()> {
+    let store = crate::metadata::open_store()?;
+    let gate = Gate::Released {
+        version: 1,
+        settled_attempt_id: attempt.to_owned(),
+        released_from_generation: expected.to_owned(),
+    };
+    archive_release_verified_with_io(
         attempt,
         expected,
         || lookup(&store, hash),
@@ -1523,6 +1587,113 @@ mod tests {
         );
         assert!(matches!(result, Err(BlossomError::StorageError(_))));
         assert_eq!(writes, vec![Some(91)]);
+
+        // 12. Post-write origin readback validates ownership directly without invoking check_claim
+        //     (avoiding a second redundant origin HTTP lookup per item under edge lag).
+        let mut origin_calls = 0;
+        let gen = archive_claim_with_io(
+            A,
+            || Ok(None),
+            true,
+            || {
+                origin_calls += 1;
+                Ok(Some(observed(copying(A), "99")))
+            },
+            |_| Ok(()),
+            |_| panic!("origin-confirmed post-write readback must not re-query via check_claim"),
+        )
+        .unwrap();
+        assert_eq!(gen, "99");
+        assert_eq!(origin_calls, 1);
+
+        // 13. Post-write origin readback still rejects unexpected gate states with exact Reason.
+        let (result, diagnostic) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(
+                crate::archive_diagnostics::Stage::ParentClaim,
+                || {
+                    archive_claim_with_io(
+                        A,
+                        || Ok(None),
+                        true,
+                        || Ok(Some(observed(Gate::Erasing {}, "100"))),
+                        |_| Ok(()),
+                        |_| panic!("must not call check_claim after origin readback"),
+                    )
+                },
+            )
+        });
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            serde_json::json!({"stage":"parent_claim","reason":"erasing"})
+        );
+    }
+
+    #[test]
+    fn archive_release_verified_writes_directly_and_recovers_idempotent_release_on_conflict() {
+        let observed = |gate: Gate, generation: &str| Observed {
+            gate,
+            generation: generation.into(),
+        };
+        let released = |attempt: &str, from: &str| Gate::Released {
+            version: 1,
+            settled_attempt_id: attempt.into(),
+            released_from_generation: from.into(),
+        };
+
+        // 1. Verified owner writes generation-conditional release directly with 0 edge/origin reads.
+        let mut writes = Vec::new();
+        archive_release_verified_with_io(
+            A,
+            "10",
+            || panic!("must not read edge before verified CAS write"),
+            true,
+            || panic!("must not read origin before verified CAS write"),
+            |expected| {
+                writes.push(expected);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, vec![10]);
+
+        // 2. Precondition conflict checks origin and succeeds idempotently when already released.
+        let mut origin_calls = 0;
+        archive_release_verified_with_io(
+            A,
+            "10",
+            || panic!("must prefer origin when origin is enabled"),
+            true,
+            || {
+                origin_calls += 1;
+                Ok(Some(observed(released(A, "10"), "11")))
+            },
+            |_| Err(stale()),
+        )
+        .unwrap();
+        assert_eq!(origin_calls, 1);
+
+        // 3. Precondition conflict against Erasing notes Reason::Erasing and rejects.
+        let (result, diagnostic) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(
+                crate::archive_diagnostics::Stage::ParentRelease,
+                || {
+                    archive_release_verified_with_io(
+                        A,
+                        "10",
+                        || Ok(None),
+                        true,
+                        || Ok(Some(observed(Gate::Erasing {}, "12"))),
+                        |_| Err(stale()),
+                    )
+                },
+            )
+        });
+        assert!(matches!(result, Err(BlossomError::StorageError(_))));
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            serde_json::json!({"stage":"parent_release","reason":"erasing"})
+        );
     }
 
     #[test]

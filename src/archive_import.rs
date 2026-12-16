@@ -10,7 +10,10 @@ use fastly::kv_store::KVStoreError;
 use fastly::{Request, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
 
 const MAX_BODY: u64 = 65536;
 // A complete request uses two six-read policy checks, two gate reads, and
@@ -248,8 +251,22 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
     }
     Ok(())
 }
+enum PrebatchOwnerOutcome {
+    Registered(BTreeSet<String>),
+    Failed {
+        diagnostic: Option<archive_diagnostics::Diagnostic>,
+    },
+}
+
+type PrebatchOwnerList = BTreeMap<String, PrebatchOwnerOutcome>;
+
+#[cfg(test)]
 fn admit(i: &Item) -> Result<serde_json::Value> {
-    admit_for(i, false)
+    admit_with_prebatch(i, false, None)
+}
+
+fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
+    admit_with_prebatch(i, copy, None)
 }
 
 fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
@@ -275,7 +292,11 @@ fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<s
     Ok(serde_json::json!({"receipt":receipt}))
 }
 
-fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
+fn admit_with_prebatch(
+    i: &Item,
+    copy: bool,
+    prebatch: Option<&PrebatchOwnerList>,
+) -> Result<serde_json::Value> {
     with_stage(Stage::Policy, || policy(i))?;
     let record = with_stage(Stage::ArchiveRead, || read(&i.sha256))?;
     if let Some(receipt) = record.receipts.get(&i.owner).filter(|_| !copy) {
@@ -285,7 +306,18 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
         return Err(denied());
     }
     // Register ownership before bytes are admitted so vanish can discover the in-flight hash.
-    with_stage(Stage::OwnerList, || metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256)))?;
+    match prebatch.and_then(|map| map.get(&i.owner)) {
+        Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
+        Some(PrebatchOwnerOutcome::Failed { diagnostic }) => {
+            archive_diagnostics::restore(*diagnostic);
+            return Err(unavailable());
+        }
+        _ => {
+            with_stage(Stage::OwnerList, || {
+                metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))
+            })?;
+        }
+    }
     let generation = with_stage(Stage::ParentClaim, || parent_gate::archive_claim(&i.sha256, &i.attempt))?;
     if with_stage(Stage::ArchiveRead, || read(&i.sha256))?.settled.contains(&i.attempt) {
         parent_gate::archive_settle_current(&i.sha256, &i.attempt)?;
@@ -295,10 +327,14 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     let created = with_stage(Stage::BlobRead, || metadata::get_blob_metadata_uncached(&i.sha256))?.is_none();
     let mut admitted = i.clone();
     admitted.generation = Some(generation.clone());
+    let mut cas_attempt = 0usize;
     with_stage(Stage::ArchiveAdmissionCas, || metadata::update_json_conditionally(&key(&i.sha256), 5, "archive admission", |current| {
         owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
-        parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
-            .map_err(|e| e.to_string())?;
+        if cas_attempt > 0 {
+            parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
+                .map_err(|e| e.to_string())?;
+        }
+        cas_attempt += 1;
         let mut record: Record = current.unwrap_or_default();
         if record.admission.as_ref() == Some(&admitted) {
             // Neither another route nor a newer edge may relabel an existing admission.
@@ -326,10 +362,20 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     let storage = with_stage(Stage::BlobRead, || metadata::get_blob_metadata_uncached(&i.sha256))?.and_then(|m| m.archive_storage);
     Ok(serde_json::json!({"generation":generation,"storage":storage}))
 }
+#[cfg(test)]
 fn register(i: &Item) -> Result<serde_json::Value> {
     register_original(i, StorageProvider::B2)
 }
+#[cfg(test)]
 fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::Value> {
+    register_original_with_batch(i, provider, None, None)
+}
+fn register_original_with_batch(
+    i: &Item,
+    provider: StorageProvider,
+    batch_owner_hashes: Option<&BTreeMap<String, Vec<String>>>,
+    confirmed_owner_hashes: Option<&mut BTreeMap<String, BTreeSet<String>>>,
+) -> Result<serde_json::Value> {
     policy(i)?;
     let (version, receipt_bucket) = match provider {
         StorageProvider::B2 => (1, None),
@@ -402,14 +448,18 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
         "sha256":i.sha256,"size":i.size,"type":i.content_type,"uploaded":crate::current_timestamp(),
         "owner":i.owner,"status":"pending","transcode_status":"pending","transcript_status":"pending",
     })).map_err(|_|invalid())?;
+    let mut cas_attempt = 0usize;
     metadata::update_json_conditionally(
         &format!("blob:{}", i.sha256),
         5,
         "archive metadata",
         |current: Option<Option<BlobMetadata>>| {
             owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
-            parent_gate::archive_check(&i.sha256, &i.attempt, generation)
-                .map_err(|e| e.to_string())?;
+            if cas_attempt > 0 {
+                parent_gate::archive_check(&i.sha256, &i.attempt, generation)
+                    .map_err(|e| e.to_string())?;
+            }
+            cas_attempt += 1;
             if matches!(current, Some(None)) {
                 return Ok(Mutation::Complete(Err(denied())));
             }
@@ -437,7 +487,26 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
             })
         },
     )??;
-    metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))?;
+    let owner_list_confirmed = confirmed_owner_hashes
+        .as_deref()
+        .and_then(|map| map.get(&i.owner))
+        .is_some_and(|hashes| hashes.contains(&i.sha256));
+    if !owner_list_confirmed {
+        let observe = batch_owner_hashes
+            .and_then(|map| map.get(&i.owner))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let present = metadata::add_archive_user_hashes_observing(
+            &i.owner,
+            std::slice::from_ref(&i.sha256),
+            observe,
+        )?;
+        if let Some(confirmed) = confirmed_owner_hashes {
+            let entry = confirmed.entry(i.owner.clone()).or_default();
+            entry.insert(i.sha256.clone());
+            entry.extend(present);
+        }
+    }
     metadata::add_archive_blob_ref(&i.sha256, &i.owner)?;
     policy(i)?;
     let receipt = Registration {
@@ -474,7 +543,7 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
         })
     })?;
     metadata::invalidate_metadata_cache(&i.sha256);
-    parent_gate::archive_release(&i.sha256, &i.attempt, generation)?;
+    parent_gate::archive_release_verified(&i.sha256, &i.attempt, generation)?;
     Ok(serde_json::json!({"receipt":receipt}))
 }
 fn retire_attempt(i: &Item) -> Result<()> {
@@ -695,22 +764,68 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
     if batch.version != 1 || batch.items.is_empty() || batch.items.len() > max_items {
         return error(StatusCode::BAD_REQUEST);
     }
+    let _origin_cap = crate::kv_origin::scope_request_cap(
+        crate::kv_origin::ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS,
+    );
+    let mut prebatch_owner_list = PrebatchOwnerList::new();
     if op == "admit"
         && crate::storage::get_config("archive_import_enabled").is_ok_and(|v| v == "true")
     {
         let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for i in &batch.items {
-            if validate(i).and_then(|_| policy(i)).is_ok() {
-                owners
-                    .entry(i.owner.clone())
-                    .or_default()
-                    .push(i.sha256.clone());
+            if validate(i).and_then(|_| policy(i)).is_ok()
+                && read(&i.sha256).ok().is_some_and(|record| {
+                    !record.receipts.contains_key(&i.owner) && !record.settled.contains(&i.attempt)
+                })
+            {
+                let hashes = owners.entry(i.owner.clone()).or_default();
+                if !hashes.contains(&i.sha256) {
+                    hashes.push(i.sha256.clone());
+                }
             }
         }
         for (owner, hashes) in owners {
-            let _ = metadata::add_archive_user_hashes(&owner, &hashes);
+            let (result, diagnostic) = archive_diagnostics::item(|| {
+                with_stage(Stage::OwnerList, || {
+                    metadata::add_archive_user_hashes(&owner, &hashes)
+                })
+            });
+            match result {
+                Ok(()) => {
+                    prebatch_owner_list.insert(
+                        owner,
+                        PrebatchOwnerOutcome::Registered(hashes.into_iter().collect()),
+                    );
+                }
+                Err(error) => {
+                    // Short-circuit owner-wide KV/CAS/parse failures so the item loop does not
+                    // repeat 5x CAS retries per item. If a multi-hash batch hit a concurrent
+                    // per-hash policy denial, fall back to per-item checks so sibling hashes
+                    // for the same owner are not poisoned.
+                    if hashes.len() == 1 || !error.message().contains("Archive policy denied") {
+                        prebatch_owner_list.insert(
+                            owner,
+                            PrebatchOwnerOutcome::Failed { diagnostic },
+                        );
+                    }
+                }
+            }
         }
     }
+    let register_owner_hashes: Option<BTreeMap<String, Vec<String>>> =
+        matches!(op, "register" | "register-gcs").then(|| {
+            let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for i in &batch.items {
+                if validate(i).is_ok() {
+                    let hashes = owners.entry(i.owner.clone()).or_default();
+                    if !hashes.contains(&i.sha256) {
+                        hashes.push(i.sha256.clone());
+                    }
+                }
+            }
+            owners
+        });
+    let mut confirmed_register_owner_hashes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let items:Vec<_>=batch.items.iter().map(|i| {
         let (result,diagnostic)=archive_diagnostics::item(|| validate(i).and_then(|_|{
             if matches!(op,"admit"|"admit-copy") && !crate::storage::get_config("archive_import_enabled").is_ok_and(|v|v=="true") {
@@ -720,8 +835,9 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                 }
             }
             match op {
-            "admit"=>admit(i),"admit-copy"=>admit_for(i,true),"register"=>register(i),
-            "register-gcs"=>register_original(i, StorageProvider::Gcs),
+            "admit"=>admit_with_prebatch(i,false,Some(&prebatch_owner_list)),"admit-copy"=>admit_for(i,true),
+            "register"=>register_original_with_batch(i,StorageProvider::B2,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
+            "register-gcs"=>register_original_with_batch(i, StorageProvider::Gcs,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
             "check"=>{policy(i)?;parent_gate::archive_check(&i.sha256,&i.attempt,i.generation.as_deref().ok_or_else(invalid)?)?;Ok(serde_json::json!({"checked":true}))},
             "settle"=>{
                 retire_attempt(i)?;
@@ -1920,6 +2036,192 @@ mod tests {
         assert!(
             released_exact,
             "origin-owned gate must be released before cleanup acknowledges"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_admit_and_register_batches_coalesce_owner_list_and_bound_origin_requests() {
+        let hex_id = |prefix: &str, idx: usize, len: usize| -> String {
+            let suffix = format!("{idx:02x}");
+            format!("{}{}", prefix.repeat(len - suffix.len()), suffix)
+        };
+        let make_item = |hash_idx: usize, owner_idx: usize, attempt_idx: usize| Item {
+            sha256: hex_id("a", hash_idx, 64),
+            owner: hex_id("b", owner_idx, 64),
+            attempt: hex_id("c", attempt_idx, 32),
+            source: format!("gcs:fixture:{hash_idx}"),
+            provenance: "fixture-manifest:batch".into(),
+            size: 9,
+            content_type: "video/mp4".into(),
+            generation: None,
+            file_id: None,
+            bucket: None,
+        };
+
+        // 1. A 16-item admit batch across 4 owners coalesces `list:<owner>` once per owner
+        //    and does not re-read `list:<owner>` from origin per item.
+        let admit_batch: Vec<Item> = (0..16).map(|i| make_item(i, i % 4, i)).collect();
+        let origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let list_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let origin_reads_cb = origin_reads.clone();
+        let list_origin_reads_cb = list_origin_reads.clone();
+        let admit_resp = with_lookup(
+            Box::new(move |key| {
+                origin_reads_cb.set(origin_reads_cb.get() + 1);
+                if key.starts_with("list:") {
+                    list_origin_reads_cb.set(list_origin_reads_cb.get() + 1);
+                }
+                fixture_origin(key)
+            }),
+            || call_items(&admit_batch, "admit"),
+        );
+        assert_eq!(admit_resp.get_status(), StatusCode::OK);
+        let admit_json: serde_json::Value =
+            serde_json::from_str(&admit_resp.into_body().into_string()).unwrap();
+        assert_eq!(admit_json["items"].as_array().unwrap().len(), 16);
+        let mut reg_batch = Vec::with_capacity(16);
+        for (idx, item) in admit_batch.iter().enumerate() {
+            assert_eq!(admit_json["items"][idx]["ok"], true);
+            let mut reg = item.clone();
+            reg.generation = Some(
+                admit_json["items"][idx]["result"]["generation"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            reg.bucket = Some("b2".into());
+            reg.file_id = Some("fixture-version".into());
+            reg_batch.push(reg);
+        }
+        assert_eq!(list_origin_reads.get(), 0);
+        assert!(origin_reads.get() <= crate::kv_origin::ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS);
+        for owner_idx in 0..4 {
+            let owner = hex_id("b", owner_idx, 64);
+            let blobs = metadata::get_user_blobs(&owner).unwrap();
+            assert_eq!(blobs.len(), 4);
+        }
+
+        // 2. Registering the 16 admitted items uses zero redundant pre-release origin reads
+        //    and stays strictly within ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS.
+        origin_reads.set(0);
+        list_origin_reads.set(0);
+        let origin_reads_cb = origin_reads.clone();
+        let list_origin_reads_cb = list_origin_reads.clone();
+        let reg_resp = with_lookup(
+            Box::new(move |key| {
+                origin_reads_cb.set(origin_reads_cb.get() + 1);
+                if key.starts_with("list:") {
+                    list_origin_reads_cb.set(list_origin_reads_cb.get() + 1);
+                }
+                fixture_origin(key)
+            }),
+            || call_items(&reg_batch, "register"),
+        );
+        assert_eq!(reg_resp.get_status(), StatusCode::OK);
+        let reg_json: serde_json::Value =
+            serde_json::from_str(&reg_resp.into_body().into_string()).unwrap();
+        for idx in 0..16 {
+            assert_eq!(reg_json["items"][idx]["ok"], true);
+        }
+        assert_eq!(origin_reads.get(), 0);
+        assert_eq!(list_origin_reads.get(), 0);
+
+        // 3. A pre-batch owner_list failure short-circuits every item for that owner
+        //    with Stage::OwnerList without poisoning healthy owners in the same batch.
+        let broken_owner = hex_id("d", 1, 64);
+        let healthy_owner = hex_id("d", 2, 64);
+        let store = metadata::open_store().unwrap();
+        store
+            .insert(&format!("list:{broken_owner}"), "malformed-owner-list")
+            .unwrap();
+        let mut mixed_batch = vec![
+            make_item(20, 10, 20),
+            make_item(21, 10, 21),
+            make_item(22, 10, 22),
+            make_item(23, 11, 23),
+        ];
+        for item in &mut mixed_batch[0..3] {
+            item.owner = broken_owner.clone();
+        }
+        mixed_batch[3].owner = healthy_owner.clone();
+        let mixed_resp = call_items(&mixed_batch, "admit");
+        assert_eq!(mixed_resp.get_status(), StatusCode::OK);
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&mixed_resp.into_body().into_string()).unwrap();
+        for (idx, item) in mixed_batch.iter().enumerate().take(3) {
+            assert_eq!(mixed_json["items"][idx]["ok"], false);
+            assert_eq!(mixed_json["items"][idx]["error"], "retry");
+            assert_eq!(
+                mixed_json["items"][idx]["diagnostic"],
+                serde_json::json!({"stage": "owner_list"})
+            );
+            assert!(read(&item.sha256).unwrap().admission.is_none());
+            assert!(!parent_gate::archive_owned(&item.sha256, &item.attempt).unwrap());
+        }
+        assert_eq!(mixed_json["items"][3]["ok"], true);
+
+        // 4. Multi-hash same-owner policy isolation: one unlinked hash does not deny
+        //    a valid sibling hash for the same owner in the same admit batch.
+        let shared_owner = hex_id("d", 3, 64);
+        let mut unlinked_item = make_item(30, 12, 30);
+        let mut valid_item = make_item(31, 12, 31);
+        unlinked_item.owner = shared_owner.clone();
+        valid_item.owner = shared_owner.clone();
+        unlink_owner(&unlinked_item.sha256, &shared_owner).unwrap();
+        let iso_resp = call_items(&[unlinked_item.clone(), valid_item.clone()], "admit");
+        assert_eq!(iso_resp.get_status(), StatusCode::OK);
+        let iso_json: serde_json::Value =
+            serde_json::from_str(&iso_resp.into_body().into_string()).unwrap();
+        assert_eq!(iso_json["items"][0]["ok"], false);
+        assert_eq!(iso_json["items"][0]["error"], "policy_denied");
+        assert_eq!(
+            iso_json["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "policy"})
+        );
+        assert_eq!(iso_json["items"][1]["ok"], true);
+
+        // 5. Exhausting the scoped origin budget after a real KV CAS conflict fails fast
+        //    instead of falling through to stale edge reads and falsely noting `cas_stale_read`.
+        let conflict_key = format!("list:{}", hex_id("e", 1, 64));
+        store.insert(&conflict_key, "[]").unwrap();
+        let mut mutate_calls = 0usize;
+        let (cas_result, cas_diagnostic) = {
+            let _cap = crate::kv_origin::scope_request_cap(0);
+            archive_diagnostics::item(|| {
+                with_stage(Stage::OwnerList, || {
+                    metadata::update_json_conditionally(
+                        &conflict_key,
+                        5,
+                        "archive user list",
+                        |current: Option<Vec<String>>| {
+                            mutate_calls += 1;
+                            // Advance the KV generation before our CAS executes so Viceroy
+                            // rejects the conditional write with ItemPreconditionFailed.
+                            let _ = store.insert(&conflict_key, r#"["concurrent"]"#);
+                            let mut list = current.unwrap_or_default();
+                            list.push(hex_id("f", 1, 64));
+                            Ok(Mutation::Write {
+                                value: list,
+                                result: (),
+                                time_to_live: None,
+                            })
+                        },
+                    )
+                })
+            })
+        };
+        assert!(cas_result.is_err());
+        assert_eq!(
+            mutate_calls, 1,
+            "exhausted origin budget must fail fast instead of retrying against stale edge"
+        );
+        let cas_diag = serde_json::to_value(cas_diagnostic.unwrap()).unwrap();
+        assert_eq!(cas_diag["stage"], "owner_list");
+        assert_eq!(cas_diag["kv_error"], "item_precondition_failed");
+        assert!(
+            cas_diag.get("reason").is_none(),
+            "budget exhaustion must not be misclassified as cas_stale_read: {cas_diag}"
         );
     }
 
