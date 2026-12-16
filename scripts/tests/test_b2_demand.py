@@ -462,6 +462,90 @@ class IntakeTests(unittest.TestCase):
 
 
 class SchedulerTests(WorkerFixture):
+    def test_demand_scratch_makes_progress_behind_a_full_locked_spool(self):
+        from unittest.mock import patch
+        closed = "b" * 64
+        gate = {"state": "copying", "attempt_id": "uncertain"}
+        self.kv.values["b2-sync:v1:" + closed] = gate
+        self.state.queue_demand(closed, dict(hint(), sha256=closed), now=10)
+        self.state.queue_demand(HASH, hint(), now=20)
+        self.worker.max_spool_bytes = 100
+        self.state.spool(closed).write_bytes(b"x" * 100)
+        with tempfile.TemporaryDirectory() as scratch:
+            self.worker.demand_scratch_dir = Path(scratch)
+            with patch.object(mirror.time, "time", return_value=100):
+                report = self.worker.cycle(max_objects=2, max_bytes=200, demand_only=True)
+            self.assertEqual(report["ready"], 1)
+            self.assertEqual(report["locked"], 1)
+            self.assertEqual(report["demand_pending"], 1)
+            self.assertEqual(report["demand_gate_waiting"], 1)
+            self.assertEqual(report["demand_scratch_staged"], 1)
+            self.assertEqual(report["transfer_bytes_reserved"], 3 * len(DATA))
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        self.assertEqual(self.dest.versions, {"version-1": DATA})
+        self.assertEqual(self.state.spool(closed).read_bytes(), b"x" * 100)
+        self.assertEqual(self.kv.get("b2-sync:v1:" + closed), gate)
+        self.state.close()
+        self.state = mirror.State(Path(self.temp.name))
+        self.worker.state = self.state
+        self.assertFalse(self.state.queued_demands(2, now=400))
+        self.assertEqual(self.state.queued_demands(2, now=3700), [closed])
+        with patch.object(mirror.time, "time", return_value=3700):
+            retry = self.worker.cycle(max_objects=2, max_bytes=200, demand_only=True)
+        self.assertEqual(retry["locked"], 1)
+        self.assertEqual(retry["demand_pending"], 1)
+
+    def test_demand_scratch_reserves_full_transfer_and_preserves_uncertain_gate(self):
+        self.state.queue_demand(HASH, hint())
+        with tempfile.TemporaryDirectory() as scratch:
+            self.worker.demand_scratch_dir = Path(scratch)
+            self.assertEqual(self.worker.process(HASH, mirror.Budget(3 * len(DATA) - 1),
+                                                 reconcile=True), "pending")
+            self.assertFalse(self.source.reads)
+            def uncertain(key, path, size):
+                self.assertEqual(path.parent.parent, Path(scratch))
+                self.assertEqual(path.read_bytes(), DATA)
+                raise OSError("uncertain PUT")
+            self.dest.upload = uncertain
+            report = self.worker.cycle(max_objects=1, max_bytes=3 * len(DATA), demand_only=True)
+            self.assertEqual(report["failure_destination_upload"], 1)
+            self.assertEqual(report["demand_pending"], 1)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        self.assertIsNone(self.kv.get("b2-ready:" + HASH))
+        self.assertEqual(self.kv.get("b2-sync:v1:" + HASH)["state"], "copying")
+        self.assertEqual(self.process(), "locked")
+        self.assertEqual(self.state.db.execute(
+            "SELECT count(*) FROM attempt_events WHERE phase='destination_put_intent'").fetchone()[0], 1)
+
+    def test_demand_scratch_failed_download_retries_from_source_after_backoff(self):
+        from unittest.mock import patch
+        self.state.queue_demand(HASH, hint(), now=10)
+        with tempfile.TemporaryDirectory() as scratch:
+            self.worker.demand_scratch_dir = Path(scratch)
+            self.source.interrupt = True
+            with patch.object(mirror.time, "time", return_value=100):
+                report = self.worker.cycle(max_objects=1, max_bytes=200, demand_only=True)
+            self.assertEqual(report["failure_source_read"], 1)
+            self.assertFalse(self.dest.versions)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+            self.assertFalse(self.state.queued_demands(1, now=399))
+            self.assertEqual(self.state.queued_demands(1, now=400), [HASH])
+            with patch.object(mirror.time, "time", return_value=400):
+                report = self.worker.cycle(max_objects=1, max_bytes=200, demand_only=True)
+            self.assertEqual(report["ready"], 1)
+            self.assertEqual(report["demand_pending"], 0)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
+    def test_demand_scratch_resumes_existing_partial_without_restarting(self):
+        self.state.remember(HASH)
+        self.state.reset(HASH, self.source.head(HASH))
+        self.state.spool(HASH).write_bytes(DATA[:5])
+        with tempfile.TemporaryDirectory() as scratch:
+            self.worker.demand_scratch_dir = Path(scratch)
+            self.assertEqual(self.process(), "ready")
+        self.assertEqual(self.source.reads[0][1], 5)
+        self.assertEqual(self.worker.metrics["demand_scratch_staged"], 0)
+
     def test_many_gated_partials_eventually_give_healthy_history_an_object_slot(self):
         self.state.remember(HASH)
         self.source.page = lambda *args: ([], None)
