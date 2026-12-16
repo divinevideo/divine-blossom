@@ -1878,6 +1878,22 @@ Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tomb
   equal(failure.includes("ownerless gated blob"), true);
   equal(failure.includes(HASH), true);
   equal(objects.get(`blob/${HASH}.json`), interrupted);
-  objects.delete(`blob/${HASH}.json`);
-  equal(await catalog.backfillOwnerIndex(), 1);
+  // Model the offline transition only after independently verified erasure.
+  const row = (await catalog.get(HASH))!;
+  equal(row.owners, []);
+  equal(row.gate, JSON.parse(interrupted).gate);
+  equal(
+    await catalog.cas(HASH, row.revision, {
+      ...row,
+      revision: row.revision + 1,
+      status: "deleted",
+      deletedAt: 1800000010,
+      cleanupPending: false,
+      gate: null,
+    }, { requireUnquarantined: true }),
+    true,
+  );
+  equal(await catalog.backfillOwnerIndex(), 2);
+  equal((await catalog.get(HASH))?.status, "deleted");
+  equal((await catalog.list(OWNER, 10, null)).items, []);
 });

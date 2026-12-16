@@ -110,12 +110,27 @@ and admin vanish disabled until these checks pass:
   successful full run counts. After reconciliation, restart from the beginning. The backfill can
   safely repeat index writes.
 
-For each reported hash, verify all writers have stopped. Reconcile the canonical row against trusted
-upload records, all stored versions and derivatives, quarantine and legal holds, and any outstanding
-purge jobs. Account for the bytes and restore verified ownership and indexes or verify authorized
-erasure. Preserve all holds. If evidence is incomplete, keep cutover blocked. Never guess the owner,
-clear a gate to pass the check, or use `withdrawSettledWrite` for a bare legacy UUID. A detached
-tombstone with no gate is outside this preflight.
+For each reported hash, confirm all writers have stopped, including in-flight storage requests.
+Reconcile trusted upload records, stored versions and derivatives, legal and quarantine holds, and
+purge jobs. Never infer ownership from a stale index or use `withdrawSettledWrite` on a bare UUID.
+Keep cutover blocked on missing evidence, inconsistent metadata, or an unknown gate.
+
+Repair offline in the primary catalog. Match the exact hash, revision, empty owners and original
+gate against the evidence. Use `catalog.cas(hash, row.revision, next)` with a copy of the row,
+revision incremented by one and all holds preserved. Stop on conflicts. Two possible outcomes:
+
+- For a confirmed interrupted direct upload with a bare UUID and verified ownership, set `owners` to
+  the verified keys and `gate` to `withdrawn:upload:<original-uuid>` in that same write. This
+  restores the owner index while keeping bytes hidden and allows erasure once holds are released.
+  Restoring ownership alone leaves the UUID blocking erasure.
+- Only after an authorized erasure with verified absence of all versions and derivatives, completed
+  CDN purge, no pending work and no holds, record a detached tombstone. Keep `owners: []`, set
+  `status: "deleted"`, `deletedAt` to the erasure time, `cleanupPending: false` and `gate: null`,
+  omit `ownerDeleted` and pass `{ requireUnquarantined: true }` as the fourth CAS argument. This
+  also applies to fully erased ownerless rows retaining a withdrawn gate. Never clear a gate on its
+  own.
+
+Read back the row and verify its owner index and holds. Repeat the full check before proceeding.
 
 - For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once. For a
   preview database with `vanish_owner` but no `deletion_revision`, run

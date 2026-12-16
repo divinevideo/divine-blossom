@@ -4243,6 +4243,64 @@ async function publicationFixture() {
   return { ...ctx, app, advance, upload, mirror, vanish, subtitles, bytes, hash, sk, owner };
 }
 
+Deno.test("offline SQL repair of a stopped UUID upload restores held erasure without publishing", async () => {
+  const { db, catalog, hash, owner, vanish, blobs, bytes, now, app, origin } =
+    await publicationFixture();
+  try {
+    const gate = crypto.randomUUID();
+    equal(
+      await catalog.cas(hash, null, {
+        hash,
+        revision: 1,
+        size: bytes.length,
+        type: "image/jpeg",
+        uploaded: now,
+        owners: [],
+        status: "pending",
+        ageRestricted: false,
+        held: true,
+        gate,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    await blobs.write(hash, bytes, "image/jpeg");
+    const row = (await catalog.get(hash))!;
+    equal([row.gate, row.owners], [gate, []]);
+    equal(await withdrawSettledWrite(catalog, hash, { gate }, row.revision), false);
+
+    // The writer is stopped and the uploader independently verified offline.
+    equal(
+      await catalog.cas(hash, row.revision, {
+        ...row,
+        revision: row.revision + 1,
+        owners: [owner],
+        gate: `withdrawn:upload:${gate}`,
+      }),
+      true,
+    );
+    equal((await vanish()).status, 202);
+    equal(blobs.deletedPrefixes, []);
+    const repaired = (await catalog.get(hash))!;
+    equal(repaired.held, true);
+    equal(
+      await catalog.cas(hash, repaired.revision, {
+        ...repaired,
+        revision: repaired.revision + 1,
+        held: false,
+      }),
+      true,
+    );
+    equal((await app(new Request(origin + "/" + hash))).status, 404);
+    const done = await vanish();
+    equal(done.status, 200);
+    equal((await done.json()).fully_deleted, 1);
+    equal(blobs.store.has(hash), false);
+  } finally {
+    db.close();
+  }
+});
+
 for (const source of ["upload", "mirror"] as const) {
   Deno.test(`a delayed ${source} keeps account erasure pending until publication`, () =>
     checkDelayedWrite(source));
