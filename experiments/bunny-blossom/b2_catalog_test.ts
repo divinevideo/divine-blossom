@@ -1878,7 +1878,6 @@ Deno.test("B2 backfill refuses ownerless gated uploads and detached cleanupPendi
     `blob/${HASH2}.json`,
     JSON.stringify({ ...ROW, hash: HASH2, owners: [], status: "deleted", cleanupPending: false }),
   );
-  objects.set(`blob/${hash3}.json`, pendingCleanup);
   let failure = "";
   try {
     await catalog.backfillOwnerIndex();
@@ -1903,7 +1902,8 @@ Deno.test("B2 backfill refuses ownerless gated uploads and detached cleanupPendi
     }, { requireUnquarantined: true }),
     true,
   );
-  // Next, backfill must refuse the ungated detached row that still has cleanupPending: true.
+  // Next, backfill must refuse an ungated detached row that still has cleanupPending: true.
+  objects.set(`blob/${hash3}.json`, pendingCleanup);
   failure = "";
   try {
     await catalog.backfillOwnerIndex();
