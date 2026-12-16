@@ -468,9 +468,35 @@ admission until a fresh per-hash check clears them; the separate five-minute
 retry deadline does not erase probe progress. History alternates resumable and
 checked-order candidates independently of wall-clock cadence, preserving ordinary
 work opportunities even on an hourly timer. This scheduling cache never grants
-copy permission or expires/removes a remote gate. An older overcommitted spool recovers by discarding only the current
+copy permission or expires/removes a remote gate. By default an overcommitted spool
+recovers by discarding only the current
 worker's incomplete local download before PUT, freeing space for another partial
 to finish. Durable jobs, remote objects and gates remain intact.
+
+### Isolated demand staging
+
+For a single-pass demand-only job, set `--demand-scratch-dir` to a separate
+writable, pod-local volume with room for one maximum-sized original. Complete
+downloads can upload in place. For a partial download the worker copies
+the prefix into a private temporary directory on the separate volume and
+fetches only the missing tail. New downloads also use that volume so a
+full spool of locked files cannot block unrelated requests.
+Reserve at least three times the maximum object size in the transfer budget. Each new download needs room in that budget
+for the read, upload and verification. The job processes one object at a time.
+
+The temporary source copy is removed on return or error. Discard the scratch
+volume with the pod after a crash. After interruption, retry from the
+durable prefix, if any. Keep the state volume, queue and attempt journal
+across runs. An uncertain PUT
+still leaves its gate closed and requires the recovery procedure above.
+
+In this mode a locked request is due for another gate check after one hour.
+Other retries still wait five minutes. `locked` records the current pass,
+`demand_gate_waiting` counts queued requests with a recorded gate observation
+(including those between checks), and `demand_scratch_staged` counts staging
+attempts. Check `copies_completed`, `ready` and queue depth for actual progress.
+Removing the flag restores durable-only staging. Existing retry deadlines stand.
+
 Intake/listing failures are reported without abandoning
 already committed work. Aggregate output includes demand intake/errors/saturation,
 pending queues and oldest ages, reconciliation age, copy results, spool bytes
