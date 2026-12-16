@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -677,20 +678,26 @@ class Worker:
         if offset > size:
             path.unlink()
             offset = 0
-        if reconcile and not offset and self.demand_scratch_dir is not None:
-            # One fresh demand at a time, on a separate per-job volume. Never
-            # spend transfer budget on a download we cannot PUT and verify.
-            # Only disposable source bytes go here. Queues, attempt evidence,
-            # and every previously staged download stay on durable storage.
-            if budget.remaining < 3 * size:
-                return "pending"
-            scratch = staging.enter_context(tempfile.TemporaryDirectory(dir=self.demand_scratch_dir))
-            path = Path(scratch) / "original"
-            self.metrics["demand_scratch_staged"] += 1
+        if reconcile and self.demand_scratch_dir is not None:
+            # The durable spool can be full of uncertain attempts. Keep any
+            # valid prefix there until success and fetch only the missing tail.
+            # A complete file can be verified and uploaded in place.
+            if offset < size:
+                if budget.remaining < 3 * size - offset:
+                    return "pending"
+                scratch = staging.enter_context(tempfile.TemporaryDirectory(dir=self.demand_scratch_dir))
+                temporary = Path(scratch) / "original"
+                if offset:
+                    shutil.copyfile(path, temporary)
+                path = temporary
+                self.metrics["demand_scratch_staged"] += 1
+            # This job has a dedicated one-object workspace. Other durable
+            # downloads consume no space in it and are never removed for room.
             parts = []
+            spool_bytes = offset
         else:
             parts = list(self.state.directory.glob("*.part"))
-        spool_bytes = sum(part.stat().st_size for part in parts)
+            spool_bytes = sum(part.stat().st_size for part in parts)
         others = [part for part in parts if part != path]
         if offset == 0:
             if self.max_spool_bytes - spool_bytes < size:

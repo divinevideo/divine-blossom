@@ -536,6 +536,30 @@ class SchedulerTests(WorkerFixture):
             self.assertEqual(report["demand_pending"], 0)
             self.assertEqual(list(Path(scratch).iterdir()), [])
 
+    def test_full_spool_preserves_eligible_prefix_until_scratch_copy_succeeds(self):
+        closed = "b" * 64
+        self.worker.max_spool_bytes = 100
+        self.state.spool(closed).write_bytes(b"x" * 95)
+        self.kv.values["b2-sync:v1:" + closed] = {"state": "copying", "attempt_id": "uncertain"}
+        self.state.remember(HASH)
+        self.state.reset(HASH, self.source.head(HASH))
+        self.state.spool(HASH).write_bytes(DATA[:5])
+        with tempfile.TemporaryDirectory() as scratch:
+            self.worker.demand_scratch_dir = Path(scratch)
+            self.source.interrupt = True
+            with self.assertRaises(OSError):
+                self.process()
+            self.assertEqual(self.state.spool(HASH).read_bytes(), DATA[:5])
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+            budget = mirror.Budget(3 * len(DATA) - 5)
+            self.assertEqual(self.worker.process(HASH, budget, reconcile=True), "ready")
+            self.assertEqual(budget.remaining, 0)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        self.assertEqual([r[1] for r in self.source.reads[:2]], [5, 5])
+        self.assertFalse(self.state.spool(HASH).exists())
+        self.assertEqual(self.state.spool(closed).read_bytes(), b"x" * 95)
+        self.assertEqual(self.dest.versions, {"version-1": DATA})
+
     def test_demand_scratch_resumes_existing_partial_without_restarting(self):
         self.state.remember(HASH)
         self.state.reset(HASH, self.source.head(HASH))
@@ -544,7 +568,7 @@ class SchedulerTests(WorkerFixture):
             self.worker.demand_scratch_dir = Path(scratch)
             self.assertEqual(self.process(), "ready")
         self.assertEqual(self.source.reads[0][1], 5)
-        self.assertEqual(self.worker.metrics["demand_scratch_staged"], 0)
+        self.assertEqual(self.worker.metrics["demand_scratch_staged"], 1)
 
     def test_many_gated_partials_eventually_give_healthy_history_an_object_slot(self):
         self.state.remember(HASH)
