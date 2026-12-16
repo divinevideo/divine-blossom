@@ -1,0 +1,17 @@
+-- Offline cutover check. Require zero results before enabling admin vanish.
+-- Check both gate representations, independently of the secondary owner index.
+SELECT b.hash
+FROM blobs AS b
+WHERE (b.gate IS NOT NULL OR json_extract(b.body, '$.gate') IS NOT NULL)
+  AND CASE WHEN json_type(b.body, '$.owners') = 'array' THEN
+    -- Explicit arrays take precedence over any stale singular owner.
+    json_array_length(b.body, '$.owners') = 0 OR EXISTS (
+      SELECT 1 FROM json_each(b.body, '$.owners') AS o
+      WHERE o.type != 'text' OR length(o.value) != 64
+         OR lower(o.value) GLOB '*[^0-9a-f]*'
+    )
+  ELSE
+    json_type(b.body, '$.owner') IS NOT 'text'
+    OR length(json_extract(b.body, '$.owner')) != 64
+    OR lower(json_extract(b.body, '$.owner')) GLOB '*[^0-9a-f]*'
+  END;

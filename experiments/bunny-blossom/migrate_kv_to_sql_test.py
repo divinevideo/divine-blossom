@@ -26,6 +26,30 @@ OWNER = "c" * 64
 
 
 class MigrateKvToSqlTests(unittest.TestCase):
+    def test_vanish_preflight_finds_ownerless_reservations_before_and_after_backfill(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        schema = Path(__file__).with_name("schema.sql").read_text()
+        db.executescript(schema.split("-- Repair pre-vanish")[0])
+        gate = "00000000-0000-4000-8000-000000000001"
+        rows = [
+            (H1, gate, {"gate": gate, "owner": OWNER, "owners": []}),
+            (H2, None, {"gate": gate, "owners": []}),
+            ("d" * 64, gate, {"owners": []}),
+            ("e" * 64, gate, {"gate": gate, "owner": OWNER}),
+            ("f" * 64, gate, {"gate": gate, "owners": [OWNER]}),
+            ("0" * 64, None, {"gate": None, "owners": [], "status": "deleted"}),
+        ]
+        db.executemany(
+            "INSERT INTO blobs(hash, revision, status, gate, body) VALUES (?, 1, ?, ?, ?)",
+            [(h, body.get("status", "pending"), g, json.dumps(body)) for h, g, body in rows],
+        )
+        preflight = Path(__file__).with_name("preflight_vanish.sql").read_text()
+        for step in ("before", "after"):
+            with self.subTest(step=step):
+                self.assertCountEqual(db.execute(preflight).fetchall(), [(H1,), (H2,), ("d" * 64,)])
+            db.executescript(schema)
+
     def test_parse_unix_ts(self) -> None:
         self.assertEqual(parse_unix_ts(1700000000), 1700000000)
         self.assertEqual(parse_unix_ts("2026-11-21T06:34:42Z"), 1795242882)

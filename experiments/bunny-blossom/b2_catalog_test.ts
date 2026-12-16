@@ -1848,3 +1848,36 @@ for (const held of [false, true]) {
     }
   });
 }
+
+Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tombstones", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  // A stale singular owner must not override an explicitly empty owner list.
+  const interrupted = JSON.stringify({
+    ...ROW,
+    gate: crypto.randomUUID(),
+    owners: [],
+    owner: OWNER,
+  });
+  objects.set(`blob/${HASH}.json`, interrupted);
+  objects.set(
+    `blob/${HASH2}.json`,
+    JSON.stringify({ ...ROW, hash: HASH2, owners: [], status: "deleted" }),
+  );
+  let failure = "";
+  try {
+    await catalog.backfillOwnerIndex();
+  } catch (error) {
+    failure = String(error);
+  }
+  equal(failure.includes("ownerless gated blob"), true);
+  equal(failure.includes(HASH), true);
+  equal(objects.get(`blob/${HASH}.json`), interrupted);
+  objects.delete(`blob/${HASH}.json`);
+  equal(await catalog.backfillOwnerIndex(), 1);
+});

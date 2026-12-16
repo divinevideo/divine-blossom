@@ -99,6 +99,24 @@ Pause writes and drain any outstanding erasures with the previous runtime before
 purge jobs have no account attribution. New catalogs can start directly with the current schema and
 import tools.
 
+**Block cutover on ownerless gated records.** Older direct uploads could store bytes before
+recording an owner. Draining purge jobs alone cannot find an interrupted upload. Keep writers paused
+and admin vanish disabled until these checks pass:
+
+- SQL: run [preflight_vanish.sql](preflight_vanish.sql) against the primary before upgrading and
+  again after imports and backfill. Require a successful query with zero rows. It checks the gate
+  column and canonical JSON, including an empty owner array alongside a stale singular owner.
+- B2: the owner backfill below fails on the first ownerless gated blob and reports its hash. Only a
+  successful full run counts. After reconciliation, restart from the beginning. The backfill can
+  safely repeat index writes.
+
+For each reported hash, verify all writers have stopped. Reconcile the canonical row against trusted
+upload records, all stored versions and derivatives, quarantine and legal holds, and any outstanding
+purge jobs. Account for the bytes and restore verified ownership and indexes or verify authorized
+erasure. Preserve all holds. If evidence is incomplete, keep cutover blocked. Never guess the owner,
+clear a gate to pass the check, or use `withdrawSettledWrite` for a bare legacy UUID. A detached
+tombstone with no gate is outside this preflight.
+
 - For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once. For a
   preview database with `vanish_owner` but no `deletion_revision`, run
   `ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER;` instead of the upgrade script.
