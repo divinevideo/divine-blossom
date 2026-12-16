@@ -99,9 +99,11 @@ Pause writes and drain any outstanding erasures with the previous runtime before
 purge jobs have no account attribution. New catalogs can start directly with the current schema and
 import tools.
 
-**Block cutover on ownerless gated records.** Older direct uploads could store bytes before
-recording an owner. Draining purge jobs alone cannot find an interrupted upload. Keep writers paused
-and admin vanish disabled until these checks pass:
+**Block cutover on ownerless gated records and unindexed legacy media.** Older direct uploads could
+store bytes under a bare UUID gate before recording an owner, and older `PUT /mirror` calls wrote
+bytes to the media bucket before creating a catalog row. Draining purge jobs or scanning catalog
+rows alone cannot find an interrupted legacy mirror. Keep writers paused and admin vanish disabled
+until all applicable checks pass:
 
 - SQL: run [preflight_vanish.sql](preflight_vanish.sql) against the primary before upgrading and
   again after imports and backfill. Require a successful query with zero rows. It checks the gate
@@ -109,26 +111,34 @@ and admin vanish disabled until these checks pass:
 - B2: the owner backfill below fails on the first ownerless gated blob and reports its hash. Only a
   successful full run counts. After reconciliation, restart from the beginning. The backfill can
   safely repeat index writes.
+- Media bucket inventory: enumerate all stored hash prefixes (`<prefix><sha256>*`) in
+  `BLOSSOM_B2_BUCKET` and compare them against the canonical catalog (and any active overlay/import
+  source). Any stored hash prefix without a catalog row blocks cutover until reconciled offline.
 
-For each reported hash, confirm all writers have stopped, including in-flight storage requests.
-Reconcile trusted upload records, stored versions and derivatives, legal and quarantine holds, and
-purge jobs. Never infer ownership from a stale index or use `withdrawSettledWrite` on a bare UUID.
-Keep cutover blocked on missing evidence, inconsistent metadata, or an unknown gate.
+For each reported hash (ownerless gated row or unindexed media prefix), confirm all writers have
+stopped, including in-flight storage requests. Reconcile trusted upload and mirror records, stored
+versions and derivatives, legal and quarantine holds, and purge jobs. Never infer ownership from a
+stale index or use `withdrawSettledWrite` on a bare UUID. Keep cutover blocked on missing evidence,
+inconsistent metadata, or an unknown gate.
 
-Repair offline in the primary catalog. Match the exact hash, revision, empty owners and original
-gate against the evidence. Use `catalog.cas(hash, row.revision, next)` with a copy of the row,
-revision incremented by one and all holds preserved. Stop on conflicts. Two possible outcomes:
+Repair offline in the primary catalog. For an existing gated row, match the exact hash, revision,
+empty owners and original gate against the evidence and use `catalog.cas(hash, row.revision, next)`
+with a copy of the row, revision incremented by one and all holds preserved. For an unindexed legacy
+mirror prefix with no catalog row, confirm no row exists and create `next` with
+`catalog.cas(hash, null, next)` (`revision: 1`, verified metadata, preserving any existing holds).
+Stop on conflicts. Two possible outcomes:
 
-- For a confirmed interrupted direct upload with a bare UUID and verified ownership, set `owners` to
-  the verified keys and `gate` to `withdrawn:upload:<original-uuid>` in that same write. This
-  restores the owner index while keeping bytes hidden and allows erasure once holds are released.
-  Restoring ownership alone leaves the UUID blocking erasure.
+- For a confirmed interrupted legacy direct upload (bare UUID) or legacy mirror with verified
+  ownership, set `owners` to the verified keys and `gate` to `withdrawn:upload:<original-uuid>` (or
+  `withdrawn:mirror:<new-uuid>` with `status: "pending"` for an unindexed mirror) in that same
+  write. This restores the owner index while keeping bytes hidden and allows erasure once holds are
+  released. Restoring ownership alone on a bare UUID leaves it blocking erasure.
 - Only after an authorized erasure with verified absence of all versions and derivatives, completed
-  CDN purge, no pending work and no holds, record a detached tombstone. Keep `owners: []`, set
-  `status: "deleted"`, `deletedAt` to the erasure time, `cleanupPending: false` and `gate: null`,
-  omit `ownerDeleted` and pass `{ requireUnquarantined: true }` as the fourth CAS argument. This
-  also applies to fully erased ownerless rows retaining a withdrawn gate. Never clear a gate on its
-  own.
+  CDN purge, no pending work and no holds, record a detached tombstone (using `row.revision` for an
+  existing row or `null` for an unindexed prefix). Keep `owners: []`, set `status: "deleted"`,
+  `deletedAt` to the erasure time, `cleanupPending: false` and `gate: null`, omit `ownerDeleted` and
+  pass `{ requireUnquarantined: true }` as the fourth CAS argument. This also applies to fully
+  erased ownerless rows retaining a withdrawn gate. Never clear a gate on its own.
 
 Read back the row and verify its owner index and holds. Repeat the full check before proceeding.
 
@@ -206,7 +216,8 @@ write is reconciled. To reconcile a single reservation offline:
 2. From a trusted maintenance session using that primary `SqlCatalog` or `B2Catalog`, import
    `withdrawSettledWrite` from `./app.ts`. Call
    `await withdrawSettledWrite(catalog, hash, { gate }, revision)` with the verified values. On
-   false or error, recheck the record and writer before any retry. Never clear a gate by hand.
+   false or error, recheck the record and writer before any retry. Never clear a gate by hand
+   (outside the verified-erasure detached tombstone procedure above).
 3. Confirm the record is still hidden and its owners and holds are unchanged. Retry the original
    erasure or purge through the normal runtime and verify completion before resuming writes.
 
