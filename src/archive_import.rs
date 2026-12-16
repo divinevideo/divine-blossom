@@ -10,7 +10,10 @@ use fastly::kv_store::KVStoreError;
 use fastly::{Request, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
 
 const MAX_BODY: u64 = 65536;
 // A complete request uses two six-read policy checks, two gate reads, and
@@ -248,8 +251,22 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
     }
     Ok(())
 }
+enum PrebatchOwnerOutcome {
+    Registered(BTreeSet<String>),
+    Failed {
+        diagnostic: Option<archive_diagnostics::Diagnostic>,
+    },
+}
+
+type PrebatchOwnerList = BTreeMap<String, PrebatchOwnerOutcome>;
+
+#[cfg(test)]
 fn admit(i: &Item) -> Result<serde_json::Value> {
-    admit_for(i, false)
+    admit_with_prebatch(i, false, None)
+}
+
+fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
+    admit_with_prebatch(i, copy, None)
 }
 
 fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
@@ -275,7 +292,27 @@ fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<s
     Ok(serde_json::json!({"receipt":receipt}))
 }
 
-fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
+/// Whether the `ArchiveAdmissionCas` closure must run the full origin-backed
+/// `parent_gate::archive_check` rather than the zero-origin edge-only fence check.
+/// Only a fresh uncontended claim when `archive:v1:<hash>` is absent (`InsertMode::Add`)
+/// can skip the duplicate origin lookup on attempt 0; `AlreadyOwned` retries, any
+/// persisted archive record (including erasure-cleared `Record::default()`), and all
+/// CAS retries run the full gate check. If an absent-on-edge read missed a persisted
+/// record at origin, `InsertMode::Add` fails with `ItemPreconditionFailed` and retries
+/// with `cas_attempt > 0`, which runs the full gate check.
+fn admission_cas_requires_full_gate_check(
+    newly_claimed: bool,
+    cas_attempt: usize,
+    record_exists: bool,
+) -> bool {
+    !newly_claimed || cas_attempt > 0 || record_exists
+}
+
+fn admit_with_prebatch(
+    i: &Item,
+    copy: bool,
+    prebatch: Option<&PrebatchOwnerList>,
+) -> Result<serde_json::Value> {
     with_stage(Stage::Policy, || policy(i))?;
     let record = with_stage(Stage::ArchiveRead, || read(&i.sha256))?;
     if let Some(receipt) = record.receipts.get(&i.owner).filter(|_| !copy) {
@@ -285,8 +322,21 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
         return Err(denied());
     }
     // Register ownership before bytes are admitted so vanish can discover the in-flight hash.
-    with_stage(Stage::OwnerList, || metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256)))?;
-    let generation = with_stage(Stage::ParentClaim, || parent_gate::archive_claim(&i.sha256, &i.attempt))?;
+    match prebatch.and_then(|map| map.get(&i.owner)) {
+        Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
+        Some(PrebatchOwnerOutcome::Failed { diagnostic }) => {
+            archive_diagnostics::restore(*diagnostic);
+            return Err(unavailable());
+        }
+        _ => {
+            with_stage(Stage::OwnerList, || {
+                metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))
+            })?;
+        }
+    }
+    let (generation, newly_claimed) = with_stage(Stage::ParentClaim, || {
+        parent_gate::archive_claim_detailed(&i.sha256, &i.attempt)
+    })?;
     if with_stage(Stage::ArchiveRead, || read(&i.sha256))?.settled.contains(&i.attempt) {
         parent_gate::archive_settle_current(&i.sha256, &i.attempt)?;
         return Err(denied());
@@ -295,11 +345,21 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     let created = with_stage(Stage::BlobRead, || metadata::get_blob_metadata_uncached(&i.sha256))?.is_none();
     let mut admitted = i.clone();
     admitted.generation = Some(generation.clone());
+    let mut cas_attempt = 0usize;
     with_stage(Stage::ArchiveAdmissionCas, || metadata::update_json_conditionally(&key(&i.sha256), 5, "archive admission", |current| {
         owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
-        parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
-            .map_err(|e| e.to_string())?;
+        let record_exists = current.is_some();
         let mut record: Record = current.unwrap_or_default();
+        let needs_full_gate_check =
+            admission_cas_requires_full_gate_check(newly_claimed, cas_attempt, record_exists);
+        if needs_full_gate_check {
+            parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
+                .map_err(|e| e.to_string())?;
+        } else {
+            parent_gate::archive_check_edge_fences(&i.sha256, &i.attempt, &generation)
+                .map_err(|e| e.to_string())?;
+        }
+        cas_attempt += 1;
         if record.admission.as_ref() == Some(&admitted) {
             // Neither another route nor a newer edge may relabel an existing admission.
             return Ok(Mutation::Complete(()));
@@ -326,10 +386,20 @@ fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
     let storage = with_stage(Stage::BlobRead, || metadata::get_blob_metadata_uncached(&i.sha256))?.and_then(|m| m.archive_storage);
     Ok(serde_json::json!({"generation":generation,"storage":storage}))
 }
+#[cfg(test)]
 fn register(i: &Item) -> Result<serde_json::Value> {
     register_original(i, StorageProvider::B2)
 }
+#[cfg(test)]
 fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::Value> {
+    register_original_with_batch(i, provider, None, None)
+}
+fn register_original_with_batch(
+    i: &Item,
+    provider: StorageProvider,
+    batch_owner_hashes: Option<&BTreeMap<String, Vec<String>>>,
+    confirmed_owner_hashes: Option<&mut BTreeMap<String, BTreeSet<String>>>,
+) -> Result<serde_json::Value> {
     policy(i)?;
     let (version, receipt_bucket) = match provider {
         StorageProvider::B2 => (1, None),
@@ -382,7 +452,6 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
         return Err(invalid());
     }
     let generation = i.generation.as_deref().ok_or_else(invalid)?;
-    parent_gate::archive_check(&i.sha256, &i.attempt, generation)?;
     let file_id = i
         .file_id
         .as_ref()
@@ -437,7 +506,26 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
             })
         },
     )??;
-    metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))?;
+    let owner_list_confirmed = confirmed_owner_hashes
+        .as_deref()
+        .and_then(|map| map.get(&i.owner))
+        .is_some_and(|hashes| hashes.contains(&i.sha256));
+    if !owner_list_confirmed {
+        let observe = batch_owner_hashes
+            .and_then(|map| map.get(&i.owner))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let present = metadata::add_archive_user_hashes_observing(
+            &i.owner,
+            std::slice::from_ref(&i.sha256),
+            observe,
+        )?;
+        if let Some(confirmed) = confirmed_owner_hashes {
+            let entry = confirmed.entry(i.owner.clone()).or_default();
+            entry.insert(i.sha256.clone());
+            entry.extend(present);
+        }
+    }
     metadata::add_archive_blob_ref(&i.sha256, &i.owner)?;
     policy(i)?;
     let receipt = Registration {
@@ -474,7 +562,7 @@ fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::
         })
     })?;
     metadata::invalidate_metadata_cache(&i.sha256);
-    parent_gate::archive_release(&i.sha256, &i.attempt, generation)?;
+    parent_gate::archive_release_verified(&i.sha256, &i.attempt, generation)?;
     Ok(serde_json::json!({"receipt":receipt}))
 }
 fn retire_attempt(i: &Item) -> Result<()> {
@@ -695,22 +783,68 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
     if batch.version != 1 || batch.items.is_empty() || batch.items.len() > max_items {
         return error(StatusCode::BAD_REQUEST);
     }
+    let _origin_cap = crate::kv_origin::scope_request_cap(
+        crate::kv_origin::ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS,
+    );
+    let mut prebatch_owner_list = PrebatchOwnerList::new();
     if op == "admit"
         && crate::storage::get_config("archive_import_enabled").is_ok_and(|v| v == "true")
     {
         let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for i in &batch.items {
-            if validate(i).and_then(|_| policy(i)).is_ok() {
-                owners
-                    .entry(i.owner.clone())
-                    .or_default()
-                    .push(i.sha256.clone());
+            if validate(i).and_then(|_| policy(i)).is_ok()
+                && read(&i.sha256).ok().is_some_and(|record| {
+                    !record.receipts.contains_key(&i.owner) && !record.settled.contains(&i.attempt)
+                })
+            {
+                let hashes = owners.entry(i.owner.clone()).or_default();
+                if !hashes.contains(&i.sha256) {
+                    hashes.push(i.sha256.clone());
+                }
             }
         }
         for (owner, hashes) in owners {
-            let _ = metadata::add_archive_user_hashes(&owner, &hashes);
+            let (result, diagnostic) = archive_diagnostics::item(|| {
+                with_stage(Stage::OwnerList, || {
+                    metadata::add_archive_user_hashes(&owner, &hashes)
+                })
+            });
+            match result {
+                Ok(()) => {
+                    prebatch_owner_list.insert(
+                        owner,
+                        PrebatchOwnerOutcome::Registered(hashes.into_iter().collect()),
+                    );
+                }
+                Err(error) => {
+                    // Short-circuit owner-wide KV/CAS/parse failures so the item loop does not
+                    // repeat 5x CAS retries per item. If a multi-hash batch hit a concurrent
+                    // per-hash policy denial, fall back to per-item checks so sibling hashes
+                    // for the same owner are not poisoned.
+                    if hashes.len() == 1 || !error.message().contains("Archive policy denied") {
+                        prebatch_owner_list.insert(
+                            owner,
+                            PrebatchOwnerOutcome::Failed { diagnostic },
+                        );
+                    }
+                }
+            }
         }
     }
+    let register_owner_hashes: Option<BTreeMap<String, Vec<String>>> =
+        matches!(op, "register" | "register-gcs").then(|| {
+            let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for i in &batch.items {
+                if validate(i).is_ok() {
+                    let hashes = owners.entry(i.owner.clone()).or_default();
+                    if !hashes.contains(&i.sha256) {
+                        hashes.push(i.sha256.clone());
+                    }
+                }
+            }
+            owners
+        });
+    let mut confirmed_register_owner_hashes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let items:Vec<_>=batch.items.iter().map(|i| {
         let (result,diagnostic)=archive_diagnostics::item(|| validate(i).and_then(|_|{
             if matches!(op,"admit"|"admit-copy") && !crate::storage::get_config("archive_import_enabled").is_ok_and(|v|v=="true") {
@@ -720,8 +854,9 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                 }
             }
             match op {
-            "admit"=>admit(i),"admit-copy"=>admit_for(i,true),"register"=>register(i),
-            "register-gcs"=>register_original(i, StorageProvider::Gcs),
+            "admit"=>admit_with_prebatch(i,false,Some(&prebatch_owner_list)),"admit-copy"=>admit_for(i,true),
+            "register"=>register_original_with_batch(i,StorageProvider::B2,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
+            "register-gcs"=>register_original_with_batch(i, StorageProvider::Gcs,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
             "check"=>{policy(i)?;parent_gate::archive_check(&i.sha256,&i.attempt,i.generation.as_deref().ok_or_else(invalid)?)?;Ok(serde_json::json!({"checked":true}))},
             "settle"=>{
                 retire_attempt(i)?;
@@ -1921,6 +2056,570 @@ mod tests {
             released_exact,
             "origin-owned gate must be released before cleanup acknowledges"
         );
+    }
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_admit_and_register_batches_coalesce_owner_list_and_bound_origin_requests() {
+        let hex_id = |prefix: &str, idx: usize, len: usize| -> String {
+            let suffix = format!("{idx:02x}");
+            format!("{}{}", prefix.repeat(len - suffix.len()), suffix)
+        };
+        let make_item = |hash_idx: usize, owner_idx: usize, attempt_idx: usize| Item {
+            sha256: hex_id("a", hash_idx, 64),
+            owner: hex_id("b", owner_idx, 64),
+            attempt: hex_id("c", attempt_idx, 32),
+            source: format!("gcs:fixture:{hash_idx}"),
+            provenance: "fixture-manifest:batch".into(),
+            size: 9,
+            content_type: "video/mp4".into(),
+            generation: None,
+            file_id: None,
+            bucket: None,
+        };
+
+        // 1. A 16-item admit batch across 4 owners coalesces `list:<owner>` once per owner
+        //    (4 owner-list operations total, never 4 pre-batch + 16 per-item = 20).
+        let admit_batch: Vec<Item> = (0..16).map(|i| make_item(i, i % 4, i)).collect();
+        metadata::reset_archive_owner_list_call_count();
+        let origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let list_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let origin_reads_cb = origin_reads.clone();
+        let list_origin_reads_cb = list_origin_reads.clone();
+        let admit_resp = with_lookup(
+            Box::new(move |key| {
+                origin_reads_cb.set(origin_reads_cb.get() + 1);
+                if key.starts_with("list:") {
+                    list_origin_reads_cb.set(list_origin_reads_cb.get() + 1);
+                }
+                fixture_origin(key)
+            }),
+            || call_items(&admit_batch, "admit"),
+        );
+        assert_eq!(admit_resp.get_status(), StatusCode::OK);
+        let admit_json: serde_json::Value =
+            serde_json::from_str(&admit_resp.into_body().into_string()).unwrap();
+        assert_eq!(admit_json["items"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            4,
+            "16-item admit batch across 4 owners must run add_archive_user_hashes once per owner"
+        );
+        let mut reg_batch = Vec::with_capacity(16);
+        for (idx, item) in admit_batch.iter().enumerate() {
+            assert_eq!(admit_json["items"][idx]["ok"], true);
+            let mut reg = item.clone();
+            reg.generation = Some(
+                admit_json["items"][idx]["result"]["generation"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            reg.bucket = Some("b2".into());
+            reg.file_id = Some("fixture-version".into());
+            reg_batch.push(reg);
+        }
+        assert_eq!(list_origin_reads.get(), 0);
+        assert!(origin_reads.get() <= crate::kv_origin::ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS);
+        for owner_idx in 0..4 {
+            let owner = hex_id("b", owner_idx, 64);
+            let blobs = metadata::get_user_blobs(&owner).unwrap();
+            assert_eq!(blobs.len(), 4);
+        }
+
+        // 2. Registering the 16 admitted items observes batch sibling membership once per
+        //    owner (4 owner-list operations total, never 16) and stays within origin cap.
+        metadata::reset_archive_owner_list_call_count();
+        origin_reads.set(0);
+        list_origin_reads.set(0);
+        let origin_reads_cb = origin_reads.clone();
+        let list_origin_reads_cb = list_origin_reads.clone();
+        let reg_resp = with_lookup(
+            Box::new(move |key| {
+                origin_reads_cb.set(origin_reads_cb.get() + 1);
+                if key.starts_with("list:") {
+                    list_origin_reads_cb.set(list_origin_reads_cb.get() + 1);
+                }
+                fixture_origin(key)
+            }),
+            || call_items(&reg_batch, "register"),
+        );
+        assert_eq!(reg_resp.get_status(), StatusCode::OK);
+        let reg_json: serde_json::Value =
+            serde_json::from_str(&reg_resp.into_body().into_string()).unwrap();
+        for idx in 0..16 {
+            assert_eq!(reg_json["items"][idx]["ok"], true);
+        }
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            4,
+            "16-item register batch across 4 owners must touch list:<owner> once per owner"
+        );
+        assert_eq!(origin_reads.get(), 0);
+        assert_eq!(list_origin_reads.get(), 0);
+
+        // 3. A pre-batch owner_list failure short-circuits every item for that owner
+        //    with Stage::OwnerList (2 owner-list calls total, never 2 + 4 = 6) without
+        //    poisoning healthy owners in the same batch.
+        metadata::reset_archive_owner_list_call_count();
+        let broken_owner = hex_id("d", 1, 64);
+        let healthy_owner = hex_id("d", 2, 64);
+        let store = metadata::open_store().unwrap();
+        store
+            .insert(&format!("list:{broken_owner}"), "malformed-owner-list")
+            .unwrap();
+        let mut mixed_batch = vec![
+            make_item(20, 10, 20),
+            make_item(21, 10, 21),
+            make_item(22, 10, 22),
+            make_item(23, 11, 23),
+        ];
+        for item in &mut mixed_batch[0..3] {
+            item.owner = broken_owner.clone();
+        }
+        mixed_batch[3].owner = healthy_owner.clone();
+        let mixed_resp = call_items(&mixed_batch, "admit");
+        assert_eq!(mixed_resp.get_status(), StatusCode::OK);
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            2,
+            "failing owner must short-circuit all 3 items without repeating owner_list retries"
+        );
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&mixed_resp.into_body().into_string()).unwrap();
+        for (idx, item) in mixed_batch.iter().enumerate().take(3) {
+            assert_eq!(mixed_json["items"][idx]["ok"], false);
+            assert_eq!(mixed_json["items"][idx]["error"], "retry");
+            assert_eq!(
+                mixed_json["items"][idx]["diagnostic"],
+                serde_json::json!({"stage": "owner_list"})
+            );
+            assert!(read(&item.sha256).unwrap().admission.is_none());
+            assert!(!parent_gate::archive_owned(&item.sha256, &item.attempt).unwrap());
+        }
+        assert_eq!(mixed_json["items"][3]["ok"], true);
+
+        // 4. Multi-hash same-owner policy isolation: one unlinked hash does not deny
+        //    a valid sibling hash for the same owner in the same admit batch.
+        let shared_owner = hex_id("d", 3, 64);
+        let mut unlinked_item = make_item(30, 12, 30);
+        let mut valid_item = make_item(31, 12, 31);
+        unlinked_item.owner = shared_owner.clone();
+        valid_item.owner = shared_owner.clone();
+        unlink_owner(&unlinked_item.sha256, &shared_owner).unwrap();
+        let iso_resp = call_items(&[unlinked_item.clone(), valid_item.clone()], "admit");
+        assert_eq!(iso_resp.get_status(), StatusCode::OK);
+        let iso_json: serde_json::Value =
+            serde_json::from_str(&iso_resp.into_body().into_string()).unwrap();
+        assert_eq!(iso_json["items"][0]["ok"], false);
+        assert_eq!(iso_json["items"][0]["error"], "policy_denied");
+        assert_eq!(
+            iso_json["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "policy"})
+        );
+        assert_eq!(iso_json["items"][1]["ok"], true);
+
+        // 5. Exhausting the scoped origin budget after a real KV CAS conflict fails fast
+        //    instead of falling through to stale edge reads and falsely noting `cas_stale_read`.
+        let conflict_key = format!("list:{}", hex_id("e", 1, 64));
+        store.insert(&conflict_key, "[]").unwrap();
+        let mut mutate_calls = 0usize;
+        let (cas_result, cas_diagnostic) = with_lookup(Box::new(fixture_origin), || {
+            let _cap = crate::kv_origin::scope_request_cap(0);
+            archive_diagnostics::item(|| {
+                with_stage(Stage::OwnerList, || {
+                    metadata::update_json_conditionally(
+                        &conflict_key,
+                        5,
+                        "archive user list",
+                        |current: Option<Vec<String>>| {
+                            mutate_calls += 1;
+                            // Advance the KV generation before our CAS executes so Viceroy
+                            // rejects the conditional write with ItemPreconditionFailed.
+                            let _ = store.insert(&conflict_key, r#"["concurrent"]"#);
+                            let mut list = current.unwrap_or_default();
+                            list.push(hex_id("f", 1, 64));
+                            Ok(Mutation::Write {
+                                value: list,
+                                result: (),
+                                time_to_live: None,
+                            })
+                        },
+                    )
+                })
+            })
+        });
+        assert!(cas_result.is_err());
+        assert_eq!(
+            mutate_calls, 1,
+            "exhausted origin budget must fail fast instead of retrying against stale edge"
+        );
+        let cas_diag = serde_json::to_value(cas_diagnostic.unwrap()).unwrap();
+        assert_eq!(cas_diag["stage"], "owner_list");
+        assert_eq!(cas_diag["kv_error"], "item_precondition_failed");
+        assert!(
+            cas_diag.get("reason").is_none(),
+            "budget exhaustion must not be misclassified as cas_stale_read: {cas_diag}"
+        );
+
+        // 5b. Exhausting a POSITIVE origin budget after an observed unchanged-generation
+        //     retry ALSO suppresses `cas_stale_read` instead of leaking the prior pattern.
+        let positive_key = format!("list:{}", hex_id("e", 2, 64));
+        store.insert(&positive_key, "[]").unwrap();
+        let initial_gen = store.lookup(&positive_key).unwrap().current_generation();
+        let mut positive_mutates = 0usize;
+        let positive_origin_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let positive_origin_cb = positive_origin_calls.clone();
+        let (pos_result, pos_diagnostic) = with_lookup(
+            Box::new(move |_| {
+                positive_origin_cb.set(positive_origin_cb.get() + 1);
+                // Return the same stale generation so the tracker records `StaleRead`
+                // on attempt 2, then attempt 3 exhausts the 1-request cap.
+                Ok(Some(OriginEntry {
+                    generation: initial_gen,
+                    body: b"[]".to_vec(),
+                }))
+            }),
+            || {
+                let _cap = crate::kv_origin::scope_request_cap(1);
+                archive_diagnostics::item(|| {
+                    with_stage(Stage::OwnerList, || {
+                        metadata::update_json_conditionally(
+                            &positive_key,
+                            5,
+                            "archive user list",
+                            |current: Option<Vec<String>>| {
+                                positive_mutates += 1;
+                                let _ = store.insert(&positive_key, r#"["concurrent"]"#);
+                                let mut list = current.unwrap_or_default();
+                                list.push(hex_id("f", 2, 64));
+                                Ok(Mutation::Write {
+                                    value: list,
+                                    result: (),
+                                    time_to_live: None,
+                                })
+                            },
+                        )
+                    })
+                })
+            },
+        );
+        assert!(pos_result.is_err());
+        assert_eq!(positive_mutates, 2);
+        assert_eq!(positive_origin_calls.get(), 1);
+        let pos_diag = serde_json::to_value(pos_diagnostic.unwrap()).unwrap();
+        assert_eq!(pos_diag["stage"], "owner_list");
+        assert_eq!(pos_diag["kv_error"], "item_precondition_failed");
+        assert!(
+            pos_diag.get("reason").is_none(),
+            "positive-budget exhaustion must suppress cas_stale_read: {pos_diag}"
+        );
+
+        // 5c. Exhausting budget INSIDE the mutation closure itself (e.g., an in-CAS
+        //     `archive_check` origin lookup after a prior retry spent the last budgeted read)
+        //     must also suppress `cas_stale_read` / `cas_contended`.
+        let mutation_key = format!("list:{}", hex_id("e", 3, 64));
+        store.insert(&mutation_key, "[]").unwrap();
+        let mutation_gen = store.lookup(&mutation_key).unwrap().current_generation();
+        let mut mutation_attempts = 0usize;
+        let (mut_result, mut_diagnostic) = with_lookup(
+            Box::new(move |_| {
+                Ok(Some(OriginEntry {
+                    generation: mutation_gen,
+                    body: b"[]".to_vec(),
+                }))
+            }),
+            || {
+                let _cap = crate::kv_origin::scope_request_cap(1);
+                archive_diagnostics::item(|| {
+                    with_stage(Stage::ArchiveAdmissionCas, || {
+                        metadata::update_json_conditionally(
+                            &mutation_key,
+                            5,
+                            "archive admission",
+                            |current: Option<Vec<String>>| {
+                                mutation_attempts += 1;
+                                if mutation_attempts == 1 {
+                                    // Conflict attempt 1 so attempt 2 consumes the sole
+                                    // budgeted origin read on the stale generation.
+                                    let _ = store.insert(&mutation_key, r#"["concurrent"]"#);
+                                    let mut list = current.unwrap_or_default();
+                                    list.push(hex_id("f", 3, 64));
+                                    return Ok(Mutation::Write {
+                                        value: list,
+                                        result: (),
+                                        time_to_live: None,
+                                    });
+                                }
+                                // Attempt 2: tracker now has `StaleRead`; trigger a
+                                // budget-exhausted lookup inside the mutation closure.
+                                crate::kv_origin::lookup("b2-sync:v1:exhausted")
+                                    .map_err(|e| e.to_string())?;
+                                unreachable!("budget was exhausted before closure lookup")
+                            },
+                        )
+                    })
+                })
+            },
+        );
+        assert!(mut_result.is_err());
+        assert_eq!(mutation_attempts, 2);
+        let mut_diag = serde_json::to_value(mut_diagnostic.unwrap()).unwrap();
+        assert_eq!(mut_diag["stage"], "archive_admission_cas");
+        assert!(
+            mut_diag.get("reason").is_none(),
+            "in-mutation budget exhaustion must suppress cas_stale_read: {mut_diag}"
+        );
+
+        // 6. Interleaving regression (P1):
+        //    (a) An `AlreadyOwned` admission retry must run `archive_check` before returning
+        //        `Mutation::Complete(())` so a gate released after claim is never returned as live.
+        let mut retry_item = make_item(40, 15, 40);
+        let admitted_retry = call(&retry_item, "admit");
+        assert_eq!(admitted_retry["items"][0]["ok"], true);
+        let retry_gen = admitted_retry["items"][0]["result"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let retry_gen_u64: u64 = retry_gen.parse().unwrap();
+        let retry_gate_key = format!("b2-sync:v1:{}", retry_item.sha256);
+        let copying_body = serde_json::json!({
+            "state": "copying",
+            "attempt_id": retry_item.attempt,
+        })
+        .to_string()
+        .into_bytes();
+        let released_body = serde_json::json!({
+            "state": "released",
+            "version": 1,
+            "settled_attempt_id": retry_item.attempt,
+            "released_from_generation": retry_gen,
+        })
+        .to_string()
+        .into_bytes();
+        // Put a stale prior attempt on edge so both `archive_claim` and `archive_check`
+        // consult origin: call 1 (`archive_claim`) returns `AlreadyOwned(retry_gen)`, then
+        // call 2 (`archive_check` inside `ArchiveAdmissionCas`) observes `Released`.
+        store
+            .insert(
+                &retry_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let retry_gate_for_origin = retry_gate_key.clone();
+        let gate_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let gate_origin_reads_cb = gate_origin_reads.clone();
+        let retry_resp = with_lookup(
+            Box::new(move |k| {
+                if k == retry_gate_for_origin {
+                    let n = gate_origin_reads_cb.get() + 1;
+                    gate_origin_reads_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: retry_gen_u64,
+                            body: copying_body.clone(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: retry_gen_u64 + 1,
+                        body: released_body.clone(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&retry_item, "admit"),
+        );
+        assert_eq!(gate_origin_reads.get(), 2);
+        assert_eq!(retry_resp["items"][0]["ok"], false);
+        assert_eq!(retry_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            retry_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "released"})
+        );
+
+        //    (b) `register` must run `archive_check` inside the `blob:<hash>` CAS mutation
+        //        so a gate released before the metadata write never persists `blob:<hash>`.
+        let reg_race = make_item(41, 16, 41);
+        let reg_admitted = call(&reg_race, "admit");
+        assert_eq!(reg_admitted["items"][0]["ok"], true);
+        retry_item = reg_race.clone();
+        retry_item.generation = Some(
+            reg_admitted["items"][0]["result"]["generation"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        retry_item.bucket = Some("b2".into());
+        retry_item.file_id = Some("fixture-version".into());
+        // Release the parent gate directly (simulating concurrent settlement release right
+        // before the `blob:<hash>` CAS runs while `archive:v1:<hash>` still shows admission).
+        parent_gate::archive_release(
+            &retry_item.sha256,
+            &retry_item.attempt,
+            retry_item.generation.as_deref().unwrap(),
+        )
+        .unwrap();
+        let reg_rejected = with_lookup(Box::new(fixture_origin), || call(&retry_item, "register"));
+        assert_eq!(reg_rejected["items"][0]["ok"], false);
+        assert_eq!(reg_rejected["items"][0]["error"], "retry");
+        assert!(
+            metadata::get_blob_metadata_uncached(&retry_item.sha256)
+                .unwrap()
+                .is_none(),
+            "register must not persist blob metadata after parent gate was released"
+        );
+
+        //    (c) Fresh claims replacing any existing admission (including a different
+        //        receipted admission) require the full origin-backed `archive_check`
+        //        (verified via `admission_cas_requires_full_gate_check`), and an end-to-end
+        //        replacement retry whose gate was released at origin never overwrites the
+        //        retained receipted admission.
+        let mut first_owner_item = make_item(42, 17, 42);
+        let first_admitted = call(&first_owner_item, "admit");
+        assert_eq!(first_admitted["items"][0]["ok"], true);
+        first_owner_item.generation = Some(
+            first_admitted["items"][0]["result"]["generation"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        first_owner_item.bucket = Some("b2".into());
+        first_owner_item.file_id = Some("fixture-version".into());
+        assert_eq!(
+            with_lookup(Box::new(fixture_origin), || call(&first_owner_item, "register"))["items"]
+                [0]["ok"],
+            true
+        );
+        let retained_before = read(&first_owner_item.sha256).unwrap().admission.clone();
+        assert!(retained_before.is_some());
+        assert!(!admission_cas_requires_full_gate_check(true, 0, false));
+        assert!(admission_cas_requires_full_gate_check(true, 0, true));
+        assert!(admission_cas_requires_full_gate_check(false, 0, false));
+        assert!(admission_cas_requires_full_gate_check(true, 1, false));
+
+        //    (d) A persisted erasure-cleared `Record::default()` (`current.is_some()`,
+        //        `admission == None`) with a stale edge gate must still run the full
+        //        origin-backed `archive_check` so permanent `Erasing` at origin prevents
+        //        repopulating the scrubbed record.
+        let erased_item = make_item(43, 19, 44);
+        erase_record(&erased_item.sha256).unwrap();
+        assert!(read(&erased_item.sha256).unwrap().admission.is_none());
+        let erased_gate_key = format!("b2-sync:v1:{}", erased_item.sha256);
+        let erased_gate_for_origin = erased_gate_key.clone();
+        let erased_attempt = erased_item.attempt.clone();
+        let erased_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let erased_origin_cb = erased_origin_reads.clone();
+        // Edge has a stale prior attempt's Copying gate: call 1 (`archive_claim`) returns
+        // Copying(erased_attempt) and call 2 (`ArchiveAdmissionCas` on persisted empty record)
+        // observes permanent `Erasing` at origin and rejects without writing into the record.
+        store
+            .insert(
+                &erased_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let erased_resp = with_lookup(
+            Box::new(move |k| {
+                if k == erased_gate_for_origin {
+                    let n = erased_origin_cb.get() + 1;
+                    erased_origin_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: 800,
+                            body: serde_json::json!({
+                                "state": "copying",
+                                "attempt_id": erased_attempt,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: 801,
+                        body: br#"{"state":"erasing"}"#.to_vec(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&erased_item, "admit"),
+        );
+        assert_eq!(erased_origin_reads.get(), 2);
+        assert_eq!(erased_resp["items"][0]["ok"], false);
+        assert_eq!(erased_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            erased_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "erasing"})
+        );
+        assert!(read(&erased_item.sha256).unwrap().admission.is_none());
+
+        let mut second_owner_item = make_item(42, 18, 43);
+        second_owner_item.sha256 = first_owner_item.sha256.clone();
+        // End-to-end check: when origin already released second_owner_item's attempt after
+        // claim while edge shows a stale gate, replacing the receipted admission is rejected
+        // inside `ArchiveAdmissionCas` and `retained_before` stays intact.
+        let shared_gate_key = format!("b2-sync:v1:{}", second_owner_item.sha256);
+        let shared_gate_for_origin = shared_gate_key.clone();
+        let replace_attempt = second_owner_item.attempt.clone();
+        let replace_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let replace_origin_cb = replace_origin_reads.clone();
+        store
+            .insert(
+                &shared_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let replace_resp = with_lookup(
+            Box::new(move |k| {
+                if k == shared_gate_for_origin {
+                    let n = replace_origin_cb.get() + 1;
+                    replace_origin_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: 700,
+                            body: serde_json::json!({
+                                "state": "copying",
+                                "attempt_id": replace_attempt,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: 701,
+                        body: serde_json::json!({
+                            "state": "released",
+                            "version": 1,
+                            "settled_attempt_id": replace_attempt,
+                            "released_from_generation": "700",
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&second_owner_item, "admit"),
+        );
+        assert_eq!(replace_origin_reads.get(), 2);
+        assert_eq!(replace_resp["items"][0]["ok"], false);
+        assert_eq!(replace_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            replace_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "released"})
+        );
+        assert_eq!(read(&first_owner_item.sha256).unwrap().admission, retained_before);
     }
 
 }

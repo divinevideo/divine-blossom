@@ -11,13 +11,20 @@ use std::time::Duration;
 /// execution so independent CAS retry loops never exhaust Fastly's
 /// 32-backend-request ceiling (leaving headroom for up to 4 non-KV backend
 /// requests such as upload proxy and eager transcription). Unscoped callers
-/// such as `archive_import` (30 origin reads) and `parent_gate` retain Fastly's
-/// native request ceiling.
+/// such as `parent_gate` retain Fastly's native request ceiling.
 pub(crate) const DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS: usize = 28;
+
+/// Maximum KV origin HTTP lookups allowed within one archive-control batch
+/// invocation. Keeps KV-only archive control batches (`admit`, `register`,
+/// `settle`, and `settle-copy`) below Fastly's 32-backend-request ceiling while
+/// preserving `settle-copy`'s 30-request worst-case budget. (`process-*` routes
+/// issue one downstream service request per item and do not use KV origin lookups.)
+pub(crate) const ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS: usize = 30;
 
 thread_local! {
     static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
     static SCOPED_REQUEST_CAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static BUDGET_EXHAUSTION_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Number of KV origin HTTP requests issued in this Compute execution so far.
@@ -25,9 +32,16 @@ pub(crate) fn request_count() -> usize {
     ORIGIN_REQUEST_COUNT.with(Cell::get)
 }
 
+/// Number of KV origin lookups refused because the active scoped request cap
+/// reached zero during this Compute execution.
+pub(crate) fn budget_exhaustion_count() -> usize {
+    BUDGET_EXHAUSTION_COUNT.with(Cell::get)
+}
+
 pub(crate) fn reset_request_count() {
     ORIGIN_REQUEST_COUNT.with(|count| count.set(0));
     SCOPED_REQUEST_CAP.with(|cap| cap.set(None));
+    BUDGET_EXHAUSTION_COUNT.with(|count| count.set(0));
 }
 
 pub(crate) struct OriginRequestCapGuard {
@@ -159,13 +173,21 @@ pub(crate) fn origin_readable_for_config(store_configured: bool, token_present: 
     store_configured && token_present && crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 
+/// Error message returned when the active scoped KV origin request cap reaches zero.
+const BUDGET_EXHAUSTED_ERROR: &str = "KV origin backend request budget exhausted";
+
+/// Whether `error` was produced because this invocation's scoped KV origin request
+/// budget reached zero (distinguishing budget exhaustion from transport failures).
+pub(crate) fn is_budget_exhausted_error(error: &BlossomError) -> bool {
+    matches!(error, BlossomError::MetadataError(msg) if msg == BUDGET_EXHAUSTED_ERROR)
+}
+
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     if remaining_scoped_request_budget() == Some(0) {
-        return Err(BlossomError::MetadataError(
-            "KV origin backend request budget exhausted".into(),
-        ));
+        BUDGET_EXHAUSTION_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        return Err(BlossomError::MetadataError(BUDGET_EXHAUSTED_ERROR.into()));
     }
     #[cfg(test)]
     if let Some(result) = test_origin::lookup(key) {

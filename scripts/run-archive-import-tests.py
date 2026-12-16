@@ -53,7 +53,7 @@ format="json"
 file="{settings}"
 format="json"
 [local_server.secret_stores]
-blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="admin_token",data="fixture-admin"}},{{key="b2_media_access_key",data="fixture"}},{{key="b2_media_secret_key",data="fixture"}},{{key="gcs_access_key",data="fixture"}},{{key="gcs_secret_key",data="fixture"}}]
+blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="admin_token",data="fixture-admin"}},{{key="b2_media_access_key",data="fixture"}},{{key="b2_media_secret_key",data="fixture"}},{{key="gcs_access_key",data="fixture"}},{{key="gcs_secret_key",data="fixture"}},{{key="kv_origin_read_token",data="fixture-origin-token"}}]
 ''')
                 env = os.environ.copy()
                 env['CARGO_TARGET_WASM32_WASIP1_RUNNER'] = shlex.join([env.get('VICEROY','viceroy'),'run','-C',str(config),'--'])
@@ -74,12 +74,15 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                     'archive_copy_settlement_rechecks_origin_policy_and_bounds_batches',
                     'archive_metadata_less_erasure_finalizes_private_records',
                     'archive_legacy_settlement_drains_origin_owner_on_cold_edge',
+                    'archive_admit_and_register_batches_coalesce_owner_list_and_bound_origin_requests',
                 ]:
                     kv.write_text('{}')
                     values = dict(defaults)
                     values['archive_import_enabled'] = 'false' if name=='archive_paused_routes_drain_existing_admissions' else 'true'
                     if name in ('archive_gcs_registration_ownership_and_demand', 'archive_gcs_replay_after_demand_rotation'):
                         values['archive_import_gcs_enabled'] = 'true'
+                    if name == 'archive_admit_and_register_batches_coalesce_owner_list_and_bound_origin_requests':
+                        values['metadata_kv_store_id'] = 'fixture-kv-store'
                     settings.write_text(json.dumps(values))
                     result = subprocess.run(['cargo','test','--locked','--target','wasm32-wasip1','--bin','fastly-blossom',name,'--','--ignored','--nocapture'],cwd=repo,env=env,capture_output=True,text=True)
                     if result.returncode or 'test result: ok. 1 passed' not in result.stdout:

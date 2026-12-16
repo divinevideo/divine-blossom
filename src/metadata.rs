@@ -1183,6 +1183,8 @@ fn with_json_store_io<R>(
     let origin_errors = std::cell::Cell::new(0u32);
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
+    let budget_exhausted = std::cell::Cell::new(false);
+    let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
     let confirmed_body = std::cell::RefCell::new(None::<String>);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
     // Paths that did not opt in never confirm, so they can never overwrite.
@@ -1282,7 +1284,16 @@ fn with_json_store_io<R>(
                         return Ok(read);
                     }
                     Ok(None) => origin_unconfigured.set(origin_unconfigured.get() + 1),
-                    Err(_) => origin_errors.set(origin_errors.get() + 1),
+                    Err(error) => {
+                        origin_errors.set(origin_errors.get() + 1);
+                        // Stop retrying against a known-stale edge once this invocation's
+                        // scoped origin budget is spent; falling through to edge would burn
+                        // doomed writes and misclassify exhaustion as `cas_stale_read`.
+                        if crate::kv_origin::is_budget_exhausted_error(&error) {
+                            budget_exhausted.set(true);
+                            return Err(format!("Failed to load {operation}: {error}"));
+                        }
+                    }
                 }
             }
             match observe_kv(KvOperation::Lookup, store.lookup(key)) {
@@ -1338,20 +1349,36 @@ fn with_json_store_io<R>(
         );
     }
     if result.is_err() {
+        let hit_budget_exhaustion = budget_exhausted.get()
+            || crate::kv_origin::budget_exhaustion_count() > budget_exhaustions_before;
         if let Some(route) = diagnostic_route {
-            crate::request_log::emit_transcode_cas_failure(
-                route,
-                tracker.borrow().pattern(),
-                conflicts.get(),
-                origin_reads.get(),
-                origin_errors.get(),
-                origin_unconfigured.get(),
-            );
+            if route.starts_with("archive_") {
+                crate::request_log::emit_archive_cas_failure(
+                    route,
+                    tracker.borrow().pattern(),
+                    conflicts.get(),
+                    origin_reads.get(),
+                    origin_errors.get(),
+                    origin_unconfigured.get(),
+                    hit_budget_exhaustion,
+                );
+            } else {
+                crate::request_log::emit_transcode_cas_failure(
+                    route,
+                    tracker.borrow().pattern(),
+                    conflicts.get(),
+                    origin_reads.get(),
+                    origin_errors.get(),
+                    origin_unconfigured.get(),
+                );
+            }
         }
-        match tracker.borrow().pattern() {
-            Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
-            Some(CasRetryPattern::Contended) => note(Reason::CasContended),
-            None => {}
+        if !hit_budget_exhaustion {
+            match tracker.borrow().pattern() {
+                Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
+                Some(CasRetryPattern::Contended) => note(Reason::CasContended),
+                None => {}
+            }
         }
     }
     result.map_err(BlossomError::MetadataError)
@@ -2892,17 +2919,75 @@ pub fn add_to_user_list(pubkey: &str, hash: &str) -> Result<()> {
 }
 
 /// Coalesce archive admissions for a creator into one generation-conditional write.
-pub(crate) fn add_archive_user_hashes(owner:&str, hashes:&[String])->Result<()> {
-    let key=format!("list:{}",owner.to_lowercase());
-    update_json_conditionally(&key,5,"archive user list",|current| {
-        let mut list:Vec<String>=current.unwrap_or_default();let before=list.len();
-        for hash in hashes {
-            crate::archive_import::owner_allowed(hash,owner).map_err(|e| e.to_string())?;
-            if !list.contains(hash){list.push(hash.clone());}
-        }
-        if list.len()==before {return Ok(ConditionalJsonMutation::Complete(()));}
-        Ok(ConditionalJsonMutation::Write{value:list,result:(),time_to_live:None})
-    })
+pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<()> {
+    add_archive_user_hashes_observing(owner, hashes, &[]).map(|_| ())
+}
+
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_OWNER_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn archive_owner_list_call_count() -> usize {
+    ARCHIVE_OWNER_LIST_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_archive_owner_list_call_count() {
+    ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(0));
+}
+
+/// Like [`add_archive_user_hashes`], and also returns which hashes from
+/// `observe_present` are present in the observed `list:<owner>` entry so a
+/// multi-item batch can skip redundant lookups for sibling items of the same owner.
+pub(crate) fn add_archive_user_hashes_observing(
+    owner: &str,
+    hashes: &[String],
+    observe_present: &[String],
+) -> Result<Vec<String>> {
+    #[cfg(test)]
+    ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(count.get().saturating_add(1)));
+    let key = format!("list:{}", owner.to_lowercase());
+    with_json_store_io(
+        &key,
+        "archive user list",
+        JsonRead::EdgeFirst,
+        Some("archive_owner_list"),
+        None,
+        |lookup, write, _| {
+            update_json_conditionally_with_io(
+                5,
+                "archive user list",
+                |current: Option<Vec<String>>| {
+                    let mut list: Vec<String> = current.unwrap_or_default();
+                    let before = list.len();
+                    for hash in hashes {
+                        crate::archive_import::owner_allowed(hash, owner)
+                            .map_err(|e| e.to_string())?;
+                        if !list.contains(hash) {
+                            list.push(hash.clone());
+                        }
+                    }
+                    let present: Vec<String> = observe_present
+                        .iter()
+                        .filter(|hash| list.contains(hash))
+                        .cloned()
+                        .collect();
+                    if list.len() == before {
+                        return Ok(ConditionalJsonMutation::Complete(present));
+                    }
+                    Ok(ConditionalJsonMutation::Write {
+                        value: list,
+                        result: present,
+                        time_to_live: None,
+                    })
+                },
+                lookup,
+                write,
+            )
+        },
+    )
 }
 
 /// Remove a blob hash from user's list with retry for concurrent writes
