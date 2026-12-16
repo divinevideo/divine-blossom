@@ -445,30 +445,30 @@ enum ClaimAction {
     Insert(Option<u64>),
 }
 
-fn archive_claim_with_io(
+fn archive_claim_detailed_with_io(
     attempt: &str,
     mut edge_lookup: impl FnMut() -> Result<Option<Observed>>,
     origin_enabled: bool,
     mut origin_lookup: impl FnMut() -> Result<Option<Observed>>,
     mut write_claim: impl FnMut(Option<u64>) -> Result<()>,
     mut check_claim: impl FnMut(&str) -> Result<()>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let mut consulted_origin = false;
     let edge_decision = decide_archive_claim(edge_lookup()?, attempt);
     let expected = match edge_decision {
-        ClaimDecision::AlreadyOwned(generation) => return Ok(generation),
+        ClaimDecision::AlreadyOwned(generation) => return Ok((generation, false)),
         ClaimDecision::Insert(expected) => expected,
         ClaimDecision::Rejected(_) if origin_enabled => {
             // A stale edge POP can still show an older Copying attempt after release;
             // consult the KV origin before rejecting (and before noting any reason).
             consulted_origin = true;
             match reject_claim(decide_archive_claim(origin_lookup()?, attempt))? {
-                ClaimAction::AlreadyOwned(generation) => return Ok(generation),
+                ClaimAction::AlreadyOwned(generation) => return Ok((generation, false)),
                 ClaimAction::Insert(expected) => expected,
             }
         }
         other => match reject_claim(other)? {
-            ClaimAction::AlreadyOwned(generation) => return Ok(generation),
+            ClaimAction::AlreadyOwned(generation) => return Ok((generation, false)),
             ClaimAction::Insert(expected) => expected,
         },
     };
@@ -480,7 +480,7 @@ fn archive_claim_with_io(
             // Consult the KV origin before asking the caller to retry.
             let origin = origin_lookup()?;
             match reject_claim(decide_archive_claim(origin, attempt))? {
-                ClaimAction::AlreadyOwned(generation) => return Ok(generation),
+                ClaimAction::AlreadyOwned(generation) => return Ok((generation, false)),
                 ClaimAction::Insert(origin_expected) if origin_expected != expected => {
                     write_claim(origin_expected)?;
                 }
@@ -518,17 +518,39 @@ fn archive_claim_with_io(
     } else {
         check_claim(&current.generation)?;
     }
-    Ok(current.generation)
+    Ok((current.generation, true))
+}
+
+#[cfg(test)]
+fn archive_claim_with_io(
+    attempt: &str,
+    edge_lookup: impl FnMut() -> Result<Option<Observed>>,
+    origin_enabled: bool,
+    origin_lookup: impl FnMut() -> Result<Option<Observed>>,
+    write_claim: impl FnMut(Option<u64>) -> Result<()>,
+    check_claim: impl FnMut(&str) -> Result<()>,
+) -> Result<String> {
+    archive_claim_detailed_with_io(
+        attempt,
+        edge_lookup,
+        origin_enabled,
+        origin_lookup,
+        write_claim,
+        check_claim,
+    )
+    .map(|(generation, _)| generation)
 }
 
 /// Trusted archive admission shares the same no-TTL exclusion as erasure.
 /// Policy and provenance are checked by archive_import, never by caller-selected flags.
-pub(crate) fn archive_claim(hash: &str, attempt: &str) -> Result<String> {
+/// Returns `(generation, newly_claimed)` where `newly_claimed` is `true` only when
+/// this call executed the claim write (and `false` when it returned `AlreadyOwned`).
+pub(crate) fn archive_claim_detailed(hash: &str, attempt: &str) -> Result<(String, bool)> {
     let store = crate::metadata::open_store()?;
     let gate = Gate::Copying {
         attempt_id: attempt.to_owned(),
     };
-    archive_claim_with_io(
+    archive_claim_detailed_with_io(
         attempt,
         || lookup(&store, hash),
         crate::kv_origin::enabled(),
@@ -536,6 +558,44 @@ pub(crate) fn archive_claim(hash: &str, attempt: &str) -> Result<String> {
         |expected| insert(&store, hash, &gate, expected),
         |current_gen| archive_check(hash, attempt, current_gen),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn archive_claim(hash: &str, attempt: &str) -> Result<String> {
+    archive_claim_detailed(hash, attempt).map(|(generation, _)| generation)
+}
+
+/// Edge-only check rejecting gate states that cannot be pre-claim edge lag
+/// (permanent erasure or a release of this exact attempt/generation). Uses zero
+/// KV origin HTTP lookups.
+fn check_edge_fences(observed: Option<&Observed>, attempt: &str, expected: &str) -> Result<()> {
+    match observed {
+        Some(Observed {
+            gate: Gate::Erasing {},
+            ..
+        }) => {
+            note(Reason::Erasing);
+            Err(stale())
+        }
+        Some(Observed {
+            gate:
+                Gate::Released {
+                    settled_attempt_id,
+                    released_from_generation,
+                    ..
+                },
+            ..
+        }) if settled_attempt_id == attempt || released_from_generation == expected => {
+            note(Reason::Released);
+            Err(stale())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn archive_check_edge_fences(hash: &str, attempt: &str, expected: &str) -> Result<()> {
+    let observed = lookup(&crate::metadata::open_store()?, hash)?;
+    check_edge_fences(observed.as_ref(), attempt, expected)
 }
 pub(crate) fn archive_check(hash: &str, attempt: &str, expected: &str) -> Result<()> {
     let observed = lookup(&crate::metadata::open_store()?, hash)?;
@@ -1626,6 +1686,78 @@ mod tests {
         assert_eq!(
             serde_json::to_value(diagnostic).unwrap(),
             serde_json::json!({"stage":"parent_claim","reason":"erasing"})
+        );
+
+        // 14. archive_claim_detailed_with_io distinguishes AlreadyOwned (false) from fresh claim (true).
+        let (gen, newly_claimed) = archive_claim_detailed_with_io(
+            A,
+            || Ok(Some(observed(copying(A), "42"))),
+            true,
+            || panic!("AlreadyOwned on edge must not call origin"),
+            |_| panic!("AlreadyOwned must not write"),
+            |_| panic!("AlreadyOwned must not call check_claim"),
+        )
+        .unwrap();
+        assert_eq!(gen, "42");
+        assert!(!newly_claimed);
+
+        let (gen, newly_claimed) = archive_claim_detailed_with_io(
+            A,
+            || Ok(None),
+            true,
+            || Ok(Some(observed(copying(A), "43"))),
+            |_| Ok(()),
+            |_| panic!("origin-confirmed write must not call check_claim"),
+        )
+        .unwrap();
+        assert_eq!(gen, "43");
+        assert!(newly_claimed);
+    }
+
+    #[test]
+    fn check_edge_fences_rejects_erasing_and_same_attempt_release_only() {
+        let observed = |gate: Gate, generation: &str| Observed {
+            gate,
+            generation: generation.into(),
+        };
+        let copying = |attempt: &str| Gate::Copying {
+            attempt_id: attempt.into(),
+        };
+        let released = |attempt: &str, from: &str| Gate::Released {
+            version: 1,
+            settled_attempt_id: attempt.into(),
+            released_from_generation: from.into(),
+        };
+
+        // Pre-claim lag states (missing, older attempt copying/released, own copying) pass.
+        assert!(check_edge_fences(None, A, "10").is_ok());
+        assert!(check_edge_fences(Some(&observed(copying(A), "10")), A, "10").is_ok());
+        assert!(check_edge_fences(Some(&observed(copying(B), "8")), A, "10").is_ok());
+        assert!(check_edge_fences(Some(&observed(released(B, "8"), "9")), A, "10").is_ok());
+
+        // Permanent erasure and release of this attempt or generation are rejected immediately.
+        let (res, diag) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(
+                crate::archive_diagnostics::Stage::ArchiveAdmissionCas,
+                || check_edge_fences(Some(&observed(Gate::Erasing {}, "11")), A, "10"),
+            )
+        });
+        assert!(matches!(res, Err(BlossomError::StorageError(_))));
+        assert_eq!(
+            serde_json::to_value(diag).unwrap(),
+            serde_json::json!({"stage":"archive_admission_cas","reason":"erasing"})
+        );
+
+        let (res, diag) = crate::archive_diagnostics::item(|| {
+            crate::archive_diagnostics::with_stage(
+                crate::archive_diagnostics::Stage::ArchiveAdmissionCas,
+                || check_edge_fences(Some(&observed(released(A, "10"), "11")), A, "10"),
+            )
+        });
+        assert!(matches!(res, Err(BlossomError::StorageError(_))));
+        assert_eq!(
+            serde_json::to_value(diag).unwrap(),
+            serde_json::json!({"stage":"archive_admission_cas","reason":"released"})
         );
     }
 

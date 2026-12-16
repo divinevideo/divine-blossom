@@ -318,7 +318,9 @@ fn admit_with_prebatch(
             })?;
         }
     }
-    let generation = with_stage(Stage::ParentClaim, || parent_gate::archive_claim(&i.sha256, &i.attempt))?;
+    let (generation, newly_claimed) = with_stage(Stage::ParentClaim, || {
+        parent_gate::archive_claim_detailed(&i.sha256, &i.attempt)
+    })?;
     if with_stage(Stage::ArchiveRead, || read(&i.sha256))?.settled.contains(&i.attempt) {
         parent_gate::archive_settle_current(&i.sha256, &i.attempt)?;
         return Err(denied());
@@ -330,12 +332,26 @@ fn admit_with_prebatch(
     let mut cas_attempt = 0usize;
     with_stage(Stage::ArchiveAdmissionCas, || metadata::update_json_conditionally(&key(&i.sha256), 5, "archive admission", |current| {
         owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
-        if cas_attempt > 0 {
+        let mut record: Record = current.unwrap_or_default();
+        // Fresh uncontended claims avoid a duplicate origin lookup on attempt 0 while
+        // still enforcing edge-visible erasure/release fences. Retried/AlreadyOwned
+        // claims, no-op completions, unreceipted-admission replacements, and CAS
+        // retries all run the full origin-backed parent gate check.
+        let needs_full_gate_check = !newly_claimed
+            || cas_attempt > 0
+            || record.admission.as_ref() == Some(&admitted)
+            || record.admission.as_ref().is_some_and(|existing| {
+                existing.attempt != admitted.attempt
+                    && !record.receipts.contains_key(&existing.owner)
+            });
+        if needs_full_gate_check {
             parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
+                .map_err(|e| e.to_string())?;
+        } else {
+            parent_gate::archive_check_edge_fences(&i.sha256, &i.attempt, &generation)
                 .map_err(|e| e.to_string())?;
         }
         cas_attempt += 1;
-        let mut record: Record = current.unwrap_or_default();
         if record.admission.as_ref() == Some(&admitted) {
             // Neither another route nor a newer edge may relabel an existing admission.
             return Ok(Mutation::Complete(()));
@@ -428,7 +444,6 @@ fn register_original_with_batch(
         return Err(invalid());
     }
     let generation = i.generation.as_deref().ok_or_else(invalid)?;
-    parent_gate::archive_check(&i.sha256, &i.attempt, generation)?;
     let file_id = i
         .file_id
         .as_ref()
@@ -448,18 +463,14 @@ fn register_original_with_batch(
         "sha256":i.sha256,"size":i.size,"type":i.content_type,"uploaded":crate::current_timestamp(),
         "owner":i.owner,"status":"pending","transcode_status":"pending","transcript_status":"pending",
     })).map_err(|_|invalid())?;
-    let mut cas_attempt = 0usize;
     metadata::update_json_conditionally(
         &format!("blob:{}", i.sha256),
         5,
         "archive metadata",
         |current: Option<Option<BlobMetadata>>| {
             owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
-            if cas_attempt > 0 {
-                parent_gate::archive_check(&i.sha256, &i.attempt, generation)
-                    .map_err(|e| e.to_string())?;
-            }
-            cas_attempt += 1;
+            parent_gate::archive_check(&i.sha256, &i.attempt, generation)
+                .map_err(|e| e.to_string())?;
             if matches!(current, Some(None)) {
                 return Ok(Mutation::Complete(Err(denied())));
             }
@@ -2186,7 +2197,7 @@ mod tests {
         let conflict_key = format!("list:{}", hex_id("e", 1, 64));
         store.insert(&conflict_key, "[]").unwrap();
         let mut mutate_calls = 0usize;
-        let (cas_result, cas_diagnostic) = {
+        let (cas_result, cas_diagnostic) = with_lookup(Box::new(fixture_origin), || {
             let _cap = crate::kv_origin::scope_request_cap(0);
             archive_diagnostics::item(|| {
                 with_stage(Stage::OwnerList, || {
@@ -2210,7 +2221,7 @@ mod tests {
                     )
                 })
             })
-        };
+        });
         assert!(cas_result.is_err());
         assert_eq!(
             mutate_calls, 1,
@@ -2222,6 +2233,161 @@ mod tests {
         assert!(
             cas_diag.get("reason").is_none(),
             "budget exhaustion must not be misclassified as cas_stale_read: {cas_diag}"
+        );
+
+        // 5b. Exhausting a POSITIVE origin budget after an observed unchanged-generation
+        //     retry ALSO suppresses `cas_stale_read` instead of leaking the prior pattern.
+        let positive_key = format!("list:{}", hex_id("e", 2, 64));
+        store.insert(&positive_key, "[]").unwrap();
+        let initial_gen = store.lookup(&positive_key).unwrap().current_generation();
+        let mut positive_mutates = 0usize;
+        let positive_origin_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let positive_origin_cb = positive_origin_calls.clone();
+        let (pos_result, pos_diagnostic) = with_lookup(
+            Box::new(move |_| {
+                positive_origin_cb.set(positive_origin_cb.get() + 1);
+                // Return the same stale generation so the tracker records `StaleRead`
+                // on attempt 2, then attempt 3 exhausts the 1-request cap.
+                Ok(Some(OriginEntry {
+                    generation: initial_gen,
+                    body: b"[]".to_vec(),
+                }))
+            }),
+            || {
+                let _cap = crate::kv_origin::scope_request_cap(1);
+                archive_diagnostics::item(|| {
+                    with_stage(Stage::OwnerList, || {
+                        metadata::update_json_conditionally(
+                            &positive_key,
+                            5,
+                            "archive user list",
+                            |current: Option<Vec<String>>| {
+                                positive_mutates += 1;
+                                let _ = store.insert(&positive_key, r#"["concurrent"]"#);
+                                let mut list = current.unwrap_or_default();
+                                list.push(hex_id("f", 2, 64));
+                                Ok(Mutation::Write {
+                                    value: list,
+                                    result: (),
+                                    time_to_live: None,
+                                })
+                            },
+                        )
+                    })
+                })
+            },
+        );
+        assert!(pos_result.is_err());
+        assert_eq!(positive_mutates, 2);
+        assert_eq!(positive_origin_calls.get(), 1);
+        let pos_diag = serde_json::to_value(pos_diagnostic.unwrap()).unwrap();
+        assert_eq!(pos_diag["stage"], "owner_list");
+        assert_eq!(pos_diag["kv_error"], "item_precondition_failed");
+        assert!(
+            pos_diag.get("reason").is_none(),
+            "positive-budget exhaustion must suppress cas_stale_read: {pos_diag}"
+        );
+
+        // 6. Interleaving regression (P1):
+        //    (a) An `AlreadyOwned` admission retry must run `archive_check` before returning
+        //        `Mutation::Complete(())` so a gate released after claim is never returned as live.
+        let mut retry_item = make_item(40, 15, 40);
+        let admitted_retry = call(&retry_item, "admit");
+        assert_eq!(admitted_retry["items"][0]["ok"], true);
+        let retry_gen = admitted_retry["items"][0]["result"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let retry_gen_u64: u64 = retry_gen.parse().unwrap();
+        let retry_gate_key = format!("b2-sync:v1:{}", retry_item.sha256);
+        let copying_body = serde_json::json!({
+            "state": "copying",
+            "attempt_id": retry_item.attempt,
+        })
+        .to_string()
+        .into_bytes();
+        let released_body = serde_json::json!({
+            "state": "released",
+            "version": 1,
+            "settled_attempt_id": retry_item.attempt,
+            "released_from_generation": retry_gen,
+        })
+        .to_string()
+        .into_bytes();
+        // Put a stale prior attempt on edge so both `archive_claim` and `archive_check`
+        // consult origin: call 1 (`archive_claim`) returns `AlreadyOwned(retry_gen)`, then
+        // call 2 (`archive_check` inside `ArchiveAdmissionCas`) observes `Released`.
+        store
+            .insert(
+                &retry_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let retry_gate_for_origin = retry_gate_key.clone();
+        let gate_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let gate_origin_reads_cb = gate_origin_reads.clone();
+        let retry_resp = with_lookup(
+            Box::new(move |k| {
+                if k == retry_gate_for_origin {
+                    let n = gate_origin_reads_cb.get() + 1;
+                    gate_origin_reads_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: retry_gen_u64,
+                            body: copying_body.clone(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: retry_gen_u64 + 1,
+                        body: released_body.clone(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&retry_item, "admit"),
+        );
+        assert_eq!(gate_origin_reads.get(), 2);
+        assert_eq!(retry_resp["items"][0]["ok"], false);
+        assert_eq!(retry_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            retry_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "released"})
+        );
+
+        //    (b) `register` must run `archive_check` inside the `blob:<hash>` CAS mutation
+        //        so a gate released before the metadata write never persists `blob:<hash>`.
+        let reg_race = make_item(41, 16, 41);
+        let reg_admitted = call(&reg_race, "admit");
+        assert_eq!(reg_admitted["items"][0]["ok"], true);
+        retry_item = reg_race.clone();
+        retry_item.generation = Some(
+            reg_admitted["items"][0]["result"]["generation"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        retry_item.bucket = Some("b2".into());
+        retry_item.file_id = Some("fixture-version".into());
+        // Release the parent gate directly (simulating concurrent settlement release right
+        // before the `blob:<hash>` CAS runs while `archive:v1:<hash>` still shows admission).
+        parent_gate::archive_release(
+            &retry_item.sha256,
+            &retry_item.attempt,
+            retry_item.generation.as_deref().unwrap(),
+        )
+        .unwrap();
+        let reg_rejected = with_lookup(Box::new(fixture_origin), || call(&retry_item, "register"));
+        assert_eq!(reg_rejected["items"][0]["ok"], false);
+        assert_eq!(reg_rejected["items"][0]["error"], "retry");
+        assert!(
+            metadata::get_blob_metadata_uncached(&retry_item.sha256)
+                .unwrap()
+                .is_none(),
+            "register must not persist blob metadata after parent gate was released"
         );
     }
 

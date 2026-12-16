@@ -1370,10 +1370,12 @@ fn with_json_store_io<R>(
                 );
             }
         }
-        match tracker.borrow().pattern() {
-            Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
-            Some(CasRetryPattern::Contended) => note(Reason::CasContended),
-            None => {}
+        if !budget_exhausted.get() {
+            match tracker.borrow().pattern() {
+                Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
+                Some(CasRetryPattern::Contended) => note(Reason::CasContended),
+                None => {}
+            }
         }
     }
     result.map_err(BlossomError::MetadataError)

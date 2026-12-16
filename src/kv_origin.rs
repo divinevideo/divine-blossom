@@ -15,9 +15,10 @@ use std::time::Duration;
 pub(crate) const DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS: usize = 28;
 
 /// Maximum KV origin HTTP lookups allowed within one archive-control batch
-/// invocation so multi-item retries stay strictly below Fastly's
-/// 32-backend-request ceiling while preserving the 30-request worst-case
-/// budget used by `settle-copy`.
+/// invocation. Keeps KV-only archive control batches (`admit`, `register`,
+/// `settle`, and `settle-copy`) below Fastly's 32-backend-request ceiling while
+/// preserving `settle-copy`'s 30-request worst-case budget. (`process-*` routes
+/// issue one downstream service request per item and do not use KV origin lookups.)
 pub(crate) const ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS: usize = 30;
 
 thread_local! {
