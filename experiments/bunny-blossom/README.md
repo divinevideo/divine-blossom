@@ -99,34 +99,40 @@ Pause writes and drain any outstanding erasures with the previous runtime before
 purge jobs have no account attribution. New catalogs can start directly with the current schema and
 import tools.
 
-**Block cutover on ownerless gated records and unindexed legacy media.** Older direct uploads could
-store bytes under a bare UUID gate before recording an owner, and older `PUT /mirror` calls wrote
-bytes to the media bucket before creating a catalog row. Draining purge jobs or scanning catalog
-rows alone cannot find an interrupted legacy mirror. Keep writers paused and admin vanish disabled
-until all applicable checks pass:
+**Block cutover on ownerless gated records, detached `cleanupPending` rows, and unindexed legacy
+media.** Older direct uploads could store bytes under a bare UUID gate before recording an owner,
+older `PUT /mirror` calls wrote bytes to the media bucket before creating a catalog row, and older
+B2 deletions wrote `cleanupPending: true` before enqueueing the purge job (so a failed queue write
+left an ungated detached row with bytes still stored and no outbox job). Draining purge jobs or
+scanning catalog rows alone cannot catch all three cases. Keep writers paused and admin vanish
+disabled until all applicable checks pass:
 
 - SQL: run [preflight_vanish.sql](preflight_vanish.sql) against the primary before upgrading and
-  again after imports and backfill. Require a successful query with zero rows. It checks the gate
-  column and canonical JSON, including an empty owner array alongside a stale singular owner.
-- B2: the owner backfill below fails on the first ownerless gated blob and reports its hash. Only a
-  successful full run counts. After reconciliation, restart from the beginning. The backfill can
-  safely repeat index writes.
-- Media bucket inventory: enumerate all stored hash prefixes (`<prefix><sha256>*`) in
-  `BLOSSOM_B2_BUCKET` and compare them against the canonical catalog (and any active overlay/import
-  source). Any stored hash prefix without a catalog row blocks cutover until reconciled offline.
+  again after imports and backfill. Require a successful query with zero rows. It checks both the
+  gate and `cleanup_pending` / `$.cleanupPending` representations (including ungated detached rows
+  with `cleanupPending: true`) and treats an explicit empty `owners: []` array as authoritative over
+  any stale singular owner.
+- B2: the owner backfill below fails on the first ownerless gated blob or detached row with
+  `cleanupPending: true` and reports its hash. Only a successful full run counts. After
+  reconciliation, restart from the beginning. The backfill can safely repeat index writes.
+- Media bucket inventory: enumerate all stored file versions (including hidden and non-current
+  versions) under every prefix the legacy or target runtime wrote (`SPIKE_B2_PREFIX` /
+  `BLOSSOM_B2_PREFIX`) in `BLOSSOM_B2_BUCKET` and compare them against the canonical catalog (and
+  any active overlay/import source). Any stored hash prefix without a catalog row blocks cutover
+  until reconciled offline.
 
-For each reported hash (ownerless gated row or unindexed media prefix), confirm all writers have
-stopped, including in-flight storage requests. Reconcile trusted upload and mirror records, stored
-versions and derivatives, legal and quarantine holds, and purge jobs. Never infer ownership from a
-stale index or use `withdrawSettledWrite` on a bare UUID. Keep cutover blocked on missing evidence,
-inconsistent metadata, or an unknown gate.
+For each reported hash (ownerless gated row, detached `cleanupPending` row, or unindexed media
+prefix), confirm all writers have stopped, including in-flight storage requests. Reconcile trusted
+upload and mirror records, stored versions and derivatives, legal and quarantine holds, and purge
+jobs. Never infer ownership from a stale index or use `withdrawSettledWrite` on a bare UUID. Keep
+cutover blocked on missing evidence, inconsistent metadata, or an unknown gate.
 
-Repair offline in the primary catalog. For an existing gated row, match the exact hash, revision,
-empty owners and original gate against the evidence and use `catalog.cas(hash, row.revision, next)`
-with a copy of the row, revision incremented by one and all holds preserved. For an unindexed legacy
-mirror prefix with no catalog row, confirm no row exists and create `next` with
-`catalog.cas(hash, null, next)` (`revision: 1`, verified metadata, preserving any existing holds).
-Stop on conflicts. Two possible outcomes:
+Repair offline in the primary catalog. For an existing gated or detached `cleanupPending` row, match
+the exact hash, revision, empty owners and original gate/cleanup state against the evidence and use
+`catalog.cas(hash, row.revision, next)` with a copy of the row, revision incremented by one and all
+holds preserved. For an unindexed legacy mirror prefix with no catalog row, confirm no row exists
+and create `next` with `catalog.cas(hash, null, next)` (`revision: 1`, verified metadata, preserving
+any existing holds). Stop on conflicts. Two possible outcomes:
 
 - For a confirmed interrupted legacy direct upload (bare UUID) or legacy mirror with verified
   ownership, set `owners` to the verified keys and `gate` to `withdrawn:upload:<original-uuid>` (or
@@ -137,8 +143,9 @@ Stop on conflicts. Two possible outcomes:
   CDN purge, no pending work and no holds, record a detached tombstone (using `row.revision` for an
   existing row or `null` for an unindexed prefix). Keep `owners: []`, set `status: "deleted"`,
   `deletedAt` to the erasure time, `cleanupPending: false` and `gate: null`, omit `ownerDeleted` and
-  pass `{ requireUnquarantined: true }` as the fourth CAS argument. This also applies to fully
-  erased ownerless rows retaining a withdrawn gate. Never clear a gate on its own.
+  pass `{ requireUnquarantined: true }` as the fourth CAS argument. This applies to reconciled
+  detached `cleanupPending` rows and to fully erased ownerless rows retaining a withdrawn gate.
+  Never clear a gate or `cleanupPending` on its own.
 
 Read back the row and verify its owner index and holds. Repeat the full check before proceeding.
 

@@ -1849,7 +1849,7 @@ for (const held of [false, true]) {
   });
 }
 
-Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tombstones", async () => {
+Deno.test("B2 backfill refuses ownerless gated uploads and detached cleanupPending rows", async () => {
   const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
   const catalog = new B2Catalog({
     region: "us-east-005",
@@ -1857,6 +1857,7 @@ Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tomb
     id: "synthetic",
     key: "synthetic",
   }, fetcher);
+  const hash3 = "f".repeat(64);
   // A stale singular owner must not override an explicitly empty owner list.
   const interrupted = JSON.stringify({
     ...ROW,
@@ -1864,11 +1865,20 @@ Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tomb
     owners: [],
     owner: OWNER,
   });
+  const pendingCleanup = JSON.stringify({
+    ...ROW,
+    hash: hash3,
+    owners: [],
+    status: "deleted",
+    gate: null,
+    cleanupPending: true,
+  });
   objects.set(`blob/${HASH}.json`, interrupted);
   objects.set(
     `blob/${HASH2}.json`,
-    JSON.stringify({ ...ROW, hash: HASH2, owners: [], status: "deleted" }),
+    JSON.stringify({ ...ROW, hash: HASH2, owners: [], status: "deleted", cleanupPending: false }),
   );
+  objects.set(`blob/${hash3}.json`, pendingCleanup);
   let failure = "";
   try {
     await catalog.backfillOwnerIndex();
@@ -1893,7 +1903,30 @@ Deno.test("B2 backfill refuses ownerless gated uploads but accepts detached tomb
     }, { requireUnquarantined: true }),
     true,
   );
-  equal(await catalog.backfillOwnerIndex(), 2);
+  // Next, backfill must refuse the ungated detached row that still has cleanupPending: true.
+  failure = "";
+  try {
+    await catalog.backfillOwnerIndex();
+  } catch (error) {
+    failure = String(error);
+  }
+  equal(failure.includes("detached blob with cleanupPending"), true);
+  equal(failure.includes(hash3), true);
+  equal(objects.get(`blob/${hash3}.json`), pendingCleanup);
+  const pendingRow = (await catalog.get(hash3))!;
+  equal(
+    await catalog.cas(hash3, pendingRow.revision, {
+      ...pendingRow,
+      revision: pendingRow.revision + 1,
+      status: "deleted",
+      deletedAt: 1800000011,
+      cleanupPending: false,
+      gate: null,
+    }, { requireUnquarantined: true }),
+    true,
+  );
+  equal(await catalog.backfillOwnerIndex(), 3);
   equal((await catalog.get(HASH))?.status, "deleted");
+  equal((await catalog.get(hash3))?.cleanupPending, false);
   equal((await catalog.list(OWNER, 10, null)).items, []);
 });

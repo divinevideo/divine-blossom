@@ -1,8 +1,17 @@
 -- Offline cutover check. Require zero results before enabling admin vanish.
--- Check both gate representations, independently of the secondary owner index.
+-- Check gate and cleanupPending representations, independently of the secondary owner index.
 SELECT b.hash
 FROM blobs AS b
-WHERE (b.gate IS NOT NULL OR json_extract(b.body, '$.gate') IS NOT NULL)
+WHERE (
+  b.gate IS NOT NULL
+  OR json_extract(b.body, '$.gate') IS NOT NULL
+  OR b.cleanup_pending != 0
+  OR (
+    json_type(b.body, '$.cleanupPending') IS NOT NULL
+    AND json_type(b.body, '$.cleanupPending') NOT IN ('null', 'false')
+    AND json_extract(b.body, '$.cleanupPending') NOT IN (0, '')
+  )
+)
   AND CASE WHEN json_type(b.body, '$.owners') = 'array' THEN
     -- Explicit arrays take precedence over any stale singular owner.
     json_array_length(b.body, '$.owners') = 0 OR EXISTS (

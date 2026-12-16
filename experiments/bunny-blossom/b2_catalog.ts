@@ -547,10 +547,14 @@ export class B2Catalog implements Catalog {
         if (!hash) throw new Error("unexpected blob key");
         const row = await this.get(hash);
         if (!row) throw new Error("missing blob during backfill");
-        // A legacy upload could store bytes before recording its owner.
-        // No owner scan can account for this hash until it is reconciled.
-        if (row.gate !== null && row.owners.length === 0) {
-          throw new Error(`ownerless gated blob ${hash}: reconcile before enabling admin vanish`);
+        // A legacy upload or interrupted deletion can leave bytes behind without
+        // an owner index or durable purge job. No owner scan can account for this
+        // hash until it is reconciled offline.
+        if (row.owners.length === 0 && (row.gate !== null || row.cleanupPending)) {
+          const kind = row.gate !== null
+            ? "ownerless gated blob"
+            : "detached blob with cleanupPending";
+          throw new Error(`${kind} ${hash}: reconcile before enabling admin vanish`);
         }
         for (const owner of row.owners) {
           // A restored key can precede a formerly clean cursor.
