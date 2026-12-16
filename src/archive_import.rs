@@ -294,16 +294,18 @@ fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<s
 
 /// Whether the `ArchiveAdmissionCas` closure must run the full origin-backed
 /// `parent_gate::archive_check` rather than the zero-origin edge-only fence check.
-/// Only a fresh uncontended claim on a record with no prior admission can skip
-/// the duplicate origin lookup on attempt 0; `AlreadyOwned` retries, any
-/// replacement of an existing admission (receipted or unreceipted), and all
-/// CAS retries run the full gate check.
+/// Only a fresh uncontended claim when `archive:v1:<hash>` is absent (`InsertMode::Add`)
+/// can skip the duplicate origin lookup on attempt 0; `AlreadyOwned` retries, any
+/// persisted archive record (including erasure-cleared `Record::default()`), and all
+/// CAS retries run the full gate check. If an absent-on-edge read missed a persisted
+/// record at origin, `InsertMode::Add` fails with `ItemPreconditionFailed` and retries
+/// with `cas_attempt > 0`, which runs the full gate check.
 fn admission_cas_requires_full_gate_check(
     newly_claimed: bool,
     cas_attempt: usize,
-    existing_admission: Option<&Item>,
+    record_exists: bool,
 ) -> bool {
-    !newly_claimed || cas_attempt > 0 || existing_admission.is_some()
+    !newly_claimed || cas_attempt > 0 || record_exists
 }
 
 fn admit_with_prebatch(
@@ -346,12 +348,10 @@ fn admit_with_prebatch(
     let mut cas_attempt = 0usize;
     with_stage(Stage::ArchiveAdmissionCas, || metadata::update_json_conditionally(&key(&i.sha256), 5, "archive admission", |current| {
         owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
+        let record_exists = current.is_some();
         let mut record: Record = current.unwrap_or_default();
-        let needs_full_gate_check = admission_cas_requires_full_gate_check(
-            newly_claimed,
-            cas_attempt,
-            record.admission.as_ref(),
-        );
+        let needs_full_gate_check =
+            admission_cas_requires_full_gate_check(newly_claimed, cas_attempt, record_exists);
         if needs_full_gate_check {
             parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
                 .map_err(|e| e.to_string())?;
@@ -2496,14 +2496,69 @@ mod tests {
         );
         let retained_before = read(&first_owner_item.sha256).unwrap().admission.clone();
         assert!(retained_before.is_some());
-        assert!(!admission_cas_requires_full_gate_check(true, 0, None));
-        assert!(admission_cas_requires_full_gate_check(
-            true,
-            0,
-            retained_before.as_ref()
-        ));
-        assert!(admission_cas_requires_full_gate_check(false, 0, None));
-        assert!(admission_cas_requires_full_gate_check(true, 1, None));
+        assert!(!admission_cas_requires_full_gate_check(true, 0, false));
+        assert!(admission_cas_requires_full_gate_check(true, 0, true));
+        assert!(admission_cas_requires_full_gate_check(false, 0, false));
+        assert!(admission_cas_requires_full_gate_check(true, 1, false));
+
+        //    (d) A persisted erasure-cleared `Record::default()` (`current.is_some()`,
+        //        `admission == None`) with a stale edge gate must still run the full
+        //        origin-backed `archive_check` so permanent `Erasing` at origin prevents
+        //        repopulating the scrubbed record.
+        let erased_item = make_item(43, 19, 44);
+        erase_record(&erased_item.sha256).unwrap();
+        assert!(read(&erased_item.sha256).unwrap().admission.is_none());
+        let erased_gate_key = format!("b2-sync:v1:{}", erased_item.sha256);
+        let erased_gate_for_origin = erased_gate_key.clone();
+        let erased_attempt = erased_item.attempt.clone();
+        let erased_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let erased_origin_cb = erased_origin_reads.clone();
+        // Edge has a stale prior attempt's Copying gate: call 1 (`archive_claim`) returns
+        // Copying(erased_attempt) and call 2 (`ArchiveAdmissionCas` on persisted empty record)
+        // observes permanent `Erasing` at origin and rejects without writing into the record.
+        store
+            .insert(
+                &erased_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let erased_resp = with_lookup(
+            Box::new(move |k| {
+                if k == erased_gate_for_origin {
+                    let n = erased_origin_cb.get() + 1;
+                    erased_origin_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: 800,
+                            body: serde_json::json!({
+                                "state": "copying",
+                                "attempt_id": erased_attempt,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: 801,
+                        body: br#"{"state":"erasing"}"#.to_vec(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&erased_item, "admit"),
+        );
+        assert_eq!(erased_origin_reads.get(), 2);
+        assert_eq!(erased_resp["items"][0]["ok"], false);
+        assert_eq!(erased_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            erased_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "erasing"})
+        );
+        assert!(read(&erased_item.sha256).unwrap().admission.is_none());
 
         let mut second_owner_item = make_item(42, 18, 43);
         second_owner_item.sha256 = first_owner_item.sha256.clone();
