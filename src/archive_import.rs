@@ -2079,8 +2079,9 @@ mod tests {
         };
 
         // 1. A 16-item admit batch across 4 owners coalesces `list:<owner>` once per owner
-        //    and does not re-read `list:<owner>` from origin per item.
+        //    (4 owner-list operations total, never 4 pre-batch + 16 per-item = 20).
         let admit_batch: Vec<Item> = (0..16).map(|i| make_item(i, i % 4, i)).collect();
+        metadata::reset_archive_owner_list_call_count();
         let origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let list_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let origin_reads_cb = origin_reads.clone();
@@ -2099,6 +2100,11 @@ mod tests {
         let admit_json: serde_json::Value =
             serde_json::from_str(&admit_resp.into_body().into_string()).unwrap();
         assert_eq!(admit_json["items"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            4,
+            "16-item admit batch across 4 owners must run add_archive_user_hashes once per owner"
+        );
         let mut reg_batch = Vec::with_capacity(16);
         for (idx, item) in admit_batch.iter().enumerate() {
             assert_eq!(admit_json["items"][idx]["ok"], true);
@@ -2121,8 +2127,9 @@ mod tests {
             assert_eq!(blobs.len(), 4);
         }
 
-        // 2. Registering the 16 admitted items uses zero redundant pre-release origin reads
-        //    and stays strictly within ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS.
+        // 2. Registering the 16 admitted items observes batch sibling membership once per
+        //    owner (4 owner-list operations total, never 16) and stays within origin cap.
+        metadata::reset_archive_owner_list_call_count();
         origin_reads.set(0);
         list_origin_reads.set(0);
         let origin_reads_cb = origin_reads.clone();
@@ -2143,11 +2150,18 @@ mod tests {
         for idx in 0..16 {
             assert_eq!(reg_json["items"][idx]["ok"], true);
         }
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            4,
+            "16-item register batch across 4 owners must touch list:<owner> once per owner"
+        );
         assert_eq!(origin_reads.get(), 0);
         assert_eq!(list_origin_reads.get(), 0);
 
         // 3. A pre-batch owner_list failure short-circuits every item for that owner
-        //    with Stage::OwnerList without poisoning healthy owners in the same batch.
+        //    with Stage::OwnerList (2 owner-list calls total, never 2 + 4 = 6) without
+        //    poisoning healthy owners in the same batch.
+        metadata::reset_archive_owner_list_call_count();
         let broken_owner = hex_id("d", 1, 64);
         let healthy_owner = hex_id("d", 2, 64);
         let store = metadata::open_store().unwrap();
@@ -2166,6 +2180,11 @@ mod tests {
         mixed_batch[3].owner = healthy_owner.clone();
         let mixed_resp = call_items(&mixed_batch, "admit");
         assert_eq!(mixed_resp.get_status(), StatusCode::OK);
+        assert_eq!(
+            metadata::archive_owner_list_call_count(),
+            2,
+            "failing owner must short-circuit all 3 items without repeating owner_list retries"
+        );
         let mixed_json: serde_json::Value =
             serde_json::from_str(&mixed_resp.into_body().into_string()).unwrap();
         for (idx, item) in mixed_batch.iter().enumerate().take(3) {
@@ -2296,6 +2315,62 @@ mod tests {
             "positive-budget exhaustion must suppress cas_stale_read: {pos_diag}"
         );
 
+        // 5c. Exhausting budget INSIDE the mutation closure itself (e.g., an in-CAS
+        //     `archive_check` origin lookup after a prior retry spent the last budgeted read)
+        //     must also suppress `cas_stale_read` / `cas_contended`.
+        let mutation_key = format!("list:{}", hex_id("e", 3, 64));
+        store.insert(&mutation_key, "[]").unwrap();
+        let mutation_gen = store.lookup(&mutation_key).unwrap().current_generation();
+        let mut mutation_attempts = 0usize;
+        let (mut_result, mut_diagnostic) = with_lookup(
+            Box::new(move |_| {
+                Ok(Some(OriginEntry {
+                    generation: mutation_gen,
+                    body: b"[]".to_vec(),
+                }))
+            }),
+            || {
+                let _cap = crate::kv_origin::scope_request_cap(1);
+                archive_diagnostics::item(|| {
+                    with_stage(Stage::ArchiveAdmissionCas, || {
+                        metadata::update_json_conditionally(
+                            &mutation_key,
+                            5,
+                            "archive admission",
+                            |current: Option<Vec<String>>| {
+                                mutation_attempts += 1;
+                                if mutation_attempts == 1 {
+                                    // Conflict attempt 1 so attempt 2 consumes the sole
+                                    // budgeted origin read on the stale generation.
+                                    let _ = store.insert(&mutation_key, r#"["concurrent"]"#);
+                                    let mut list = current.unwrap_or_default();
+                                    list.push(hex_id("f", 3, 64));
+                                    return Ok(Mutation::Write {
+                                        value: list,
+                                        result: (),
+                                        time_to_live: None,
+                                    });
+                                }
+                                // Attempt 2: tracker now has `StaleRead`; trigger a
+                                // budget-exhausted lookup inside the mutation closure.
+                                crate::kv_origin::lookup("b2-sync:v1:exhausted")
+                                    .map_err(|e| e.to_string())?;
+                                unreachable!("budget was exhausted before closure lookup")
+                            },
+                        )
+                    })
+                })
+            },
+        );
+        assert!(mut_result.is_err());
+        assert_eq!(mutation_attempts, 2);
+        let mut_diag = serde_json::to_value(mut_diagnostic.unwrap()).unwrap();
+        assert_eq!(mut_diag["stage"], "archive_admission_cas");
+        assert!(
+            mut_diag.get("reason").is_none(),
+            "in-mutation budget exhaustion must suppress cas_stale_read: {mut_diag}"
+        );
+
         // 6. Interleaving regression (P1):
         //    (a) An `AlreadyOwned` admission retry must run `archive_check` before returning
         //        `Mutation::Complete(())` so a gate released after claim is never returned as live.
@@ -2399,8 +2474,9 @@ mod tests {
         );
 
         //    (c) Fresh claims replacing any existing admission (including a different
-        //        receipted admission) must require the full origin-backed `archive_check`,
-        //        and a delayed `admit` whose gate was released never overwrites the
+        //        receipted admission) require the full origin-backed `archive_check`
+        //        (verified via `admission_cas_requires_full_gate_check`), and an end-to-end
+        //        replacement retry whose gate was released at origin never overwrites the
         //        retained receipted admission.
         let mut first_owner_item = make_item(42, 17, 42);
         let first_admitted = call(&first_owner_item, "admit");

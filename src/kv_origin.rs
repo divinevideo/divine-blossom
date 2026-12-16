@@ -24,6 +24,7 @@ pub(crate) const ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS: usize = 30;
 thread_local! {
     static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
     static SCOPED_REQUEST_CAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static BUDGET_EXHAUSTION_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Number of KV origin HTTP requests issued in this Compute execution so far.
@@ -31,9 +32,16 @@ pub(crate) fn request_count() -> usize {
     ORIGIN_REQUEST_COUNT.with(Cell::get)
 }
 
+/// Number of KV origin lookups refused because the active scoped request cap
+/// reached zero during this Compute execution.
+pub(crate) fn budget_exhaustion_count() -> usize {
+    BUDGET_EXHAUSTION_COUNT.with(Cell::get)
+}
+
 pub(crate) fn reset_request_count() {
     ORIGIN_REQUEST_COUNT.with(|count| count.set(0));
     SCOPED_REQUEST_CAP.with(|cap| cap.set(None));
+    BUDGET_EXHAUSTION_COUNT.with(|count| count.set(0));
 }
 
 pub(crate) struct OriginRequestCapGuard {
@@ -178,6 +186,7 @@ pub(crate) fn is_budget_exhausted_error(error: &BlossomError) -> bool {
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     if remaining_scoped_request_budget() == Some(0) {
+        BUDGET_EXHAUSTION_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         return Err(BlossomError::MetadataError(BUDGET_EXHAUSTED_ERROR.into()));
     }
     #[cfg(test)]

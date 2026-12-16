@@ -1184,6 +1184,7 @@ fn with_json_store_io<R>(
     let origin_unconfigured = std::cell::Cell::new(0u32);
     let conflicts = std::cell::Cell::new(0u32);
     let budget_exhausted = std::cell::Cell::new(false);
+    let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
     let confirmed_body = std::cell::RefCell::new(None::<String>);
     // Only an origin read can confirm the generation: the edge copy is what may be stale.
     // Paths that did not opt in never confirm, so they can never overwrite.
@@ -1348,6 +1349,8 @@ fn with_json_store_io<R>(
         );
     }
     if result.is_err() {
+        let hit_budget_exhaustion = budget_exhausted.get()
+            || crate::kv_origin::budget_exhaustion_count() > budget_exhaustions_before;
         if let Some(route) = diagnostic_route {
             if route.starts_with("archive_") {
                 crate::request_log::emit_archive_cas_failure(
@@ -1357,7 +1360,7 @@ fn with_json_store_io<R>(
                     origin_reads.get(),
                     origin_errors.get(),
                     origin_unconfigured.get(),
-                    budget_exhausted.get(),
+                    hit_budget_exhaustion,
                 );
             } else {
                 crate::request_log::emit_transcode_cas_failure(
@@ -1370,7 +1373,7 @@ fn with_json_store_io<R>(
                 );
             }
         }
-        if !budget_exhausted.get() {
+        if !hit_budget_exhaustion {
             match tracker.borrow().pattern() {
                 Some(CasRetryPattern::StaleRead) => note(Reason::CasStaleRead),
                 Some(CasRetryPattern::Contended) => note(Reason::CasContended),
@@ -2920,6 +2923,21 @@ pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<
     add_archive_user_hashes_observing(owner, hashes, &[]).map(|_| ())
 }
 
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_OWNER_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn archive_owner_list_call_count() -> usize {
+    ARCHIVE_OWNER_LIST_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_archive_owner_list_call_count() {
+    ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(0));
+}
+
 /// Like [`add_archive_user_hashes`], and also returns which hashes from
 /// `observe_present` are present in the observed `list:<owner>` entry so a
 /// multi-item batch can skip redundant lookups for sibling items of the same owner.
@@ -2928,6 +2946,8 @@ pub(crate) fn add_archive_user_hashes_observing(
     hashes: &[String],
     observe_present: &[String],
 ) -> Result<Vec<String>> {
+    #[cfg(test)]
+    ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(count.get().saturating_add(1)));
     let key = format!("list:{}", owner.to_lowercase());
     with_json_store_io(
         &key,
