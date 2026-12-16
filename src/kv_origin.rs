@@ -165,13 +165,20 @@ pub(crate) fn origin_readable_for_config(store_configured: bool, token_present: 
     store_configured && token_present && crate::request_bindings::can_read_secret(TOKEN_SECRET)
 }
 
+/// Error message returned when the active scoped KV origin request cap reaches zero.
+const BUDGET_EXHAUSTED_ERROR: &str = "KV origin backend request budget exhausted";
+
+/// Whether `error` was produced because this invocation's scoped KV origin request
+/// budget reached zero (distinguishing budget exhaustion from transport failures).
+pub(crate) fn is_budget_exhausted_error(error: &BlossomError) -> bool {
+    matches!(error, BlossomError::MetadataError(msg) if msg == BUDGET_EXHAUSTED_ERROR)
+}
+
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     if remaining_scoped_request_budget() == Some(0) {
-        return Err(BlossomError::MetadataError(
-            "KV origin backend request budget exhausted".into(),
-        ));
+        return Err(BlossomError::MetadataError(BUDGET_EXHAUSTED_ERROR.into()));
     }
     #[cfg(test)]
     if let Some(result) = test_origin::lookup(key) {

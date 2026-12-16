@@ -292,6 +292,20 @@ fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<s
     Ok(serde_json::json!({"receipt":receipt}))
 }
 
+/// Whether the `ArchiveAdmissionCas` closure must run the full origin-backed
+/// `parent_gate::archive_check` rather than the zero-origin edge-only fence check.
+/// Only a fresh uncontended claim on a record with no prior admission can skip
+/// the duplicate origin lookup on attempt 0; `AlreadyOwned` retries, any
+/// replacement of an existing admission (receipted or unreceipted), and all
+/// CAS retries run the full gate check.
+fn admission_cas_requires_full_gate_check(
+    newly_claimed: bool,
+    cas_attempt: usize,
+    existing_admission: Option<&Item>,
+) -> bool {
+    !newly_claimed || cas_attempt > 0 || existing_admission.is_some()
+}
+
 fn admit_with_prebatch(
     i: &Item,
     copy: bool,
@@ -333,17 +347,11 @@ fn admit_with_prebatch(
     with_stage(Stage::ArchiveAdmissionCas, || metadata::update_json_conditionally(&key(&i.sha256), 5, "archive admission", |current| {
         owner_allowed(&i.sha256, &i.owner).map_err(|e| e.to_string())?;
         let mut record: Record = current.unwrap_or_default();
-        // Fresh uncontended claims avoid a duplicate origin lookup on attempt 0 while
-        // still enforcing edge-visible erasure/release fences. Retried/AlreadyOwned
-        // claims, no-op completions, unreceipted-admission replacements, and CAS
-        // retries all run the full origin-backed parent gate check.
-        let needs_full_gate_check = !newly_claimed
-            || cas_attempt > 0
-            || record.admission.as_ref() == Some(&admitted)
-            || record.admission.as_ref().is_some_and(|existing| {
-                existing.attempt != admitted.attempt
-                    && !record.receipts.contains_key(&existing.owner)
-            });
+        let needs_full_gate_check = admission_cas_requires_full_gate_check(
+            newly_claimed,
+            cas_attempt,
+            record.admission.as_ref(),
+        );
         if needs_full_gate_check {
             parent_gate::archive_check(&i.sha256, &i.attempt, &generation)
                 .map_err(|e| e.to_string())?;
@@ -2389,6 +2397,98 @@ mod tests {
                 .is_none(),
             "register must not persist blob metadata after parent gate was released"
         );
+
+        //    (c) Fresh claims replacing any existing admission (including a different
+        //        receipted admission) must require the full origin-backed `archive_check`,
+        //        and a delayed `admit` whose gate was released never overwrites the
+        //        retained receipted admission.
+        let mut first_owner_item = make_item(42, 17, 42);
+        let first_admitted = call(&first_owner_item, "admit");
+        assert_eq!(first_admitted["items"][0]["ok"], true);
+        first_owner_item.generation = Some(
+            first_admitted["items"][0]["result"]["generation"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        first_owner_item.bucket = Some("b2".into());
+        first_owner_item.file_id = Some("fixture-version".into());
+        assert_eq!(
+            with_lookup(Box::new(fixture_origin), || call(&first_owner_item, "register"))["items"]
+                [0]["ok"],
+            true
+        );
+        let retained_before = read(&first_owner_item.sha256).unwrap().admission.clone();
+        assert!(retained_before.is_some());
+        assert!(!admission_cas_requires_full_gate_check(true, 0, None));
+        assert!(admission_cas_requires_full_gate_check(
+            true,
+            0,
+            retained_before.as_ref()
+        ));
+        assert!(admission_cas_requires_full_gate_check(false, 0, None));
+        assert!(admission_cas_requires_full_gate_check(true, 1, None));
+
+        let mut second_owner_item = make_item(42, 18, 43);
+        second_owner_item.sha256 = first_owner_item.sha256.clone();
+        // End-to-end check: when origin already released second_owner_item's attempt after
+        // claim while edge shows a stale gate, replacing the receipted admission is rejected
+        // inside `ArchiveAdmissionCas` and `retained_before` stays intact.
+        let shared_gate_key = format!("b2-sync:v1:{}", second_owner_item.sha256);
+        let shared_gate_for_origin = shared_gate_key.clone();
+        let replace_attempt = second_owner_item.attempt.clone();
+        let replace_origin_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let replace_origin_cb = replace_origin_reads.clone();
+        store
+            .insert(
+                &shared_gate_key,
+                serde_json::json!({
+                    "state": "copying",
+                    "attempt_id": "0".repeat(32),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let replace_resp = with_lookup(
+            Box::new(move |k| {
+                if k == shared_gate_for_origin {
+                    let n = replace_origin_cb.get() + 1;
+                    replace_origin_cb.set(n);
+                    if n == 1 {
+                        return Ok(Some(OriginEntry {
+                            generation: 700,
+                            body: serde_json::json!({
+                                "state": "copying",
+                                "attempt_id": replace_attempt,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        }));
+                    }
+                    return Ok(Some(OriginEntry {
+                        generation: 701,
+                        body: serde_json::json!({
+                            "state": "released",
+                            "version": 1,
+                            "settled_attempt_id": replace_attempt,
+                            "released_from_generation": "700",
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    }));
+                }
+                fixture_origin(k)
+            }),
+            || call(&second_owner_item, "admit"),
+        );
+        assert_eq!(replace_origin_reads.get(), 2);
+        assert_eq!(replace_resp["items"][0]["ok"], false);
+        assert_eq!(replace_resp["items"][0]["error"], "retry");
+        assert_eq!(
+            replace_resp["items"][0]["diagnostic"],
+            serde_json::json!({"stage": "archive_admission_cas", "reason": "released"})
+        );
+        assert_eq!(read(&first_owner_item.sha256).unwrap().admission, retained_before);
     }
 
 }

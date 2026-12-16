@@ -1288,7 +1288,7 @@ fn with_json_store_io<R>(
                         // Stop retrying against a known-stale edge once this invocation's
                         // scoped origin budget is spent; falling through to edge would burn
                         // doomed writes and misclassify exhaustion as `cas_stale_read`.
-                        if crate::kv_origin::remaining_scoped_request_budget() == Some(0) {
+                        if crate::kv_origin::is_budget_exhausted_error(&error) {
                             budget_exhausted.set(true);
                             return Err(format!("Failed to load {operation}: {error}"));
                         }
@@ -2921,7 +2921,7 @@ pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<
 }
 
 /// Like [`add_archive_user_hashes`], and also returns which hashes from
-/// `observe_present` are present in the confirmed `list:<owner>` entry so a
+/// `observe_present` are present in the observed `list:<owner>` entry so a
 /// multi-item batch can skip redundant lookups for sibling items of the same owner.
 pub(crate) fn add_archive_user_hashes_observing(
     owner: &str,
