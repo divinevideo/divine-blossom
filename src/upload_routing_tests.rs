@@ -128,6 +128,12 @@ fn canonical_upload_routing_contract() {
             })
             .to_string();
             store.insert(&key, value.as_str()).unwrap();
+            if allowed {
+                // Start each allowed re-upload with no ref or list entry, so
+                // the checks below see this iteration's writes only.
+                let _ = store.delete(&format!("refs:{hash}"));
+                let _ = store.delete(&format!("list:{uploader}"));
+            }
             let generation = store.lookup(&key).unwrap().current_generation();
             let mut record =
                 UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
