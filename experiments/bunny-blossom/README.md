@@ -114,7 +114,7 @@ proves nothing. Keep cutover blocked while non-B2 copies remain, coverage is unc
 can recreate them. Only then retire both settings on all instances and test erasure with a synthetic
 account.
 
-**Production admin vanish cutover also remains blocked on three vanish-contract parity gates:**
+**Production admin vanish cutover also remains blocked on four vanish-contract parity gates:**
 
 - **Derived-audio references (`audio_map:*`, `audio_refs:*`):** Bunny does not yet track or enforce
   Fastly's source-video reference counts for shared derived audio during erasure. Both
@@ -132,6 +132,14 @@ account.
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)). Keep production admin vanish
   cutover blocked until retryable audit delivery is implemented and verified to block terminal HTTP
   `200` `vanished: true` when delivery fails.
+- **B2 KV catalog version history (`B2Catalog` only):** `B2Catalog` purges all object versions and
+  delete markers for `owners/`, `owner_cleanup/`, `vanish/`, `purge/`, and `vanish_cursor/` keys,
+  but overwriting canonical `blob/<hash>.json` (and ordinary deletes of auxiliary `owner_writes/` /
+  `recent/` / `writers/` keys) leaves non-current versions in a versioned B2 KV bucket that can
+  still link a vanished account to prior hashes. Keep production `B2Catalog` vanish cutover blocked
+  until non-current `blob/` and auxiliary KV version cleanup is implemented and verified for both
+  historical and future writes (or production uses `SqlCatalog` / verified single-version KV storage
+  with reconciled historical metadata), preserving holds and audit obligations.
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
@@ -335,4 +343,7 @@ adapter before cutting over canonical `media.divine.video` DNS.
   audit delivery (`/audit/vanish`,
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)), required before enabling
   production `POST /admin/api/vanish` cutover.
+- B2 KV catalog non-current version cleanup for `blob/<hash>.json` and auxiliary KV keys when using
+  `B2Catalog` on a versioned B2 KV bucket (or use `SqlCatalog` / verified single-version KV storage
+  with reconciled historical metadata).
 - Production durability validation of the selected SQL primary under failover and sustained load.
