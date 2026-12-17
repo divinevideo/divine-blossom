@@ -4072,14 +4072,15 @@ Deno.test("admin vanish retries a bucket mismatch before crediting an empty B2 l
     equal(body.fully_deleted, 0);
     equal(body.errors, 1);
     equal(listed, []);
-    equal(ctx.purger.purged, []);
+    // CDN invalidation runs immediately even when B2 eraser authorization fails.
+    equal(ctx.purger.purged, [hash]);
     equal((await ctx.catalog.get(hash))?.cleanupPending, true);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
     const retry = await post("media-id");
     equal(retry.status, 200);
     equal((await retry.json()).fully_deleted, 1);
     equal(listed, ["media-id"]);
-    equal(ctx.purger.purged, [hash]);
+    equal(ctx.purger.purged, [hash, hash]);
     equal(await ctx.catalog.countPendingVanish(owner), 0);
   } finally {
     ctx.db.close();
@@ -4736,3 +4737,103 @@ for (
     }
   });
 }
+
+Deno.test("CDN purge runs immediately on partial, throwing, and held B2 vanish erasures while job stays pending", async () => {
+  for (const mode of ["partial", "throwing", "held"] as const) {
+    const { db, catalog, blobs, purger, hash, owner, vanish, upload, now } =
+      await publicationFixture();
+    try {
+      equal((await upload()).status, 201);
+      let attempts = 0;
+      const origDeletePrefix = blobs.deletePrefix.bind(blobs);
+      blobs.deletePrefix = (prefix) => {
+        attempts++;
+        if (mode === "partial" && attempts === 1) {
+          return Promise.resolve({ deleted: 1, remaining: true });
+        }
+        if (mode === "throwing" && attempts === 1) {
+          return Promise.reject(new Error("B2 temporary outage"));
+        }
+        return origDeletePrefix(prefix);
+      };
+
+      if (mode === "held") {
+        // Simulate a legal hold arriving after the last-owner detachment commits.
+        const row = (await catalog.get(hash))!;
+        equal(
+          await catalog.cas(
+            hash,
+            row.revision,
+            {
+              ...row,
+              revision: row.revision + 1,
+              owners: [],
+              status: "deleted",
+              cleanupPending: true,
+              held: true,
+              deletedAt: now,
+            },
+            {
+              purge: {
+                reason: "admin_vanish",
+                deleteB2: true,
+                createdAt: now,
+                vanishOwner: owner,
+              },
+            },
+          ),
+          true,
+        );
+      }
+
+      const first = await vanish();
+      const firstBody = await first.json();
+      // CDN invalidation must run on the very first attempt regardless of B2 error/remaining/hold.
+      equal(purger.purged, [hash]);
+      equal(firstBody.vanished, false);
+      equal(firstBody.fully_deleted, 0);
+      equal((await catalog.get(hash))?.cleanupPending, true);
+      equal((await catalog.listPendingVanishPurges(owner, 10)).length, 1);
+
+      if (mode === "partial") {
+        equal(first.status, 202);
+        equal(firstBody.pending, 1);
+        equal(firstBody.errors, 0);
+        equal(attempts, 1);
+      } else if (mode === "throwing") {
+        equal(first.status, 500);
+        equal(firstBody.pending, 0);
+        equal(firstBody.errors, 1);
+        equal(attempts, 1);
+      } else {
+        equal(first.status, 202);
+        equal(firstBody.pending, 1);
+        equal(firstBody.errors, 0);
+        equal(attempts, 0);
+        const heldRow = (await catalog.get(hash))!;
+        equal(
+          await catalog.cas(hash, heldRow.revision, {
+            ...heldRow,
+            revision: heldRow.revision + 1,
+            held: false,
+          }),
+          true,
+        );
+      }
+
+      const retry = await vanish();
+      const retryBody = await retry.json();
+      equal(retry.status, 200);
+      equal(retryBody.vanished, true);
+      equal(retryBody.fully_deleted, 1);
+      equal(retryBody.pending, 0);
+      equal(retryBody.errors, 0);
+      equal((await catalog.get(hash))?.cleanupPending, false);
+      equal(await catalog.listPendingVanishPurges(owner, 10), []);
+      equal(blobs.store.has(hash), false);
+      equal(purger.purged, [hash, hash]);
+    } finally {
+      db.close();
+    }
+  }
+});

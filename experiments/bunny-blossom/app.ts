@@ -561,7 +561,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         if (
           !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
-          currentRow.held || currentHolds.length ||
           // An explicit owner DELETE may detach an old gated row. Keep
           // its publication gate intact while draining that deletion.
           (gateBlocksErasure(currentRow) && item.reason !== "owner_delete")
@@ -570,34 +569,46 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           return "deferred";
         }
       }
-      // Moderation can request cleanup while a storage write is in flight.
-      // Purge the CDN now, but keep the physical deletion queued until the
-      // write is reconciled. Explicit owner jobs already checked gates above.
+      // Moderation can request cleanup while a storage write is in flight, and
+      // holds or uncovered storage can defer physical erasure after a committed
+      // deletion. Purge the CDN now, keeping physical deletion queued until
+      // holds/writes clear and B2 erasure finishes.
       const needsErasure = item.deleteB2 &&
         (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
       const deferErasure = needsErasure &&
         (uncoveredStorage || currentHolds.length > 0 || currentRow?.held ||
           (!item.vanishOwner && currentRow && mayStillWrite(currentRow)));
       const allowB2Delete = needsErasure && !deferErasure;
+      let b2Remaining = false;
+      let b2Error: unknown = null;
       if (allowB2Delete) {
-        if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
-        const res = await config.blobs.deletePrefix(item.hash, async () => {
-          const [latest, holds] = await Promise.all([
-            config.catalog.get(item.hash),
-            config.catalog.getQuarantineHolds(item.hash),
-          ]);
-          return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
-            holds.length === 0;
-        });
-        if (res.remaining) {
-          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-          return "deferred";
+        try {
+          if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
+          const res = await config.blobs.deletePrefix(item.hash, async () => {
+            const [latest, holds] = await Promise.all([
+              config.catalog.get(item.hash),
+              config.catalog.getQuarantineHolds(item.hash),
+            ]);
+            return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
+              holds.length === 0;
+          });
+          b2Remaining = res.remaining;
+        } catch (err) {
+          b2Error = err;
         }
       }
+      // Always invalidate cached copies once deletion has committed, even if
+      // B2 erasure failed or needs more batches. Keep cleanupPending and the
+      // durable purge job until both B2 erasure and CDN purge succeed.
       if (!config.purger) throw new Error("CDN purge unavailable");
       await config.purger.purgeHash(item.hash);
-      if (deferErasure) {
-        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+      if (b2Error !== null) throw b2Error;
+      if (b2Remaining || deferErasure) {
+        await config.catalog.deferPurge(
+          item.id,
+          item.attempts + 1,
+          now() + (b2Remaining ? 5 : 60),
+        );
         return "deferred";
       }
       if (allowB2Delete && currentRow) {
