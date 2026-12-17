@@ -110,9 +110,10 @@ fn canonical_upload_routing_contract() {
         let hash = hex::encode(Sha256::digest(b"synthetic image"));
         let store = crate::metadata::open_store().unwrap();
         let key = format!("blob:{hash}");
+        let refs_key = format!("refs:{hash}");
         let uploader = upload_request_pubkey();
+        let list_key = format!("list:{uploader}");
         let other_owner = "b".repeat(64);
-        // Refusals run first so the re-uploader checks below start from no refs.
         for (owner, status, allowed) in [
             (other_owner.as_str(), "banned", false),
             (other_owner.as_str(), "deleted", false),
@@ -128,12 +129,6 @@ fn canonical_upload_routing_contract() {
             })
             .to_string();
             store.insert(&key, value.as_str()).unwrap();
-            if allowed {
-                // Start each allowed re-upload with no ref or list entry, so
-                // the checks below see this iteration's writes only.
-                let _ = store.delete(&format!("refs:{hash}"));
-                let _ = store.delete(&format!("list:{uploader}"));
-            }
             let generation = store.lookup(&key).unwrap().current_generation();
             let mut record =
                 UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
@@ -150,10 +145,17 @@ fn canonical_upload_routing_contract() {
                 .unwrap()
                 .contains(&hash);
             if allowed {
-                let resp = result.unwrap();
+                let mut resp = result.unwrap();
                 assert_eq!(resp.get_status(), StatusCode::OK, "{status} reupload");
+                let descriptor: blossom::BlobDescriptor =
+                    serde_json::from_str(&resp.take_body().into_string()).unwrap();
+                assert_eq!(descriptor.sha256, hash);
+                assert_eq!(descriptor.uploaded, Some(1_767_225_600));
                 assert!(refs.contains(&uploader), "{status} reupload adds a ref");
                 assert!(listed, "{status} reupload lists the blob for the uploader");
+                // The next case must observe writes from its own upload.
+                store.delete(&refs_key).unwrap();
+                store.delete(&list_key).unwrap();
             } else {
                 let error = result.expect_err("hidden or deleted media must refuse reupload");
                 assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");

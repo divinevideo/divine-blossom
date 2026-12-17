@@ -37,15 +37,14 @@ class UploadService(BaseHTTPRequestHandler):
 
     def handle_upload(self):
         self.connection.settimeout(5)
+        body = self.rfile.read(int(self.headers['Content-Length']))
         if self.server.case in GCS_WRITE_CASES and self.path.startswith('/synthetic/'):
             # GCS accepts object writes in these cases.
-            self.rfile.read(int(self.headers['Content-Length']))
-            self.server.observed.append((self.command, self.path))
+            self.server.observed.append((self.command, self.path, body, self.headers.get('Content-Type')))
             self.send_response(200)
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.observed.append((self.command, self.path, body, self.headers.get('Content-Type'),
                                      bool(self.headers.get('Authorization', '').startswith('Nostr '))))
         mismatch = self.server.case == 'hash_mismatch'
@@ -150,7 +149,8 @@ format = "json"
                         body = json.dumps({'sha256': 'a' * 64}, separators=(',', ':')).encode()
                         expected = [('POST', '/upload/synthetic/complete', body, 'application/json', True)]
                     elif case == 'inline_new_blob':
-                        expected = [('PUT', '/synthetic/' + hashlib.sha256(b'synthetic image').hexdigest())]
+                        body = b'synthetic image'
+                        expected = [('PUT', '/synthetic/' + hashlib.sha256(body).hexdigest(), body, 'image/jpeg')]
                     # Inline uploads of bytes with an existing record neither
                     # probe nor write storage: the record answers on its own.
                     if server.observed[before:] != expected:
