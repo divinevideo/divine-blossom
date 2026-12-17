@@ -161,16 +161,21 @@ pub(crate) fn unlink_owner(hash: &str, owner: &str) -> Result<()> {
 // Every value of this permanent marker denies archive writes. Only the pending
 // state permits another signed unlink, including after the last list entry is gone.
 pub(crate) fn begin_unlink(hash: &str, owner: &str) -> Result<()> {
-    metadata::open_store()?
-        .insert(&removed_owner_key(hash, owner), "unlink_pending")
-        .map_err(|_| unavailable())?;
+    let store = metadata::open_store()?;
+    write_unlink_marker("unlink_pending", |value| store.insert(&removed_owner_key(hash, owner), value))?;
     retire_owner_record(hash, owner)
 }
 
 pub(crate) fn finish_unlink(hash: &str, owner: &str) -> Result<()> {
-    metadata::open_store()?
-        .insert(&removed_owner_key(hash, owner), "true")
-        .map_err(|_| unavailable())
+    let store = metadata::open_store()?;
+    write_unlink_marker("true", |value| store.insert(&removed_owner_key(hash, owner), value))
+}
+
+fn write_unlink_marker(
+    value: &'static str,
+    mut insert: impl FnMut(&'static str) -> std::result::Result<(), KVStoreError>,
+) -> Result<()> {
+    metadata::retry_throttled_write(|| insert(value)).map_err(|_| unavailable())
 }
 
 fn retire_owner_record(hash: &str, owner: &str) -> Result<()> {
@@ -276,6 +281,7 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
 }
 enum PrebatchOwnerOutcome {
     Registered(BTreeSet<String>),
+    RecheckOrigin,
     Denied {
         hash: String,
         diagnostic: Option<archive_diagnostics::Diagnostic>,
@@ -349,7 +355,8 @@ fn admit_with_prebatch(
         return Err(denied());
     }
     // Register ownership before bytes are admitted so vanish can discover the in-flight hash.
-    match prebatch.and_then(|map| map.get(&i.owner)) {
+    let outcome = prebatch.and_then(|map| map.get(&i.owner));
+    match outcome {
         Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
         Some(PrebatchOwnerOutcome::Denied { hash, diagnostic }) if hash == &i.sha256 => {
             archive_diagnostics::restore(*diagnostic);
@@ -361,6 +368,10 @@ fn admit_with_prebatch(
         }
         _ => {
             with_stage(Stage::OwnerList, || {
+                // A primary hit on retry must not erase the batch's origin denial.
+                if matches!(outcome, Some(PrebatchOwnerOutcome::RecheckOrigin)) {
+                    owner_allowed_at_origin(&i.sha256, &i.owner)?;
+                }
                 metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))
             })?;
         }
@@ -854,6 +865,8 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                         prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::Denied {
                             hash: hash.clone(), diagnostic,
                         });
+                    } else {
+                        prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::RecheckOrigin);
                     }
                 }
                 Err(_) => {
@@ -961,6 +974,23 @@ mod tests {
             bucket: None,
         }
     }
+    #[test]
+    fn archive_unlink_finalization_retries_throttle_only() {
+        let mut attempts = 0;
+        write_unlink_marker("true", |value| {
+            assert_eq!(value, "true");
+            attempts += 1;
+            if attempts == 1 { Err(KVStoreError::TooManyRequests) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        let mut attempts = 0;
+        assert!(write_unlink_marker("true", |_| {
+            attempts += 1;
+            Err(KVStoreError::ItemPreconditionFailed)
+        }).is_err());
+        assert_eq!(attempts, 1);
+    }
+
     #[test]
     fn archive_input_rejects_unbounded_or_malformed_identities() {
         let mut i = sample("a", "b", "c");
@@ -2261,6 +2291,12 @@ mod tests {
             (vec![blocked.clone()], false),
             (vec![blocked.clone(), sibling.clone()], false),
         ] {
+            if items.len() > 1 {
+                // The blocked hash alone can complete at the edge without
+                // a conditional write. Its sibling still needs a redirect.
+                store.insert(&format!("list:{}", blocked.owner),
+                    serde_json::to_string(&[&blocked.sha256]).unwrap()).unwrap();
+            }
             let marker = marker.clone();
             metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(true));
             let response = with_lookup(Box::new(move |key| {

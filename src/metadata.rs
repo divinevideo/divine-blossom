@@ -1310,13 +1310,22 @@ fn with_json_store_io<R>(
             }
         },
         &mut |value, generation, time_to_live| {
-            let insert = match generation {
-                Some(generation) => store.build_insert().if_generation_match(generation),
-                None => store.build_insert().mode(InsertMode::Add),
+            let insert = || {
+                let builder = match generation {
+                    Some(generation) => store.build_insert().if_generation_match(generation),
+                    None => store.build_insert().mode(InsertMode::Add),
+                };
+                match time_to_live {
+                    Some(ttl) => builder.time_to_live(ttl),
+                    None => builder,
+                }
             };
-            let insert = match time_to_live {
-                Some(ttl) => insert.time_to_live(ttl),
-                None => insert,
+            // A fast erasure pass advances the fence and prunes the same
+            // list within one rate window. Keep the exact generation on retry.
+            let written = if fallback_policy.is_some_and(|p| p.route == "vanish_list") {
+                retry_throttled_write(|| insert().execute(key, value.as_str()))
+            } else {
+                insert().execute(key, value)
             };
             match observe_kv(
                 if generation.is_some() {
@@ -1324,7 +1333,7 @@ fn with_json_store_io<R>(
                 } else {
                     KvOperation::InsertAdd
                 },
-                insert.execute(key, value),
+                written,
             ) {
                 Ok(()) => Ok(true),
                 Err(KVStoreError::ItemPreconditionFailed) => {
