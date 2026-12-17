@@ -238,6 +238,32 @@ fn canonical_upload_routing_contract() {
                 store.delete(&key).unwrap();
             }
         }
+        // When this edge cannot read the published record yet, that record's
+        // own state decides.
+        crate::metadata::open_store().unwrap().delete(&key).unwrap();
+        for (status, allowed) in [
+            ("banned", false),
+            ("deleted", false),
+            ("restricted", false),
+            ("active", true),
+        ] {
+            let published: BlobMetadata = serde_json::from_value(serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            }))
+            .unwrap();
+            let result = require_published_record_eligible(&hash, &uploader, published);
+            if allowed {
+                assert_eq!(
+                    result.unwrap().owner,
+                    other_owner,
+                    "{status} published record"
+                );
+            } else {
+                let error = result.expect_err("a refused published record must refuse the upload");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
+            }
+        }
         return;
     }
     if case == "dedupe" {
