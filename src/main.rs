@@ -4891,8 +4891,9 @@ fn require_published_record_eligible(
     if let Some(metadata) = require_upload_eligible(hash, uploader)? {
         return Ok(metadata);
     }
-    // This edge cannot read the record yet. The check above found no tombstone
-    // or quarantine hold, so the record's own state decides.
+    // The read above found no record although publication just did: it has
+    // not reached this edge yet, or was erased in between. No tombstone or
+    // quarantine hold was found, so the published record's own state decides.
     let outcome = existing_blob_upload_eligibility(Some(&published), false, false, uploader);
     upload_eligibility_result(&hash.to_ascii_lowercase(), uploader, outcome)?;
     Ok(published)
