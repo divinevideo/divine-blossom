@@ -4887,7 +4887,7 @@ fn require_published_record_eligible(
     uploader: &str,
     published: BlobMetadata,
 ) -> Result<BlobMetadata> {
-    use blossom_core::upload_eligibility::existing_blob_upload_eligibility;
+    use blossom_core::upload_eligibility::{existing_blob_upload_eligibility, UploadEligibility};
     let hash = hash.to_ascii_lowercase();
     // Tombstones, quarantine holds, and this edge's copy of the record.
     let current = require_upload_eligible(&hash, uploader)?;
@@ -4897,6 +4897,11 @@ fn require_published_record_eligible(
     upload_eligibility_result(&hash, uploader, outcome)?;
     if let Some(metadata) = current {
         return Ok(metadata);
+    }
+    // This edge has no record although publication just found one: either it
+    // has not arrived yet, or it was erased since. An erasure fence refuses.
+    if crate::metadata::blob_metadata_erased(&hash)? {
+        upload_eligibility_result(&hash, uploader, UploadEligibility::Deleted)?;
     }
     Ok(published)
 }

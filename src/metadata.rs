@@ -2114,6 +2114,26 @@ pub(crate) fn create_blob_metadata(metadata: &BlobMetadata) -> Result<Option<Blo
     Ok(existing)
 }
 
+/// Whether `blob:<hash>` holds the JSON `null` erasure fence. Readers that parse
+/// the record return `None` for both a fence and a missing key; this tells them
+/// apart. The KV origin is checked when configured, then this edge.
+pub(crate) fn blob_metadata_erased(hash: &str) -> Result<bool> {
+    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+    let is_fence = |body: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| value.is_null())
+    };
+    if let Some(Some(entry)) = crate::kv_origin::lookup(&key)? {
+        return Ok(is_fence(&entry.body));
+    }
+    match observe_kv(KvOperation::Lookup, open_store()?.lookup(&key)) {
+        Ok(mut lookup) => Ok(is_fence(&lookup.take_body_bytes())),
+        Err(KVStoreError::ItemNotFound) => Ok(false),
+        Err(error) => Err(BlossomError::MetadataError(format!(
+            "Failed to lookup metadata: {error}"
+        ))),
+    }
+}
+
 /// Store blob metadata and return the actual committed `BlobMetadata` after
 /// merging concurrent monotonic fields (`video_encoding_allowed`,
 /// `archive_storage`, and newer inline transcode generations).

@@ -280,6 +280,13 @@ fn canonical_upload_routing_contract() {
         let error = require_published_record_eligible(&hash, &uploader, banned)
             .expect_err("a banned published record must refuse over an active edge copy");
         assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // An erasure fence in place of the record refuses reuse of the copy
+        // that publication read before the erasure.
+        store.insert(&key, "null").unwrap();
+        let active: BlobMetadata = serde_json::from_value(record("active")).unwrap();
+        let error = require_published_record_eligible(&hash, &uploader, active)
+            .expect_err("an erased record must refuse the upload");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
         return;
     }
     if case == "dedupe" {
