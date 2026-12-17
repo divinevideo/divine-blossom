@@ -1016,9 +1016,9 @@ Deno.test("a stale timestamped B2 owner key cannot duplicate a retried upload", 
   equal(stale.nextCursor, null);
 });
 
-Deno.test("a confirmed B2 unlink is credited when secondary cleanup fails", async () => {
-  for (const path of ["/owners/", "/writers/"]) {
-    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+Deno.test("a confirmed B2 unlink is credited and requires physical owner-index removal before vanish completes", async () => {
+  for (const path of ["/owners/", "/owner_cleanup/", "/writers/"]) {
+    const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
     let interrupt = false;
     const catalog = new B2Catalog({
       region: "us-east-005",
@@ -1036,11 +1036,121 @@ Deno.test("a confirmed B2 unlink is credited when secondary cleanup fails", asyn
     });
     const other = "c".repeat(64);
     equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] }), true);
+    const ownerKeys = () =>
+      Array.from(objects.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`));
+    const cleanupKeys = () =>
+      Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`));
+    equal(ownerKeys().length, 1);
+
     interrupt = true;
-    const result = await requestAdminVanish(catalog);
+    const first = await requestAdminVanish(catalog);
+    const firstBody = await first.json();
     equal((await catalog.get(HASH))?.owners, [other]);
-    equal((await result.json()).unlinked, 1);
-    equal((await (await requestAdminVanish(catalog)).json()).unlinked, 0);
+    equal(firstBody.unlinked, 1);
+
+    if (path === "/writers/") {
+      equal(first.status, 200);
+      equal(firstBody.vanished, true);
+      equal(firstBody.pending, 0);
+      equal(ownerKeys(), []);
+      equal(cleanupKeys(), []);
+      const retry = await requestAdminVanish(catalog);
+      const retryBody = await retry.json();
+      equal(retry.status, 200);
+      equal(retryBody.unlinked, 0);
+      continue;
+    }
+
+    // While index cleanup failed and its writer lease is retained, vanish must not certify 200.
+    equal(first.status, 202);
+    equal(firstBody.vanished, false);
+    equal(firstBody.pending > 0, true);
+    equal(cleanupKeys().length, 1);
+    if (path === "/owners/") equal(ownerKeys().length, 1);
+
+    // Storage recovers, but the retained lease still fences stale deletes until expiry.
+    interrupt = false;
+    const beforeExpiry = await requestAdminVanish(catalog);
+    const beforeExpiryBody = await beforeExpiry.json();
+    equal(beforeExpiry.status, 202);
+    equal(beforeExpiryBody.vanished, false);
+    equal(beforeExpiryBody.unlinked, 0);
+    equal(beforeExpiryBody.pending > 0, true);
+    if (path === "/owners/") equal(ownerKeys().length, 1);
+
+    // Once the lease expires, retry physically removes the stale owner key and completes vanish.
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 121_000;
+      const recovered = await requestAdminVanish(catalog);
+      const recoveredBody = await recovered.json();
+      equal(recovered.status, 200);
+      equal(recoveredBody.vanished, true);
+      equal(recoveredBody.unlinked, 0);
+      equal(recoveredBody.pending, 0);
+      equal(ownerKeys(), []);
+      equal(cleanupKeys(), []);
+    } finally {
+      Date.now = clock;
+    }
+  }
+});
+
+Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership generation", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  let interruptOwnersDelete = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (
+      interruptOwnersDelete && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes("/owners/")
+    ) {
+      return Promise.reject(new Error("interrupted owner key delete"));
+    }
+    return fetcher(input, init);
+  });
+  const other = "c".repeat(64);
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] }), true);
+  interruptOwnersDelete = true;
+  const first = await requestAdminVanish(catalog);
+  equal(first.status, 202);
+  equal(
+    Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`)).length,
+    1,
+  );
+  interruptOwnersDelete = false;
+
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 121_000;
+    // OWNER re-claims the same hash at the same uploaded timestamp before cleanup drains.
+    const current = (await catalog.get(HASH))!;
+    equal(
+      await catalog.cas(HASH, current.revision, {
+        ...current,
+        revision: current.revision + 1,
+        owners: [other, OWNER],
+      }),
+      true,
+    );
+    // Draining the old cleanup marker must clear the obsolete marker without deleting the live key.
+    await catalog.drainOwnerIndexCleanup(OWNER, 10);
+    equal(await catalog.countPendingVanish(OWNER), 0);
+    equal(
+      Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`)),
+      [],
+    );
+    equal(
+      Array.from(objects.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`)).length,
+      1,
+    );
+    equal((await catalog.list(OWNER, 10)).items.map((r) => r.hash), [HASH]);
+  } finally {
+    Date.now = clock;
   }
 });
 

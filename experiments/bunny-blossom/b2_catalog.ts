@@ -238,11 +238,11 @@ export class B2Catalog implements Catalog {
     }
   }
 
-  private async deleteObject(relKey: string, deadline?: number): Promise<void> {
+  private async deleteObject(relKey: string, deadline?: number): Promise<boolean> {
     const signed = await this.aws.sign(this.objectUrl(relKey), { method: "DELETE" });
     // After signing, leave a full request timeout before another writer
     // can reuse the same index key. A stale index is safer than a late DELETE.
-    if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return;
+    if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return false;
     const res = await this.fetcher(signed, {
       redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
@@ -251,6 +251,7 @@ export class B2Catalog implements Catalog {
     if (!res.ok && res.status !== 404) {
       throw new Error(`B2 KV delete failed (${res.status}) for ${relKey}`);
     }
+    return true;
   }
 
   private async listObjects(
@@ -295,6 +296,109 @@ export class B2Catalog implements Catalog {
 
   private ownerKey(owner: string, uploaded: number, hash: string): string {
     return `owners/${owner}/${revTimestamp(uploaded)}_${hash}`;
+  }
+
+  private ownerCleanupKey(ownerKey: string): string {
+    return `owner_cleanup/${ownerKey.slice("owners/".length)}`;
+  }
+
+  private async acquireWriterClaim(
+    normalizedHash: string,
+  ): Promise<{ claim: string; deadline: number; exclusive: boolean }> {
+    const prefix = `writers/${normalizedHash}/`;
+    const deadline = Date.now() + 120_000;
+    const claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
+    await this.putBytes(claim, "", "application/octet-stream");
+    const active = await this.listObjects(prefix, {
+      startAfter: `${prefix}${Date.now()}_~`,
+      maxKeys: 8,
+    });
+    // A successful reservation can lose its release reply. Ignore only
+    // claims explicitly marked complete by their own writer, never a claim
+    // retained after an ambiguous canonical write.
+    let exclusive = !active.isTruncated && active.keys.includes(claim);
+    for (const key of active.keys) {
+      if (key !== claim && await this.getText(key) !== "released") {
+        exclusive = false;
+        break;
+      }
+    }
+    return { claim, deadline, exclusive };
+  }
+
+  private async releaseWriterClaim(claim: string): Promise<void> {
+    try {
+      await this.deleteObject(claim);
+    } catch {
+      // A late DELETE of this unique key is harmless. When both requests
+      // fail the lease still expires, without undoing a committed write.
+      await this.putBytes(claim, "released", "text/plain").catch(() => {});
+    }
+  }
+
+  private async cleanupStaleOwnerKeys(
+    normalizedOwner: string,
+    staleByHash: Map<string, string[]>,
+  ): Promise<{ pending: number; live: BlobRecord[] }> {
+    let pending = 0;
+    const live: BlobRecord[] = [];
+    await mapWithConcurrency(
+      Array.from(staleByHash.entries()),
+      this.concurrency,
+      async ([hash, keys]) => {
+        const { claim, deadline, exclusive } = await this.acquireWriterClaim(hash);
+        if (!exclusive) {
+          await this.releaseWriterClaim(claim);
+          pending += keys.length;
+          return;
+        }
+        let retainLease = false;
+        try {
+          const latest = await this.get(hash);
+          const canonicalKey = latest && latest.owners.includes(normalizedOwner)
+            ? this.ownerKey(normalizedOwner, latest.uploaded, latest.hash)
+            : null;
+          for (const ownerKey of keys) {
+            const cleanupKey = this.ownerCleanupKey(ownerKey);
+            if (canonicalKey && ownerKey === canonicalKey) {
+              // A newer ownership generation (or an aborted unlink) owns this exact key.
+              // Preserve the owner index key and clear only any obsolete cleanup marker.
+              live.push(latest!);
+              try {
+                if (!await this.deleteObject(cleanupKey, deadline)) {
+                  retainLease = true;
+                  pending++;
+                }
+              } catch {
+                retainLease = true;
+                pending++;
+              }
+              continue;
+            }
+            try {
+              if (
+                await this.deleteObject(ownerKey, deadline) &&
+                await this.deleteObject(cleanupKey, deadline)
+              ) {
+                continue;
+              }
+              retainLease = true;
+              pending++;
+            } catch {
+              retainLease = true;
+              pending++;
+            }
+          }
+        } catch {
+          pending += keys.length;
+        } finally {
+          if (!retainLease) {
+            await this.releaseWriterClaim(claim);
+          }
+        }
+      },
+    );
+    return { pending, live };
   }
 
   private recentKey(uploaded: number, hash: string): string {
@@ -355,24 +459,7 @@ export class B2Catalog implements Catalog {
       // detach different owners from the same snapshot. Advertise this writer
       // under a unique key before reading the revision. Only a sole contender
       // may proceed. A crashed worker's claim ages out without a shared unlock.
-      const prefix = `writers/${normalizedHash}/`;
-      deadline = Date.now() + 120_000;
-      claim = `${prefix}${deadline}_${crypto.randomUUID()}`;
-      await this.putBytes(claim, "", "application/octet-stream");
-      const active = await this.listObjects(prefix, {
-        startAfter: `${prefix}${Date.now()}_~`,
-        maxKeys: 8,
-      });
-      // A successful reservation can lose its release reply. Ignore only
-      // claims explicitly marked complete by their own writer, never a claim
-      // retained after an ambiguous canonical write.
-      exclusive = !active.isTruncated && active.keys.includes(claim);
-      for (const key of active.keys) {
-        if (key !== claim && await this.getText(key) !== "released") {
-          exclusive = false;
-          break;
-        }
-      }
+      ({ claim, deadline, exclusive } = await this.acquireWriterClaim(normalizedHash));
     }
     // Release only on a known outcome. A timed-out PUT can still land,
     // so an ambiguous write retains the claim for the rest of its lease.
@@ -397,13 +484,7 @@ export class B2Catalog implements Catalog {
     // A late obsolete-key DELETE must not race another writer, even after
     // successful publication or withdrawal.
     if (reservation?.retainLease || written === "committed-with-lease") return written !== false;
-    try {
-      await this.deleteObject(claim);
-    } catch {
-      // A late DELETE of this unique key is harmless. When both requests
-      // fail the lease still expires, without undoing a committed write.
-      await this.putBytes(claim, "released", "text/plain").catch(() => {});
-    }
+    await this.releaseWriterClaim(claim);
     return written;
   }
 
@@ -491,6 +572,14 @@ export class B2Catalog implements Catalog {
         "application/octet-stream",
       );
     });
+    // Persist retryable owner-index cleanup markers BEFORE the canonical PUT so
+    // an interrupted DELETE cannot leave an account-to-hash key behind invisibly.
+    const removedOwnerKeys = [...oldOwnerKeys].filter((k) => !newOwnerKeys.has(k));
+    await mapWithConcurrency(
+      removedOwnerKeys,
+      this.concurrency,
+      (k) => this.putBytes(this.ownerCleanupKey(k), "", "application/octet-stream", deadline),
+    );
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
     // The canonical PUT committed. A leftover writer-specific intent
     // delays a clean scan until expiry. It must not strand a reservation
@@ -500,16 +589,23 @@ export class B2Catalog implements Catalog {
       await cleanup().catch(cleanup).catch(() => {});
     });
     // The canonical PUT already committed the unlink. Readers validate
-    // ownership and timestamp, so a stale secondary key cannot undo it.
+    // ownership and timestamp, while vanish drains any retained cleanup marker
+    // after the writer lease expires so stale owner keys are physically removed.
     let retainClaim = false;
-    for (const k of oldOwnerKeys) {
-      if (!newOwnerKeys.has(k)) {
-        ops.push(() =>
-          this.deleteObject(k, deadline).catch(() => {
-            retainClaim = true;
-          })
-        );
-      }
+    for (const k of removedOwnerKeys) {
+      ops.push(async () => {
+        try {
+          if (
+            await this.deleteObject(k, deadline) &&
+            await this.deleteObject(this.ownerCleanupKey(k), deadline)
+          ) {
+            return;
+          }
+          retainClaim = true;
+        } catch {
+          retainClaim = true;
+        }
+      });
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
@@ -665,6 +761,7 @@ export class B2Catalog implements Catalog {
     const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
 
     let malformedHashExceptions = 0;
+    const staleByHash = new Map<string, string[]>();
     const fetched = await mapWithConcurrency(pageKeys, this.concurrency, async (key) => {
       const h = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(h)) {
@@ -675,11 +772,29 @@ export class B2Catalog implements Catalog {
         this.get(h),
         options?.includeQuarantined ? Promise.resolve([]) : this.getQuarantineHolds(h),
       ]);
-      // Failed publications can leave an older key for the same hash.
-      // Retain raw pagination, but only emit the canonical timestamp.
-      if (!rec || key !== this.ownerKey(normalizedOwner, rec.uploaded, rec.hash)) return null;
+      // Failed publications or interrupted unlinks can leave stale owner keys.
+      // Retain raw pagination; during vanish scans also clean stale keys safely.
+      const isCanonicalOwner = rec !== null &&
+        rec.owners.includes(normalizedOwner) &&
+        key === this.ownerKey(normalizedOwner, rec.uploaded, rec.hash);
+      if (!isCanonicalOwner) {
+        if (options?.includeAllOwned) {
+          const group = staleByHash.get(h);
+          if (group) group.push(key);
+          else staleByHash.set(h, [key]);
+        }
+        return null;
+      }
       return { rec, holds };
     });
+
+    let pendingIndexCleanup = 0;
+    const restoredLive: BlobRecord[] = [];
+    if (options?.includeAllOwned && staleByHash.size > 0) {
+      const cleaned = await this.cleanupStaleOwnerKeys(normalizedOwner, staleByHash);
+      pendingIndexCleanup = cleaned.pending;
+      restoredLive.push(...cleaned.live);
+    }
 
     const items: BlobRecord[] = [];
     // B2 may truncate before max-keys. Resume from the exact last key
@@ -698,10 +813,10 @@ export class B2Catalog implements Catalog {
         : `b2:${encodeURIComponent(last.slice(prefix.length))}`;
     }
 
+    const seenHashes = new Set<string>();
     for (const entry of fetched) {
       if (!entry) continue;
       const { rec, holds } = entry;
-      if (!rec.owners.includes(normalizedOwner)) continue;
       if (!options?.includeAllOwned) {
         if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
           continue;
@@ -709,10 +824,22 @@ export class B2Catalog implements Catalog {
         if (!options?.includeRestricted && rec.status === "restricted") continue;
         if (!options?.includeQuarantined && holds.length > 0) continue;
       }
+      seenHashes.add(rec.hash);
       items.push(rec);
     }
+    for (const rec of restoredLive) {
+      if (!seenHashes.has(rec.hash)) {
+        seenHashes.add(rec.hash);
+        items.push(rec);
+      }
+    }
 
-    return { items, nextCursor, ...(malformedHashExceptions ? { malformedHashExceptions } : {}) };
+    return {
+      items,
+      nextCursor,
+      ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+      ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
+    };
   }
 
   async recent(limit: number): Promise<BlobRecord[]> {
@@ -928,23 +1055,76 @@ export class B2Catalog implements Catalog {
     return items;
   }
 
+  async drainOwnerIndexCleanup(owner: string, limit: number): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    const bounded = Math.max(1, Math.min(limit, 100));
+    const prefix = `owner_cleanup/${normalizedOwner}/`;
+    const listed = await this.listObjects(prefix, { maxKeys: bounded });
+    if (listed.keys.length === 0) return;
+    const staleByHash = new Map<string, string[]>();
+    for (const cleanupKey of listed.keys) {
+      const ownerKey = `owners/${cleanupKey.slice("owner_cleanup/".length)}`;
+      const hash = ownerKey.slice(ownerKey.lastIndexOf("_") + 1).toLowerCase();
+      if (!HASH.test(hash)) continue;
+      const group = staleByHash.get(hash);
+      if (group) group.push(ownerKey);
+      else staleByHash.set(hash, [ownerKey]);
+    }
+    if (staleByHash.size > 0) {
+      await this.cleanupStaleOwnerKeys(normalizedOwner, staleByHash);
+    }
+  }
+
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
-    const { failedIds = [], observedOwned = 0, countedDeletions } = options;
-    const prefix = `vanish/${owner.toLowerCase()}/`;
+    const { failedIds = [], failedHash, observedOwned = 0, countedDeletions } = options;
+    const normalizedOwner = owner.toLowerCase();
+    const prefix = `vanish/${normalizedOwner}/`;
+    const cleanupPrefix = `owner_cleanup/${normalizedOwner}/`;
     const excluded = new Set(failedIds.map((id) => this.vanishMarkerKey(owner, id)));
+    const excludedHashes = new Set<string>();
+    if (failedHash) excludedHashes.add(failedHash.toLowerCase());
     if (countedDeletions) {
       await Promise.all(Array.from(countedDeletions, async ([hash, revision]) => {
-        const id = await deletionIntentId(owner.toLowerCase(), hash, revision);
+        excludedHashes.add(hash.toLowerCase());
+        const id = await deletionIntentId(normalizedOwner, hash, revision);
         excluded.add(this.vanishMarkerKey(owner, id));
       }));
+    }
+    const cleanupListed = await this.listObjects(cleanupPrefix, { maxKeys: 100 });
+    const cleanupHashes = new Set<string>();
+    let invalidCleanup = 0;
+    for (const key of cleanupListed.keys) {
+      const hash = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
+      if (!HASH.test(hash)) {
+        invalidCleanup++;
+      } else if (!excludedHashes.has(hash)) {
+        cleanupHashes.add(hash);
+      }
     }
     // A truncated page may contain only excluded markers. Each continuation
     // must consume at least one excluded ID, bounding the additional reads.
     let startAfter: string | undefined;
     for (let page = 0; page <= excluded.size; page++) {
       const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
-      const deferred = listed.keys.filter((key) => !excluded.has(key)).length;
-      if (deferred || !listed.isTruncated) return observedOwned + deferred;
+      const deferredKeys = listed.keys.filter((key) => !excluded.has(key));
+      const deferred = deferredKeys.length;
+      if (deferred || !listed.isTruncated) {
+        if (cleanupHashes.size > 0 && deferred > 0) {
+          // Do not double-count a pending owner-index cleanup whose hash is
+          // already represented by an active vanish purge marker.
+          const jobs = await mapWithConcurrency(deferredKeys, this.concurrency, (key) => {
+            const suffix = key.slice(prefix.length);
+            const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
+            return this.getJson<PurgeItem>(this.purgeKey(id));
+          });
+          for (const job of jobs) {
+            if (job) cleanupHashes.delete(job.hash.toLowerCase());
+          }
+        }
+        const pendingCleanup = cleanupHashes.size + invalidCleanup +
+          (cleanupListed.isTruncated ? 1 : 0);
+        return observedOwned + pendingCleanup + deferred;
+      }
       const last = listed.keys.at(-1);
       if (!last || (startAfter && last <= startAfter)) break;
       startAfter = last;

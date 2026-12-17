@@ -1121,6 +1121,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
     let localItems: BlobRecord[] = [];
     let malformedHashExceptions = 0;
+    let pendingIndexCleanup = 0;
     if (kvOffset === null) {
       // The SQL query filters SQL holds only. Keep the additional Fastly
       // lookups bounded and preserve the cursor of the unfiltered SQL page.
@@ -1129,6 +1130,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
       localItems = localPage.items;
       malformedHashExceptions = localPage.malformedHashExceptions ?? 0;
+      pendingIndexCleanup = localPage.pendingIndexCleanup ?? 0;
       if (checkKvHolds) {
         const holds = await Promise.all(
           localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
@@ -1146,6 +1148,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
         items: localItems,
         nextCursor: null,
         ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+        ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
       };
     }
 
@@ -1160,6 +1163,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
         items: localItems,
         nextCursor: null,
         ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+        ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
       };
     }
     if (!Array.isArray(rawHashes)) {
@@ -1215,6 +1219,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return {
       items: merged.slice(0, bounded),
       ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+      ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
       nextCursor,
     };
   }
@@ -1278,6 +1283,12 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.listPendingVanishPurges
       ? this.primary.listPendingVanishPurges(owner, limit)
       : Promise.resolve([]);
+  }
+
+  drainOwnerIndexCleanup(owner: string, limit: number): Promise<void> {
+    return this.primary.drainOwnerIndexCleanup
+      ? this.primary.drainOwnerIndexCleanup(owner, limit)
+      : Promise.resolve();
   }
 
   countPendingVanish(owner: string, options?: VanishCountOptions): Promise<number> {

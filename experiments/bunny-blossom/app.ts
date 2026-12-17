@@ -2829,6 +2829,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let unlinked = 0;
       let skippedHeld = 0;
       let malformed = 0;
+      let pendingIndexCleanup = 0;
       let activeHash: string | undefined;
       const countedDeletions = new Map<string, number>();
       // A failed B2 write can leave an intent for a still-owned blob.
@@ -2911,6 +2912,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
           steps++;
           malformed += page.malformedHashExceptions ?? 0;
+          pendingIndexCleanup += page.pendingIndexCleanup ?? 0;
           anotherPage = page.nextCursor !== null;
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
@@ -2968,7 +2970,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
           scanCursor = page.nextCursor;
           if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
-            const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0;
+            const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
+              pendingIndexCleanup === 0;
             const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
             await config.catalog.setVanishCursor(pubkey, resume, now());
           }
@@ -2978,7 +2981,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
 
         const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
-          conflicts === 0;
+          pendingIndexCleanup === 0 && conflicts === 0;
 
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
@@ -2998,13 +3001,17 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             failedHashes.add(item.hash);
           }
         }
+        if (config.catalog.drainOwnerIndexCleanup) {
+          await config.catalog.drainOwnerIndexCleanup(pubkey, maxMutations);
+        }
         // Failed attempts remain durable but only deferred work counts as pending.
         const errors = failedHashes.size;
         const fullyDeleted = completedHashes.size;
         const hasMorePages = anotherPage || conflicts > 0;
         if (
           !hasMorePages &&
-          skippedHeld === 0
+          skippedHeld === 0 &&
+          pendingIndexCleanup === 0
         ) {
           // Recheck the head for new primary rows. For explicit or unverified
           // cursors also prove the skipped prefix is empty. If it exceeds the
@@ -3012,12 +3019,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           let verifyCursor: string | null = null;
           for (let step = 0; step < 10; step++) {
             const page = await listForVanish(pubkey, verifyCursor, 100);
-            if (!page || page.items.length > 0) {
+            if (!page || page.items.length > 0 || (page.pendingIndexCleanup ?? 0) > 0) {
               for (const row of page?.items ?? []) {
                 countOwner(row);
                 outstanding.delete(row.hash);
               }
-              remainingOwned = page?.items.length ?? 1;
+              pendingIndexCleanup += page?.pendingIndexCleanup ?? 0;
+              remainingOwned = page ? page.items.length : 1;
               break;
             }
             if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
@@ -3030,7 +3038,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // A concurrent deletion can transfer work from the owner index to
         // the outbox. Count it after scanning, then fence B2 owner additions
         // through that count, including while another worker drains the queue.
-        const pendingScan = skippedHeld + remainingOwned + conflicts + Number(anotherPage);
+        const pendingScan = skippedHeld + remainingOwned + pendingIndexCleanup + conflicts +
+          Number(anotherPage);
         let pending = await config.catalog.countPendingVanish(pubkey, {
           observedOwned: pendingScan,
           failedIds,
@@ -3058,7 +3067,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
-        const observedOwned = skippedHeld + remainingOwned + Number(anotherPage);
+        const observedOwned = skippedHeld + remainingOwned + pendingIndexCleanup +
+          Number(anotherPage);
         let pending = observedOwned + outstanding.size;
         try {
           const counted = await config.catalog.countPendingVanish?.(pubkey, {

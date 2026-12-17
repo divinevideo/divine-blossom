@@ -106,6 +106,7 @@ export interface PurgeItem {
 
 export interface ListPage {
   malformedHashExceptions?: number;
+  pendingIndexCleanup?: number;
   items: BlobRecord[];
   nextCursor: string | null;
 }
@@ -180,6 +181,7 @@ export interface Catalog {
   ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
   listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
+  drainOwnerIndexCleanup?(owner: string, limit: number): Promise<void>;
   countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;
