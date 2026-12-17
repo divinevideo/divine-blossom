@@ -537,6 +537,31 @@ fn register_original_with_batch(
         "sha256":i.sha256,"size":i.size,"type":i.content_type,"uploaded":crate::current_timestamp(),
         "owner":i.owner,"status":"pending","transcode_status":"pending","transcript_status":"pending",
     })).map_err(|_|invalid())?;
+    let owner_list_confirmed = confirmed_owner_hashes
+        .as_deref()
+        .and_then(|map| map.get(&i.owner))
+        .is_some_and(|hashes| hashes.contains(&i.sha256));
+    if !owner_list_confirmed {
+        // Verify admission before mutating the list. A redirect may reveal
+        // an origin-only removal, so settle that check before storing any
+        // owner metadata. Check the gate again inside every blob CAS below.
+        parent_gate::archive_check(&i.sha256, &i.attempt, generation)?;
+        let observe = batch_owner_hashes
+            .and_then(|map| map.get(&i.owner))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let present = metadata::add_archive_user_hashes_observing(
+            &i.owner,
+            std::slice::from_ref(&i.sha256),
+            observe,
+            denials,
+        )?;
+        if let Some(confirmed) = confirmed_owner_hashes {
+            let entry = confirmed.entry(i.owner.clone()).or_default();
+            entry.insert(i.sha256.clone());
+            entry.extend(present);
+        }
+    }
     metadata::update_json_conditionally(
         &format!("blob:{}", i.sha256),
         5,
@@ -572,27 +597,6 @@ fn register_original_with_batch(
             })
         },
     )??;
-    let owner_list_confirmed = confirmed_owner_hashes
-        .as_deref()
-        .and_then(|map| map.get(&i.owner))
-        .is_some_and(|hashes| hashes.contains(&i.sha256));
-    if !owner_list_confirmed {
-        let observe = batch_owner_hashes
-            .and_then(|map| map.get(&i.owner))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let present = metadata::add_archive_user_hashes_observing(
-            &i.owner,
-            std::slice::from_ref(&i.sha256),
-            observe,
-            denials,
-        )?;
-        if let Some(confirmed) = confirmed_owner_hashes {
-            let entry = confirmed.entry(i.owner.clone()).or_default();
-            entry.insert(i.sha256.clone());
-            entry.extend(present);
-        }
-    }
     metadata::add_archive_blob_ref(&i.sha256, &i.owner)?;
     policy(i)?;
     let receipt = Registration {
@@ -2378,8 +2382,11 @@ mod tests {
                 assert_eq!(reply["items"][idx]["error"], "policy_denied");
             }
         }
-        assert!(metadata::get_blob_refs(&registrations[1].sha256).unwrap().is_empty());
-        assert!(read(&registrations[1].sha256).unwrap().receipts.is_empty());
+        for item in &registrations {
+            assert!(metadata::get_blob_metadata_uncached(&item.sha256).unwrap().is_none());
+            assert!(metadata::get_blob_refs(&item.sha256).unwrap().is_empty());
+            assert!(read(&item.sha256).unwrap().receipts.is_empty());
+        }
 
         // 5. Exhausting the scoped origin budget after a real KV CAS conflict fails fast
         //    instead of falling through to stale edge reads and falsely noting `cas_stale_read`.
