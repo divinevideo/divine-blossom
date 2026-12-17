@@ -23,6 +23,17 @@ from migrate_kv_to_b2 import (
 )
 
 
+def _fastly_list_router(blob_keys: list[str], audio_keys: list[str] | None = None):
+    def fake_urlopen(req, timeout=20):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+        prefix = qs.get("prefix", [""])[0]
+        if prefix == "audio_":
+            return io.BytesIO(json.dumps({"data": list(audio_keys or [])}).encode())
+        return io.BytesIO(json.dumps({"data": list(blob_keys)}).encode())
+
+    return fake_urlopen
+
+
 class FakeB2Store:
     def __init__(self, bucket: str) -> None:
         self.bucket = bucket
@@ -232,11 +243,10 @@ class MigrateKvToB2Test(unittest.TestCase):
                 keys = [f"blob:{ordinary}"]
                 if not resume:
                     keys.extend([f"blob:{stale}", f"blob:{fence}"])
-                page = io.BytesIO(json.dumps({"data": keys}).encode())
                 store = FakeB2Store("synthetic-bucket")
                 client = B2S3Client(region="us-east-005", bucket=store.bucket,
                                     key_id="synthetic", app_key="synthetic", opener=store.opener)
-                with patch("migrate_kv_to_b2.urllib.request.urlopen", return_value=page), patch(
+                with patch("urllib.request.urlopen", side_effect=_fastly_list_router(keys)), patch(
                     "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, key: source.get(key)
                 ):
                     summary = stream_fastly_blobs_to_b2(
@@ -273,8 +283,7 @@ class MigrateKvToB2Test(unittest.TestCase):
 
         client = B2S3Client(region="us-east-005", bucket=store.bucket,
                             key_id="synthetic", app_key="synthetic", opener=fail_once)
-        page = json.dumps({"data": list(source)}).encode()
-        with patch("migrate_kv_to_b2.urllib.request.urlopen", side_effect=[io.BytesIO(page), io.BytesIO(page)]), patch(
+        with patch("urllib.request.urlopen", side_effect=_fastly_list_router(list(source))), patch(
             "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, k: source.get(k)
         ):
             with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
@@ -294,8 +303,7 @@ class MigrateKvToB2Test(unittest.TestCase):
         h, owner = "ab" * 32, "c" * 64
         key = f"blob:{h.upper()}"
         source = {key: {"owner": owner, "status": "deleted"}}
-        page = io.BytesIO(json.dumps({"data": [key]}).encode())
-        with patch("migrate_kv_to_b2.urllib.request.urlopen", return_value=page), patch(
+        with patch("urllib.request.urlopen", side_effect=_fastly_list_router([key])), patch(
             "migrate_kv_to_b2.fetch_fastly_key", side_effect=lambda _, __, k: source.get(k)
         ), self.assertRaisesRegex(ValueError, "noncanonical"):
             stream_fastly_blobs_to_b2("store", "synthetic", None, tombstones={h}, dry_run=True)
@@ -308,7 +316,7 @@ class MigrateKvToB2Test(unittest.TestCase):
         key = f"blob/{h}.json"
         store.objects[key] = b'{"status":"active"}'
         with patch("migrate_kv_to_b2.fetch_fastly_key", return_value=None), patch(
-            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+            "urllib.request.urlopen", side_effect=_fastly_list_router([])
         ), self.assertRaisesRegex(RuntimeError, "tombstone"):
             stream_fastly_blobs_to_b2("store", "synthetic", client, tombstones={h}, skip_existing=True)
         self.assertEqual(store.objects[key], b'{"status":"active"}')
@@ -323,7 +331,7 @@ class MigrateKvToB2Test(unittest.TestCase):
         original = json.dumps(json.loads(store.objects[key]), indent=2).encode()
         store.objects = {key: original}
         with patch("migrate_kv_to_b2.fetch_fastly_key", side_effect=[None, [owner]]), patch(
-            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+            "urllib.request.urlopen", side_effect=_fastly_list_router([])
         ):
             summary = stream_fastly_blobs_to_b2(
                 "store", "synthetic", client, tombstones={h}, skip_existing=True, verify_sample=1
@@ -337,7 +345,7 @@ class MigrateKvToB2Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unrecognized blob status"):
             self.import_backup({f"blob:{h}": {"status": "obsolete"}})
         with patch("migrate_kv_to_b2.fetch_fastly_key", side_effect=[None, ["bad"]]), patch(
-            "migrate_kv_to_b2.urllib.request.urlopen", return_value=io.BytesIO(b'{"data":[]}')
+            "urllib.request.urlopen", side_effect=_fastly_list_router([])
         ), self.assertRaisesRegex(ValueError, "invalid ownership references"):
             stream_fastly_blobs_to_b2("store", "synthetic", None, tombstones={h}, dry_run=True)
 
@@ -399,6 +407,41 @@ class MigrateKvToB2Test(unittest.TestCase):
                     "urllib.request.urlopen", side_effect=pages
                 ), self.assertRaisesRegex(ValueError, "derived-audio"):
                     main(["--kv-store-id", "store", "--dry-run"])
+
+        # Direct stream_fastly_blobs_to_b2 calls also fail closed before writing blobs or resumed tombstones.
+        for derived_key in (f"audio_refs:{audio}", f"audio_map:{v1}"):
+            for resume in (False, True):
+                with self.subTest(direct_stream=derived_key, resume=resume), tempfile.TemporaryDirectory() as folder:
+                    cursor = Path(folder) / "cursor"
+                    if resume:
+                        cursor.write_text("next-page")
+                    store = FakeB2Store("synthetic-bucket")
+                    client = B2S3Client(
+                        region="us-east-005",
+                        bucket=store.bucket,
+                        key_id="synthetic",
+                        app_key="synthetic",
+                        opener=store.opener,
+                    )
+                    source = {
+                        f"blob:{v1}": {"owner": owner1, "status": "active", "uploaded": 1},
+                        f"refs:{v2}": [owner2],
+                    }
+                    with patch(
+                        "urllib.request.urlopen",
+                        side_effect=_fastly_list_router([f"blob:{v1}"], [derived_key]),
+                    ), patch(
+                        "migrate_kv_to_b2.fetch_fastly_key",
+                        side_effect=lambda _, __, k: source.get(k),
+                    ), self.assertRaisesRegex(ValueError, "derived-audio"):
+                        stream_fastly_blobs_to_b2(
+                            "store",
+                            "synthetic",
+                            client,
+                            tombstones={v2},
+                            cursor_file=cursor,
+                        )
+                    self.assertEqual(store.objects, {})
 
 
 if __name__ == "__main__":

@@ -349,6 +349,7 @@ def stream_fastly_blobs_to_b2(
     tombstones: set[str] | None = None,
 ) -> dict[str, int]:
     """Stream Fastly KV `blob:*` pages directly into B2 with resumable cursor checkpoints."""
+    assert_no_fastly_derived_audio(store_id, token, page_size=page_size)
     tombstones = tombstones or set()
     cursor: str | None = None
     if cursor_file and cursor_file.exists():
