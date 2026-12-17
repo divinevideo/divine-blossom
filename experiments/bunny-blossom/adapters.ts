@@ -1299,20 +1299,23 @@ export class FastlyKvOverlayCatalog implements Catalog {
   drainOwnerIndexCleanup(
     owner: string,
     limit: number,
+    versionCursor?: string | null,
   ): Promise<{
     completedUnlinkHashes: string[];
     pendingHashes: string[];
     pendingMalformedKeys: string[];
-    hasMore: boolean;
+    nextVersionCursor: string | null;
   }> {
-    return this.primary.drainOwnerIndexCleanup
-      ? this.primary.drainOwnerIndexCleanup(owner, limit)
-      : Promise.resolve({
+    if (!this.primary.drainOwnerIndexCleanup) {
+      if (versionCursor) throw new Error("invalid cursor");
+      return Promise.resolve({
         completedUnlinkHashes: [],
         pendingHashes: [],
         pendingMalformedKeys: [],
-        hasMore: false,
+        nextVersionCursor: null,
       });
+    }
+    return this.primary.drainOwnerIndexCleanup(owner, limit, versionCursor);
   }
 
   countPendingVanish(owner: string, options?: VanishCountOptions): Promise<number> {

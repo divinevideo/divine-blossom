@@ -192,11 +192,12 @@ export interface Catalog {
   drainOwnerIndexCleanup?(
     owner: string,
     limit: number,
+    versionCursor?: string | null,
   ): Promise<{
     completedUnlinkHashes: string[];
     pendingHashes: string[];
     pendingMalformedKeys: string[];
-    hasMore: boolean;
+    nextVersionCursor: string | null;
   }>;
   countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */

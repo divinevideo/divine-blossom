@@ -5151,3 +5151,74 @@ Deno.test("a purge queue backlog does not displace inline CDN invalidation for n
     db.close();
   }
 });
+
+Deno.test("replayed explicit admin vanish cursor clears persisted cursor before 200 and blocks 200 if cursor removal fails", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, owner, now } = await publicationFixture();
+  try {
+    for (let i = 0; i < 21; i++) {
+      const h = `c${i.toString(16).padStart(63, "0")}`;
+      await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+      equal(
+        await catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: now + i,
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+
+    const post = (cursor?: string) =>
+      app(
+        new Request(
+          origin + "/admin/api/vanish" + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""),
+          {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+          },
+        ),
+      );
+
+    const b1 = await (await post()).json();
+    equal([b1.vanished, b1.fully_deleted], [false, 10]);
+    const firstCursor = b1.next_cursor as string;
+    equal(Boolean(firstCursor), true);
+
+    const b2 = await (await post()).json();
+    equal([b2.vanished, b2.fully_deleted], [false, 10]);
+    equal(Boolean(await catalog.getVanishCursor(owner)), true);
+
+    // Fail cursor clearing on the replayed explicit cursor -> must NOT return 200 vanished=true.
+    const origSetCursor = catalog.setVanishCursor.bind(catalog);
+    let failClear = true;
+    catalog.setVanishCursor = (p, c, ts) => {
+      if (failClear && c === null) return Promise.reject(new Error("cursor delete failed"));
+      return origSetCursor(p, c, ts);
+    };
+    const failedClear = await post(firstCursor);
+    const failedBody = await failedClear.json();
+    equal(failedClear.status, 503);
+    equal(failedBody.vanished, false);
+    equal(failedBody.errors, 1);
+    equal(Boolean(await catalog.getVanishCursor(owner)), true);
+
+    // Once cursor clearing recovers, retry clears the persisted cursor and returns 200 vanished=true.
+    failClear = false;
+    const done = await post(firstCursor);
+    const doneBody = await done.json();
+    equal(done.status, 200);
+    equal([doneBody.vanished, doneBody.pending, doneBody.errors], [true, 0, 0]);
+    equal(await catalog.getVanishCursor(owner), null);
+  } finally {
+    db.close();
+  }
+});

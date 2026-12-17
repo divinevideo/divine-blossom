@@ -1288,7 +1288,7 @@ Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership gen
       completedUnlinkHashes: [],
       pendingHashes: [],
       pendingMalformedKeys: [],
-      hasMore: false,
+      nextVersionCursor: null,
     });
     equal(await catalog.countPendingVanish(OWNER), 0);
     equal(
@@ -1449,17 +1449,27 @@ Deno.test("DELETE /vanish defers unlink credit and keeps remaining=true until B2
   equal(first.status, 202);
   equal(firstBody.unlinked, 0);
   equal(firstBody.remaining, true);
+  equal(firstBody.next_cursor, "v:");
   equal((await catalog.get(HASH))?.owners, [other]);
 
   interruptOwnersDelete = false;
   const clock = Date.now;
   try {
     Date.now = () => clock() + 121_000;
-    const retry = await callDeleteVanish();
+    const retry = await app(
+      new Request(
+        "https://media.invalid/vanish?cursor=" + encodeURIComponent(firstBody.next_cursor),
+        {
+          method: "DELETE",
+          headers: { authorization: authHeader },
+        },
+      ),
+    );
     const retryBody = await retry.json();
     equal(retry.status, 202);
     equal(retryBody.unlinked, 1);
     equal(retryBody.remaining, false);
+    equal(retryBody.next_cursor, null);
     equal(
       Array.from(versions.keys()).filter((k) =>
         k.startsWith(`owners/${userOwner}/`) || k.startsWith(`owner_cleanup/${userOwner}/`)
@@ -1688,89 +1698,116 @@ Deno.test("B2 purge job version failure keeps vanish pending until purged and fe
   equal(Array.from(versions.keys()).filter((k) => k.startsWith(`purge_cleanup/${OWNER}/`)), []);
 });
 
-Deno.test("DELETE /vanish advances past 20 held B2 rows to reach an actionable row", async () => {
-  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
-  const catalog = new B2Catalog({
-    region: "us-east-005",
-    bucket: "divine-blossom-kv",
-    id: "synthetic",
-    key: "synthetic",
-    maxListPageSize: 10,
-  }, fetcher);
-  const sk = generateSecretKey();
-  const authEvent = finalizeEvent({
-    kind: 24242,
-    created_at: ROW.uploaded,
-    tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
-    content: "vanish",
-  }, sk);
-  const userOwner = authEvent.pubkey;
-  for (let i = 0; i < 20; i++) {
-    const h = `a${i.toString(16).padStart(63, "0")}`;
-    equal(
-      await catalog.cas(h, null, {
-        ...ROW,
-        hash: h,
-        owners: [userOwner],
-        uploaded: ROW.uploaded + 100 + i,
-        held: true,
-      }),
-      true,
-    );
+Deno.test("DELETE /vanish terminates cleanly across held rows regardless of ordering or default page size", async () => {
+  for (
+    const scenario of [
+      { name: "actionable-after-20-held", heldCount: 20, actionableBefore: false, pageSize: 10 },
+      { name: "actionable-before-20-held", heldCount: 20, actionableBefore: true, pageSize: 10 },
+      { name: "40-held-default-page-size", heldCount: 40, actionableBefore: false, pageSize: 20 },
+    ]
+  ) {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+      maxListPageSize: scenario.pageSize,
+    }, fetcher);
+    const sk = generateSecretKey();
+    const authEvent = finalizeEvent({
+      kind: 24242,
+      created_at: ROW.uploaded,
+      tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
+      content: "vanish",
+    }, sk);
+    const userOwner = authEvent.pubkey;
+    for (let i = 0; i < scenario.heldCount; i++) {
+      const h = `a${i.toString(16).padStart(63, "0")}`;
+      equal(
+        await catalog.cas(h, null, {
+          ...ROW,
+          hash: h,
+          owners: [userOwner],
+          uploaded: ROW.uploaded + 100 + i,
+          held: true,
+        }),
+        true,
+      );
+    }
+    const actionable = "f".repeat(64);
+    const hasActionable = scenario.heldCount === 20;
+    if (hasActionable) {
+      equal(
+        await catalog.cas(actionable, null, {
+          ...ROW,
+          hash: actionable,
+          owners: [userOwner],
+          uploaded: scenario.actionableBefore ? ROW.uploaded + 500 : ROW.uploaded,
+          held: false,
+        }),
+        true,
+      );
+    }
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      now: () => ROW.uploaded,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+      },
+    });
+    const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
+    let cursor: string | null = null;
+    let totalErased = 0;
+    let finished = false;
+    for (let step = 0; step < 10; step++) {
+      const url = new URL("https://media.invalid/vanish");
+      if (cursor) url.searchParams.set("cursor", cursor);
+      const res = await app(
+        new Request(url, { method: "DELETE", headers: { authorization: authHeader } }),
+      );
+      equal(res.status, 202);
+      const body = await res.json();
+      totalErased += body.erased;
+      cursor = body.next_cursor;
+      if (!body.remaining) {
+        equal(cursor, null);
+        finished = true;
+        break;
+      }
+    }
+    equal([scenario.name, finished], [scenario.name, true]);
+    equal(totalErased, hasActionable ? 1 : 0);
+    if (hasActionable) {
+      equal((await catalog.get(actionable))?.status, "deleted");
+      equal((await catalog.get(actionable))?.owners, []);
+    }
   }
-  const actionable = "f".repeat(64);
-  equal(
-    await catalog.cas(actionable, null, {
-      ...ROW,
-      hash: actionable,
-      owners: [userOwner],
-      uploaded: ROW.uploaded,
-      held: false,
-    }),
-    true,
-  );
-  const app = createApp({
-    origin: "https://media.invalid",
-    catalog,
-    writesEnabled: true,
-    now: () => ROW.uploaded,
-    blobs: {
-      read: () => Promise.resolve(new Response(null, { status: 404 })),
-      write: () => Promise.resolve(),
-    },
-  });
-  const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
-  let cursor: string | null = null;
-  let totalErased = 0;
-  let pages = 0;
-  for (let step = 0; step < 5; step++) {
-    pages++;
-    const url = new URL("https://media.invalid/vanish");
-    if (cursor) url.searchParams.set("cursor", cursor);
-    const res = await app(
-      new Request(url, { method: "DELETE", headers: { authorization: authHeader } }),
-    );
-    equal(res.status, 202);
-    const body = await res.json();
-    totalErased += body.erased;
-    cursor = body.next_cursor;
-    if (!body.remaining) break;
-  }
-  equal(pages, 3);
-  equal(totalErased, 1);
-  equal((await catalog.get(actionable))?.status, "deleted");
-  equal((await catalog.get(actionable))?.owners, []);
 });
 
-Deno.test("DELETE /vanish sweeps hidden multi-version owner keys past one version page", async () => {
+Deno.test("DELETE /vanish sweeps hidden multi-version owner keys without skipping failed entries", async () => {
   const { fetcher, versions } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failFirstDeleteOnce = true;
+  const firstHash = `e${(0).toString(16).padStart(63, "0")}`;
   const catalog = new B2Catalog({
     region: "us-east-005",
     bucket: "divine-blossom-kv",
     id: "synthetic",
     key: "synthetic",
     maxListPageSize: 10,
-  }, fetcher);
+  }, (input, init) => {
+    if (
+      failFirstDeleteOnce && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes(firstHash)
+    ) {
+      failFirstDeleteOnce = false;
+      return Promise.reject(new Error("transient version delete failure"));
+    }
+    return fetcher(input, init);
+  });
   const sk = generateSecretKey();
   const authEvent = finalizeEvent({
     kind: 24242,
@@ -1799,31 +1836,29 @@ Deno.test("DELETE /vanish sweeps hidden multi-version owner keys past one versio
     },
   });
   const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
-  const call = () =>
-    app(
-      new Request("https://media.invalid/vanish", {
-        method: "DELETE",
-        headers: { authorization: authHeader },
-      }),
-    );
-
-  const first = await call();
-  const firstBody = await first.json();
-  equal(first.status, 202);
-  equal(firstBody.remaining, true);
-  equal(firstBody.next_cursor, null);
-
-  const second = await call();
-  const secondBody = await second.json();
-  equal(second.status, 202);
-  equal(secondBody.remaining, false);
-  equal(secondBody.next_cursor, null);
+  let cursor: string | null = null;
+  let remaining = true;
+  const clock = Date.now;
+  try {
+    for (let step = 0; step < 5 && remaining; step++) {
+      if (step >= 1) Date.now = () => clock() + 121_000;
+      const url = new URL("https://media.invalid/vanish");
+      if (cursor) url.searchParams.set("cursor", cursor);
+      const res = await app(
+        new Request(url, { method: "DELETE", headers: { authorization: authHeader } }),
+      );
+      equal(res.status, 202);
+      const body = await res.json();
+      remaining = body.remaining;
+      cursor = body.next_cursor;
+    }
+  } finally {
+    Date.now = clock;
+  }
+  equal(remaining, false);
+  equal(cursor, null);
   equal(
     Array.from(versions.keys()).filter((k) => k.startsWith(`owners/${userOwner}/`)),
-    [],
-  );
-  equal(
-    Array.from(versions.keys()).filter((k) => k.startsWith(`owner_version_scan/${userOwner}`)),
     [],
   );
 });

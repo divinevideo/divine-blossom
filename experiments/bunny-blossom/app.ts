@@ -2292,6 +2292,32 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return jsonResp(401, { error: "invalid vanish authorization" });
       }
       const cursor = url.searchParams.get("cursor");
+      // Phase 2 of user vanish: drain deferred owner-index/version cleanup
+      // independently after the live owner scan has reached the end.
+      if (cursor?.startsWith("v:")) {
+        if (!config.catalog.drainOwnerIndexCleanup) {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        let drained: Awaited<ReturnType<NonNullable<Catalog["drainOwnerIndexCleanup"]>>>;
+        try {
+          drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, cursor);
+        } catch (err) {
+          if (err instanceof Error && err.message === "invalid cursor") {
+            return jsonResp(400, { error: "invalid cursor" });
+          }
+          throw err;
+        }
+        const remaining = drained.nextVersionCursor !== null ||
+          drained.pendingHashes.length > 0 || drained.pendingMalformedKeys.length > 0;
+        return jsonResp(202, {
+          pubkey: owner,
+          erased: 0,
+          unlinked: drained.completedUnlinkHashes.length,
+          skipped_held: 0,
+          remaining,
+          next_cursor: remaining ? (drained.nextVersionCursor ?? cursor) : null,
+        });
+      }
       const page = await listForVanish(owner, cursor);
       if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
@@ -2356,26 +2382,48 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (inlineCdnPurges.size > 0) {
         await Promise.allSettled(inlineCdnPurges.values());
       }
-      let moreCleanup = false;
+      if (casSkipped) {
+        return jsonResp(202, {
+          pubkey: owner,
+          erased,
+          unlinked: completedUnlinkHashes.size,
+          skipped_held: skippedHeld,
+          remaining: true,
+          next_cursor: cursor,
+        });
+      }
+      if (page.nextCursor !== null) {
+        return jsonResp(202, {
+          pubkey: owner,
+          erased,
+          unlinked: completedUnlinkHashes.size,
+          skipped_held: skippedHeld,
+          remaining: true,
+          next_cursor: page.nextCursor,
+        });
+      }
+      // Live owner scan finished. Run the first page of deferred/version cleanup
+      // and hand back an explicit "v:..." cursor only if more cleanup remains.
+      let nextVersionCursor: string | null = null;
       if (config.catalog.drainOwnerIndexCleanup) {
-        const drained = await config.catalog.drainOwnerIndexCleanup(owner, 10);
+        const drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, null);
         for (const h of drained.completedUnlinkHashes) {
           pendingCleanupHashes.delete(h);
           completedUnlinkHashes.add(h);
         }
         for (const h of drained.pendingHashes) pendingCleanupHashes.add(h);
         for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
-        moreCleanup = drained.hasMore;
+        nextVersionCursor = drained.nextVersionCursor;
       }
-      const hasPendingCleanup = pendingCleanupHashes.size > 0 ||
-        pendingMalformedKeys.size > 0 || moreCleanup;
+      const hasPendingCleanup = nextVersionCursor !== null || pendingCleanupHashes.size > 0 ||
+        pendingMalformedKeys.size > 0;
       return jsonResp(202, {
         pubkey: owner,
         erased,
         unlinked: completedUnlinkHashes.size,
         skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || casSkipped || hasPendingCleanup,
-        next_cursor: casSkipped ? cursor : page.nextCursor,
+        remaining: hasPendingCleanup,
+        next_cursor: hasPendingCleanup ? (nextVersionCursor ?? "v:") : null,
       });
     }
 
@@ -3189,6 +3237,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         });
         if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
+        if (vanished) {
+          // Always confirm any persisted account cursor is removed (including
+          // after replayed explicit continuations) before certifying 200.
+          await config.catalog.setVanishCursor(pubkey, null, now());
+        }
         const unlinked = completedUnlinkHashes.size;
         return jsonResp(pending > 0 ? 202 : errors > 0 ? 500 : 200, {
           pubkey,

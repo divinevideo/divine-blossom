@@ -1241,42 +1241,50 @@ export class B2Catalog implements Catalog {
   async drainOwnerIndexCleanup(
     owner: string,
     limit: number,
+    versionCursor?: string | null,
   ): Promise<{
     completedUnlinkHashes: string[];
     pendingHashes: string[];
     pendingMalformedKeys: string[];
-    hasMore: boolean;
+    nextVersionCursor: string | null;
   }> {
     const normalizedOwner = owner.toLowerCase();
     const bounded = Math.max(1, Math.min(limit, 100));
     const cleanupPrefix = `owner_cleanup/${normalizedOwner}/`;
     const purgeCleanupPrefix = `purge_cleanup/${normalizedOwner}/`;
     const ownersPrefix = `owners/${normalizedOwner}/`;
-    const versionCursorKey = `owner_version_scan/${normalizedOwner}`;
-    const savedVersionCursor = await this.getJson<{
-      keyMarker: string;
-      versionIdMarker?: string | null;
-    }>(versionCursorKey);
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    if (versionCursor !== undefined && versionCursor !== null) {
+      if (!versionCursor.startsWith("v:")) {
+        throw new Error("invalid cursor");
+      }
+      const rest = versionCursor.slice(2);
+      if (rest.length > 0) {
+        const sep = rest.indexOf("|");
+        if (sep === -1) throw new Error("invalid cursor");
+        try {
+          const suffix = decodeURIComponent(rest.slice(0, sep));
+          const ver = decodeURIComponent(rest.slice(sep + 1));
+          if (!suffix || suffix.length > 1024 || ver.length > 256) {
+            throw new Error("invalid cursor");
+          }
+          keyMarker = ownersPrefix + suffix;
+          versionIdMarker = ver || undefined;
+        } catch {
+          throw new Error("invalid cursor");
+        }
+      }
+    }
     const [cleanupListed, purgeCleanupListed, ownersListed] = await Promise.all([
       this.listObjectVersions(cleanupPrefix, { maxKeys: bounded }),
       this.listObjectVersions(purgeCleanupPrefix, { maxKeys: bounded }),
       this.listObjectVersions(ownersPrefix, {
         maxKeys: bounded,
-        keyMarker: savedVersionCursor?.keyMarker,
-        versionIdMarker: savedVersionCursor?.versionIdMarker ?? undefined,
+        keyMarker,
+        versionIdMarker,
       }),
     ]);
-    if (ownersListed.isTruncated && ownersListed.nextKeyMarker) {
-      await this.putBytes(
-        versionCursorKey,
-        JSON.stringify({
-          keyMarker: ownersListed.nextKeyMarker,
-          versionIdMarker: ownersListed.nextVersionIdMarker,
-        }),
-      );
-    } else if (savedVersionCursor) {
-      await this.purgeObjectVersions(versionCursorKey).catch(() => {});
-    }
     const staleByHash = new Map<string, Set<string>>();
     const malformedToPurge = new Set<string>();
     const purgeIdsToFinalize = new Set<PurgeItem["id"]>();
@@ -1336,19 +1344,34 @@ export class B2Catalog implements Catalog {
         }
       });
     }
-    const hasMore = cleanupListed.isTruncated || purgeCleanupListed.isTruncated ||
-      ownersListed.isTruncated || pendingPurgeFinalizations > 0;
-    if (staleByHash.size === 0) {
-      return { completedUnlinkHashes: [], pendingHashes: [], pendingMalformedKeys, hasMore };
+    let pendingHashes: string[] = [];
+    let completedUnlinkHashes: string[] = [];
+    if (staleByHash.size > 0) {
+      const grouped = new Map<string, string[]>(
+        Array.from(staleByHash, ([hash, keys]) => [hash, Array.from(keys)]),
+      );
+      ({ pendingHashes, completedUnlinkHashes } = await this.cleanupStaleOwnerKeys(
+        normalizedOwner,
+        grouped,
+      ));
     }
-    const grouped = new Map<string, string[]>(
-      Array.from(staleByHash, ([hash, keys]) => [hash, Array.from(keys)]),
-    );
-    const { pendingHashes, completedUnlinkHashes } = await this.cleanupStaleOwnerKeys(
-      normalizedOwner,
-      grouped,
-    );
-    return { completedUnlinkHashes, pendingHashes, pendingMalformedKeys, hasMore };
+    // Never advance past this page while any entry on it failed cleanup.
+    let nextVersionCursor: string | null = null;
+    if (
+      pendingHashes.length > 0 || pendingMalformedKeys.length > 0 ||
+      pendingPurgeFinalizations > 0
+    ) {
+      nextVersionCursor = versionCursor ?? "v:";
+    } else if (
+      ownersListed.isTruncated && ownersListed.nextKeyMarker?.startsWith(ownersPrefix)
+    ) {
+      const suffix = ownersListed.nextKeyMarker.slice(ownersPrefix.length);
+      const ver = ownersListed.nextVersionIdMarker ?? "";
+      nextVersionCursor = `v:${encodeURIComponent(suffix)}|${encodeURIComponent(ver)}`;
+    } else if (cleanupListed.isTruncated || purgeCleanupListed.isTruncated) {
+      nextVersionCursor = "v:";
+    }
+    return { completedUnlinkHashes, pendingHashes, pendingMalformedKeys, nextVersionCursor };
   }
 
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
