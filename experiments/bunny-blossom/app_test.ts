@@ -4738,14 +4738,29 @@ for (
   });
 }
 
-Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, blocked, and held B2 vanish erasures while job stays pending", async () => {
-  for (const mode of ["partial", "throwing", "null-reject", "blocked", "held"] as const) {
+Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, blocked, hold-lookup-failing, and held B2 vanish erasures while job stays pending", async () => {
+  for (
+    const mode of [
+      "partial",
+      "throwing",
+      "null-reject",
+      "blocked",
+      "hold-lookup-error",
+      "held",
+    ] as const
+  ) {
     const { db, catalog, blobs, purger, hash, owner, vanish, upload, now } =
       await publicationFixture();
     try {
       equal((await upload()).status, 201);
       let attempts = 0;
       const origDeletePrefix = blobs.deletePrefix.bind(blobs);
+      const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
+      let failHoldLookup = false;
+      catalog.getQuarantineHolds = (h) =>
+        failHoldLookup
+          ? Promise.reject(new Error("quarantine hold lookup unavailable"))
+          : origGetHolds(h);
       const b2Started = Promise.withResolvers<void>();
       const releaseB2 = Promise.withResolvers<void>();
       const cdnPurged = Promise.withResolvers<void>();
@@ -4774,8 +4789,8 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
         return origDeletePrefix(prefix);
       };
 
-      if (mode === "held") {
-        // Simulate a legal hold arriving after the last-owner detachment commits.
+      if (mode === "held" || mode === "hold-lookup-error") {
+        // Simulate a hold or hold-lookup outage after the last-owner detachment commits.
         const row = (await catalog.get(hash))!;
         equal(
           await catalog.cas(
@@ -4787,7 +4802,7 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
               owners: [],
               status: "deleted",
               cleanupPending: true,
-              held: true,
+              held: mode === "held",
               deletedAt: now,
             },
             {
@@ -4801,6 +4816,7 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
           ),
           true,
         );
+        if (mode === "hold-lookup-error") failHoldLookup = true;
       }
 
       const firstPromise = vanish();
@@ -4814,7 +4830,7 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
       }
       const first = await firstPromise;
       const firstBody = await first.json();
-      // CDN invalidation must run on the very first attempt regardless of B2 error/remaining/hold.
+      // CDN invalidation must run on the very first attempt regardless of B2 error/remaining/hold/hold-lookup failure.
       equal(purger.purged, [hash]);
       equal(firstBody.vanished, false);
       equal(firstBody.fully_deleted, 0);
@@ -4831,6 +4847,12 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
         equal(firstBody.pending, 0);
         equal(firstBody.errors, 1);
         equal(attempts, 1);
+      } else if (mode === "hold-lookup-error") {
+        equal(first.status, 500);
+        equal(firstBody.pending, 0);
+        equal(firstBody.errors, 1);
+        equal(attempts, 0);
+        failHoldLookup = false;
       } else {
         equal(first.status, 202);
         equal(firstBody.pending, 1);
@@ -4858,6 +4880,102 @@ Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, bloc
       equal(await catalog.listPendingVanishPurges(owner, 10), []);
       equal(blobs.store.has(hash), false);
       equal(purger.purged, [hash, hash]);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+Deno.test("a blocked B2 erasure on one tombstone does not delay CDN purge of a second tombstone in vanish or drain", async () => {
+  for (const endpoint of ["vanish", "drain"] as const) {
+    const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+      await publicationFixture();
+    try {
+      const h1 = "1".repeat(64);
+      const h2 = "2".repeat(64);
+      for (const h of [h1, h2]) {
+        await blobs.write(h, new Uint8Array([1, 2, 3]), "image/jpeg");
+        equal(
+          await catalog.cas(
+            h,
+            null,
+            {
+              hash: h,
+              revision: 1,
+              size: 3,
+              type: "image/jpeg",
+              uploaded: now,
+              owners: [],
+              status: "deleted",
+              ageRestricted: false,
+              held: false,
+              gate: null,
+              cleanupPending: true,
+              deletedAt: now,
+            },
+            {
+              purge: {
+                reason: endpoint === "vanish" ? "admin_vanish" : "moderation_delete",
+                deleteB2: true,
+                createdAt: now,
+                vanishOwner: endpoint === "vanish" ? owner : null,
+              },
+            },
+          ),
+          true,
+        );
+      }
+
+      const h1Started = Promise.withResolvers<void>();
+      const releaseH1 = Promise.withResolvers<void>();
+      const bothPurged = Promise.withResolvers<void>();
+      const origPurge = purger.purgeHash.bind(purger);
+      purger.purgeHash = async (h) => {
+        await origPurge(h);
+        if (purger.purged.includes(h1) && purger.purged.includes(h2)) bothPurged.resolve();
+      };
+      const origDeletePrefix = blobs.deletePrefix.bind(blobs);
+      blobs.deletePrefix = (prefix) => {
+        if (prefix === h1) {
+          h1Started.resolve();
+          return releaseH1.promise.then(() => origDeletePrefix(prefix));
+        }
+        return origDeletePrefix(prefix);
+      };
+
+      const reqPromise = endpoint === "vanish"
+        ? app(
+          new Request(origin + "/admin/api/vanish", {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+          }),
+        )
+        : app(
+          new Request(origin + "/admin/api/b2-cdn-purge/drain", {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+          }),
+        );
+
+      await h1Started.promise;
+      // Both h1 and h2 must be invalidated at the CDN before h1's blocked B2 deletion resolves.
+      await bothPurged.promise;
+      equal(purger.purged.includes(h1), true);
+      equal(purger.purged.includes(h2), true);
+      equal((await catalog.get(h1))?.cleanupPending, true);
+      releaseH1.resolve();
+
+      const res = await reqPromise;
+      equal(res.status, 200);
+      const body = await res.json();
+      if (endpoint === "vanish") {
+        equal([body.vanished, body.fully_deleted, body.pending, body.errors], [true, 2, 0, 0]);
+      } else {
+        equal([body.result, body.pending, body.errors], [2, 0, 0]);
+      }
+      equal((await catalog.get(h1))?.cleanupPending, false);
+      equal((await catalog.get(h2))?.cleanupPending, false);
     } finally {
       db.close();
     }
