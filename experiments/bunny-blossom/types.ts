@@ -107,7 +107,7 @@ export interface PurgeItem {
 export interface ListPage {
   malformedHashExceptions?: number;
   pendingIndexCleanupHashes?: string[];
-  pendingMalformedCleanup?: number;
+  pendingMalformedKeys?: string[];
   completedUnlinkHashes?: string[];
   items: BlobRecord[];
   nextCursor: string | null;
@@ -151,6 +151,7 @@ export interface VanishCountOptions {
   failedHash?: string;
   countedDeletions?: ReadonlyMap<string, number>;
   countedCleanupHashes?: ReadonlySet<string>;
+  countedMalformedKeys?: ReadonlySet<string>;
 }
 
 export interface Catalog {
@@ -189,7 +190,12 @@ export interface Catalog {
   drainOwnerIndexCleanup?(
     owner: string,
     limit: number,
-  ): Promise<{ completedUnlinkHashes: string[] }>;
+  ): Promise<{
+    completedUnlinkHashes: string[];
+    pendingHashes: string[];
+    pendingMalformedKeys: string[];
+    hasMore: boolean;
+  }>;
   countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;

@@ -4981,3 +4981,82 @@ Deno.test("a blocked B2 erasure on one tombstone does not delay CDN purge of a s
     }
   }
 });
+
+Deno.test("a hold lookup failure on a later scanned blob does not prevent inline CDN purge of an earlier committed deletion", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+    await publicationFixture();
+  try {
+    const h1 = "1".repeat(64);
+    const h2 = "2".repeat(64);
+    for (const [idx, h] of [h1, h2].entries()) {
+      await blobs.write(h, new Uint8Array([1, 2, 3]), "image/jpeg");
+      equal(
+        await catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 3,
+          type: "image/jpeg",
+          uploaded: now + (1 - idx),
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+
+    const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
+    let failSecond = true;
+    catalog.getQuarantineHolds = (h) =>
+      failSecond && h === h2
+        ? Promise.reject(new Error("quarantine hold lookup unavailable"))
+        : origGetHolds(h);
+
+    const postVanish = () =>
+      app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+
+    // First attempt commits deletion of h1 then throws on h2's hold lookup.
+    // CDN invalidation for h1 must still run inline while its durable job remains queued.
+    const first = await postVanish();
+    const firstBody = await first.json();
+    equal(first.status, 202);
+    equal(firstBody.vanished, false);
+    equal(firstBody.errors, 1);
+    equal(purger.purged, [h1]);
+    equal((await catalog.get(h1))?.status, "deleted");
+    equal((await catalog.get(h1))?.cleanupPending, true);
+    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 1);
+
+    // Second attempt still throws on h2; h1's queued committed deletion still gets purged.
+    const second = await postVanish();
+    equal(second.status, 202);
+    equal(purger.purged, [h1, h1]);
+
+    // Once h2 hold lookups recover, retry erases both blobs and completes vanish.
+    failSecond = false;
+    const done = await postVanish();
+    const doneBody = await done.json();
+    equal(done.status, 200);
+    equal([doneBody.vanished, doneBody.fully_deleted, doneBody.pending, doneBody.errors], [
+      true,
+      2,
+      0,
+      0,
+    ]);
+    equal((await catalog.get(h1))?.cleanupPending, false);
+    equal((await catalog.get(h2))?.cleanupPending, false);
+    equal(blobs.store.has(h1), false);
+    equal(blobs.store.has(h2), false);
+  } finally {
+    db.close();
+  }
+});

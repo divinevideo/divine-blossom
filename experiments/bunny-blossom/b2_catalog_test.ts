@@ -1258,7 +1258,12 @@ Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership gen
       true,
     );
     // Draining the old cleanup marker must clear the obsolete marker versions without deleting the live key.
-    equal(await catalog.drainOwnerIndexCleanup(OWNER, 10), { completedUnlinkHashes: [] });
+    equal(await catalog.drainOwnerIndexCleanup(OWNER, 10), {
+      completedUnlinkHashes: [],
+      pendingHashes: [],
+      pendingMalformedKeys: [],
+      hasMore: false,
+    });
     equal(await catalog.countPendingVanish(OWNER), 0);
     equal(
       Array.from(versions.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`)),
@@ -1305,6 +1310,216 @@ Deno.test("B2 vanish physically removes malformed owner keys across cursorless p
     Array.from(versions.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`)),
     [],
   );
+});
+
+Deno.test("B2 vanish purges version history for owner indexes, purge jobs, vanish markers, and cursors", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+  for (let i = 0; i < 11; i++) {
+    const hash = i.toString(16).padStart(64, "0");
+    equal(
+      await catalog.cas(hash, null, { ...ROW, hash, uploaded: ROW.uploaded + i }),
+      true,
+    );
+  }
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+  const post = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+  const first = await post();
+  equal(first.status, 202);
+  const second = await post();
+  const secondBody = await second.json();
+  equal(second.status, 200);
+  equal(secondBody.vanished, true);
+  equal(secondBody.pending, 0);
+  for (
+    const prefix of [
+      `owners/${OWNER}/`,
+      `owner_cleanup/${OWNER}/`,
+      `vanish/${OWNER}/`,
+      "purge/",
+      `vanish_cursor/${OWNER}`,
+    ]
+  ) {
+    equal(
+      Array.from(versions.keys()).filter((k) => k.startsWith(prefix)),
+      [],
+    );
+  }
+});
+
+Deno.test("DELETE /vanish defers unlink credit and keeps remaining=true until B2 owner-index versions are purged", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let interruptOwnersDelete = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (
+      interruptOwnersDelete && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes("/owners/")
+    ) {
+      return Promise.reject(new Error("interrupted owner delete"));
+    }
+    return fetcher(input, init);
+  });
+  const sk = generateSecretKey();
+  const authEvent = finalizeEvent({
+    kind: 24242,
+    created_at: ROW.uploaded,
+    tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
+    content: "vanish",
+  }, sk);
+  const userOwner = authEvent.pubkey;
+  const other = "c".repeat(64);
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [userOwner, other] }), true);
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    now: () => ROW.uploaded,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+  });
+  const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
+  const callDeleteVanish = () =>
+    app(
+      new Request("https://media.invalid/vanish", {
+        method: "DELETE",
+        headers: { authorization: authHeader },
+      }),
+    );
+
+  interruptOwnersDelete = true;
+  const first = await callDeleteVanish();
+  const firstBody = await first.json();
+  equal(first.status, 202);
+  equal(firstBody.unlinked, 0);
+  equal(firstBody.remaining, true);
+  equal((await catalog.get(HASH))?.owners, [other]);
+
+  interruptOwnersDelete = false;
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 121_000;
+    const retry = await callDeleteVanish();
+    const retryBody = await retry.json();
+    equal(retry.status, 202);
+    equal(retryBody.unlinked, 1);
+    equal(retryBody.remaining, false);
+    equal(
+      Array.from(versions.keys()).filter((k) =>
+        k.startsWith(`owners/${userOwner}/`) || k.startsWith(`owner_cleanup/${userOwner}/`)
+      ),
+      [],
+    );
+  } finally {
+    Date.now = clock;
+  }
+});
+
+Deno.test("B2 pending accounting deduplicates failed sole-owner index cleanup and undeletable malformed keys", async () => {
+  // 1. Failed sole-owner index deletion with a deferred purge must report pending=1 (not 2).
+  {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (input instanceof Request && input.method === "DELETE" && input.url.includes("/owners/")) {
+        return Promise.reject(new Error("owner delete unavailable"));
+      }
+      return fetcher(input, init);
+    });
+    equal(await catalog.cas(HASH, null, ROW), true);
+    const adminToken = "synthetic-admin-token-1234567890";
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken },
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: true }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const post = () =>
+      app(
+        new Request("https://media.invalid/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ pubkey: OWNER }),
+        }),
+      );
+    const first = await post();
+    const firstBody = await first.json();
+    equal(first.status, 202);
+    equal(firstBody.pending, 1);
+    equal(firstBody.errors, 0);
+    const second = await post();
+    const secondBody = await second.json();
+    equal(second.status, 202);
+    equal(secondBody.pending, 1);
+    equal(secondBody.errors, 0);
+  }
+
+  // 2. One undeletable malformed owner key must report pending=1 (not 2).
+  {
+    const { fetcher, objects, versions } = createFakeS3Fetcher("divine-blossom-kv", {
+      versioned: true,
+    });
+    const badKey = `owners/${OWNER}/8199999999_bad`;
+    objects.set(badKey, "");
+    versions.set(badKey, [{ versionId: "v1", body: "", deleteMarker: false }]);
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (input instanceof Request && input.method === "DELETE" && input.url.includes("/owners/")) {
+        return Promise.reject(new Error("malformed delete unavailable"));
+      }
+      return fetcher(input, init);
+    });
+    const res = await requestAdminVanish(catalog);
+    const body = await res.json();
+    equal(res.status, 202);
+    equal(body.vanished, false);
+    equal(body.pending, 1);
+    equal(body.malformed_hash_exceptions, 1);
+  }
 });
 
 Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async () => {

@@ -925,15 +925,15 @@ export class B2Catalog implements Catalog {
       return { rec, holds };
     });
 
-    let pendingMalformedCleanup = 0;
+    const pendingMalformedKeys: string[] = [];
     if (options?.includeAllOwned && malformedKeys.length > 0) {
       await mapWithConcurrency(malformedKeys, this.concurrency, async (key) => {
         try {
           if (!await this.purgeObjectVersions(key)) {
-            pendingMalformedCleanup++;
+            pendingMalformedKeys.push(key);
           }
         } catch {
-          pendingMalformedCleanup++;
+          pendingMalformedKeys.push(key);
         }
       });
     }
@@ -991,7 +991,7 @@ export class B2Catalog implements Catalog {
       nextCursor,
       ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
       ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
-      ...(pendingMalformedCleanup ? { pendingMalformedCleanup } : {}),
+      ...(pendingMalformedKeys.length ? { pendingMalformedKeys } : {}),
       ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
     };
   }
@@ -1212,7 +1212,12 @@ export class B2Catalog implements Catalog {
   async drainOwnerIndexCleanup(
     owner: string,
     limit: number,
-  ): Promise<{ completedUnlinkHashes: string[] }> {
+  ): Promise<{
+    completedUnlinkHashes: string[];
+    pendingHashes: string[];
+    pendingMalformedKeys: string[];
+    hasMore: boolean;
+  }> {
     const normalizedOwner = owner.toLowerCase();
     const bounded = Math.max(1, Math.min(limit, 100));
     const cleanupPrefix = `owner_cleanup/${normalizedOwner}/`;
@@ -1252,21 +1257,30 @@ export class B2Catalog implements Catalog {
         addStale(hash, entry.key);
       }
     }
+    const pendingMalformedKeys: string[] = [];
     if (malformedToPurge.size > 0) {
       await mapWithConcurrency(Array.from(malformedToPurge), this.concurrency, async (key) => {
         try {
-          await this.purgeObjectVersions(key);
+          if (!await this.purgeObjectVersions(key)) {
+            pendingMalformedKeys.push(key);
+          }
         } catch {
-          // Remains discoverable in version history for retry.
+          pendingMalformedKeys.push(key);
         }
       });
     }
-    if (staleByHash.size === 0) return { completedUnlinkHashes: [] };
+    const hasMore = cleanupListed.isTruncated || ownersListed.isTruncated;
+    if (staleByHash.size === 0) {
+      return { completedUnlinkHashes: [], pendingHashes: [], pendingMalformedKeys, hasMore };
+    }
     const grouped = new Map<string, string[]>(
       Array.from(staleByHash, ([hash, keys]) => [hash, Array.from(keys)]),
     );
-    const { completedUnlinkHashes } = await this.cleanupStaleOwnerKeys(normalizedOwner, grouped);
-    return { completedUnlinkHashes };
+    const { pendingHashes, completedUnlinkHashes } = await this.cleanupStaleOwnerKeys(
+      normalizedOwner,
+      grouped,
+    );
+    return { completedUnlinkHashes, pendingHashes, pendingMalformedKeys, hasMore };
   }
 
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
@@ -1276,6 +1290,7 @@ export class B2Catalog implements Catalog {
       observedOwned = 0,
       countedDeletions,
       countedCleanupHashes,
+      countedMalformedKeys,
     } = options;
     const normalizedOwner = owner.toLowerCase();
     const prefix = `vanish/${normalizedOwner}/`;
@@ -1283,9 +1298,14 @@ export class B2Catalog implements Catalog {
     const ownersPrefix = `owners/${normalizedOwner}/`;
     const excluded = new Set(failedIds.map((id) => this.vanishMarkerKey(owner, id)));
     const excludedHashes = new Set<string>();
+    const alreadyCountedCleanupHashes = new Set<string>();
     if (failedHash) excludedHashes.add(failedHash.toLowerCase());
     if (countedCleanupHashes) {
-      for (const hash of countedCleanupHashes) excludedHashes.add(hash.toLowerCase());
+      for (const hash of countedCleanupHashes) {
+        const lower = hash.toLowerCase();
+        excludedHashes.add(lower);
+        alreadyCountedCleanupHashes.add(lower);
+      }
     }
     if (countedDeletions) {
       await Promise.all(Array.from(countedDeletions, async ([hash, revision]) => {
@@ -1303,7 +1323,7 @@ export class B2Catalog implements Catalog {
     for (const entry of cleanupListed.entries) {
       const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(hash)) {
-        invalidCleanupKeys.add(entry.key);
+        if (!countedMalformedKeys?.has(entry.key)) invalidCleanupKeys.add(entry.key);
       } else if (!excludedHashes.has(hash)) {
         cleanupHashes.add(hash);
       }
@@ -1311,7 +1331,7 @@ export class B2Catalog implements Catalog {
     for (const entry of ownersListed.entries) {
       const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(hash)) {
-        invalidCleanupKeys.add(entry.key);
+        if (!countedMalformedKeys?.has(entry.key)) invalidCleanupKeys.add(entry.key);
       } else if (entry.isDeleteMarker && entry.isLatest && !excludedHashes.has(hash)) {
         cleanupHashes.add(hash);
       }
@@ -1322,19 +1342,24 @@ export class B2Catalog implements Catalog {
     for (let page = 0; page <= excluded.size; page++) {
       const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
       const deferredKeys = listed.keys.filter((key) => !excluded.has(key));
-      const deferred = deferredKeys.length;
+      let deferred = deferredKeys.length;
       if (deferred || !listed.isTruncated) {
-        if (cleanupHashes.size > 0 && deferred > 0) {
+        if (deferred > 0 && (cleanupHashes.size > 0 || alreadyCountedCleanupHashes.size > 0)) {
           // Do not double-count a pending owner-index cleanup whose hash is
-          // already represented by an active vanish purge marker.
+          // already represented by an active vanish purge marker (or vice versa).
           const jobs = await mapWithConcurrency(deferredKeys, this.concurrency, (key) => {
             const suffix = key.slice(prefix.length);
             const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
             return this.getJson<PurgeItem>(this.purgeKey(id));
           });
+          let overlapWithObserved = 0;
           for (const job of jobs) {
-            if (job) cleanupHashes.delete(job.hash.toLowerCase());
+            if (!job) continue;
+            const jobHash = job.hash.toLowerCase();
+            cleanupHashes.delete(jobHash);
+            if (alreadyCountedCleanupHashes.has(jobHash)) overlapWithObserved++;
           }
+          deferred = Math.max(0, deferred - overlapWithObserved);
         }
         const pendingCleanup = cleanupHashes.size + invalidCleanupKeys.size +
           (cleanupListed.isTruncated ? 1 : 0);
@@ -1365,7 +1390,9 @@ export class B2Catalog implements Catalog {
   async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
     const key = this.vanishCursorKey(owner);
     if (cursor === null) {
-      await this.deleteObject(key);
+      if (!await this.purgeObjectVersions(key)) {
+        throw new Error("incomplete vanish cursor version cleanup");
+      }
       return;
     }
     await this.putBytes(key, JSON.stringify({ cursor, updated_at: now }));
@@ -1374,11 +1401,15 @@ export class B2Catalog implements Catalog {
   async completePurge(id: PurgeItem["id"]): Promise<void> {
     const key = this.purgeKey(id);
     const existing = await this.getJson<PurgeItem>(key);
-    // Keep the job available for retry until the account marker is cleared.
+    // Keep the job available for retry until all versions of the account marker are purged.
     if (existing?.vanishOwner) {
-      await this.deleteObject(this.vanishMarkerKey(existing.vanishOwner, id));
+      if (!await this.purgeObjectVersions(this.vanishMarkerKey(existing.vanishOwner, id))) {
+        throw new Error("incomplete vanish marker version cleanup");
+      }
     }
-    await this.deleteObject(key);
+    if (!await this.purgeObjectVersions(key)) {
+      throw new Error("incomplete purge job version cleanup");
+    }
   }
 
   async deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {

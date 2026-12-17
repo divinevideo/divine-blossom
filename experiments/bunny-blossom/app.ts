@@ -2280,7 +2280,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const page = await listForVanish(owner, cursor);
       if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
-      let unlinked = 0;
+      const completedUnlinkHashes = new Set<string>(page.completedUnlinkHashes ?? []);
+      const pendingCleanupHashes = new Set<string>(page.pendingIndexCleanupHashes ?? []);
+      const pendingMalformedKeys = new Set<string>(page.pendingMalformedKeys ?? []);
       let skippedHeld = 0;
       let casSkipped = false;
       for (const row of page.items) {
@@ -2293,6 +2295,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         const owners = row.owners.filter((k) => k !== owner);
         const last = owners.length === 0;
+        let ownerIndexDeferred = false;
         const next: BlobRecord = {
           ...row,
           owners,
@@ -2305,6 +2308,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (
           await config.catalog.cas(row.hash, row.revision, next, {
             requireUnquarantined: true,
+            onOwnerIndexDeferred: () => {
+              ownerIndexDeferred = true;
+            },
             purge: last
               ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
               : undefined,
@@ -2312,20 +2318,36 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         ) {
           if (last) {
             erased++;
+            if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+          } else if (ownerIndexDeferred) {
+            pendingCleanupHashes.add(row.hash);
           } else {
-            unlinked++;
+            completedUnlinkHashes.add(row.hash);
           }
         } else {
           casSkipped = true;
         }
       }
+      let moreCleanup = false;
+      if (config.catalog.drainOwnerIndexCleanup) {
+        const drained = await config.catalog.drainOwnerIndexCleanup(owner, 10);
+        for (const h of drained.completedUnlinkHashes) {
+          pendingCleanupHashes.delete(h);
+          completedUnlinkHashes.add(h);
+        }
+        for (const h of drained.pendingHashes) pendingCleanupHashes.add(h);
+        for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
+        moreCleanup = drained.hasMore;
+      }
+      const retryCurrentPage = casSkipped || pendingCleanupHashes.size > 0 ||
+        pendingMalformedKeys.size > 0 || moreCleanup;
       return jsonResp(202, {
         pubkey: owner,
         erased,
-        unlinked,
+        unlinked: completedUnlinkHashes.size,
         skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || casSkipped,
-        next_cursor: casSkipped ? cursor : page.nextCursor,
+        remaining: page.nextCursor !== null || retryCurrentPage,
+        next_cursor: retryCurrentPage ? cursor : page.nextCursor,
       });
     }
 
@@ -2864,10 +2886,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       };
       const completedHashes = new Set<string>();
       const completedUnlinkHashes = new Set<string>();
+      const committedLastOwnerHashes = new Set<string>();
+      let purgeBatchStarted = false;
       let skippedHeld = 0;
       let malformed = 0;
       const pendingCleanupHashes = new Set<string>();
-      let pendingMalformedCleanup = 0;
+      const pendingMalformedKeys = new Set<string>();
       let activeHash: string | undefined;
       const countedDeletions = new Map<string, number>();
       // A failed B2 write can leave an intent for a still-owned blob.
@@ -2951,7 +2975,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           steps++;
           malformed += page.malformedHashExceptions ?? 0;
           for (const h of page.pendingIndexCleanupHashes ?? []) pendingCleanupHashes.add(h);
-          pendingMalformedCleanup += page.pendingMalformedCleanup ?? 0;
+          for (const k of page.pendingMalformedKeys ?? []) pendingMalformedKeys.add(k);
           for (const h of page.completedUnlinkHashes ?? []) completedUnlinkHashes.add(h);
           anotherPage = page.nextCursor !== null;
           for (const row of page.items) outstanding.add(row.hash);
@@ -3001,8 +3025,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             ) {
               countedDeletions.delete(row.hash);
               mutations++;
-              if (last) outstanding.add(row.hash);
-              else if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+              if (last) {
+                outstanding.add(row.hash);
+                committedLastOwnerHashes.add(row.hash);
+                if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+              } else if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
               else completedUnlinkHashes.add(row.hash);
             } else {
               outstanding.add(row.hash);
@@ -3016,7 +3043,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           scanCursor = page.nextCursor;
           if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
             const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
-              pendingCleanupHashes.size === 0 && pendingMalformedCleanup === 0;
+              pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0;
             const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
             await config.catalog.setVanishCursor(pubkey, resume, now());
           }
@@ -3026,7 +3053,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
 
         const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
-          pendingCleanupHashes.size === 0 && pendingMalformedCleanup === 0 && conflicts === 0;
+          pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 && conflicts === 0;
 
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
@@ -3036,6 +3063,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             countedDeletions.get(item.hash) !== item.deletionRevision,
         );
         for (const item of queued) outstanding.add(item.hash);
+        purgeBatchStarted = true;
         const drainedPurges = await runPurgeBatch(queued, completedHashes);
         for (const { item } of drainedPurges) outstanding.delete(item.hash);
         for (const { item, outcome } of drainedPurges) {
@@ -3051,6 +3079,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             pendingCleanupHashes.delete(h);
             completedUnlinkHashes.add(h);
           }
+          for (const h of drained.pendingHashes) {
+            if (!countedDeletions.has(h)) pendingCleanupHashes.add(h);
+          }
+          for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
         }
         // Failed attempts remain durable but only deferred work counts as pending.
         const errors = failedHashes.size;
@@ -3060,7 +3092,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           !hasMorePages &&
           skippedHeld === 0 &&
           pendingCleanupHashes.size === 0 &&
-          pendingMalformedCleanup === 0
+          pendingMalformedKeys.size === 0
         ) {
           // Recheck the head for new primary rows. For explicit or unverified
           // cursors also prove the skipped prefix is empty. If it exceeds the
@@ -3075,7 +3107,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             if (
               !page || page.items.length > 0 ||
               (page.pendingIndexCleanupHashes?.length ?? 0) > 0 ||
-              (page.pendingMalformedCleanup ?? 0) > 0
+              (page.pendingMalformedKeys?.length ?? 0) > 0
             ) {
               for (const row of page?.items ?? []) {
                 countOwner(row);
@@ -3084,7 +3116,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               for (const h of page?.pendingIndexCleanupHashes ?? []) {
                 pendingCleanupHashes.add(h);
               }
-              pendingMalformedCleanup += page?.pendingMalformedCleanup ?? 0;
+              for (const k of page?.pendingMalformedKeys ?? []) {
+                pendingMalformedKeys.add(k);
+              }
               remainingOwned = page ? page.items.length : 1;
               break;
             }
@@ -3099,12 +3133,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // the outbox. Count it after scanning, then fence B2 owner additions
         // through that count, including while another worker drains the queue.
         const pendingScan = skippedHeld + remainingOwned + pendingCleanupHashes.size +
-          pendingMalformedCleanup + conflicts + Number(anotherPage);
+          pendingMalformedKeys.size + conflicts + Number(anotherPage);
         let pending = await config.catalog.countPendingVanish(pubkey, {
           observedOwned: pendingScan,
           failedIds,
           countedDeletions,
           countedCleanupHashes: pendingCleanupHashes,
+          countedMalformedKeys: pendingMalformedKeys,
         });
         if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
@@ -3125,12 +3160,34 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           next_cursor: conflicts > 0 ? startCursor : scanCursor,
         });
       } catch {
+        // A scan failure (for example a hold lookup outage on a later blob)
+        // must not delay CDN invalidation for deletions already committed.
+        if (!purgeBatchStarted && config.purger) {
+          const toPurge = new Set<string>(committedLastOwnerHashes);
+          try {
+            const queued = await config.catalog.listPendingVanishPurges?.(pubkey, 10) ?? [];
+            await Promise.allSettled(queued.map(async (item) => {
+              if (toPurge.has(item.hash)) return;
+              const currentRow = await config.catalog.get(item.hash);
+              if (currentRow && currentRow.status === "deleted" && !currentRow.owners.length) {
+                toPurge.add(item.hash);
+              }
+            }));
+          } catch {
+            // Still invalidate deletions committed during this request.
+          }
+          if (toPurge.size > 0) {
+            await Promise.allSettled(
+              Array.from(toPurge, (hash) => config.purger!.purgeHash(hash)),
+            );
+          }
+        }
         // Ownership and the outbox are independently readable. A scan
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
         const observedOwned = skippedHeld + remainingOwned + pendingCleanupHashes.size +
-          pendingMalformedCleanup + Number(anotherPage);
+          pendingMalformedKeys.size + Number(anotherPage);
         let pending = observedOwned + outstanding.size;
         try {
           const counted = await config.catalog.countPendingVanish?.(pubkey, {
@@ -3139,6 +3196,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             failedHash: activeHash,
             countedDeletions,
             countedCleanupHashes: pendingCleanupHashes,
+            countedMalformedKeys: pendingMalformedKeys,
           });
           pending = Math.max(pending, counted ?? 0);
         } catch {
