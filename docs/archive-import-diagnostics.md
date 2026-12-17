@@ -39,3 +39,9 @@ The account fence advances both generations. If a list also stalls during
 erasure, the existing guarded vanish fallback still requires an origin-confirmed
 marker older than the upload drain and grace period. Ordinary archive writes
 never use that overwrite permission.
+
+If the dual fence used the origin credential, a successful advance records
+the operation digest on the permanent removal marker. A continuing request
+under the account lock can then use its full credential budget for physical
+erasure. A new marker or different operation still advances both lists.
+This checkpoint never skips final list pruning or changes archive denial.

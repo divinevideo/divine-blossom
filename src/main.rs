@@ -61,7 +61,7 @@ use crate::metadata::{
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
     get_subtitle_job_by_hash, get_tombstone, get_vanish_blobs, get_vanish_audit_state,
-    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_in_progress,
+    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_for_operation,
     open_store, put_audio_mapping, put_auth_event, put_blob_metadata, put_subtitle_job,
     refresh_vanish_audit_state, remove_from_audio_source_refs,
     remove_from_user_index, set_subtitle_job_id_for_hash,
@@ -6726,7 +6726,7 @@ fn complete_open_vanish_audits(
 }
 
 trait VanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()>;
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()>;
     fn execute(&self, pubkey: &str) -> VanishExecution;
     fn complete_audits(
         &self,
@@ -6747,8 +6747,8 @@ trait VanishRequestOps {
 struct DefaultVanishRequestOps;
 
 impl VanishRequestOps for DefaultVanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()> {
-        mark_vanish_in_progress(pubkey)
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()> {
+        mark_vanish_for_operation(pubkey, Some(operation_id))
     }
 
     fn execute(&self, pubkey: &str) -> VanishExecution {
@@ -6826,7 +6826,7 @@ fn run_locked_vanish_request(
     audit_state: &mut VanishAuditState,
     ops: &impl VanishRequestOps,
 ) -> Result<VanishExecution> {
-    ops.mark_in_progress(pubkey)?;
+    ops.mark_in_progress(pubkey, &audit_state.operation_id)?;
     let mut execution = ops.execute(pubkey);
     if execution.vanished() {
         if let Err(error) = ops.complete_audits(pubkey, initiator, audit_state) {
@@ -8986,7 +8986,7 @@ mod tests {
     }
 
     impl VanishRequestOps for TestVanishRequestOps {
-        fn mark_in_progress(&self, _pubkey: &str) -> BlossomResult<()> {
+        fn mark_in_progress(&self, _pubkey: &str, _operation_id: &str) -> BlossomResult<()> {
             self.calls.borrow_mut().push("mark");
             if self.mark_fails {
                 Err(BlossomError::MetadataError("mark failed".into()))

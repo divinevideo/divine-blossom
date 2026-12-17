@@ -2515,7 +2515,13 @@ pub(crate) fn vanish_upload_drain_elapsed(since: Option<Option<u64>>, now: u64) 
 /// it. A marker written before start times existed gets one now, conditioned on the
 /// generation read, so a concurrent clear is not undone either. Neither step reads the KV
 /// origin, which would spend a secret slot that B2 erasure needs.
+#[cfg(test)]
 pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
+    mark_vanish_for_operation(pubkey, None)
+}
+
+pub(crate) fn mark_vanish_for_operation(pubkey: &str, operation: Option<&str>) -> Result<()> {
+    let mut continuing = false;
     let store = open_store()?;
     let key = vanish_in_progress_key(pubkey);
     let marker = vanish_marker_value(unix_now());
@@ -2531,7 +2537,9 @@ pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
         Err(KVStoreError::ItemPreconditionFailed) => match store.lookup(&key) {
             Ok(mut existing) => {
                 let generation = existing.current_generation();
-                if vanish_marker_since(&existing.take_body().into_bytes()).is_none() {
+                if vanish_marker_since(&existing.take_body().into_bytes()).is_some() {
+                    continuing = true;
+                } else {
                     // Losing this race only leaves the marker without a start time,
                     // which keeps the fallback refused.
                     match store
@@ -2560,7 +2568,7 @@ pub fn mark_vanish_in_progress(pubkey: &str) -> Result<()> {
         },
         Err(error) => return Err(stored(error)),
     }
-    crate::archive_import::fence_account(pubkey)
+    crate::archive_import::fence_vanish_lists(pubkey, operation, continuing, fence_user_lists)
 }
 
 const VANISH_LOCK_PREFIX: &str = "vanish_lock:v1:";

@@ -203,11 +203,46 @@ fn removed_account_key(owner: &str) -> String {
 
 /// Retire archive authority before the eraser enumerates the creator's list.
 /// The same-key generation advance rejects additions prepared before this fence.
+#[cfg(test)]
 pub(crate) fn fence_account(owner: &str) -> Result<()> {
-    metadata::open_store()?
-        .insert(&removed_account_key(owner), "true")
-        .map_err(|_| unavailable())?;
-    metadata::fence_user_lists(owner)
+    fence_vanish_lists(owner, None, false, metadata::fence_user_lists)
+}
+
+/// Called under the account vanish lock. When advancing both generations
+/// needed an origin read, remember that fact on the permanent removal marker.
+/// The next physical pass needs all five credential slots. A freshly created
+/// vanish marker, a different operation, or an incomplete fence always refences.
+pub(crate) fn fence_vanish_lists(
+    owner: &str,
+    operation: Option<&str>,
+    continuing: bool,
+    advance: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let store = metadata::open_store()?;
+    let key = removed_account_key(owner);
+    let checkpoint = operation.filter(|id| !id.is_empty()).map(|id| {
+        format!("lists-fenced:v1:{}", hex::encode(Sha256::digest(id)))
+    });
+    if let (true, Some(expected)) = (continuing, &checkpoint) {
+        match store.lookup(&key) {
+            Ok(mut entry) => {
+                if entry.take_body().into_string() == *expected {
+                    return Ok(());
+                }
+            }
+            Err(KVStoreError::ItemNotFound) => {}
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    metadata::retry_throttled_write(|| store.insert(&key, "true")).map_err(|_| unavailable())?;
+    advance(owner)?;
+    if let Some(checkpoint) = checkpoint {
+        if crate::request_bindings::secret_cached("kv_origin_read_token") {
+            metadata::retry_throttled_write(|| store.insert(&key, checkpoint.clone()))
+                .map_err(|_| unavailable())?;
+        }
+    }
+    Ok(())
 }
 
 fn owner_policy_keys(hash: &str, owner: &str) -> [String; 3] {
@@ -1003,6 +1038,37 @@ mod tests {
             bucket: None,
         }
     }
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_vanish_resumes_fenced_operation_with_b2_budget() {
+        use crate::storage::{vanish_physical_secret_budget_for, VanishPhysicalSecretBudget};
+        let owner = "f".repeat(64);
+        let hash = "e".repeat(64);
+        metadata::add_to_user_list(&owner, &hash).unwrap();
+        let origin_fence = |owner: &str| {
+            let _ = crate::request_bindings::secret("kv_origin_read_token");
+            metadata::fence_user_lists(owner)
+        };
+        {
+            let _request = crate::request_bindings::begin();
+            fence_vanish_lists(&owner, Some("one"), false, origin_fence).unwrap();
+            assert_eq!(vanish_physical_secret_budget_for(false, true),
+                VanishPhysicalSecretBudget::DeferForKvOriginRetry);
+        }
+        {
+            let _request = crate::request_bindings::begin();
+            fence_vanish_lists(&owner, Some("one"), true, origin_fence).unwrap();
+            assert_eq!(metadata::get_vanish_blobs(&owner).unwrap(), [hash]);
+            assert_eq!(vanish_physical_secret_budget_for(false, true),
+                VanishPhysicalSecretBudget::Ready);
+        }
+        let _request = crate::request_bindings::begin();
+        for (operation, continuing) in [("two", true), ("two", true), ("one", false)] {
+            assert!(fence_vanish_lists(&owner, Some(operation), continuing, |_| Err(unavailable())).is_err());
+        }
+        assert!(owner_allowed(&"e".repeat(64), &owner).is_err());
+    }
+
     #[test]
     fn archive_unlink_finalization_retries_throttle_only() {
         let mut attempts = 0;
