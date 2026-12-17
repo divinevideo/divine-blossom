@@ -16,7 +16,8 @@ GCS_HEAD_STATUS = {
     'inline_existing_record_gcs_missing': 404,
     'inline_existing_record_gcs_error': 503,
 }
-# Inline cases served by a synthetic GCS that accepts object writes.
+# Inline cases served by a synthetic GCS that accepts and records object
+# writes. Each case's expected calls say whether it may write at all.
 GCS_WRITE_CASES = [*GCS_HEAD_STATUS, 'inline_new_blob', 'inline_new_blob_competing_record']
 
 
@@ -39,7 +40,7 @@ class UploadService(BaseHTTPRequestHandler):
         self.connection.settimeout(5)
         body = self.rfile.read(int(self.headers['Content-Length']))
         if self.server.case in GCS_WRITE_CASES and self.path.startswith('/synthetic/'):
-            # GCS accepts object writes in these cases.
+            # The synthetic GCS accepts and records object writes in these cases.
             self.server.observed.append((self.command, self.path, body, self.headers.get('Content-Type')))
             self.send_response(200)
             self.send_header('Content-Length', '0')
