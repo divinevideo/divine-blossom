@@ -469,6 +469,31 @@ def fetch_fastly_kv_refs(
     return refs
 
 
+DERIVED_AUDIO_ERROR = (
+    "Fastly KV contains derived-audio keys (audio_map:/audio_refs:); "
+    "reconcile derived audio or implement derived-audio parity before importing for Bunny vanish"
+)
+
+
+def assert_no_fastly_derived_audio(
+    store_id: str,
+    token: str,
+    *,
+    page_size: int = 100,
+) -> None:
+    """Fail closed when Fastly KV holds derived-audio mappings not yet enforced by Bunny."""
+    for key in iter_fastly_kv_keys(
+        store_id,
+        token,
+        prefix="audio_",
+        max_pages=0,
+        page_size=page_size,
+        allow_truncated=False,
+    ):
+        if key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
+
+
 def migrate_entries(
     entries: list[tuple[str, dict[str, Any]]],
     *,
@@ -487,6 +512,8 @@ def migrate_entries(
     seen_hashes: set[str] = set()
     skipped = 0
     for key, meta in entries:
+        if key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
         h = key[len("blob:"):].strip().lower() if key.startswith("blob:") else ""
         rec = transform_kv_blob(
             key,
@@ -588,7 +615,10 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
     raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
     if not isinstance(raw, dict):
         raise ValueError("expected a KV backup object")
-    if "data" in raw and not any(k.startswith(("blob:", "refs:", "tombstone:", "quarantine:v1:")) for k in raw):
+    if "data" in raw and not any(
+        k.startswith(("blob:", "refs:", "tombstone:", "quarantine:v1:", "audio_map:", "audio_refs:"))
+        for k in raw
+    ):
         data = raw["data"]
         if not isinstance(data, dict) or raw.get("count", len(data)) != len(data):
             raise ValueError("incomplete KV backup")
@@ -605,6 +635,8 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
                 raise ValueError("invalid quarantine state")
             holds.extend(extract_active_quarantine_holds(key, value))
             continue
+        if not quarantine_only and key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
         kind, _, suffix = key.partition(":")
         if quarantine_only or kind not in ("blob", "refs", "tombstone"):
             continue
@@ -667,6 +699,11 @@ def main(argv: list[str] | None = None) -> int:
             allow_truncated=args.allow_truncated,
         )
         if not args.quarantine_only:
+            assert_no_fastly_derived_audio(
+                args.kv_store_id,
+                token,
+                page_size=args.page_size,
+            )
             tombstones = fetch_fastly_kv_tombstones(
                 args.kv_store_id,
                 token,

@@ -493,6 +493,67 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_derived_audio_mappings_block_backup_and_live_sql_import(self) -> None:
+        audio = "d" * 64
+        other_owner = "e" * 64
+        shared_backup = {
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 1, "owner": OWNER, "status": "active"},
+            f"blob:{H2}": {"sha256": H2, "size": 10, "type": "video/mp4", "uploaded": 2, "owner": other_owner, "status": "active"},
+            f"blob:{audio}": {"sha256": audio, "size": 5, "type": "audio/aac", "uploaded": 3, "owner": OWNER, "status": "active"},
+            f"audio_refs:{audio}": [H1, H2],
+        }
+        unshared_backup = {
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 1, "owner": OWNER, "status": "active"},
+            f"blob:{audio}": {"sha256": audio, "size": 5, "type": "audio/aac", "uploaded": 3, "owner": OWNER, "status": "active"},
+            f"audio_map:{H1}": {"audio_sha256": audio},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload in (("shared", shared_backup), ("unshared", unshared_backup)):
+                with self.subTest(case=name):
+                    backup_path = Path(tmp) / f"{name}.json"
+                    db_path = Path(tmp) / f"{name}.db"
+                    backup_path.write_text(json.dumps(payload))
+                    with self.assertRaisesRegex(ValueError, "derived-audio"):
+                        migrate_kv_to_sql.main([
+                            "--from-backup", str(backup_path),
+                            "--sqlite-path", str(db_path),
+                        ])
+                    self.assertFalse(db_path.exists())
+
+            # Direct entry imports also fail closed.
+            with self.assertRaisesRegex(ValueError, "derived-audio"):
+                migrate_entries([(f"audio_refs:{audio}", [H1, H2])], dry_run=True)
+            with self.assertRaisesRegex(ValueError, "derived-audio"):
+                migrate_entries([(f"audio_map:{H1}", {"audio_sha256": audio})], dry_run=True)
+
+            # Quarantine-only import remains allowed when holds must be mirrored.
+            q_backup = Path(tmp) / "quarantine.json"
+            q_db = Path(tmp) / "quarantine.db"
+            q_backup.write_text(json.dumps({
+                **shared_backup,
+                f"quarantine:v1:{audio}": {"version": 1, "holds": {"legal:1": {"version": 1, "active": True}}},
+            }))
+            self.assertEqual(
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(q_backup),
+                    "--quarantine-only",
+                    "--sqlite-path", str(q_db),
+                ]),
+                0,
+            )
+
+        # Live --kv-store-id import fails closed on either derived-audio prefix.
+        for derived_key in (f"audio_refs:{audio}", f"audio_map:{H1}"):
+            with self.subTest(live_key=derived_key):
+                pages = [
+                    io.BytesIO(b'{"data":[]}'),
+                    io.BytesIO(json.dumps({"data": [derived_key]}).encode()),
+                ]
+                with mock.patch.dict("os.environ", {"FASTLY_API_TOKEN": "synthetic"}), mock.patch.object(
+                    migrate_kv_to_sql.urllib.request, "urlopen", side_effect=pages
+                ), self.assertRaisesRegex(ValueError, "derived-audio"):
+                    migrate_kv_to_sql.main(["--kv-store-id", "store", "--dry-run"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -366,6 +366,40 @@ class MigrateKvToB2Test(unittest.TestCase):
         self.assertEqual(len(objs), 4)
         self.assertIn("owner_generation/" + "e" * 64, [key for key, _, _ in objs])
 
+    def test_derived_audio_mappings_block_backup_and_live_b2_import(self) -> None:
+        v1, v2, audio = "a" * 64, "b" * 64, "d" * 64
+        owner1, owner2 = "c" * 64, "e" * 64
+        shared = {
+            f"blob:{v1}": {"sha256": v1, "size": 10, "type": "video/mp4", "uploaded": 1, "owner": owner1, "status": "active"},
+            f"blob:{v2}": {"sha256": v2, "size": 10, "type": "video/mp4", "uploaded": 2, "owner": owner2, "status": "active"},
+            f"blob:{audio}": {"sha256": audio, "size": 5, "type": "audio/aac", "uploaded": 3, "owner": owner1, "status": "active"},
+            f"audio_refs:{audio}": [v1, v2],
+        }
+        unshared = {
+            f"blob:{v1}": {"sha256": v1, "size": 10, "type": "video/mp4", "uploaded": 1, "owner": owner1, "status": "active"},
+            f"blob:{audio}": {"sha256": audio, "size": 5, "type": "audio/aac", "uploaded": 3, "owner": owner1, "status": "active"},
+            f"audio_map:{v1}": {"audio_sha256": audio},
+        }
+        for name, payload in (("shared", shared), ("unshared", unshared)):
+            with self.subTest(backup=name), self.assertRaisesRegex(ValueError, "derived-audio"):
+                self.import_backup(payload)
+
+        with self.assertRaisesRegex(ValueError, "derived-audio"):
+            migrate_to_b2([(f"audio_refs:{audio}", [v1, v2])], b2=None, dry_run=True)
+        with self.assertRaisesRegex(ValueError, "derived-audio"):
+            migrate_to_b2([(f"audio_map:{v1}", {"audio_sha256": audio})], b2=None, dry_run=True)
+
+        for derived_key in (f"audio_refs:{audio}", f"audio_map:{v1}"):
+            with self.subTest(live_key=derived_key):
+                pages = [
+                    io.BytesIO(json.dumps({"data": keys}).encode())
+                    for keys in ([], [], [derived_key])
+                ]
+                with patch.dict(os.environ, FASTLY_API_TOKEN="synthetic"), patch(
+                    "urllib.request.urlopen", side_effect=pages
+                ), self.assertRaisesRegex(ValueError, "derived-audio"):
+                    main(["--kv-store-id", "store", "--dry-run"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,9 @@ import urllib.parse
 import urllib.request
 
 from migrate_kv_to_sql import (
+    DERIVED_AUDIO_ERROR,
     HASH_RE,
+    assert_no_fastly_derived_audio,
     extract_active_quarantine_holds,
     fetch_fastly_kv_quarantine_holds,
     fetch_fastly_kv_tombstones,
@@ -260,6 +262,8 @@ def migrate_to_b2(
         if kv_key.startswith("quarantine:v1:"):
             quarantine_pairs.extend(extract_active_quarantine_holds(kv_key, raw))
             continue
+        if kv_key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
         h_key = kv_key[len("blob:") :].strip().lower() if kv_key.startswith("blob:") else ""
         rec = transform_kv_blob(
             kv_key,
@@ -562,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     for key in iter_fastly_kv_keys(args.kv_store_id, token, prefix="refs:", page_size=args.page_size):
         if not HASH_RE.fullmatch(key[len("refs:") :]):
             raise ValueError("invalid or noncanonical Fastly refs key")
+    assert_no_fastly_derived_audio(args.kv_store_id, token, page_size=args.page_size)
     tombstones = fetch_fastly_kv_tombstones(args.kv_store_id, token, max_pages=0, page_size=args.page_size)
     b_summary = stream_fastly_blobs_to_b2(
         args.kv_store_id,
