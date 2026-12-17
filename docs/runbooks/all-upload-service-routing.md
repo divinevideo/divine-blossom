@@ -76,5 +76,8 @@ without GCS credentials configured. It preserves upstream failure, rejects
 invalid config/auth before dispatch and checks default/disabled routing and
 missing-store failure. The cases also cover retry guidance, pre-storage
 tombstone/policy failures, bounded body-size validation, returned-hash mismatch
-and deduplication without rewriting the metadata generation. These tests do
-not establish live storage, processing, capacity or native playback parity.
+and deduplication without rewriting the metadata generation. With routing off,
+inline uploads of bytes that already have a record reuse it without touching
+storage, even when a GCS existence check would miss or fail, and new inline
+blobs are written once. These tests do not establish live storage, processing,
+capacity or native playback parity.
