@@ -106,7 +106,9 @@ export interface PurgeItem {
 
 export interface ListPage {
   malformedHashExceptions?: number;
-  pendingIndexCleanup?: number;
+  pendingIndexCleanupHashes?: string[];
+  pendingMalformedCleanup?: number;
+  completedUnlinkHashes?: string[];
   items: BlobRecord[];
   nextCursor: string | null;
 }
@@ -138,6 +140,8 @@ export interface CasOptions {
   publication?: { gate: string };
   requireUnquarantined?: boolean;
   purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
+  /** Invoked when a committed CAS had to defer secondary owner-index cleanup. */
+  onOwnerIndexDeferred?: () => void;
 }
 
 export interface VanishCountOptions {
@@ -146,6 +150,7 @@ export interface VanishCountOptions {
   failedIds?: PurgeItem["id"][];
   failedHash?: string;
   countedDeletions?: ReadonlyMap<string, number>;
+  countedCleanupHashes?: ReadonlySet<string>;
 }
 
 export interface Catalog {
@@ -181,7 +186,10 @@ export interface Catalog {
   ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
   listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
-  drainOwnerIndexCleanup?(owner: string, limit: number): Promise<void>;
+  drainOwnerIndexCleanup?(
+    owner: string,
+    limit: number,
+  ): Promise<{ completedUnlinkHashes: string[] }>;
   countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;

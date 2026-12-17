@@ -21,17 +21,77 @@ function xmlEscape(s: string): string {
     .replaceAll("'", "&apos;");
 }
 
-function createFakeS3Fetcher(bucket: string): {
+interface FakeS3Version {
+  versionId: string;
+  body?: string;
+  deleteMarker: boolean;
+}
+
+function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }): {
   fetcher: typeof fetch;
   objects: Map<string, string>;
+  versions: Map<string, FakeS3Version[]>;
 } {
+  const versioned = options?.versioned ?? false;
   const objects = new Map<string, string>();
+  const versions = new Map<string, FakeS3Version[]>();
   const bucketPrefix = `/${bucket}/`;
+  let seq = 0;
+
+  const ensureVersionedView = () => {
+    for (const [k, v] of objects) {
+      const list = versions.get(k);
+      if (!list || list.length === 0) {
+        versions.set(k, [{ versionId: "null", body: v, deleteMarker: false }]);
+      }
+    }
+    if (!versioned) {
+      for (const k of Array.from(versions.keys())) {
+        if (!objects.has(k)) versions.delete(k);
+      }
+    }
+  };
 
   const fetcher: typeof fetch = async (input, init) => {
     const req = input instanceof Request ? input : new Request(input, init);
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
+
+    if (
+      method === "GET" && url.pathname === `/${bucket}` && url.searchParams.has("versions")
+    ) {
+      ensureVersionedView();
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const maxKeys = Number(url.searchParams.get("max-keys") ?? "1000");
+      const matchingKeys = Array.from(versions.keys())
+        .filter((k) => k.startsWith(prefix))
+        .sort();
+      const entries: { key: string; ver: FakeS3Version; isLatest: boolean }[] = [];
+      for (const k of matchingKeys) {
+        const list = versions.get(k) ?? [];
+        for (let i = 0; i < list.length; i++) {
+          entries.push({ key: k, ver: list[i], isLatest: i === 0 });
+        }
+      }
+      const truncated = entries.length > maxKeys;
+      const sliced = entries.slice(0, maxKeys);
+      const xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<ListVersionsResult>",
+        `<IsTruncated>${truncated ? "true" : "false"}</IsTruncated>`,
+        ...sliced.map(({ key, ver, isLatest }) =>
+          ver.deleteMarker
+            ? `<DeleteMarker><Key>${xmlEscape(key)}</Key><VersionId>${
+              xmlEscape(ver.versionId)
+            }</VersionId><IsLatest>${isLatest ? "true" : "false"}</IsLatest></DeleteMarker>`
+            : `<Version><Key>${xmlEscape(key)}</Key><VersionId>${
+              xmlEscape(ver.versionId)
+            }</VersionId><IsLatest>${isLatest ? "true" : "false"}</IsLatest></Version>`
+        ),
+        "</ListVersionsResult>",
+      ].join("");
+      return new Response(xml, { status: 200, headers: { "content-type": "application/xml" } });
+    }
 
     if (
       method === "GET" && url.pathname === `/${bucket}` && url.searchParams.get("list-type") === "2"
@@ -91,17 +151,56 @@ function createFakeS3Fetcher(bucket: string): {
     }
     if (method === "PUT") {
       const body = await req.text();
+      ensureVersionedView();
       objects.set(key, body);
+      const nextVer: FakeS3Version = {
+        versionId: versioned ? `v${++seq}` : "null",
+        body,
+        deleteMarker: false,
+      };
+      if (versioned) {
+        const list = versions.get(key) ?? [];
+        list.unshift(nextVer);
+        versions.set(key, list);
+      } else {
+        versions.set(key, [nextVer]);
+      }
       return new Response(null, { status: 200 });
     }
     if (method === "DELETE") {
-      objects.delete(key);
+      ensureVersionedView();
+      const versionId = url.searchParams.get("versionId");
+      if (versionId !== null) {
+        const list = versions.get(key);
+        if (list) {
+          const remaining = list.filter((entry) => entry.versionId !== versionId);
+          if (remaining.length === 0) {
+            versions.delete(key);
+            objects.delete(key);
+          } else {
+            versions.set(key, remaining);
+            const head = remaining[0];
+            if (head.deleteMarker) objects.delete(key);
+            else objects.set(key, head.body ?? "");
+          }
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (versioned) {
+        const list = versions.get(key) ?? [];
+        list.unshift({ versionId: `dm${++seq}`, deleteMarker: true });
+        versions.set(key, list);
+        objects.delete(key);
+      } else {
+        versions.delete(key);
+        objects.delete(key);
+      }
       return new Response(null, { status: 204 });
     }
     return new Response("method not allowed", { status: 405 });
   };
 
-  return { fetcher, objects };
+  return { fetcher, objects, versions };
 }
 
 const HASH = "a".repeat(64);
@@ -1016,88 +1115,109 @@ Deno.test("a stale timestamped B2 owner key cannot duplicate a retried upload", 
   equal(stale.nextCursor, null);
 });
 
-Deno.test("a confirmed B2 unlink is credited and requires physical owner-index removal before vanish completes", async () => {
-  for (const path of ["/owners/", "/owner_cleanup/", "/writers/"]) {
-    const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
-    let interrupt = false;
-    const catalog = new B2Catalog({
-      region: "us-east-005",
-      bucket: "divine-blossom-kv",
-      id: "synthetic",
-      key: "synthetic",
-    }, (input, init) => {
-      if (
-        interrupt && input instanceof Request && input.method === "DELETE" &&
-        input.url.includes(path)
-      ) {
-        return Promise.reject(new Error("interrupted secondary cleanup"));
+Deno.test("a confirmed B2 unlink is credited only after physical versioned owner-index removal completes", async () => {
+  for (const versioned of [false, true]) {
+    for (const path of ["/owners/", "/owner_cleanup/", "/writers/"]) {
+      const { fetcher, objects, versions } = createFakeS3Fetcher("divine-blossom-kv", {
+        versioned,
+      });
+      let interrupt = false;
+      const catalog = new B2Catalog({
+        region: "us-east-005",
+        bucket: "divine-blossom-kv",
+        id: "synthetic",
+        key: "synthetic",
+      }, (input, init) => {
+        if (
+          interrupt && input instanceof Request && input.method === "DELETE" &&
+          input.url.includes(path)
+        ) {
+          return Promise.reject(new Error("interrupted secondary cleanup"));
+        }
+        return fetcher(input, init);
+      });
+      const other = "c".repeat(64);
+      equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] }), true);
+      const ownerKeys = () =>
+        Array.from(objects.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`));
+      const cleanupKeys = () =>
+        Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`));
+      const ownerVersionKeys = () =>
+        Array.from(versions.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`));
+      const cleanupVersionKeys = () =>
+        Array.from(versions.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`));
+      equal(ownerKeys().length, 1);
+
+      interrupt = true;
+      const first = await requestAdminVanish(catalog);
+      const firstBody = await first.json();
+      equal((await catalog.get(HASH))?.owners, [other]);
+
+      if (path === "/writers/") {
+        equal(first.status, 200);
+        equal(firstBody.vanished, true);
+        equal(firstBody.unlinked, 1);
+        equal(firstBody.pending, 0);
+        equal(ownerKeys(), []);
+        equal(cleanupKeys(), []);
+        equal(ownerVersionKeys(), []);
+        equal(cleanupVersionKeys(), []);
+        const retry = await requestAdminVanish(catalog);
+        const retryBody = await retry.json();
+        equal(retry.status, 200);
+        equal(retryBody.unlinked, 0);
+        continue;
       }
-      return fetcher(input, init);
-    });
-    const other = "c".repeat(64);
-    equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER, other] }), true);
-    const ownerKeys = () =>
-      Array.from(objects.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`));
-    const cleanupKeys = () =>
-      Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`));
-    equal(ownerKeys().length, 1);
 
-    interrupt = true;
-    const first = await requestAdminVanish(catalog);
-    const firstBody = await first.json();
-    equal((await catalog.get(HASH))?.owners, [other]);
-    equal(firstBody.unlinked, 1);
+      // While index cleanup failed and its writer lease is retained, vanish must not
+      // certify 200, must not credit unlinked yet, and must deduplicate pending to 1.
+      equal(first.status, 202);
+      equal(firstBody.vanished, false);
+      equal(firstBody.unlinked, 0);
+      equal(firstBody.pending, 1);
+      equal(cleanupKeys().length, 1);
+      if (path === "/owners/") equal(ownerKeys().length, 1);
 
-    if (path === "/writers/") {
-      equal(first.status, 200);
-      equal(firstBody.vanished, true);
-      equal(firstBody.pending, 0);
-      equal(ownerKeys(), []);
-      equal(cleanupKeys(), []);
-      const retry = await requestAdminVanish(catalog);
-      const retryBody = await retry.json();
-      equal(retry.status, 200);
-      equal(retryBody.unlinked, 0);
-      continue;
-    }
+      // Storage recovers, but the retained lease still fences stale deletes until expiry.
+      interrupt = false;
+      const beforeExpiry = await requestAdminVanish(catalog);
+      const beforeExpiryBody = await beforeExpiry.json();
+      equal(beforeExpiry.status, 202);
+      equal(beforeExpiryBody.vanished, false);
+      equal(beforeExpiryBody.unlinked, 0);
+      equal(beforeExpiryBody.pending, 1);
+      if (path === "/owners/") equal(ownerKeys().length, 1);
 
-    // While index cleanup failed and its writer lease is retained, vanish must not certify 200.
-    equal(first.status, 202);
-    equal(firstBody.vanished, false);
-    equal(firstBody.pending > 0, true);
-    equal(cleanupKeys().length, 1);
-    if (path === "/owners/") equal(ownerKeys().length, 1);
-
-    // Storage recovers, but the retained lease still fences stale deletes until expiry.
-    interrupt = false;
-    const beforeExpiry = await requestAdminVanish(catalog);
-    const beforeExpiryBody = await beforeExpiry.json();
-    equal(beforeExpiry.status, 202);
-    equal(beforeExpiryBody.vanished, false);
-    equal(beforeExpiryBody.unlinked, 0);
-    equal(beforeExpiryBody.pending > 0, true);
-    if (path === "/owners/") equal(ownerKeys().length, 1);
-
-    // Once the lease expires, retry physically removes the stale owner key and completes vanish.
-    const clock = Date.now;
-    try {
-      Date.now = () => clock() + 121_000;
-      const recovered = await requestAdminVanish(catalog);
-      const recoveredBody = await recovered.json();
-      equal(recovered.status, 200);
-      equal(recoveredBody.vanished, true);
-      equal(recoveredBody.unlinked, 0);
-      equal(recoveredBody.pending, 0);
-      equal(ownerKeys(), []);
-      equal(cleanupKeys(), []);
-    } finally {
-      Date.now = clock;
+      // Once the lease expires, retry erases all versions/markers, credits unlinked=1, and completes.
+      const clock = Date.now;
+      try {
+        Date.now = () => clock() + 121_000;
+        const recovered = await requestAdminVanish(catalog);
+        const recoveredBody = await recovered.json();
+        equal(recovered.status, 200);
+        equal(recoveredBody.vanished, true);
+        equal(recoveredBody.unlinked, 1);
+        equal(recoveredBody.pending, 0);
+        equal(ownerKeys(), []);
+        equal(cleanupKeys(), []);
+        equal(ownerVersionKeys(), []);
+        equal(cleanupVersionKeys(), []);
+        const afterDone = await requestAdminVanish(catalog);
+        const afterDoneBody = await afterDone.json();
+        equal(afterDone.status, 200);
+        equal(afterDoneBody.unlinked, 0);
+        equal(afterDoneBody.pending, 0);
+      } finally {
+        Date.now = clock;
+      }
     }
   }
 });
 
 Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership generation", async () => {
-  const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
+  const { fetcher, objects, versions } = createFakeS3Fetcher("divine-blossom-kv", {
+    versioned: true,
+  });
   let interruptOwnersDelete = false;
   const catalog = new B2Catalog({
     region: "us-east-005",
@@ -1137,11 +1257,11 @@ Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership gen
       }),
       true,
     );
-    // Draining the old cleanup marker must clear the obsolete marker without deleting the live key.
-    await catalog.drainOwnerIndexCleanup(OWNER, 10);
+    // Draining the old cleanup marker must clear the obsolete marker versions without deleting the live key.
+    equal(await catalog.drainOwnerIndexCleanup(OWNER, 10), { completedUnlinkHashes: [] });
     equal(await catalog.countPendingVanish(OWNER), 0);
     equal(
-      Array.from(objects.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`)),
+      Array.from(versions.keys()).filter((k) => k.startsWith(`owner_cleanup/${OWNER}/`)),
       [],
     );
     equal(
@@ -1152,6 +1272,39 @@ Deno.test("B2 stale owner-index cleanup preserves a restored newer ownership gen
   } finally {
     Date.now = clock;
   }
+});
+
+Deno.test("B2 vanish physically removes malformed owner keys across cursorless pages", async () => {
+  const { fetcher, objects, versions } = createFakeS3Fetcher("divine-blossom-kv", {
+    versioned: true,
+  });
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 10,
+  }, fetcher);
+  for (let i = 0; i < 31; i++) {
+    const k = `owners/${OWNER}/${String(8199999900 + i).padStart(10, "0")}_bad_${i}`;
+    objects.set(k, "");
+    versions.set(k, [{ versionId: `v${i + 1}`, body: "", deleteMarker: false }]);
+  }
+  const res = await requestAdminVanish(catalog);
+  const body = await res.json();
+  equal(res.status, 200);
+  equal(body.vanished, true);
+  equal(body.pending, 0);
+  equal(body.errors, 0);
+  equal(body.malformed_hash_exceptions, 31);
+  equal(
+    Array.from(objects.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`)),
+    [],
+  );
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith(`owners/${OWNER}/`)),
+    [],
+  );
 });
 
 Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async () => {

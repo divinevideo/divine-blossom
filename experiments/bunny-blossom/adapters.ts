@@ -1121,7 +1121,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
     let localItems: BlobRecord[] = [];
     let malformedHashExceptions = 0;
-    let pendingIndexCleanup = 0;
+    let pendingIndexCleanupHashes: string[] = [];
+    let pendingMalformedCleanup = 0;
+    let completedUnlinkHashes: string[] = [];
     if (kvOffset === null) {
       // The SQL query filters SQL holds only. Keep the additional Fastly
       // lookups bounded and preserve the cursor of the unfiltered SQL page.
@@ -1130,7 +1132,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
       const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
       localItems = localPage.items;
       malformedHashExceptions = localPage.malformedHashExceptions ?? 0;
-      pendingIndexCleanup = localPage.pendingIndexCleanup ?? 0;
+      pendingIndexCleanupHashes = localPage.pendingIndexCleanupHashes ?? [];
+      pendingMalformedCleanup = localPage.pendingMalformedCleanup ?? 0;
+      completedUnlinkHashes = localPage.completedUnlinkHashes ?? [];
       if (checkKvHolds) {
         const holds = await Promise.all(
           localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
@@ -1148,7 +1152,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
         items: localItems,
         nextCursor: null,
         ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
-        ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
+        ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+        ...(pendingMalformedCleanup ? { pendingMalformedCleanup } : {}),
+        ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
       };
     }
 
@@ -1163,7 +1169,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
         items: localItems,
         nextCursor: null,
         ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
-        ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
+        ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+        ...(pendingMalformedCleanup ? { pendingMalformedCleanup } : {}),
+        ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
       };
     }
     if (!Array.isArray(rawHashes)) {
@@ -1219,7 +1227,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return {
       items: merged.slice(0, bounded),
       ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
-      ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
+      ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+      ...(pendingMalformedCleanup ? { pendingMalformedCleanup } : {}),
+      ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
       nextCursor,
     };
   }
@@ -1285,10 +1295,13 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve([]);
   }
 
-  drainOwnerIndexCleanup(owner: string, limit: number): Promise<void> {
+  drainOwnerIndexCleanup(
+    owner: string,
+    limit: number,
+  ): Promise<{ completedUnlinkHashes: string[] }> {
     return this.primary.drainOwnerIndexCleanup
       ? this.primary.drainOwnerIndexCleanup(owner, limit)
-      : Promise.resolve();
+      : Promise.resolve({ completedUnlinkHashes: [] });
   }
 
   countPendingVanish(owner: string, options?: VanishCountOptions): Promise<number> {

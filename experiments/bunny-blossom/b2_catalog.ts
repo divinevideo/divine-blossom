@@ -93,6 +93,48 @@ function parseListObjectsV2Xml(xml: string): ListObjectsResult {
   };
 }
 
+interface ObjectVersionEntry {
+  key: string;
+  versionId: string;
+  isDeleteMarker: boolean;
+  isLatest: boolean;
+}
+
+interface ListVersionsResult {
+  entries: ObjectVersionEntry[];
+  isTruncated: boolean;
+}
+
+function parseListVersionsXml(xml: string): ListVersionsResult {
+  const entries: ObjectVersionEntry[] = [];
+  for (
+    const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)
+  ) {
+    const isDeleteMarker = m[1] === "DeleteMarker";
+    const block = m[2];
+    const keyMatch = block.match(/<Key>([\s\S]*?)<\/Key>/);
+    const versionMatch = block.match(/<VersionId>([\s\S]*?)<\/VersionId>/);
+    const latestMatch = block.match(/<IsLatest>(true|false)<\/IsLatest>/);
+    if (!keyMatch || !versionMatch) {
+      throw new Error("incomplete B2 version entry");
+    }
+    entries.push({
+      key: xmlUnescape(keyMatch[1]),
+      versionId: xmlUnescape(versionMatch[1]),
+      isDeleteMarker,
+      isLatest: latestMatch ? latestMatch[1] === "true" : false,
+    });
+  }
+  const truncMatch = xml.match(/<IsTruncated>(true|false)<\/IsTruncated>/);
+  if (!truncMatch || !xml.includes("</ListVersionsResult>")) {
+    throw new Error("incomplete B2 version listing");
+  }
+  return {
+    entries,
+    isTruncated: truncMatch[1] === "true",
+  };
+}
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
@@ -254,6 +296,78 @@ export class B2Catalog implements Catalog {
     return true;
   }
 
+  private async deleteObjectVersion(
+    relKey: string,
+    versionId: string,
+    deadline?: number,
+  ): Promise<boolean> {
+    const url = `${this.objectUrl(relKey)}?versionId=${encodeURIComponent(versionId)}`;
+    const signed = await this.aws.sign(url, { method: "DELETE" });
+    if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return false;
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    await res.body?.cancel();
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`B2 KV version delete failed (${res.status}) for ${relKey}`);
+    }
+    return true;
+  }
+
+  private async listObjectVersions(
+    relPrefix: string,
+    options?: { maxKeys?: number },
+  ): Promise<ListVersionsResult> {
+    const params = new URLSearchParams();
+    params.set("versions", "");
+    params.set("prefix", this.fullKey(relPrefix));
+    if (options?.maxKeys) params.set("max-keys", String(options.maxKeys));
+    const url = `${this.baseUrl}?${params.toString()}`;
+    const signed = await this.aws.sign(url, { method: "GET" });
+    const res = await this.fetcher(signed, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`B2 KV version list failed (${res.status}) for ${relPrefix}`);
+    }
+    const xml = await res.text();
+    const parsed = parseListVersionsXml(xml);
+    const strip = (
+      k: string,
+    ) => (this.prefix && k.startsWith(this.prefix) ? k.slice(this.prefix.length) : k);
+    return {
+      entries: parsed.entries.map((entry) => ({ ...entry, key: strip(entry.key) })),
+      isTruncated: parsed.isTruncated,
+    };
+  }
+
+  /**
+   * Physically remove every version and delete marker for an exact key and
+   * verify absence in version history. Returns false when bounded work or the
+   * writer deadline expires before absence is confirmed.
+   */
+  private async purgeObjectVersions(relKey: string, deadline?: number): Promise<boolean> {
+    for (let pass = 0; pass < 5; pass++) {
+      if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return false;
+      const listed = await this.listObjectVersions(relKey, { maxKeys: 100 });
+      const matching = listed.entries.filter((entry) => entry.key === relKey);
+      if (matching.length === 0) {
+        return !listed.isTruncated || listed.entries.some((entry) => entry.key > relKey);
+      }
+      for (const entry of matching) {
+        if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
+          return false;
+        }
+      }
+    }
+    const finalCheck = await this.listObjectVersions(relKey, { maxKeys: 100 });
+    return finalCheck.entries.every((entry) => entry.key !== relKey) &&
+      (!finalCheck.isTruncated || finalCheck.entries.some((entry) => entry.key > relKey));
+  }
+
   private async listObjects(
     relPrefix: string,
     options?: { maxKeys?: number; startAfter?: string; delimiter?: string },
@@ -339,8 +453,13 @@ export class B2Catalog implements Catalog {
   private async cleanupStaleOwnerKeys(
     normalizedOwner: string,
     staleByHash: Map<string, string[]>,
-  ): Promise<{ pending: number; live: BlobRecord[] }> {
-    let pending = 0;
+  ): Promise<{
+    pendingHashes: string[];
+    completedUnlinkHashes: string[];
+    live: BlobRecord[];
+  }> {
+    const pendingHashes: string[] = [];
+    const completedUnlinkHashes: string[] = [];
     const live: BlobRecord[] = [];
     await mapWithConcurrency(
       Array.from(staleByHash.entries()),
@@ -349,10 +468,12 @@ export class B2Catalog implements Catalog {
         const { claim, deadline, exclusive } = await this.acquireWriterClaim(hash);
         if (!exclusive) {
           await this.releaseWriterClaim(claim);
-          pending += keys.length;
+          pendingHashes.push(hash);
           return;
         }
         let retainLease = false;
+        let hashPending = false;
+        let hashCompletedUnlink = false;
         try {
           const latest = await this.get(hash);
           const canonicalKey = latest && latest.owners.includes(normalizedOwner)
@@ -365,40 +486,47 @@ export class B2Catalog implements Catalog {
               // Preserve the owner index key and clear only any obsolete cleanup marker.
               live.push(latest!);
               try {
-                if (!await this.deleteObject(cleanupKey, deadline)) {
+                if (!await this.purgeObjectVersions(cleanupKey, deadline)) {
                   retainLease = true;
-                  pending++;
+                  hashPending = true;
                 }
               } catch {
                 retainLease = true;
-                pending++;
+                hashPending = true;
               }
               continue;
             }
             try {
+              const markerKind = await this.getText(cleanupKey);
               if (
-                await this.deleteObject(ownerKey, deadline) &&
-                await this.deleteObject(cleanupKey, deadline)
+                await this.purgeObjectVersions(ownerKey, deadline) &&
+                await this.purgeObjectVersions(cleanupKey, deadline)
               ) {
+                if (markerKind === "unlink") hashCompletedUnlink = true;
                 continue;
               }
               retainLease = true;
-              pending++;
+              hashPending = true;
             } catch {
               retainLease = true;
-              pending++;
+              hashPending = true;
             }
           }
         } catch {
-          pending += keys.length;
+          hashPending = true;
         } finally {
           if (!retainLease) {
             await this.releaseWriterClaim(claim);
           }
         }
+        if (hashPending) {
+          pendingHashes.push(hash);
+        } else if (hashCompletedUnlink) {
+          completedUnlinkHashes.push(hash);
+        }
       },
     );
-    return { pending, live };
+    return { pendingHashes, completedUnlinkHashes, live };
   }
 
   private recentKey(uploaded: number, hash: string): string {
@@ -575,10 +703,11 @@ export class B2Catalog implements Catalog {
     // Persist retryable owner-index cleanup markers BEFORE the canonical PUT so
     // an interrupted DELETE cannot leave an account-to-hash key behind invisibly.
     const removedOwnerKeys = [...oldOwnerKeys].filter((k) => !newOwnerKeys.has(k));
+    const cleanupKind = decoded.owners.length > 0 ? "unlink" : "delete";
     await mapWithConcurrency(
       removedOwnerKeys,
       this.concurrency,
-      (k) => this.putBytes(this.ownerCleanupKey(k), "", "application/octet-stream", deadline),
+      (k) => this.putBytes(this.ownerCleanupKey(k), cleanupKind, "text/plain", deadline),
     );
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
     // The canonical PUT committed. A leftover writer-specific intent
@@ -590,19 +719,22 @@ export class B2Catalog implements Catalog {
     });
     // The canonical PUT already committed the unlink. Readers validate
     // ownership and timestamp, while vanish drains any retained cleanup marker
-    // after the writer lease expires so stale owner keys are physically removed.
+    // after the writer lease expires so all obsolete owner versions are erased.
     let retainClaim = false;
+    let ownerIndexDeferred = false;
     for (const k of removedOwnerKeys) {
       ops.push(async () => {
         try {
           if (
-            await this.deleteObject(k, deadline) &&
-            await this.deleteObject(this.ownerCleanupKey(k), deadline)
+            await this.purgeObjectVersions(k, deadline) &&
+            await this.purgeObjectVersions(this.ownerCleanupKey(k), deadline)
           ) {
             return;
           }
+          ownerIndexDeferred = true;
           retainClaim = true;
         } catch {
+          ownerIndexDeferred = true;
           retainClaim = true;
         }
       });
@@ -629,6 +761,9 @@ export class B2Catalog implements Catalog {
       ops.push(() => this.enqueuePurge(normalizedHash, reason, deleteB2, createdAt));
     }
     await mapWithConcurrency(ops, this.concurrency, (op) => op());
+    if (ownerIndexDeferred) {
+      options?.onOwnerIndexDeferred?.();
+    }
     return retainClaim ? "committed-with-lease" : true;
   }
 
@@ -761,11 +896,13 @@ export class B2Catalog implements Catalog {
     const pageKeys = hasMore ? listed.keys.slice(0, bounded) : listed.keys;
 
     let malformedHashExceptions = 0;
+    const malformedKeys: string[] = [];
     const staleByHash = new Map<string, string[]>();
     const fetched = await mapWithConcurrency(pageKeys, this.concurrency, async (key) => {
       const h = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(h)) {
         malformedHashExceptions++;
+        if (options?.includeAllOwned) malformedKeys.push(key);
         return null;
       }
       const [rec, holds] = await Promise.all([
@@ -788,11 +925,26 @@ export class B2Catalog implements Catalog {
       return { rec, holds };
     });
 
-    let pendingIndexCleanup = 0;
+    let pendingMalformedCleanup = 0;
+    if (options?.includeAllOwned && malformedKeys.length > 0) {
+      await mapWithConcurrency(malformedKeys, this.concurrency, async (key) => {
+        try {
+          if (!await this.purgeObjectVersions(key)) {
+            pendingMalformedCleanup++;
+          }
+        } catch {
+          pendingMalformedCleanup++;
+        }
+      });
+    }
+
+    let pendingIndexCleanupHashes: string[] = [];
+    let completedUnlinkHashes: string[] = [];
     const restoredLive: BlobRecord[] = [];
     if (options?.includeAllOwned && staleByHash.size > 0) {
       const cleaned = await this.cleanupStaleOwnerKeys(normalizedOwner, staleByHash);
-      pendingIndexCleanup = cleaned.pending;
+      pendingIndexCleanupHashes = cleaned.pendingHashes;
+      completedUnlinkHashes = cleaned.completedUnlinkHashes;
       restoredLive.push(...cleaned.live);
     }
 
@@ -838,7 +990,9 @@ export class B2Catalog implements Catalog {
       items,
       nextCursor,
       ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
-      ...(pendingIndexCleanup ? { pendingIndexCleanup } : {}),
+      ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+      ...(pendingMalformedCleanup ? { pendingMalformedCleanup } : {}),
+      ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
     };
   }
 
@@ -1055,34 +1209,84 @@ export class B2Catalog implements Catalog {
     return items;
   }
 
-  async drainOwnerIndexCleanup(owner: string, limit: number): Promise<void> {
+  async drainOwnerIndexCleanup(
+    owner: string,
+    limit: number,
+  ): Promise<{ completedUnlinkHashes: string[] }> {
     const normalizedOwner = owner.toLowerCase();
     const bounded = Math.max(1, Math.min(limit, 100));
-    const prefix = `owner_cleanup/${normalizedOwner}/`;
-    const listed = await this.listObjects(prefix, { maxKeys: bounded });
-    if (listed.keys.length === 0) return;
-    const staleByHash = new Map<string, string[]>();
-    for (const cleanupKey of listed.keys) {
-      const ownerKey = `owners/${cleanupKey.slice("owner_cleanup/".length)}`;
+    const cleanupPrefix = `owner_cleanup/${normalizedOwner}/`;
+    const ownersPrefix = `owners/${normalizedOwner}/`;
+    const [cleanupListed, ownersListed] = await Promise.all([
+      this.listObjectVersions(cleanupPrefix, { maxKeys: bounded }),
+      this.listObjectVersions(ownersPrefix, { maxKeys: bounded }),
+    ]);
+    const staleByHash = new Map<string, Set<string>>();
+    const malformedToPurge = new Set<string>();
+    const addStale = (hash: string, ownerKey: string) => {
+      let group = staleByHash.get(hash);
+      if (!group) {
+        group = new Set<string>();
+        staleByHash.set(hash, group);
+      }
+      group.add(ownerKey);
+    };
+    for (const entry of cleanupListed.entries) {
+      const ownerKey = `owners/${entry.key.slice("owner_cleanup/".length)}`;
       const hash = ownerKey.slice(ownerKey.lastIndexOf("_") + 1).toLowerCase();
-      if (!HASH.test(hash)) continue;
-      const group = staleByHash.get(hash);
-      if (group) group.push(ownerKey);
-      else staleByHash.set(hash, [ownerKey]);
+      if (!HASH.test(hash)) {
+        malformedToPurge.add(entry.key);
+        continue;
+      }
+      addStale(hash, ownerKey);
     }
-    if (staleByHash.size > 0) {
-      await this.cleanupStaleOwnerKeys(normalizedOwner, staleByHash);
+    for (const entry of ownersListed.entries) {
+      const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
+      if (!HASH.test(hash)) {
+        malformedToPurge.add(entry.key);
+        continue;
+      }
+      // A delete-marked owner key is invisible to ListObjectsV2 but still retains
+      // older versions in versioned B2 buckets.
+      if (entry.isDeleteMarker && entry.isLatest) {
+        addStale(hash, entry.key);
+      }
     }
+    if (malformedToPurge.size > 0) {
+      await mapWithConcurrency(Array.from(malformedToPurge), this.concurrency, async (key) => {
+        try {
+          await this.purgeObjectVersions(key);
+        } catch {
+          // Remains discoverable in version history for retry.
+        }
+      });
+    }
+    if (staleByHash.size === 0) return { completedUnlinkHashes: [] };
+    const grouped = new Map<string, string[]>(
+      Array.from(staleByHash, ([hash, keys]) => [hash, Array.from(keys)]),
+    );
+    const { completedUnlinkHashes } = await this.cleanupStaleOwnerKeys(normalizedOwner, grouped);
+    return { completedUnlinkHashes };
   }
 
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
-    const { failedIds = [], failedHash, observedOwned = 0, countedDeletions } = options;
+    const {
+      failedIds = [],
+      failedHash,
+      observedOwned = 0,
+      countedDeletions,
+      countedCleanupHashes,
+    } = options;
     const normalizedOwner = owner.toLowerCase();
     const prefix = `vanish/${normalizedOwner}/`;
     const cleanupPrefix = `owner_cleanup/${normalizedOwner}/`;
+    const ownersPrefix = `owners/${normalizedOwner}/`;
     const excluded = new Set(failedIds.map((id) => this.vanishMarkerKey(owner, id)));
     const excludedHashes = new Set<string>();
     if (failedHash) excludedHashes.add(failedHash.toLowerCase());
+    if (countedCleanupHashes) {
+      for (const hash of countedCleanupHashes) excludedHashes.add(hash.toLowerCase());
+    }
     if (countedDeletions) {
       await Promise.all(Array.from(countedDeletions, async ([hash, revision]) => {
         excludedHashes.add(hash.toLowerCase());
@@ -1090,14 +1294,25 @@ export class B2Catalog implements Catalog {
         excluded.add(this.vanishMarkerKey(owner, id));
       }));
     }
-    const cleanupListed = await this.listObjects(cleanupPrefix, { maxKeys: 100 });
+    const [cleanupListed, ownersListed] = await Promise.all([
+      this.listObjectVersions(cleanupPrefix, { maxKeys: 100 }),
+      this.listObjectVersions(ownersPrefix, { maxKeys: 100 }),
+    ]);
     const cleanupHashes = new Set<string>();
-    let invalidCleanup = 0;
-    for (const key of cleanupListed.keys) {
-      const hash = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
+    const invalidCleanupKeys = new Set<string>();
+    for (const entry of cleanupListed.entries) {
+      const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(hash)) {
-        invalidCleanup++;
+        invalidCleanupKeys.add(entry.key);
       } else if (!excludedHashes.has(hash)) {
+        cleanupHashes.add(hash);
+      }
+    }
+    for (const entry of ownersListed.entries) {
+      const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
+      if (!HASH.test(hash)) {
+        invalidCleanupKeys.add(entry.key);
+      } else if (entry.isDeleteMarker && entry.isLatest && !excludedHashes.has(hash)) {
         cleanupHashes.add(hash);
       }
     }
@@ -1121,7 +1336,7 @@ export class B2Catalog implements Catalog {
             if (job) cleanupHashes.delete(job.hash.toLowerCase());
           }
         }
-        const pendingCleanup = cleanupHashes.size + invalidCleanup +
+        const pendingCleanup = cleanupHashes.size + invalidCleanupKeys.size +
           (cleanupListed.isTruncated ? 1 : 0);
         return observedOwned + pendingCleanup + deferred;
       }
