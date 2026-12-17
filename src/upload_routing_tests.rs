@@ -105,6 +105,51 @@ fn canonical_upload_routing_contract() {
         );
         return;
     }
+    if case == "inline_existing_record_gcs_missing" || case == "inline_existing_record_gcs_error" {
+        // The stored record, not what GCS reports, says these bytes are held.
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let store = crate::metadata::open_store().unwrap();
+        let key = format!("blob:{hash}");
+        let uploader = upload_request_pubkey();
+        let other_owner = "b".repeat(64);
+        for (owner, status) in [
+            (other_owner.as_str(), "active"),
+            (other_owner.as_str(), "pending"),
+            (other_owner.as_str(), "age_restricted"),
+            (uploader.as_str(), "restricted"),
+        ] {
+            let value = serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": owner, "status": status
+            })
+            .to_string();
+            store.insert(&key, value.as_str()).unwrap();
+            let generation = store.lookup(&key).unwrap().current_generation();
+            let mut record =
+                UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+            let resp = handle_upload(upload_request(true), &mut record).unwrap();
+            let mut after = store.lookup(&key).unwrap();
+            assert_eq!(
+                after.current_generation(),
+                generation,
+                "{status} record owned by {owner} must not be rewritten"
+            );
+            assert_eq!(after.take_body().into_string(), value);
+            assert_eq!(resp.get_status(), StatusCode::OK, "{status} reupload");
+        }
+        return;
+    }
+    if case == "inline_new_blob" {
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let mut record =
+            UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+        let resp = handle_upload(upload_request(true), &mut record).unwrap();
+        assert_eq!(resp.get_status(), StatusCode::CREATED);
+        let stored = crate::metadata::get_blob_metadata(&hash).unwrap().unwrap();
+        assert_eq!(stored.owner, upload_request_pubkey());
+        assert_eq!(stored.status, BlobStatus::Pending);
+        return;
+    }
     if case == "dedupe" {
         let hash = hex::encode(Sha256::digest(b"synthetic image"));
         let store = crate::metadata::open_store().unwrap();

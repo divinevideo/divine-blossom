@@ -10,6 +10,15 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Cases where the GCS existence probe misses or fails for bytes that already
+# have a metadata record.
+GCS_HEAD_STATUS = {
+    'inline_existing_record_gcs_missing': 404,
+    'inline_existing_record_gcs_error': 503,
+}
+# Inline cases served by a synthetic GCS that accepts object writes.
+GCS_WRITE_CASES = [*GCS_HEAD_STATUS, 'inline_new_blob']
+
 
 class UploadService(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -23,11 +32,19 @@ class UploadService(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self.server.observed.append(("HEAD", self.path))
-        self.send_response(200)
+        self.send_response(GCS_HEAD_STATUS.get(self.server.case, 200))
         self.end_headers()
 
     def handle_upload(self):
         self.connection.settimeout(5)
+        if self.server.case in GCS_WRITE_CASES and self.path.startswith('/synthetic/'):
+            # GCS accepts object writes in these cases.
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.server.observed.append((self.command, self.path))
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.observed.append((self.command, self.path, body, self.headers.get('Content-Type'),
                                      bool(self.headers.get('Authorization', '').startswith('Nostr '))))
@@ -65,7 +82,7 @@ def main():
         'origin_error', 'hash_mismatch',
     ]
     complete_cases = ['complete_busy', 'complete_origin_error']
-    cases = direct_cases + complete_cases + ['default', 'disabled', 'invalid', 'invalid_auth', 'missing_store', 'tombstone', 'missing_policy', 'dedupe', 'inline_dedupe', 'bad_size']
+    cases = direct_cases + complete_cases + ['default', 'disabled', 'invalid', 'invalid_auth', 'missing_store', 'tombstone', 'missing_policy', 'dedupe', 'inline_dedupe', 'bad_size'] + GCS_WRITE_CASES
     parser = argparse.ArgumentParser()
     parser.add_argument('--case', choices=cases)
     selected = parser.parse_args().case
@@ -81,10 +98,13 @@ def main():
                 for case in ([selected] if selected else cases):
                     values = {'local_mode': 'false'}
                     if case != 'default':
-                        values['upload_service_all_uploads'] = {'disabled': 'false', 'invalid': 'invalid'}.get(case, 'true')
+                        values['upload_service_all_uploads'] = {'disabled': 'false', 'invalid': 'invalid'}.get(
+                            case, 'false' if case in GCS_WRITE_CASES else 'true')
                     gcs_backend = ''
-                    if case == 'inline_dedupe':
-                        values.update(local_mode='true', gcs_bucket='synthetic')
+                    if case == 'inline_dedupe' or case in GCS_WRITE_CASES:
+                        if case == 'inline_dedupe':
+                            values.update(local_mode='true')
+                        values.update(gcs_bucket='synthetic')
                         gcs_backend = f'''[local_server.backends.gcs_storage]
 url = "http://127.0.0.1:{server.server_port}"
 [local_server.secret_stores]
@@ -129,8 +149,10 @@ format = "json"
                     elif case in complete_cases:
                         body = json.dumps({'sha256': 'a' * 64}, separators=(',', ':')).encode()
                         expected = [('POST', '/upload/synthetic/complete', body, 'application/json', True)]
-                    elif case == 'inline_dedupe':
-                        expected = [('HEAD', '/synthetic/' + hashlib.sha256(b'synthetic image').hexdigest())]
+                    elif case == 'inline_new_blob':
+                        expected = [('PUT', '/synthetic/' + hashlib.sha256(b'synthetic image').hexdigest())]
+                    # Inline uploads of bytes with an existing record neither
+                    # probe nor write storage: the record answers on its own.
                     if server.observed[before:] != expected:
                         raise AssertionError(f'{case}: unexpected loopback upload calls')
                     print(f'PASS canonical upload routing: {case}', flush=True)

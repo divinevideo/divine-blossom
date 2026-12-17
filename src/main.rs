@@ -4185,37 +4185,34 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
     hasher.update(&body_bytes);
     let hash = hex::encode(hasher.finalize());
 
-    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
 
-    // TODO(#240): Check if blob already exists (first-uploader-wins) on this inline GCS path
-    if storage::blob_exists_in_gcs(&hash)? {
-        // Return existing blob descriptor but track this re-uploader
-        if let Some(mut metadata) = get_blob_metadata(&hash)? {
-            if !encoding_requested && metadata.video_encoding_allowed {
-                metadata = crate::metadata::restrict_video_encoding(&hash)?;
-            }
-
-            // Add re-uploader to their list and refs (best effort)
-            let _ = add_to_user_list(&auth.pubkey, &hash);
-            let _ = add_to_blob_refs(&hash, &auth.pubkey);
-
-            if is_transcribable_mime_type(&metadata.mime_type)
-                && metadata.transcript_status.is_none()
-            {
-                metadata.transcript_status = Some(TranscriptStatus::Pending);
-                let _ = put_blob_metadata(&metadata);
-            }
-            eagerly_trigger_transcription_if_needed(
-                &hash,
-                &auth.pubkey,
-                &metadata.mime_type,
-                metadata.transcript_status,
-            );
-            let descriptor = metadata.to_descriptor(&base_url);
-            let mut resp = json_response(StatusCode::OK, &descriptor);
-            add_cors_headers(&mut resp);
-            return Ok(resp);
+    // Bytes that already have a record attach to it, as proxied uploads do.
+    // The record decides that the blob is held, whatever GCS reports, so its
+    // owner, status, and moderation state stay as they are.
+    if let Some(mut metadata) = existing_metadata {
+        if !encoding_requested && metadata.video_encoding_allowed {
+            metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
+
+        // Add re-uploader to their list and refs (best effort)
+        let _ = add_to_user_list(&auth.pubkey, &hash);
+        let _ = add_to_blob_refs(&hash, &auth.pubkey);
+
+        if is_transcribable_mime_type(&metadata.mime_type) && metadata.transcript_status.is_none() {
+            metadata.transcript_status = Some(TranscriptStatus::Pending);
+            let _ = put_blob_metadata(&metadata);
+        }
+        eagerly_trigger_transcription_if_needed(
+            &hash,
+            &auth.pubkey,
+            &metadata.mime_type,
+            metadata.transcript_status,
+        );
+        let descriptor = metadata.to_descriptor(&base_url);
+        let mut resp = json_response(StatusCode::OK, &descriptor);
+        add_cors_headers(&mut resp);
+        return Ok(resp);
     }
 
     // Upload to GCS (with owner metadata for durability)
