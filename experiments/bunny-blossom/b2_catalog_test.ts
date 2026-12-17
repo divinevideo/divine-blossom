@@ -1762,6 +1762,244 @@ Deno.test("DELETE /vanish advances past 20 held B2 rows to reach an actionable r
   equal((await catalog.get(actionable))?.owners, []);
 });
 
+Deno.test("DELETE /vanish sweeps hidden multi-version owner keys past one version page", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 10,
+  }, fetcher);
+  const sk = generateSecretKey();
+  const authEvent = finalizeEvent({
+    kind: 24242,
+    created_at: ROW.uploaded,
+    tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
+    content: "vanish",
+  }, sk);
+  const userOwner = authEvent.pubkey;
+  // Seed 6 hidden delete-marked owner keys with 2 version entries each (12 > maxKeys=10).
+  for (let i = 0; i < 6; i++) {
+    const h = `e${i.toString(16).padStart(63, "0")}`;
+    const k = `owners/${userOwner}/${String(8199999900 + i).padStart(10, "0")}_${h}`;
+    versions.set(k, [
+      { versionId: `dm${i}`, deleteMarker: true },
+      { versionId: `v${i}`, body: "", deleteMarker: false },
+    ]);
+  }
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    now: () => ROW.uploaded,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+  });
+  const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
+  const call = () =>
+    app(
+      new Request("https://media.invalid/vanish", {
+        method: "DELETE",
+        headers: { authorization: authHeader },
+      }),
+    );
+
+  const first = await call();
+  const firstBody = await first.json();
+  equal(first.status, 202);
+  equal(firstBody.remaining, true);
+  equal(firstBody.next_cursor, null);
+
+  const second = await call();
+  const secondBody = await second.json();
+  equal(second.status, 202);
+  equal(secondBody.remaining, false);
+  equal(secondBody.next_cursor, null);
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith(`owners/${userOwner}/`)),
+    [],
+  );
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith(`owner_version_scan/${userOwner}`)),
+    [],
+  );
+});
+
+Deno.test("B2 countPendingVanish sees concurrent vanish-to-purge_cleanup transition and deferPurge retains claim on uncertain PUT", async () => {
+  // 1. Transition vanish/ -> purge_cleanup/ (with failing purge/ delete) between countPendingVanish reads.
+  {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    let failPurgeDelete = false;
+    let triggerTransition = false;
+    const baseConfig = {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    };
+    const completer = new B2Catalog(baseConfig, (input, init) => {
+      if (
+        failPurgeDelete && input instanceof Request && input.method === "DELETE" &&
+        input.url.includes("/purge/")
+      ) {
+        return Promise.reject(new Error("purge delete unavailable"));
+      }
+      return fetcher(input, init);
+    });
+    await completer.enqueuePurge(HASH, "admin_vanish", true, ROW.uploaded, OWNER);
+    const [job] = await completer.listPendingVanishPurges(OWNER, 1);
+
+    const counter = new B2Catalog(baseConfig, async (input, init) => {
+      if (
+        triggerTransition && input instanceof Request && input.method === "GET" &&
+        new URL(input.url).searchParams.get("prefix") === `vanish/${OWNER}/`
+      ) {
+        triggerTransition = false;
+        failPurgeDelete = true;
+        await completer.completePurge(job.id).catch(() => {});
+      }
+      return fetcher(input, init);
+    });
+    triggerTransition = true;
+    equal(await counter.countPendingVanish(OWNER), 1);
+  }
+
+  // 2. Ambiguous PUT failure in deferPurge retains its claim so another worker cannot complete during the lease.
+  {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const baseConfig = {
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    };
+    const primary = new B2Catalog(baseConfig, fetcher);
+    const uncertain = new B2Catalog(baseConfig, (input, init) => {
+      if (input instanceof Request && input.method === "PUT" && input.url.includes("/purge/")) {
+        return Promise.reject(new Error("ambiguous timeout"));
+      }
+      return fetcher(input, init);
+    });
+    await primary.enqueuePurge(HASH, "admin_vanish", true, ROW.uploaded, OWNER);
+    const [job] = await primary.listPendingVanishPurges(OWNER, 1);
+    let failed = false;
+    await uncertain.deferPurge(job.id, 1, ROW.uploaded + 10).catch(() => {
+      failed = true;
+    });
+    equal(failed, true);
+    let locked = false;
+    await primary.completePurge(job.id).catch(() => {
+      locked = true;
+    });
+    equal(locked, true);
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 121_000;
+      await primary.completePurge(job.id);
+    } finally {
+      Date.now = clock;
+    }
+    equal(await primary.countPendingVanish(OWNER), 0);
+  }
+});
+
+Deno.test("CDN purge starts immediately after canonical tombstone commit before secondary B2 cleanup on admin and user delete routes", async () => {
+  for (const route of ["admin_vanish", "user_delete", "user_vanish"] as const) {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const secondaryStarted = Promise.withResolvers<void>();
+    const releaseSecondary = Promise.withResolvers<void>();
+    const cdnPurged = Promise.withResolvers<void>();
+    let blockSecondary = false;
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, async (input, init) => {
+      if (
+        blockSecondary && input instanceof Request && input.method === "DELETE" &&
+        input.url.includes("/owners/")
+      ) {
+        blockSecondary = false;
+        secondaryStarted.resolve();
+        await releaseSecondary.promise;
+      }
+      return fetcher(input, init);
+    });
+    const sk = generateSecretKey();
+    const deleteEvent = finalizeEvent({
+      kind: 24242,
+      created_at: ROW.uploaded,
+      tags: [["t", "delete"], ["x", HASH], ["expiration", String(ROW.uploaded + 300)]],
+      content: "delete",
+    }, sk);
+    const vanishEvent = finalizeEvent({
+      kind: 24242,
+      created_at: ROW.uploaded,
+      tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
+      content: "vanish",
+    }, sk);
+    const userOwner = deleteEvent.pubkey;
+    equal(await catalog.cas(HASH, null, { ...ROW, owners: [userOwner] }), true);
+    const purged: string[] = [];
+    const adminToken = "synthetic-admin-token-1234567890";
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      now: () => ROW.uploaded,
+      secrets: { adminToken },
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+      },
+      purger: {
+        purgeHash: (h) => {
+          purged.push(h);
+          cdnPurged.resolve();
+          return Promise.resolve();
+        },
+      },
+    });
+
+    blockSecondary = true;
+    const reqPromise = route === "admin_vanish"
+      ? app(
+        new Request("https://media.invalid/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ pubkey: userOwner }),
+        }),
+      )
+      : route === "user_delete"
+      ? app(
+        new Request(`https://media.invalid/${HASH}`, {
+          method: "DELETE",
+          headers: { authorization: "Nostr " + btoa(JSON.stringify(deleteEvent)) },
+        }),
+      )
+      : app(
+        new Request("https://media.invalid/vanish", {
+          method: "DELETE",
+          headers: { authorization: "Nostr " + btoa(JSON.stringify(vanishEvent)) },
+        }),
+      );
+
+    await secondaryStarted.promise;
+    // CDN invalidation must fire while B2 secondary owner-index cleanup is still blocked.
+    await cdnPurged.promise;
+    equal(purged, [HASH]);
+    releaseSecondary.resolve();
+    const res = await reqPromise;
+    equal(res.status, route === "admin_vanish" ? 200 : 202);
+    equal(purged, [HASH]);
+  }
+});
+
 Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async () => {
   const { fetcher, objects } = createFakeS3Fetcher("divine-blossom-kv");
   const catalog = new B2Catalog({

@@ -2259,15 +2259,25 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           ? true
           : undefined,
       };
+      let inlineCdnPurge: Promise<void> | undefined;
       if (
         !await config.catalog.cas(row.hash, row.revision, next, {
           requireUnquarantined: true,
+          onCommitted: last && config.purger
+            ? () => {
+              inlineCdnPurge = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+              inlineCdnPurge.catch(() => {});
+            }
+            : undefined,
           purge: last
             ? { reason: "owner_delete", deleteB2: true, createdAt: now(), vanishOwner: owner }
             : undefined,
         })
       ) {
         return jsonResp(409, { error: "concurrent parent change" });
+      }
+      if (inlineCdnPurge) {
+        await inlineCdnPurge.catch(() => {});
       }
       return jsonResp(202, { status: last ? "cleanup_pending" : "reference_removed" });
     }
@@ -2288,6 +2298,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const completedUnlinkHashes = new Set<string>(page.completedUnlinkHashes ?? []);
       const pendingCleanupHashes = new Set<string>(page.pendingIndexCleanupHashes ?? []);
       const pendingMalformedKeys = new Set<string>(page.pendingMalformedKeys ?? []);
+      const inlineCdnPurges = new Map<string, Promise<void>>();
       let skippedHeld = 0;
       let casSkipped = false;
       for (const row of page.items) {
@@ -2313,6 +2324,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (
           await config.catalog.cas(row.hash, row.revision, next, {
             requireUnquarantined: true,
+            onCommitted: last && config.purger
+              ? () => {
+                if (!inlineCdnPurges.has(row.hash)) {
+                  const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                  p.catch(() => {});
+                  inlineCdnPurges.set(row.hash, p);
+                }
+              }
+              : undefined,
             onOwnerIndexDeferred: () => {
               ownerIndexDeferred = true;
             },
@@ -2332,6 +2352,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         } else {
           casSkipped = true;
         }
+      }
+      if (inlineCdnPurges.size > 0) {
+        await Promise.allSettled(inlineCdnPurges.values());
       }
       let moreCleanup = false;
       if (config.catalog.drainOwnerIndexCleanup) {
@@ -3014,6 +3037,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                 },
                 {
                   requireUnquarantined: true,
+                  onCommitted: last && config.purger
+                    ? () => {
+                      if (!inlineCdnPurges.has(row.hash)) {
+                        const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                        p.catch(() => {});
+                        inlineCdnPurges.set(row.hash, p);
+                      }
+                    }
+                    : undefined,
                   onOwnerIndexDeferred: () => {
                     ownerIndexDeferred = true;
                   },

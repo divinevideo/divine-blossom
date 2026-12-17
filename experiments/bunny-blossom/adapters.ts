@@ -386,6 +386,7 @@ export class SqlCatalog implements Catalog {
       const applied = await runWithExecutor(tx);
       if (applied) {
         await tx.commit();
+        options?.onCommitted?.();
       } else {
         await tx.rollback();
       }

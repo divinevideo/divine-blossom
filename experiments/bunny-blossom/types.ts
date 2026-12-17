@@ -140,6 +140,8 @@ export interface CasOptions {
   publication?: { gate: string };
   requireUnquarantined?: boolean;
   purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
+  /** Invoked immediately after canonical metadata commits, before secondary index cleanup. */
+  onCommitted?: () => void;
   /** Invoked when a committed CAS had to defer secondary owner-index cleanup. */
   onOwnerIndexDeferred?: () => void;
 }

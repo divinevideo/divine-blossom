@@ -729,6 +729,9 @@ export class B2Catalog implements Catalog {
       (k) => this.putBytes(this.ownerCleanupKey(k), cleanupKind, "text/plain", deadline),
     );
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
+    // Notify callers immediately after the canonical write commits so CDN
+    // invalidation can start before secondary index cleanup and claim release.
+    options?.onCommitted?.();
     // The canonical PUT committed. A leftover writer-specific intent
     // delays a clean scan until expiry. It must not strand a reservation
     // or interrupt moderation dispatch for an already published video.
@@ -1334,7 +1337,7 @@ export class B2Catalog implements Catalog {
       });
     }
     const hasMore = cleanupListed.isTruncated || purgeCleanupListed.isTruncated ||
-      pendingPurgeFinalizations > 0;
+      ownersListed.isTruncated || pendingPurgeFinalizations > 0;
     if (staleByHash.size === 0) {
       return { completedUnlinkHashes: [], pendingHashes: [], pendingMalformedKeys, hasMore };
     }
@@ -1384,6 +1387,26 @@ export class B2Catalog implements Catalog {
         excludedPurgeCleanups.add(this.purgeCleanupKey(owner, id));
       }));
     }
+    // Read vanish/ markers BEFORE purge_cleanup/ and owner_cleanup/ so a
+    // concurrent completion transitioning vanish/ -> purge_cleanup/ (or a
+    // concurrent detach) can never slip unseen between the two listings.
+    let startAfter: string | undefined;
+    let deferredKeys: string[] = [];
+    let vanishFound = false;
+    for (let page = 0; page <= excluded.size; page++) {
+      const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
+      deferredKeys = listed.keys.filter((key) => !excluded.has(key));
+      if (deferredKeys.length || !listed.isTruncated) {
+        vanishFound = true;
+        break;
+      }
+      const last = listed.keys.at(-1);
+      if (!last || (startAfter && last <= startAfter)) break;
+      startAfter = last;
+    }
+    if (!vanishFound) {
+      throw new Error("incomplete vanish marker listing");
+    }
     const [cleanupListed, purgeCleanupListed, ownersListed] = await Promise.all([
       this.listObjectVersions(cleanupPrefix, { maxKeys: 100 }),
       this.listObjectVersions(purgeCleanupPrefix, { maxKeys: 100 }),
@@ -1413,47 +1436,34 @@ export class B2Catalog implements Catalog {
         cleanupHashes.add(hash);
       }
     }
-    // A truncated page may contain only excluded markers. Each continuation
-    // must consume at least one excluded ID, bounding the additional reads.
-    let startAfter: string | undefined;
-    for (let page = 0; page <= excluded.size; page++) {
-      const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
-      const deferredKeys = listed.keys.filter((key) => !excluded.has(key));
-      let deferred = deferredKeys.length;
-      if (deferred || !listed.isTruncated) {
-        if (deferred > 0 && pendingPurgeCleanupKeys.size > 0) {
-          for (const key of deferredKeys) {
-            const suffix = key.slice(prefix.length);
-            pendingPurgeCleanupKeys.delete(`${purgeCleanupPrefix}${suffix}`);
-          }
-        }
-        if (deferred > 0 && (cleanupHashes.size > 0 || alreadyCountedCleanupHashes.size > 0)) {
-          // Do not double-count a pending owner-index cleanup whose hash is
-          // already represented by an active vanish purge marker (or vice versa).
-          const jobs = await mapWithConcurrency(deferredKeys, this.concurrency, (key) => {
-            const suffix = key.slice(prefix.length);
-            const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
-            return this.getJson<PurgeItem>(this.purgeKey(id));
-          });
-          let overlapWithObserved = 0;
-          for (const job of jobs) {
-            if (!job) continue;
-            const jobHash = job.hash.toLowerCase();
-            cleanupHashes.delete(jobHash);
-            if (alreadyCountedCleanupHashes.has(jobHash)) overlapWithObserved++;
-          }
-          deferred = Math.max(0, deferred - overlapWithObserved);
-        }
-        const pendingCleanup = cleanupHashes.size + invalidCleanupKeys.size +
-          pendingPurgeCleanupKeys.size +
-          (cleanupListed.isTruncated || purgeCleanupListed.isTruncated ? 1 : 0);
-        return observedOwned + pendingCleanup + deferred;
+    let deferred = deferredKeys.length;
+    if (deferred > 0 && pendingPurgeCleanupKeys.size > 0) {
+      for (const key of deferredKeys) {
+        const suffix = key.slice(prefix.length);
+        pendingPurgeCleanupKeys.delete(`${purgeCleanupPrefix}${suffix}`);
       }
-      const last = listed.keys.at(-1);
-      if (!last || (startAfter && last <= startAfter)) break;
-      startAfter = last;
     }
-    throw new Error("incomplete vanish marker listing");
+    if (deferred > 0 && (cleanupHashes.size > 0 || alreadyCountedCleanupHashes.size > 0)) {
+      // Do not double-count a pending owner-index cleanup whose hash is
+      // already represented by an active vanish purge marker (or vice versa).
+      const jobs = await mapWithConcurrency(deferredKeys, this.concurrency, (key) => {
+        const suffix = key.slice(prefix.length);
+        const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
+        return this.getJson<PurgeItem>(this.purgeKey(id));
+      });
+      let overlapWithObserved = 0;
+      for (const job of jobs) {
+        if (!job) continue;
+        const jobHash = job.hash.toLowerCase();
+        cleanupHashes.delete(jobHash);
+        if (alreadyCountedCleanupHashes.has(jobHash)) overlapWithObserved++;
+      }
+      deferred = Math.max(0, deferred - overlapWithObserved);
+    }
+    const pendingCleanup = cleanupHashes.size + invalidCleanupKeys.size +
+      pendingPurgeCleanupKeys.size +
+      (cleanupListed.isTruncated || purgeCleanupListed.isTruncated ? 1 : 0);
+    return observedOwned + pendingCleanup + deferred;
   }
 
   async ownerGeneration(owner: string): Promise<string | null> {
@@ -1530,6 +1540,7 @@ export class B2Catalog implements Catalog {
       await this.releaseWriterClaim(claim);
       return;
     }
+    let retainLease = false;
     try {
       const existing = await this.getJson<PurgeItem>(key);
       if (!existing) return;
@@ -1537,14 +1548,21 @@ export class B2Catalog implements Catalog {
         if (await this.getText(this.purgeCleanupKey(existing.vanishOwner, id)) !== null) return;
         if (await this.getText(this.vanishMarkerKey(existing.vanishOwner, id)) === null) return;
       }
+      // Retain the claim if the retry PUT has an uncertain outcome (e.g.
+      // timeout) so another worker cannot complete the job while a late PUT
+      // is still in flight and could resurrect it.
+      retainLease = true;
       await this.putBytes(
         key,
         JSON.stringify({ ...existing, attempts, nextRetryAt }),
         "application/json",
         deadline,
       );
+      retainLease = false;
     } finally {
-      await this.releaseWriterClaim(claim);
+      if (!retainLease) {
+        await this.releaseWriterClaim(claim);
+      }
     }
   }
 }
