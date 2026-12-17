@@ -2881,8 +2881,35 @@ fn archive_list_key(owner: &str) -> String {
 
 /// Always include the supplemental index, even after disabling new redirects.
 pub fn get_user_blobs(pubkey: &str) -> Result<Vec<String>> {
+    merged_user_blobs(pubkey, false)
+}
+
+pub(crate) fn get_vanish_blobs(pubkey: &str) -> Result<Vec<String>> {
+    merged_user_blobs(pubkey, true)
+}
+
+fn merged_user_blobs(pubkey: &str, erasing: bool) -> Result<Vec<String>> {
     let mut hashes = read_user_list(&format!("{LIST_PREFIX}{}", pubkey.to_lowercase()))?;
-    hashes.extend(read_user_list(&archive_list_key(pubkey))?);
+    let mut extra = read_user_list(&archive_list_key(pubkey))?;
+    if erasing && !hashes.is_empty() && !extra.is_empty() {
+        // A physical erasure pass may process just one hash. Alternate the
+        // leading list under the account lock so retries cannot starve its
+        // sibling. This short-lived hint carries no authority or hash list.
+        let key = format!("vanish-turn:v1:{}", hex::encode(Sha256::digest(pubkey.to_lowercase())));
+        let store = open_store()?;
+        let extra_first = match store.lookup(&key) {
+            Ok(mut value) => value.take_body().into_string() == "extra",
+            Err(KVStoreError::ItemNotFound) => false,
+            Err(e) => return Err(BlossomError::MetadataError(e.to_string())),
+        };
+        if extra_first {
+            std::mem::swap(&mut hashes, &mut extra);
+        }
+        store.build_insert().time_to_live(Duration::from_secs(86400))
+            .execute(&key, if extra_first { "primary" } else { "extra" })
+            .map_err(|e| BlossomError::MetadataError(e.to_string()))?;
+    }
+    hashes.extend(extra);
     let mut seen = HashSet::new();
     hashes.retain(|hash| seen.insert(hash.to_ascii_lowercase()));
     Ok(hashes)
@@ -5332,7 +5359,18 @@ pub(crate) fn blob_uploaders_allow_dedup(metadata: &BlobMetadata) -> Result<bool
 
 /// Remove a pubkey from the blob's references list. Returns the remaining refs.
 pub fn remove_from_blob_refs(hash: &str, pubkey: &str) -> Result<Vec<String>> {
-    crate::archive_import::unlink_owner(hash,&pubkey.to_lowercase())?;
+    crate::archive_import::unlink_owner(hash, &pubkey.to_lowercase())?;
+    remove_fenced_ref(hash, pubkey)
+}
+
+/// Leave the reference as retry authority until both list updates succeed.
+pub(crate) fn unlink_user_blob(hash: &str, pubkey: &str) -> Result<()> {
+    crate::archive_import::unlink_owner(hash, &pubkey.to_lowercase())?;
+    remove_from_user_list(pubkey, hash)?;
+    remove_fenced_ref(hash, pubkey).map(|_| ())
+}
+
+fn remove_fenced_ref(hash: &str, pubkey: &str) -> Result<Vec<String>> {
     let owner = pubkey.to_lowercase();
     update_json_conditionally(&blob_refs_key(hash), 5, "blob refs remove", |current| {
         let mut refs: Vec<String> = current.unwrap_or_default();
@@ -10334,6 +10372,34 @@ mod archive_list_tests {
     use super::*;
     use crate::kv_origin::test_origin::with_lookup;
     use blossom_core::kv_origin::OriginEntry;
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_list_retry_and_unlink_failures() {
+        let owner = "a".repeat(64);
+        let hash = "b".repeat(64);
+        let key = format!("list:{owner}");
+        let extra = archive_list_key(&owner);
+        let store = open_store().unwrap();
+        let list = serde_json::to_string(&[&hash]).unwrap();
+        store.insert(&key, list.clone()).unwrap();
+        store.insert(&extra, r#"["other"]"#).unwrap();
+        assert_eq!(get_vanish_blobs(&owner).unwrap()[0], hash);
+        assert!(!update_user_list_for_vanish(&owner, &[], std::slice::from_ref(&hash)).unwrap());
+        assert_eq!(get_vanish_blobs(&owner).unwrap()[0], "other");
+        assert_eq!(get_vanish_blobs(&owner).unwrap()[0], hash);
+
+        store.insert(&blob_refs_key(&hash), serde_json::to_string(&[&owner]).unwrap()).unwrap();
+        store.insert(&extra, "corrupt").unwrap();
+        assert!(unlink_user_blob(&hash, &owner).is_err());
+        assert!(crate::archive_import::owner_allowed(&hash, &owner).is_err());
+        assert_eq!(get_blob_refs(&hash).unwrap(), [owner.clone()]);
+        assert_eq!(read_user_list(&key).unwrap(), [hash.clone()]);
+        store.insert(&extra, list).unwrap();
+        unlink_user_blob(&hash, &owner).unwrap();
+        assert!(get_blob_refs(&hash).unwrap().is_empty());
+        assert!(get_user_blobs(&owner).unwrap().is_empty());
+    }
 
     #[test]
     #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]

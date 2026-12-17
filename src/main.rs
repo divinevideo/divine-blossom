@@ -60,11 +60,11 @@ use crate::metadata::{
     delete_blob_metadata, delete_blob_refs, delete_subtitle_data, finish_vanish_blob_lookup,
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
-    get_subtitle_job_by_hash, get_tombstone, get_user_blobs, get_vanish_audit_state,
+    get_subtitle_job_by_hash, get_tombstone, get_vanish_blobs, get_vanish_audit_state,
     list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_in_progress,
     open_store, put_audio_mapping, put_auth_event, put_blob_metadata, put_subtitle_job,
-    refresh_vanish_audit_state, remove_from_audio_source_refs, remove_from_blob_refs,
-    remove_from_user_index, remove_from_user_list, set_subtitle_job_id_for_hash,
+    refresh_vanish_audit_state, remove_from_audio_source_refs,
+    remove_from_user_index, set_subtitle_job_id_for_hash,
     start_vanish_blob_lookup, update_blob_status, update_stats_on_add, StatusUpdateOutcome,
     TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
@@ -5544,8 +5544,7 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
             eprintln!("[DELETE] Soft-deleted {} by owner {}", hash, auth.pubkey);
         }
         DeletePlan::UnlinkOnly => {
-            let _ = remove_from_user_list(&auth.pubkey, &hash);
-            let _ = remove_from_blob_refs(&hash, &auth.pubkey);
+            crate::metadata::unlink_user_blob(&hash, &auth.pubkey)?;
             eprintln!("[DELETE] Unlinked ref {} from blob {}", auth.pubkey, hash);
         }
     }
@@ -6068,7 +6067,7 @@ fn vanish_timing_record(
 fn execute_vanish(pubkey: &str) -> VanishExecution {
     let started = Instant::now();
     let mut execution = VanishExecution::default();
-    let hashes = match get_user_blobs(pubkey) {
+    let hashes = match get_vanish_blobs(pubkey) {
         Ok(hashes) => hashes,
         Err(error) => {
             eprintln!(

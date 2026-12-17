@@ -58,6 +58,7 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                 env = os.environ.copy()
                 env['CARGO_TARGET_WASM32_WASIP1_RUNNER'] = shlex.join([env.get('VICEROY','viceroy'),'run','-C',str(config),'--'])
                 for name in [
+                    'archive_list_retry_and_unlink_failures',
                     'archive_list_redirect_fences_and_preserves_primary',
                     'archive_gcs_replay_after_demand_rotation',
                     'archive_gcs_registration_ownership_and_demand',
