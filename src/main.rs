@@ -4888,14 +4888,16 @@ fn require_published_record_eligible(
     published: BlobMetadata,
 ) -> Result<BlobMetadata> {
     use blossom_core::upload_eligibility::existing_blob_upload_eligibility;
-    if let Some(metadata) = require_upload_eligible(hash, uploader)? {
+    let hash = hash.to_ascii_lowercase();
+    // Tombstones, quarantine holds, and this edge's copy of the record.
+    let current = require_upload_eligible(&hash, uploader)?;
+    // Publication may have read the record at the KV origin, newer than this
+    // edge's copy, so the published record must allow the upload as well.
+    let outcome = existing_blob_upload_eligibility(Some(&published), false, false, uploader);
+    upload_eligibility_result(&hash, uploader, outcome)?;
+    if let Some(metadata) = current {
         return Ok(metadata);
     }
-    // The read above found no record although publication just did: it has
-    // not reached this edge yet, or was erased in between. No tombstone or
-    // quarantine hold was found, so the published record's own state decides.
-    let outcome = existing_blob_upload_eligibility(Some(&published), false, false, uploader);
-    upload_eligibility_result(&hash.to_ascii_lowercase(), uploader, outcome)?;
     Ok(published)
 }
 

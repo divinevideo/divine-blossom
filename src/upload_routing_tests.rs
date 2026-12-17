@@ -264,6 +264,22 @@ fn canonical_upload_routing_contract() {
                 assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
             }
         }
+        let record = |status: &str| {
+            serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            })
+        };
+        // Publication can read a newer record than this edge holds. A refusal
+        // in the published record wins over an older allowed copy here.
+        let store = crate::metadata::open_store().unwrap();
+        store
+            .insert(&key, record("active").to_string().as_str())
+            .unwrap();
+        let banned: BlobMetadata = serde_json::from_value(record("banned")).unwrap();
+        let error = require_published_record_eligible(&hash, &uploader, banned)
+            .expect_err("a banned published record must refuse over an active edge copy");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
         return;
     }
     if case == "dedupe" {
