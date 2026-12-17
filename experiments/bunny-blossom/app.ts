@@ -2344,15 +2344,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
         moreCleanup = drained.hasMore;
       }
-      const retryCurrentPage = casSkipped || pendingCleanupHashes.size > 0 ||
+      const hasPendingCleanup = pendingCleanupHashes.size > 0 ||
         pendingMalformedKeys.size > 0 || moreCleanup;
       return jsonResp(202, {
         pubkey: owner,
         erased,
         unlinked: completedUnlinkHashes.size,
         skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || retryCurrentPage,
-        next_cursor: retryCurrentPage ? cursor : page.nextCursor,
+        remaining: page.nextCursor !== null || casSkipped || hasPendingCleanup,
+        next_cursor: casSkipped ? cursor : page.nextCursor,
       });
     }
 

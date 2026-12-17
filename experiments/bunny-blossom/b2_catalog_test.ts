@@ -62,23 +62,49 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
     ) {
       ensureVersionedView();
       const prefix = url.searchParams.get("prefix") ?? "";
+      const keyMarker = url.searchParams.get("key-marker") ?? "";
+      const versionIdMarker = url.searchParams.get("version-id-marker") ?? "";
       const maxKeys = Number(url.searchParams.get("max-keys") ?? "1000");
       const matchingKeys = Array.from(versions.keys())
         .filter((k) => k.startsWith(prefix))
         .sort();
-      const entries: { key: string; ver: FakeS3Version; isLatest: boolean }[] = [];
+      const allEntries: { key: string; ver: FakeS3Version; isLatest: boolean }[] = [];
       for (const k of matchingKeys) {
         const list = versions.get(k) ?? [];
         for (let i = 0; i < list.length; i++) {
-          entries.push({ key: k, ver: list[i], isLatest: i === 0 });
+          allEntries.push({ key: k, ver: list[i], isLatest: i === 0 });
         }
       }
-      const truncated = entries.length > maxKeys;
-      const sliced = entries.slice(0, maxKeys);
+      let startIdx = 0;
+      if (keyMarker) {
+        startIdx = allEntries.findIndex(({ key, ver }) =>
+          key > keyMarker ||
+          (key === keyMarker && (!versionIdMarker || ver.versionId === versionIdMarker))
+        );
+        if (startIdx === -1) {
+          startIdx = allEntries.length;
+        } else if (
+          allEntries[startIdx].key === keyMarker &&
+          versionIdMarker &&
+          allEntries[startIdx].ver.versionId === versionIdMarker
+        ) {
+          startIdx++;
+        }
+      }
+      const remainingEntries = allEntries.slice(startIdx);
+      const truncated = remainingEntries.length > maxKeys;
+      const sliced = remainingEntries.slice(0, maxKeys);
+      const last = sliced.at(-1);
       const xml = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         "<ListVersionsResult>",
         `<IsTruncated>${truncated ? "true" : "false"}</IsTruncated>`,
+        ...(truncated && last
+          ? [
+            `<NextKeyMarker>${xmlEscape(last.key)}</NextKeyMarker>`,
+            `<NextVersionIdMarker>${xmlEscape(last.ver.versionId)}</NextVersionIdMarker>`,
+          ]
+          : []),
         ...sliced.map(({ key, ver, isLatest }) =>
           ver.deleteMarker
             ? `<DeleteMarker><Key>${xmlEscape(key)}</Key><VersionId>${
@@ -1520,6 +1546,220 @@ Deno.test("B2 pending accounting deduplicates failed sole-owner index cleanup an
     equal(body.pending, 1);
     equal(body.malformed_hash_exceptions, 1);
   }
+
+  // 3. Failed owner-index delete on h1 + hold lookup failure on h2 must report pending=1, errors=1 (not pending=2).
+  {
+    const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const h1 = "1".repeat(64);
+    const h2 = "2".repeat(64);
+    const catalog = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, (input, init) => {
+      if (input instanceof Request && input.method === "DELETE" && input.url.includes("/owners/")) {
+        return Promise.reject(new Error("owner delete unavailable"));
+      }
+      return fetcher(input, init);
+    });
+    equal(await catalog.cas(h1, null, { ...ROW, hash: h1, uploaded: ROW.uploaded + 1 }), true);
+    equal(await catalog.cas(h2, null, { ...ROW, hash: h2, uploaded: ROW.uploaded }), true);
+    const origHolds = catalog.getQuarantineHolds.bind(catalog);
+    catalog.getQuarantineHolds = (h) =>
+      h === h2 ? Promise.reject(new Error("hold lookup failed")) : origHolds(h);
+    const res = await requestAdminVanish(catalog);
+    const body = await res.json();
+    equal(res.status, 202);
+    equal(body.vanished, false);
+    equal(body.pending, 1);
+    equal(body.errors, 1);
+  }
+});
+
+Deno.test("B2 purge job version failure keeps vanish pending until purged and fences concurrent deferrals", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failPurgeDelete = true;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (
+      failPurgeDelete && input instanceof Request && input.method === "DELETE" &&
+      input.url.includes("/purge/")
+    ) {
+      return Promise.reject(new Error("purge job delete unavailable"));
+    }
+    return fetcher(input, init);
+  });
+  equal(await catalog.cas(HASH, null, ROW), true);
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+  const post = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+
+  // First attempt fails purge job deletion -> 500 with purge_cleanup marker retained.
+  const first = await post();
+  const firstBody = await first.json();
+  equal(first.status, 500);
+  equal(firstBody.vanished, false);
+  equal(firstBody.errors, 1);
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith("purge/")).length,
+    1,
+  );
+
+  // Second attempt while purge job delete still fails must NOT certify 200.
+  const stillFailing = await post();
+  const stillBody = await stillFailing.json();
+  equal(stillFailing.status, 202);
+  equal(stillBody.vanished, false);
+  equal(stillBody.pending, 1);
+
+  // Once purge job deletion recovers, retry purges all versions and completes.
+  failPurgeDelete = false;
+  const done = await post();
+  const doneBody = await done.json();
+  equal(done.status, 200);
+  equal(doneBody.vanished, true);
+  equal(doneBody.pending, 0);
+  for (const prefix of ["purge/", `vanish/${OWNER}/`, `purge_cleanup/${OWNER}/`]) {
+    equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+  }
+
+  // A stalled concurrent deferPurge cannot resurrect a completed purge job.
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const config = {
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  };
+  const primary = new B2Catalog(config, fetcher);
+  const stalled = new B2Catalog(config, async (input, init) => {
+    if (input instanceof Request && input.method === "GET" && input.url.includes("/vanish/")) {
+      paused.resolve();
+      await resume.promise;
+    }
+    return fetcher(input, init);
+  });
+  await primary.enqueuePurge(HASH2, "admin_vanish", true, ROW.uploaded, OWNER);
+  const [job] = await primary.listPendingVanishPurges(OWNER, 1);
+  const deferPromise = stalled.deferPurge(job.id, 1, ROW.uploaded + 10);
+  await paused.promise;
+  // While stalled holds the claim, completePurge refuses to race it.
+  let locked = false;
+  await primary.completePurge(job.id).catch(() => {
+    locked = true;
+  });
+  equal(locked, true);
+  // After stalled's lease expires, completePurge succeeds and stalled cannot resurrect the job.
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 121_000;
+    await primary.completePurge(job.id);
+    resume.resolve();
+    await deferPromise.catch(() => {});
+  } finally {
+    Date.now = clock;
+  }
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith("purge/")), []);
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`)), []);
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith(`purge_cleanup/${OWNER}/`)), []);
+});
+
+Deno.test("DELETE /vanish advances past 20 held B2 rows to reach an actionable row", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+    maxListPageSize: 10,
+  }, fetcher);
+  const sk = generateSecretKey();
+  const authEvent = finalizeEvent({
+    kind: 24242,
+    created_at: ROW.uploaded,
+    tags: [["t", "vanish"], ["expiration", String(ROW.uploaded + 300)]],
+    content: "vanish",
+  }, sk);
+  const userOwner = authEvent.pubkey;
+  for (let i = 0; i < 20; i++) {
+    const h = `a${i.toString(16).padStart(63, "0")}`;
+    equal(
+      await catalog.cas(h, null, {
+        ...ROW,
+        hash: h,
+        owners: [userOwner],
+        uploaded: ROW.uploaded + 100 + i,
+        held: true,
+      }),
+      true,
+    );
+  }
+  const actionable = "f".repeat(64);
+  equal(
+    await catalog.cas(actionable, null, {
+      ...ROW,
+      hash: actionable,
+      owners: [userOwner],
+      uploaded: ROW.uploaded,
+      held: false,
+    }),
+    true,
+  );
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    now: () => ROW.uploaded,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+  });
+  const authHeader = "Nostr " + btoa(JSON.stringify(authEvent));
+  let cursor: string | null = null;
+  let totalErased = 0;
+  let pages = 0;
+  for (let step = 0; step < 5; step++) {
+    pages++;
+    const url = new URL("https://media.invalid/vanish");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const res = await app(
+      new Request(url, { method: "DELETE", headers: { authorization: authHeader } }),
+    );
+    equal(res.status, 202);
+    const body = await res.json();
+    totalErased += body.erased;
+    cursor = body.next_cursor;
+    if (!body.remaining) break;
+  }
+  equal(pages, 3);
+  equal(totalErased, 1);
+  equal((await catalog.get(actionable))?.status, "deleted");
+  equal((await catalog.get(actionable))?.owners, []);
 });
 
 Deno.test("B2 backfill invalidates a clean cursor beyond a restored hold", async () => {
