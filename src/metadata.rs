@@ -5363,11 +5363,18 @@ pub fn remove_from_blob_refs(hash: &str, pubkey: &str) -> Result<Vec<String>> {
     remove_fenced_ref(hash, pubkey)
 }
 
-/// Leave the reference as retry authority until both list updates succeed.
+/// Keep both discovery entries until the reference is gone. A failure before
+/// this point leaves the hash available to account erasure without a DELETE retry.
 pub(crate) fn unlink_user_blob(hash: &str, pubkey: &str) -> Result<()> {
-    crate::archive_import::unlink_owner(hash, &pubkey.to_lowercase())?;
-    remove_from_user_list(pubkey, hash)?;
-    remove_fenced_ref(hash, pubkey).map(|_| ())
+    remove_from_blob_refs(hash, pubkey)?;
+    remove_from_user_list(pubkey, hash)
+}
+
+/// A signed retry after reference removal is restricted to the caller's own
+/// pending unlink. Repeat the complete fenced unlink even on an edge refs miss.
+pub(crate) fn can_retry_unlink(hash: &str, pubkey: &str) -> Result<bool> {
+    Ok(crate::archive_import::unlink_marked(hash, &pubkey.to_lowercase())?
+        && get_user_blobs(pubkey)?.iter().any(|item| item.eq_ignore_ascii_case(hash)))
 }
 
 fn remove_fenced_ref(hash: &str, pubkey: &str) -> Result<Vec<String>> {
@@ -10389,15 +10396,33 @@ mod archive_list_tests {
         assert_eq!(get_vanish_blobs(&owner).unwrap()[0], "other");
         assert_eq!(get_vanish_blobs(&owner).unwrap()[0], hash);
 
-        store.insert(&blob_refs_key(&hash), serde_json::to_string(&[&owner]).unwrap()).unwrap();
-        store.insert(&extra, "corrupt").unwrap();
+        // A reference update failure must leave a supplemental-only hash
+        // discoverable even if the creator goes straight to account erasure.
+        store.insert(&key, "[]").unwrap();
+        store.insert(&extra, list.clone()).unwrap();
+        assert!(!can_retry_unlink(&hash, &owner).unwrap());
+        store.insert(&blob_refs_key(&hash), "corrupt").unwrap();
         assert!(unlink_user_blob(&hash, &owner).is_err());
         assert!(crate::archive_import::owner_allowed(&hash, &owner).is_err());
-        assert_eq!(get_blob_refs(&hash).unwrap(), [owner.clone()]);
-        assert_eq!(read_user_list(&key).unwrap(), [hash.clone()]);
-        store.insert(&extra, list).unwrap();
-        unlink_user_blob(&hash, &owner).unwrap();
+        assert_eq!(get_vanish_blobs(&owner).unwrap(), [hash.clone()]);
+        store.insert(&blob_refs_key(&hash), serde_json::to_string(&[&owner]).unwrap()).unwrap();
+        remove_from_blob_refs(&hash, &owner).unwrap();
+        assert!(update_user_list_for_vanish(&owner, std::slice::from_ref(&hash), &[]).unwrap());
+
+        // A failure on the second list after a successful ref removal leaves
+        // no dangling ref. Only the marked caller may finish its own cleanup.
+        store.insert(&blob_refs_key(&hash), serde_json::to_string(&[&owner]).unwrap()).unwrap();
+        store.insert(&extra, list.clone()).unwrap();
+        store.insert(&key, "corrupt").unwrap();
+        assert!(unlink_user_blob(&hash, &owner).is_err());
         assert!(get_blob_refs(&hash).unwrap().is_empty());
+        assert!(read_user_list(&extra).unwrap().is_empty());
+        store.insert(&key, list).unwrap();
+        assert_eq!(get_vanish_blobs(&owner).unwrap(), [hash.clone()]);
+        assert!(!can_retry_unlink(&hash, &"c".repeat(64)).unwrap());
+        assert!(can_retry_unlink(&hash, &owner).unwrap());
+        unlink_user_blob(&hash, &owner).unwrap();
+        assert!(!can_retry_unlink(&hash, &owner).unwrap());
         assert!(get_user_blobs(&owner).unwrap().is_empty());
     }
 

@@ -5514,15 +5514,14 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     let metadata =
         get_blob_metadata(&hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     let meta_json = serde_json::to_string(&metadata).ok();
-    let refs = get_blob_refs(&hash).unwrap_or_default();
-
-    let is_owner = metadata.owner.to_lowercase() == auth.pubkey.to_lowercase();
-    let is_ref = refs
-        .iter()
-        .any(|r| r.to_lowercase() == auth.pubkey.to_lowercase());
-
-    if !is_owner && !is_ref {
-        return Err(BlossomError::Forbidden("You don't own this blob".into()));
+    let is_owner = metadata.owner.eq_ignore_ascii_case(&auth.pubkey);
+    if !is_owner {
+        let is_ref = get_blob_refs(&hash)?
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&auth.pubkey));
+        if !is_ref && !crate::metadata::can_retry_unlink(&hash, &auth.pubkey)? {
+            return Err(BlossomError::Forbidden("You don't own this blob".into()));
+        }
     }
 
     // Store provenance: signed delete auth event

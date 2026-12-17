@@ -143,6 +143,16 @@ fn removed_owner_key(hash: &str, owner: &str) -> String {
         hex::encode(Sha256::digest(format!("{hash}:{owner}")))
     )
 }
+/// Evidence that a previous operation retired this owner's archive authority.
+/// This never authorizes access to the blob itself.
+pub(crate) fn unlink_marked(hash: &str, owner: &str) -> Result<bool> {
+    match metadata::open_store()?.lookup(&removed_owner_key(hash, owner)) {
+        Ok(mut entry) => Ok(entry.take_body().into_string() == "true"),
+        Err(KVStoreError::ItemNotFound) => Ok(false),
+        Err(_) => Err(unavailable()),
+    }
+}
+
 pub(crate) fn unlink_owner(hash: &str, owner: &str) -> Result<()> {
     let store = metadata::open_store()?;
     // A non-identifying permanent fence also blocks delayed registrations after vanish clears.
