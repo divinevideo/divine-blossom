@@ -58,6 +58,7 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                 env = os.environ.copy()
                 env['CARGO_TARGET_WASM32_WASIP1_RUNNER'] = shlex.join([env.get('VICEROY','viceroy'),'run','-C',str(config),'--'])
                 for name in [
+                    'archive_list_redirect_fences_and_preserves_primary',
                     'archive_gcs_replay_after_demand_rotation',
                     'archive_gcs_registration_ownership_and_demand',
                     'archive_gcs_registration_default_off_keeps_admission',
@@ -78,6 +79,8 @@ blossom_secrets=[{{key="archive_import_token",data="fixture-importer"}},{{key="a
                 ]:
                     kv.write_text('{}')
                     values = dict(defaults)
+                    if name == 'archive_list_redirect_fences_and_preserves_primary':
+                        values['archive_list_redirect_enabled'] = 'true'
                     values['archive_import_enabled'] = 'false' if name=='archive_paused_routes_drain_existing_admissions' else 'true'
                     if name in ('archive_gcs_registration_ownership_and_demand', 'archive_gcs_replay_after_demand_rotation'):
                         values['archive_import_gcs_enabled'] = 'true'

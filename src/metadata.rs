@@ -2875,12 +2875,22 @@ pub fn claim_vanish_audit_completion(
     ))
 }
 
-/// Get list of blob hashes for a user
-pub fn get_user_blobs(pubkey: &str) -> Result<Vec<String>> {
-    let store = open_store()?;
-    let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
+fn archive_list_key(owner: &str) -> String {
+    format!("archive-list:v1:{}", owner.to_lowercase())
+}
 
-    match store.lookup(&key) {
+/// Always include the supplemental index, even after disabling new redirects.
+pub fn get_user_blobs(pubkey: &str) -> Result<Vec<String>> {
+    let mut hashes = read_user_list(&format!("{LIST_PREFIX}{}", pubkey.to_lowercase()))?;
+    hashes.extend(read_user_list(&archive_list_key(pubkey))?);
+    let mut seen = HashSet::new();
+    hashes.retain(|hash| seen.insert(hash.to_ascii_lowercase()));
+    Ok(hashes)
+}
+
+fn read_user_list(key: &str) -> Result<Vec<String>> {
+    let store = open_store()?;
+    match store.lookup(key) {
         Ok(mut lookup_result) => {
             let body = lookup_result.take_body().into_string();
 
@@ -2939,7 +2949,7 @@ pub(crate) fn reset_archive_owner_list_call_count() {
 }
 
 /// Like [`add_archive_user_hashes`], and also returns which hashes from
-/// `observe_present` are present in the observed `list:<owner>` entry so a
+/// `observe_present` are present in the observed owner index so a
 /// multi-item batch can skip redundant lookups for sibling items of the same owner.
 pub(crate) fn add_archive_user_hashes_observing(
     owner: &str,
@@ -2948,7 +2958,7 @@ pub(crate) fn add_archive_user_hashes_observing(
 ) -> Result<Vec<String>> {
     #[cfg(test)]
     ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(count.get().saturating_add(1)));
-    let key = format!("list:{}", owner.to_lowercase());
+    let key = format!("{LIST_PREFIX}{}", owner.to_lowercase());
     with_json_store_io(
         &key,
         "archive user list",
@@ -2956,48 +2966,113 @@ pub(crate) fn add_archive_user_hashes_observing(
         Some("archive_owner_list"),
         None,
         |lookup, write, _| {
-            update_json_conditionally_with_io(
-                5,
-                "archive user list",
-                |current: Option<Vec<String>>| {
-                    let mut list: Vec<String> = current.unwrap_or_default();
-                    let before = list.len();
-                    for hash in hashes {
-                        crate::archive_import::owner_allowed(hash, owner)
-                            .map_err(|e| e.to_string())?;
-                        if !list.contains(hash) {
-                            list.push(hash.clone());
-                        }
-                    }
-                    let present: Vec<String> = observe_present
-                        .iter()
-                        .filter(|hash| list.contains(hash))
-                        .cloned()
-                        .collect();
-                    if list.len() == before {
-                        return Ok(ConditionalJsonMutation::Complete(present));
-                    }
-                    Ok(ConditionalJsonMutation::Write {
-                        value: list,
-                        result: present,
-                        time_to_live: None,
-                    })
-                },
-                lookup,
-                write,
-            )
+            update_archive_list(owner, hashes, observe_present, &key, lookup, write)
         },
     )
+}
+
+fn update_archive_list(
+    owner: &str,
+    hashes: &[String],
+    observe_present: &[String],
+    key: &str,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<Vec<String>, String> {
+    blossom_core::conditional_update::update_json_conditionally_or_redirect(
+        5,
+        "archive user list",
+        archive_list_mutation(owner, hashes, observe_present),
+        lookup,
+        write,
+        |rejected| {
+            let exhausted = || "archive user list changed too many times".to_string();
+            let confirmed = crate::kv_origin::required_lookup(key)
+                .map_err(|e| e.to_string())?
+                .filter(|entry| entry.generation == rejected)
+                .ok_or_else(exhausted)?;
+            let list = serde_json::from_slice(&confirmed.body).map_err(|_| exhausted())?;
+            if let ConditionalJsonMutation::Complete(present) =
+                archive_list_mutation(owner, hashes, observe_present)(Some(list))?
+            {
+                return Ok(present);
+            }
+            // Never copy the primary snapshot or claim siblings seen only there.
+            // Recheck policy after observing each supplemental generation.
+            update_json_conditionally(
+                &archive_list_key(owner),
+                5,
+                "archive supplemental list",
+                |current| {
+                    let mutation = archive_list_mutation(owner, hashes, observe_present)(current)?;
+                    if matches!(mutation, ConditionalJsonMutation::Write { .. })
+                        && !crate::storage::get_config("archive_list_redirect_enabled")
+                            .is_ok_and(|v| v == "true")
+                    {
+                        return Err(exhausted());
+                    }
+                    crate::archive_import::owners_allowed_at_origin(
+                        hashes.iter().map(String::as_str), owner,
+                    ).map_err(|e| e.to_string())?;
+                    Ok(mutation)
+                },
+            )
+            .map_err(|e| e.to_string())
+        },
+    )
+}
+
+fn archive_list_mutation<'a>(
+    owner: &'a str,
+    hashes: &'a [String],
+    observe_present: &'a [String],
+) -> impl FnMut(Option<Vec<String>>) -> std::result::Result<
+    ConditionalJsonMutation<Vec<String>, Vec<String>>, String,
+> + 'a {
+    move |current: Option<Vec<String>>| {
+        let mut list: Vec<String> = current.unwrap_or_default();
+        let before = list.len();
+        for hash in hashes {
+            crate::archive_import::owner_allowed(hash, owner)
+                .map_err(|e| e.to_string())?;
+            if !list.contains(hash) {
+                list.push(hash.clone());
+            }
+        }
+        let present: Vec<String> = observe_present
+            .iter()
+            .filter(|hash| list.contains(hash))
+            .cloned()
+            .collect();
+        if list.len() == before {
+            return Ok(ConditionalJsonMutation::Complete(present));
+        }
+        Ok(ConditionalJsonMutation::Write {
+            value: list,
+            result: present,
+            time_to_live: None,
+        })
+    }
 }
 
 /// Remove a blob hash from user's list with retry for concurrent writes
 pub fn remove_from_user_list(pubkey: &str, hash: &str) -> Result<()> {
     let hash_lower = hash.to_lowercase();
-    let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
-    update_json_conditionally(&key, 5, "user list removal", |current| {
-        let mut hashes:Vec<String> = current.unwrap_or_default();
+    for key in user_list_keys(pubkey) {
+        remove_from_list(&key, &hash_lower)?;
+    }
+    Ok(())
+}
+
+fn user_list_keys(owner: &str) -> [String; 2] {
+    [archive_list_key(owner), format!("{LIST_PREFIX}{}", owner.to_lowercase())]
+}
+
+fn remove_from_list(key: &str, hash_lower: &str) -> Result<()> {
+    update_json_conditionally(key, 5, "user list removal", |current| {
+        let mut hashes: Vec<String> = current.unwrap_or_default();
         // A removal also fences an add prepared while this entry was absent.
-        hashes.retain(|entry| !entry.eq_ignore_ascii_case(&hash_lower));
+        hashes.retain(|entry| !entry.eq_ignore_ascii_case(hash_lower));
         Ok(ConditionalJsonMutation::Write {
             value: hashes,
             result: (),
@@ -3035,20 +3110,45 @@ pub fn update_user_list_for_vanish(
     removals: &[String],
     retry_hashes: &[String],
 ) -> Result<bool> {
-    const MAX_ATTEMPTS: usize = 5;
+    let mut empty = true;
+    for key in user_list_keys(pubkey) {
+        empty &= update_fenced_list(pubkey, &key, vanish_user_list_mutation(removals, retry_hashes))?;
+    }
+    Ok(empty)
+}
 
-    let key = format!("{}{}", LIST_PREFIX, pubkey.to_lowercase());
-    let permits_overwrite =
-        |_: Option<&str>| vanish_list_fallback_permitted(vanish_marker_since_at_origin(pubkey), unix_now());
+pub(crate) fn fence_user_lists(pubkey: &str) -> Result<()> {
+    for key in user_list_keys(pubkey) {
+        update_fenced_list(pubkey, &key, |current| {
+            Ok(ConditionalJsonMutation::Write {
+                value: current.unwrap_or_default(),
+                result: (),
+                time_to_live: None,
+            })
+        })?;
+    }
+    Ok(())
+}
+
+fn update_fenced_list<R>(
+    pubkey: &str,
+    key: &str,
+    mutate: impl FnMut(Option<Vec<String>>) -> std::result::Result<
+        ConditionalJsonMutation<Vec<String>, R>, String,
+    >,
+) -> Result<R> {
+    let permits_overwrite = |_: Option<&str>| {
+        vanish_list_fallback_permitted(vanish_marker_since_at_origin(pubkey), unix_now())
+    };
     update_json_conditionally_with_stale_generation_fallback(
-        &key,
-        MAX_ATTEMPTS,
+        key,
+        5,
         "list for vanish update",
         StaleFallbackPolicy {
             route: "vanish_list",
             permits_overwrite: &permits_overwrite,
         },
-        vanish_user_list_mutation(removals, retry_hashes),
+        mutate,
     )
 }
 
@@ -10226,5 +10326,61 @@ mod kv_write_rate_tests {
         )
         .expect("worker callback advancing transcode fields completes cleanly");
         assert_eq!(lookups, 2);
+    }
+}
+
+#[cfg(test)]
+mod archive_list_tests {
+    use super::*;
+    use crate::kv_origin::test_origin::with_lookup;
+    use blossom_core::kv_origin::OriginEntry;
+
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_list_redirect_fences_and_preserves_primary() {
+        let owner = "a".repeat(64);
+        let key = format!("list:{owner}");
+        let extra = archive_list_key(&owner);
+        let store = open_store().unwrap();
+        store.insert(&key, r#"["legacy","concurrent"]"#).unwrap();
+        let hashes = vec!["new".to_string()];
+        let attempt = |generations: [u64; 5], origin: u64| {
+            let mut reads = generations.into_iter();
+            with_lookup(
+                Box::new(move |key| Ok(key.starts_with("list:").then(|| OriginEntry {
+                    generation: origin,
+                    body: br#"["legacy"]"#.to_vec(),
+                }))),
+                || update_archive_list(
+                    &owner, &hashes, &["legacy".into(), "new".into()], &key,
+                    &mut || Ok(reads.next().map(|g| (r#"["legacy"]"#.into(), g))),
+                    &mut |_, _, _| Ok(false),
+                ),
+            )
+        };
+        assert!(attempt([1, 2, 2, 2, 2], 2).is_err());
+        assert!(attempt([1; 5], 2).is_err());
+        assert!(read_user_list(&extra).unwrap().is_empty());
+        for _ in 0..2 {
+            assert_eq!(attempt([1; 5], 1).unwrap(), hashes);
+        }
+        assert_eq!(read_user_list(&key).unwrap(), ["legacy", "concurrent"]);
+        assert_eq!(read_user_list(&extra).unwrap(), ["new"]);
+        assert_eq!(get_user_blobs(&owner).unwrap(), ["legacy", "concurrent", "new"]);
+        add_to_user_list(&owner, "new").unwrap();
+        assert_eq!(get_user_blobs(&owner).unwrap().len(), 3);
+        remove_from_user_list(&owner, "new").unwrap();
+        assert_eq!(get_user_blobs(&owner).unwrap(), ["legacy", "concurrent"]);
+        attempt([1; 5], 1).unwrap();
+        let generation = store.lookup(&extra).unwrap().current_generation();
+        crate::archive_import::fence_account(&owner).unwrap();
+        assert!(store.build_insert().if_generation_match(generation)
+            .execute(&extra, "[]").is_err());
+        assert!(attempt([1; 5], 1).is_err());
+        assert!(!update_user_list_for_vanish(&owner, &["legacy".into(), "concurrent".into()], &[]).unwrap());
+        assert!(update_user_list_for_vanish(&owner, &hashes, &[]).unwrap());
+        assert!(store.build_insert().mode(InsertMode::Add).execute(&extra, "[]").is_err());
+        store.insert(&extra, "malformed").unwrap();
+        assert!(get_user_blobs(&owner).is_err());
     }
 }

@@ -349,11 +349,12 @@ def probe_vanish_retry_marker(
     # discovers retry work through these lists, so reconciliation must not
     # remove an entry that erasure can still depend on.
     for pubkey in pubkeys:
-        list_presence, hashes = probe_json_list(session, store_id, f"list:{pubkey}")
-        if list_presence is Presence.ERROR:
-            return VanishRetryMarker.ERROR
-        if blob_hash in hashes:
-            return VanishRetryMarker.OUTSTANDING
+        for key in (f"list:{pubkey}", f"archive-list:v1:{pubkey}"):
+            list_presence, hashes = probe_json_list(session, store_id, key)
+            if list_presence is Presence.ERROR:
+                return VanishRetryMarker.ERROR
+            if blob_hash in hashes:
+                return VanishRetryMarker.OUTSTANDING
 
     return VanishRetryMarker.ABSENT
 

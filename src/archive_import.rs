@@ -177,18 +177,7 @@ pub(crate) fn fence_account(owner: &str) -> Result<()> {
     metadata::open_store()?
         .insert(&removed_account_key(owner), "true")
         .map_err(|_| unavailable())?;
-    metadata::update_json_conditionally(
-        &format!("list:{}", owner.to_lowercase()),
-        5,
-        "archive account fence",
-        |current: Option<Vec<String>>| {
-            Ok(Mutation::Write {
-                value: current.unwrap_or_default(),
-                result: (),
-                time_to_live: None,
-            })
-        },
-    )
+    metadata::fence_user_lists(owner)
 }
 
 fn owner_policy_keys(hash: &str, owner: &str) -> [String; 3] {
@@ -213,7 +202,16 @@ pub(crate) fn owner_allowed(hash: &str, owner: &str) -> Result<()> {
 }
 
 fn owner_allowed_at_origin(hash: &str, owner: &str) -> Result<()> {
-    for key in owner_policy_keys(hash, owner) {
+    owners_allowed_at_origin(std::iter::once(hash), owner)
+}
+
+/// Account markers are shared by every member of a coalesced owner update.
+pub(crate) fn owners_allowed_at_origin<'a>(
+    hashes: impl Iterator<Item = &'a str>,
+    owner: &str,
+) -> Result<()> {
+    let account = [removed_account_key(owner), format!("vanish_in_progress:v1:{owner}")];
+    for key in account.into_iter().chain(hashes.map(|hash| removed_owner_key(hash, owner))) {
         if crate::kv_origin::required_lookup(&key)?.is_some() {
             return Err(denied());
         }

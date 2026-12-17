@@ -1010,22 +1010,27 @@ export class FastlyKvOverlayCatalog implements Catalog {
       }
     }
 
-    const kvList = await this.fetchKvKey(`list:${normalizedOwner}`);
-    if (!kvList.found) {
-      return { items: localItems, nextCursor: null };
-    }
-
-    let rawHashes: unknown;
-    try {
-      rawHashes = JSON.parse(kvList.text);
-    } catch {
-      throw new Error("corrupt Fastly KV user list");
-    }
-    if (rawHashes === null) {
-      return { items: localItems, nextCursor: null };
-    }
-    if (!Array.isArray(rawHashes)) {
-      throw new Error("corrupt Fastly KV user list");
+    const rawHashes: unknown[] = [];
+    const indexed = new Set<string>();
+    for (const key of [`list:${normalizedOwner}`, `archive-list:v1:${normalizedOwner}`]) {
+      const kvList = await this.fetchKvKey(key);
+      if (!kvList.found) continue;
+      let entries: unknown;
+      try {
+        entries = JSON.parse(kvList.text);
+      } catch {
+        throw new Error("corrupt Fastly KV user list");
+      }
+      if (entries === null && key.startsWith("list:")) continue;
+      if (!Array.isArray(entries)) throw new Error("corrupt Fastly KV user list");
+      for (const entry of entries) {
+        if (typeof entry === "string") {
+          const hash = entry.toLowerCase();
+          if (indexed.has(hash)) continue;
+          indexed.add(hash);
+        }
+        rawHashes.push(entry);
+      }
     }
 
     const seen = new Set(localItems.map((item) => item.hash));
