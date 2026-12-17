@@ -96,16 +96,21 @@ retryable and count toward `errors` only on this route.
 ## Upgrade existing catalogs before enabling admin vanish
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
-purge jobs have no account attribution. New catalogs can start directly with the current schema and
-import tools.
+purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
+derivatives (such as `<hash>-thumbnail.jpg`) and permitted a missing CDN purger while still writing
+a completed detached tombstone (`status: "deleted"`, `owners: []`, `gate: null`,
+`cleanupPending: false`), legacy drain completions must also pass the media-bucket tombstone
+inventory and CDN verification checks below. New catalogs can start directly with the current schema
+and import tools.
 
-**Block cutover on ownerless gated records, detached `cleanupPending` rows, and unindexed legacy
-media.** Older direct uploads could store bytes under a bare UUID gate before recording an owner,
-older `PUT /mirror` calls wrote bytes to the media bucket before creating a catalog row, and older
-B2 deletions wrote `cleanupPending: true` before enqueueing the purge job (so a failed queue write
-left an ungated detached row with bytes still stored and no outbox job). Draining purge jobs or
-scanning catalog rows alone cannot catch all three cases. Keep writers paused and admin vanish
-disabled until all applicable checks pass:
+**Block cutover on ownerless gated records, detached `cleanupPending` rows, unindexed legacy media,
+and detached tombstones with residual media or unverified CDN purge.** Older direct uploads could
+store bytes under a bare UUID gate before recording an owner, older `PUT /mirror` calls wrote bytes
+to the media bucket before creating a catalog row, older B2 deletions wrote `cleanupPending: true`
+before enqueueing the purge job (so a failed queue write left an ungated detached row with bytes
+still stored and no outbox job), and older drains could leave hyphenated derivatives or unpurged CDN
+copies behind a detached tombstone. Draining purge jobs or scanning catalog rows alone cannot catch
+all four cases. Keep writers paused and admin vanish disabled until all applicable checks pass:
 
 - SQL: run [preflight_vanish.sql](preflight_vanish.sql) against the primary before upgrading and
   again after imports and backfill. Require a successful query with zero rows. It checks both the
@@ -115,17 +120,22 @@ disabled until all applicable checks pass:
 - B2: the owner backfill below fails on the first ownerless gated blob or detached row with
   `cleanupPending: true` and reports its hash. Only a successful full run counts. After
   reconciliation, restart from the beginning. The backfill can safely repeat index writes.
-- Media bucket inventory: enumerate all stored file versions (including hidden and non-current
-  versions) under every prefix the legacy or target runtime wrote (`SPIKE_B2_PREFIX` /
+- Media bucket inventory and legacy drain CDN verification: enumerate all stored file versions
+  (including hidden and non-current versions, plus hyphenated derivatives such as
+  `<hash>-thumbnail.jpg`) under every prefix the legacy or target runtime wrote (`SPIKE_B2_PREFIX` /
   `BLOSSOM_B2_PREFIX`) in `BLOSSOM_B2_BUCKET` and compare them against the canonical catalog (and
-  any active overlay/import source). Any stored hash prefix without a catalog row blocks cutover
-  until reconciled offline.
+  any active overlay/import source). Block cutover on any stored hash prefix **without a catalog
+  row** or any stored file version matching a **detached tombstone** (`status: "deleted"`,
+  `owners: []`) until reconciled offline; verified empty detached tombstones with zero stored
+  versions pass. For erasures drained by the previous runtime, also verify CDN invalidation
+  completed or cached copies have expired before cutover.
 
-For each reported hash (ownerless gated row, detached `cleanupPending` row, or unindexed media
-prefix), confirm all writers have stopped, including in-flight storage requests. Reconcile trusted
-upload and mirror records, stored versions and derivatives, legal and quarantine holds, and purge
-jobs. Never infer ownership from a stale index or use `withdrawSettledWrite` on a bare UUID. Keep
-cutover blocked on missing evidence, inconsistent metadata, or an unknown gate.
+For each reported hash (ownerless gated row, detached `cleanupPending` row, unindexed media prefix,
+or detached tombstone with residual stored versions), confirm all writers have stopped, including
+in-flight storage requests. Reconcile trusted upload and mirror records, stored versions and
+derivatives, legal and quarantine holds, and purge jobs. Never infer ownership from a stale index or
+use `withdrawSettledWrite` on a bare UUID. Keep cutover blocked on missing evidence, inconsistent
+metadata, or an unknown gate.
 
 Repair offline in the primary catalog. For an existing gated or detached `cleanupPending` row, match
 the exact hash, revision, empty owners and original gate/cleanup state against the evidence and use
@@ -144,8 +154,12 @@ any existing holds). Stop on conflicts. Two possible outcomes:
   existing row or `null` for an unindexed prefix). Keep `owners: []`, set `status: "deleted"`,
   `deletedAt` to the erasure time, `cleanupPending: false` and `gate: null`, omit `ownerDeleted` and
   pass `{ requireUnquarantined: true }` as the fourth CAS argument. This applies to reconciled
-  detached `cleanupPending` rows and to fully erased ownerless rows retaining a withdrawn gate.
-  Never clear a gate or `cleanupPending` on its own.
+  detached `cleanupPending` rows and to fully erased ownerless rows retaining a withdrawn gate. For
+  an existing detached tombstone with residual stored versions or derivatives, verify authorized
+  erasure and absence of holds, delete all remaining versions and derivatives, and verify CDN purge
+  or cache expiry; the verified empty tombstone then passes the inventory check unchanged (if a hold
+  applies, preserve it and keep cutover blocked until resolved). Never clear a gate or
+  `cleanupPending` on its own.
 
 Read back the row and verify its owner index and holds. Repeat the full check before proceeding.
 
@@ -197,15 +211,19 @@ The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authoriz
 Unrestricted keys without a bucket mapping and mismatched configurations leave erasure pending
 without listing or deleting versions.
 
-The reservation below covers writes made by this runtime. With `BLOSSOM_UPLOAD_SERVICE_URL` set,
-delegated uploads and resumable completions can store bytes before this catalog sees the owner.
-Block those operations for the account and wait for in-flight requests to finish before relying on
-admin vanish. Otherwise a delegated publication could arrive after a successful erasure response.
+**Block all account writes upstream and drain in-flight requests before relying on admin vanish.**
+Direct `PUT /upload` and `PUT /mirror` authenticate, read or fetch the body, and compute the hash
+before reserving the row; with `BLOSSOM_UPLOAD_SERVICE_URL` set, delegated uploads and resumable
+completions also store bytes upstream before this catalog indexes ownership. Because the catalog
+cannot observe any write before its reservation CAS commits, an already-admitted direct
+`PUT /upload`, direct `PUT /mirror`, delegated upload, or resumable completion could otherwise
+commit after `POST /admin/api/vanish` returns HTTP `200` with `vanished: true`.
 
-Direct `PUT /upload` and `PUT /mirror` reserve the hash and index its owner before writing media.
-During the write, admin vanish returns `202`, a competing upload returns `503`, and a competing
-mirror or owner delete returns `409`. Status callbacks receive a retryable `503` until publication.
-Subtitle jobs cannot start and physical deletion stays queued while the write is outstanding.
+Once a direct `PUT /upload` or `PUT /mirror` commits its reservation CAS, the hash is reserved and
+its owner is indexed before writing media. During the write, admin vanish returns `202`, a competing
+upload returns `503`, and a competing mirror or owner delete returns `409`. Status callbacks receive
+a retryable `503` until publication. Subtitle jobs cannot start and physical deletion stays queued
+while the write is outstanding.
 
 A storage refusal (400, 401, 403 or 413) or a completed write whose publication was withdrawn leaves
 a hidden `withdrawn:` record. Cleanup can proceed once any holds are released. Only a pending,
