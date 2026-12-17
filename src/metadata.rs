@@ -2965,8 +2965,9 @@ pub fn add_to_user_list(pubkey: &str, hash: &str) -> Result<()> {
 }
 
 /// Coalesce archive admissions for a creator into one generation-conditional write.
+#[cfg(test)]
 pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<()> {
-    add_archive_user_hashes_observing(owner, hashes, &[], &mut None).map(|_| ())
+    add_archive_user_hashes_observing(owner, hashes, &[], &mut Default::default()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -2992,7 +2993,7 @@ pub(crate) fn add_archive_user_hashes_observing(
     owner: &str,
     hashes: &[String],
     observe_present: &[String],
-    scope: &mut Option<crate::archive_import::OwnerDenial>,
+    denials: &mut crate::archive_import::BatchDenials,
 ) -> Result<Vec<String>> {
     #[cfg(test)]
     ARCHIVE_OWNER_LIST_CALLS.with(|count| count.set(count.get().saturating_add(1)));
@@ -3006,9 +3007,9 @@ pub(crate) fn add_archive_user_hashes_observing(
         |lookup, write, _| {
             #[cfg(test)]
             if REJECT_PRIMARY_LIST_CAS.with(std::cell::Cell::get) {
-                return update_archive_list(owner, hashes, observe_present, &key, scope, lookup, &mut |_, _, _| Ok(false));
+                return update_archive_list(owner, hashes, observe_present, &key, denials, lookup, &mut |_, _, _| Ok(false));
             }
-            update_archive_list(owner, hashes, observe_present, &key, scope, lookup, write)
+            update_archive_list(owner, hashes, observe_present, &key, denials, lookup, write)
         },
     )?
 }
@@ -3020,7 +3021,7 @@ fn update_archive_list(
     hashes: &[String],
     observe_present: &[String],
     key: &str,
-    scope: &mut Option<crate::archive_import::OwnerDenial>,
+    denials: &mut crate::archive_import::BatchDenials,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<Result<Vec<String>>, String> {
@@ -3063,7 +3064,7 @@ fn update_archive_list(
                         return Err(exhausted());
                     }
                     if let Err(error) = crate::archive_import::owners_allowed_at_origin(
-                        hashes.iter().map(String::as_str), owner, scope,
+                        hashes.iter().map(String::as_str), owner, denials,
                     ) {
                         return Ok(ConditionalJsonMutation::Complete(Err(error)));
                     }
@@ -10474,7 +10475,7 @@ mod archive_list_tests {
                     body: br#"["legacy"]"#.to_vec(),
                 }))),
                 || update_archive_list(
-                    &owner, &hashes, &["legacy".into(), "new".into()], &key, &mut None,
+                    &owner, &hashes, &["legacy".into(), "new".into()], &key, &mut Default::default(),
                     &mut || Ok(reads.next().map(|g| (r#"["legacy"]"#.into(), g))),
                     &mut |_, _, _| Ok(false),
                 ),
@@ -10496,7 +10497,7 @@ mod archive_list_tests {
                     }))
                 }),
                 || update_archive_list(
-                    &owner, &hashes, &[], &key, &mut None,
+                    &owner, &hashes, &[], &key, &mut Default::default(),
                     &mut || Ok(Some(("[]".into(), 1))),
                     &mut |_, _, _| Ok(false),
                 ),
