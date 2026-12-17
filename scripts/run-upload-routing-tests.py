@@ -17,7 +17,7 @@ GCS_HEAD_STATUS = {
     'inline_existing_record_gcs_error': 503,
 }
 # Inline cases served by a synthetic GCS that accepts object writes.
-GCS_WRITE_CASES = [*GCS_HEAD_STATUS, 'inline_new_blob']
+GCS_WRITE_CASES = [*GCS_HEAD_STATUS, 'inline_new_blob', 'inline_new_blob_competing_record']
 
 
 class UploadService(BaseHTTPRequestHandler):
@@ -151,6 +151,11 @@ format = "json"
                     elif case == 'inline_new_blob':
                         body = b'synthetic image'
                         expected = [('PUT', '/synthetic/' + hashlib.sha256(body).hexdigest(), body, 'image/jpeg')]
+                    elif case == 'inline_new_blob_competing_record':
+                        # Both rows miss at the eligibility check, so each writes
+                        # its bytes before finding the competing record.
+                        body = b'synthetic image'
+                        expected = [('PUT', '/synthetic/' + hashlib.sha256(body).hexdigest(), body, 'image/jpeg')] * 2
                     # Inline uploads of bytes with an existing record neither
                     # probe nor write storage: the record answers on its own.
                     if server.observed[before:] != expected:

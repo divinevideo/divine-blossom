@@ -2069,6 +2069,51 @@ pub fn put_blob_metadata(metadata: &BlobMetadata) -> Result<()> {
     put_blob_metadata_returning(metadata).map(|_| ())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_BLOB_CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Simulate another upload recording the same bytes just before the next
+/// `create_blob_metadata`.
+#[cfg(test)]
+pub(crate) fn on_next_blob_create_for_test(hook: impl FnOnce() + 'static) {
+    NEXT_BLOB_CREATE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Create the record for bytes that had none when the upload was checked.
+/// Unlike `put_blob_metadata`, a record another writer stored first is left
+/// unchanged and returned, so a concurrent first upload keeps its owner and
+/// status. Returns `None` when this call created the record.
+pub(crate) fn create_blob_metadata(metadata: &BlobMetadata) -> Result<Option<BlobMetadata>> {
+    #[cfg(test)]
+    if let Some(hook) = NEXT_BLOB_CREATE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
+    let existing = update_json_conditionally::<Option<BlobMetadata>, _, _>(
+        &key,
+        8,
+        "blob metadata",
+        |current| match current {
+            None => Ok(ConditionalJsonMutation::Write {
+                value: Some(metadata.clone()),
+                result: None,
+                time_to_live: None,
+            }),
+            Some(Some(existing)) => Ok(ConditionalJsonMutation::Complete(Some(existing))),
+            Some(None) => Err("Blob metadata has been erased".into()),
+        },
+    )?;
+    if existing.is_none() {
+        invalidate_metadata_cache(&metadata.sha256);
+    }
+    Ok(existing)
+}
+
 /// Store blob metadata and return the actual committed `BlobMetadata` after
 /// merging concurrent monotonic fields (`video_encoding_allowed`,
 /// `archive_storage`, and newer inline transcode generations).

@@ -180,6 +180,66 @@ fn canonical_upload_routing_contract() {
         assert_eq!(stored.status, BlobStatus::Pending);
         return;
     }
+    if case == "inline_new_blob_competing_record" {
+        // Another upload records the same bytes after this one's eligibility
+        // check. Its record is kept and judged as a re-upload's would be.
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let key = format!("blob:{hash}");
+        let uploader = upload_request_pubkey();
+        let other_owner = "b".repeat(64);
+        for (status, allowed) in [("banned", false), ("active", true)] {
+            let value = serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            })
+            .to_string();
+            let (hook_key, hook_value) = (key.clone(), value.clone());
+            crate::metadata::on_next_blob_create_for_test(move || {
+                crate::metadata::open_store()
+                    .unwrap()
+                    .insert(&hook_key, hook_value.as_str())
+                    .unwrap();
+            });
+            let mut record =
+                UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+            let result = handle_upload(upload_request(true), &mut record);
+            let store = crate::metadata::open_store().unwrap();
+            let mut after = store.lookup(&key).unwrap();
+            assert_eq!(
+                after.take_body().into_string(),
+                value,
+                "competing {status} record must be kept"
+            );
+            let refs = crate::metadata::get_blob_refs(&hash).unwrap();
+            let listed = crate::metadata::get_user_blobs(&uploader)
+                .unwrap()
+                .contains(&hash);
+            if allowed {
+                let mut resp = result.unwrap();
+                assert_eq!(
+                    resp.get_status(),
+                    StatusCode::OK,
+                    "{status} competing record"
+                );
+                let descriptor: blossom::BlobDescriptor =
+                    serde_json::from_str(&resp.take_body().into_string()).unwrap();
+                assert_eq!(descriptor.uploaded, Some(1_767_225_600));
+                assert!(
+                    refs.contains(&uploader),
+                    "{status} competing record adds a ref"
+                );
+                assert!(listed, "{status} competing record lists the blob");
+            } else {
+                let error = result.expect_err("a refused competing record must refuse the upload");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
+                assert!(refs.is_empty(), "{status} refusal adds no ref");
+                assert!(!listed, "{status} refusal does not list the blob");
+                // The next row starts again from no record.
+                store.delete(&key).unwrap();
+            }
+        }
+        return;
+    }
     if case == "dedupe" {
         let hash = hex::encode(Sha256::digest(b"synthetic image"));
         let store = crate::metadata::open_store().unwrap();
