@@ -4738,14 +4738,24 @@ for (
   });
 }
 
-Deno.test("CDN purge runs immediately on partial, throwing, and held B2 vanish erasures while job stays pending", async () => {
-  for (const mode of ["partial", "throwing", "held"] as const) {
+Deno.test("CDN purge runs immediately on partial, throwing, null-rejecting, blocked, and held B2 vanish erasures while job stays pending", async () => {
+  for (const mode of ["partial", "throwing", "null-reject", "blocked", "held"] as const) {
     const { db, catalog, blobs, purger, hash, owner, vanish, upload, now } =
       await publicationFixture();
     try {
       equal((await upload()).status, 201);
       let attempts = 0;
       const origDeletePrefix = blobs.deletePrefix.bind(blobs);
+      const b2Started = Promise.withResolvers<void>();
+      const releaseB2 = Promise.withResolvers<void>();
+      const cdnPurged = Promise.withResolvers<void>();
+      if (mode === "blocked") {
+        const origPurge = purger.purgeHash.bind(purger);
+        purger.purgeHash = async (h) => {
+          await origPurge(h);
+          cdnPurged.resolve();
+        };
+      }
       blobs.deletePrefix = (prefix) => {
         attempts++;
         if (mode === "partial" && attempts === 1) {
@@ -4753,6 +4763,13 @@ Deno.test("CDN purge runs immediately on partial, throwing, and held B2 vanish e
         }
         if (mode === "throwing" && attempts === 1) {
           return Promise.reject(new Error("B2 temporary outage"));
+        }
+        if (mode === "null-reject" && attempts === 1) {
+          return Promise.reject(null);
+        }
+        if (mode === "blocked" && attempts === 1) {
+          b2Started.resolve();
+          return releaseB2.promise.then(() => ({ deleted: 1, remaining: true }));
         }
         return origDeletePrefix(prefix);
       };
@@ -4786,7 +4803,16 @@ Deno.test("CDN purge runs immediately on partial, throwing, and held B2 vanish e
         );
       }
 
-      const first = await vanish();
+      const firstPromise = vanish();
+      if (mode === "blocked") {
+        // CDN purge must fire while deletePrefix is still blocked/in-flight.
+        await b2Started.promise;
+        await cdnPurged.promise;
+        equal(purger.purged, [hash]);
+        equal((await catalog.get(hash))?.cleanupPending, true);
+        releaseB2.resolve();
+      }
+      const first = await firstPromise;
       const firstBody = await first.json();
       // CDN invalidation must run on the very first attempt regardless of B2 error/remaining/hold.
       equal(purger.purged, [hash]);
@@ -4795,12 +4821,12 @@ Deno.test("CDN purge runs immediately on partial, throwing, and held B2 vanish e
       equal((await catalog.get(hash))?.cleanupPending, true);
       equal((await catalog.listPendingVanishPurges(owner, 10)).length, 1);
 
-      if (mode === "partial") {
+      if (mode === "partial" || mode === "blocked") {
         equal(first.status, 202);
         equal(firstBody.pending, 1);
         equal(firstBody.errors, 0);
         equal(attempts, 1);
-      } else if (mode === "throwing") {
+      } else if (mode === "throwing" || mode === "null-reject") {
         equal(first.status, 500);
         equal(firstBody.pending, 0);
         equal(firstBody.errors, 1);

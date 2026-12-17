@@ -579,12 +579,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         (uncoveredStorage || currentHolds.length > 0 || currentRow?.held ||
           (!item.vanishOwner && currentRow && mayStillWrite(currentRow)));
       const allowB2Delete = needsErasure && !deferErasure;
-      let b2Remaining = false;
-      let b2Error: unknown = null;
-      if (allowB2Delete) {
-        try {
+      // Start CDN invalidation immediately once deletion has committed so a slow,
+      // blocked, multi-batch, or failing B2 erasure never delays revoking cached
+      // copies. Wait for both operations before clearing cleanupPending or
+      // completing the durable purge job.
+      const cdnPurge = Promise.resolve().then(async () => {
+        if (!config.purger) throw new Error("CDN purge unavailable");
+        await config.purger.purgeHash(item.hash);
+      });
+      const b2Erase = allowB2Delete
+        ? Promise.resolve().then(async () => {
           if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
-          const res = await config.blobs.deletePrefix(item.hash, async () => {
+          return await config.blobs.deletePrefix(item.hash, async () => {
             const [latest, holds] = await Promise.all([
               config.catalog.get(item.hash),
               config.catalog.getQuarantineHolds(item.hash),
@@ -592,17 +598,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
               holds.length === 0;
           });
-          b2Remaining = res.remaining;
-        } catch (err) {
-          b2Error = err;
-        }
-      }
-      // Always invalidate cached copies once deletion has committed, even if
-      // B2 erasure failed or needs more batches. Keep cleanupPending and the
-      // durable purge job until both B2 erasure and CDN purge succeed.
-      if (!config.purger) throw new Error("CDN purge unavailable");
-      await config.purger.purgeHash(item.hash);
-      if (b2Error !== null) throw b2Error;
+        })
+        : Promise.resolve({ deleted: 0, remaining: false });
+      const [cdnResult, b2Result] = await Promise.allSettled([cdnPurge, b2Erase]);
+      if (cdnResult.status === "rejected") throw cdnResult.reason;
+      if (b2Result.status === "rejected") throw b2Result.reason;
+      const b2Remaining = b2Result.value.remaining;
       if (b2Remaining || deferErasure) {
         await config.catalog.deferPurge(
           item.id,
