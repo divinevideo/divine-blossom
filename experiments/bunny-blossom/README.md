@@ -132,15 +132,20 @@ all four cases. Keep writers paused and admin vanish disabled until all applicab
 - B2: the owner backfill below fails on the first ownerless gated blob or detached row with
   `cleanupPending: true` and reports its hash. Only a successful full run counts. After
   reconciliation, restart from the beginning. The backfill can safely repeat index writes.
-- Media bucket inventory and legacy drain CDN verification: enumerate all stored file versions
-  (including hidden and non-current versions, plus hyphenated derivatives such as
-  `<hash>-thumbnail.jpg`) under every prefix the legacy or target runtime wrote (`SPIKE_B2_PREFIX` /
-  `BLOSSOM_B2_PREFIX`) in `BLOSSOM_B2_BUCKET` and compare them against the canonical catalog (and
-  any active overlay/import source). Block cutover on any stored hash prefix **without a catalog
-  row** or any stored file version matching a **detached tombstone** (`status: "deleted"`,
-  `owners: []`) until reconciled offline; verified empty detached tombstones with zero stored
-  versions pass. For erasures drained by the previous runtime, also verify CDN invalidation
-  completed or cached copies have expired before cutover.
+- Media bucket inventory: enumerate every stored file version in `BLOSSOM_B2_BUCKET`, including
+  hidden and non-current versions and hyphenated derivatives such as `<hash>-thumbnail.jpg`. Cover
+  the bucket root and all historical prefixes. Compare against the canonical catalog and any active
+  overlay or import source. Block cutover on any hash without a catalog row or any version matching
+  a detached tombstone (`status: "deleted"`, `owners: []`). Verified empty tombstones pass.
+- Erasure coverage: **any media version outside the active eraser prefix blocks cutover**, even for
+  a live owned row with an identical copy in the active prefix. The eraser lists only
+  `<active-prefix><sha256>*` using `BLOSSOM_B2_PREFIX`, falling back to `SPIKE_B2_PREFIX` or the
+  bucket root. Compare exact keys for each hash. A nested old prefix is outside that range even when
+  the active prefix is the root. Stop old writers, preserve holds and ownership, verify any required
+  migration, and reconcile and remove historical copies under authorization. Repeat the full
+  inventory and require zero out-of-scope versions before cutover.
+- For erasures drained by the previous runtime, verify CDN invalidation completed or cached copies
+  have expired before cutover.
 
 For each reported hash (ownerless gated row, detached `cleanupPending` row, unindexed media prefix,
 or detached tombstone with residual stored versions), confirm all writers have stopped, including
