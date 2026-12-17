@@ -98,14 +98,21 @@ retryable and count toward `errors` only on this route.
 **Admin vanish requires B2-only storage.** With `BLOSSOM_GCS_BUCKET` (even without working read
 credentials) or `BLOSSOM_UPLOAD_SERVICE_URL` configured, a valid admin vanish returns HTTP `503`
 with `vanished: false` and zero deletions before changing ownership. The drain still invalidates CDN
-caches but keeps physical cleanup queued. B2 cannot verify deletion of GCS originals.
+caches but keeps physical cleanup queued. Bunny's B2 eraser only deletes from B2 and cannot verify
+deletion of GCS originals or historical Fastly Object Storage (`divine-media-delivery`) replicas.
 
-Before switching any writer, eraser or drain to B2-only mode, freeze upstream writes, drain
-in-flight requests and inventory historical GCS and delegated storage, including resumable uploads,
-versions and derivatives. Preserve holds and ownership, verify migrated media in B2 and reconcile
-all upstream copies through authorized cleanup. Removing configuration alone proves nothing. Keep
-cutover blocked while copies remain, coverage is uncertain or new uploads can recreate them. Only
-then retire both settings on all instances and test erasure with a synthetic account.
+Before switching any writer, eraser or drain to B2-only mode and before enabling Bunny physical
+erasure or admin vanish, freeze upstream writes, drain in-flight requests, disable Fastly Object
+Storage reads and write-back (`fos_read_enabled=false`, `fos_write_back_enabled=false`), and
+inventory every non-B2 store: historical GCS and delegated storage (including resumable uploads,
+versions and derivatives) and Fastly Object Storage (`divine-media-delivery`, whose historical bulk
+copies survive even when both feature flags are off). Preserve holds and ownership, verify migrated
+media in B2, reconcile all upstream and Fastly Object Storage copies through authorized cleanup, and
+require a verified empty Fastly Object Storage replica inventory (or verified authorized
+reconciliation of all historical copies). Removing configuration or turning feature flags off alone
+proves nothing. Keep cutover blocked while non-B2 copies remain, coverage is uncertain or new writes
+can recreate them. Only then retire both settings on all instances and test erasure with a synthetic
+account.
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
