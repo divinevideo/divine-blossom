@@ -114,6 +114,25 @@ proves nothing. Keep cutover blocked while non-B2 copies remain, coverage is unc
 can recreate them. Only then retire both settings on all instances and test erasure with a synthetic
 account.
 
+**Production admin vanish cutover also remains blocked on three vanish-contract parity gates:**
+
+- **Derived-audio references (`audio_map:*`, `audio_refs:*`):** Bunny does not yet track or enforce
+  Fastly's source-video reference counts for shared derived audio during erasure. Both
+  `migrate_kv_to_sql.py` and `migrate_kv_to_b2.py` fail closed if any `audio_map:` or `audio_refs:`
+  keys exist in Fastly KV or a backup. Keep production admin vanish cutover blocked until
+  derived-audio parity is implemented or all derived-audio relationships are reconciled before
+  import.
+- **Durable per-blob erasure evidence (`erasure:v1:<digest>`):** Bunny's cleanup completion path
+  does not yet persist durable erasure evidence records (see
+  [docs/erasure-evidence.md](../../docs/erasure-evidence.md)). Keep production admin vanish cutover
+  blocked until durable evidence persistence is implemented and verified on failure paths before
+  allowing terminal completion.
+- **Authenticated vanish audit delivery (`/audit/vanish`):** Bunny's `POST /admin/api/vanish`
+  completion path does not yet deliver retryable authorization and completion audit records (see
+  [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)). Keep production admin vanish
+  cutover blocked until retryable audit delivery is implemented and verified to block terminal HTTP
+  `200` `vanished: true` when delivery fails.
+
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
 derivatives (such as `<hash>-thumbnail.jpg`) and permitted a missing CDN purger while still writing
@@ -309,4 +328,11 @@ adapter before cutting over canonical `media.divine.video` DNS.
   separately.
 - Full catalog migration from Fastly KV `blossom_metadata` (`migrate_kv_to_sql.py`) plus dual-write
   or freeze window so Fastly and Bunny metadata do not diverge during cutover.
+- Derived-audio reference preservation and erasure enforcement (`audio_map:*`, `audio_refs:*`); both
+  KV importers fail closed on derived-audio keys until parity or reconciliation is complete.
+- Durable per-blob erasure evidence (`erasure:v1:<digest>`,
+  [docs/erasure-evidence.md](../../docs/erasure-evidence.md)) and retryable authenticated vanish
+  audit delivery (`/audit/vanish`,
+  [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)), required before enabling
+  production `POST /admin/api/vanish` cutover.
 - Production durability validation of the selected SQL primary under failover and sustained load.
