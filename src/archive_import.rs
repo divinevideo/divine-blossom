@@ -145,20 +145,35 @@ fn removed_owner_key(hash: &str, owner: &str) -> String {
 }
 /// Evidence that a previous operation retired this owner's archive authority.
 /// This never authorizes access to the blob itself.
-pub(crate) fn unlink_marked(hash: &str, owner: &str) -> Result<bool> {
+pub(crate) fn unlink_pending(hash: &str, owner: &str) -> Result<bool> {
     match metadata::open_store()?.lookup(&removed_owner_key(hash, owner)) {
-        Ok(mut entry) => Ok(entry.take_body().into_string() == "true"),
+        Ok(mut entry) => Ok(entry.take_body().into_string() == "unlink_pending"),
         Err(KVStoreError::ItemNotFound) => Ok(false),
         Err(_) => Err(unavailable()),
     }
 }
 
 pub(crate) fn unlink_owner(hash: &str, owner: &str) -> Result<()> {
-    let store = metadata::open_store()?;
-    // A non-identifying permanent fence also blocks delayed registrations after vanish clears.
-    store
-        .insert(&removed_owner_key(hash, owner), "true")
+    finish_unlink(hash, owner)?;
+    retire_owner_record(hash, owner)
+}
+
+// Every value of this permanent marker denies archive writes. Only the pending
+// state permits another signed unlink, including after the last list entry is gone.
+pub(crate) fn begin_unlink(hash: &str, owner: &str) -> Result<()> {
+    metadata::open_store()?
+        .insert(&removed_owner_key(hash, owner), "unlink_pending")
         .map_err(|_| unavailable())?;
+    retire_owner_record(hash, owner)
+}
+
+pub(crate) fn finish_unlink(hash: &str, owner: &str) -> Result<()> {
+    metadata::open_store()?
+        .insert(&removed_owner_key(hash, owner), "true")
+        .map_err(|_| unavailable())
+}
+
+fn retire_owner_record(hash: &str, owner: &str) -> Result<()> {
     metadata::update_json_conditionally(&key(hash), 5, "archive owner removal", |current| {
         let mut record: Record = current.unwrap_or_default();
         record.receipts.remove(owner);
@@ -261,6 +276,10 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
 }
 enum PrebatchOwnerOutcome {
     Registered(BTreeSet<String>),
+    Denied {
+        hash: String,
+        diagnostic: Option<archive_diagnostics::Diagnostic>,
+    },
     Failed {
         diagnostic: Option<archive_diagnostics::Diagnostic>,
     },
@@ -332,6 +351,10 @@ fn admit_with_prebatch(
     // Register ownership before bytes are admitted so vanish can discover the in-flight hash.
     match prebatch.and_then(|map| map.get(&i.owner)) {
         Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
+        Some(PrebatchOwnerOutcome::Denied { hash, diagnostic }) if hash == &i.sha256 => {
+            archive_diagnostics::restore(*diagnostic);
+            return Err(denied());
+        }
         Some(PrebatchOwnerOutcome::Failed { diagnostic }) => {
             archive_diagnostics::restore(*diagnostic);
             return Err(unavailable());
@@ -824,17 +847,17 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                         PrebatchOwnerOutcome::Registered(hashes.into_iter().collect()),
                     );
                 }
-                Err(error) => {
-                    // Short-circuit owner-wide KV/CAS/parse failures so the item loop does not
-                    // repeat 5x CAS retries per item. If a multi-hash batch hit a concurrent
-                    // per-hash policy denial, fall back to per-item checks so sibling hashes
-                    // for the same owner are not poisoned.
-                    if hashes.len() == 1 || !error.message().contains("Archive policy denied") {
-                        prebatch_owner_list.insert(
-                            owner,
-                            PrebatchOwnerOutcome::Failed { diagnostic },
-                        );
+                Err(BlossomError::Forbidden(_)) => {
+                    // A multi-item refusal may apply to just one hash. Retry
+                    // individually rather than poisoning its siblings.
+                    if let [hash] = hashes.as_slice() {
+                        prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::Denied {
+                            hash: hash.clone(), diagnostic,
+                        });
                     }
+                }
+                Err(_) => {
+                    prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::Failed { diagnostic });
                 }
             }
         }
@@ -2226,6 +2249,38 @@ mod tests {
             serde_json::json!({"stage": "policy"})
         );
         assert_eq!(iso_json["items"][1]["ok"], true);
+
+        // An origin-only denial must survive the string-based CAS layer
+        // and the single-item prebatch cache without denying sibling hashes.
+        let blocked = make_item(32, 13, 32);
+        let sibling = make_item(33, 13, 33);
+        let marker = removed_owner_key(&blocked.sha256, &blocked.owner);
+        store.insert(&format!("list:{}", blocked.owner), "[]").unwrap();
+        for (items, offline) in [
+            (vec![blocked.clone()], true),
+            (vec![blocked.clone()], false),
+            (vec![blocked.clone(), sibling.clone()], false),
+        ] {
+            let marker = marker.clone();
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(true));
+            let response = with_lookup(Box::new(move |key| {
+                if key != marker {
+                    return fixture_origin(key);
+                }
+                if offline {
+                    return Err(unavailable());
+                }
+                Ok(Some(OriginEntry { generation: 1, body: b"true".to_vec() }))
+            }), || call_items(&items, "admit"));
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(false));
+            let reply: serde_json::Value =
+                serde_json::from_str(&response.into_body().into_string()).unwrap();
+            assert_eq!(reply["items"][0]["error"], if offline { "retry" } else { "policy_denied" });
+            if items.len() == 2 {
+                assert_eq!(reply["items"][1]["ok"], true);
+            }
+            assert!(!parent_gate::archive_owned(&blocked.sha256, &blocked.attempt).unwrap());
+        }
 
         // 5. Exhausting the scoped origin budget after a real KV CAS conflict fails fast
         //    instead of falling through to stale edge reads and falsely noting `cas_stale_read`.

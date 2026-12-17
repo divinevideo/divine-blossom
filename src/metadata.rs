@@ -2963,6 +2963,7 @@ pub(crate) fn add_archive_user_hashes(owner: &str, hashes: &[String]) -> Result<
 #[cfg(test)]
 thread_local! {
     static ARCHIVE_OWNER_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REJECT_PRIMARY_LIST_CAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2993,11 +2994,17 @@ pub(crate) fn add_archive_user_hashes_observing(
         Some("archive_owner_list"),
         None,
         |lookup, write, _| {
+            #[cfg(test)]
+            if REJECT_PRIMARY_LIST_CAS.with(std::cell::Cell::get) {
+                return update_archive_list(owner, hashes, observe_present, &key, lookup, &mut |_, _, _| Ok(false));
+            }
             update_archive_list(owner, hashes, observe_present, &key, lookup, write)
         },
-    )
+    )?
 }
 
+// Preserve typed policy failures as mutation results. Only storage/CAS errors
+// belong to the outer retry loop and its primary-key conflict diagnostics.
 fn update_archive_list(
     owner: &str,
     hashes: &[String],
@@ -3005,7 +3012,7 @@ fn update_archive_list(
     key: &str,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<Result<Vec<String>>, String> {
     blossom_core::conditional_update::update_json_conditionally_or_redirect(
         5,
         "archive user list",
@@ -3026,25 +3033,33 @@ fn update_archive_list(
             }
             // Never copy the primary snapshot or claim siblings seen only there.
             // Recheck policy after observing each supplemental generation.
-            update_json_conditionally(
+            Ok(update_json_conditionally(
                 &archive_list_key(owner),
                 5,
                 "archive supplemental list",
                 |current| {
-                    let mutation = archive_list_mutation(owner, hashes, observe_present)(current)?;
+                    // Other observed hashes have not passed the origin policy check.
+                    let observed: Vec<_> = observe_present.iter()
+                        .filter(|hash| hashes.contains(hash)).cloned().collect();
+                    let mutation = archive_list_mutation(owner, hashes, &observed)(current)?;
+                    if matches!(mutation, ConditionalJsonMutation::Complete(Err(_))) {
+                        return Ok(mutation);
+                    }
                     if matches!(mutation, ConditionalJsonMutation::Write { .. })
                         && !crate::storage::get_config("archive_list_redirect_enabled")
                             .is_ok_and(|v| v == "true")
                     {
                         return Err(exhausted());
                     }
-                    crate::archive_import::owners_allowed_at_origin(
+                    if let Err(error) = crate::archive_import::owners_allowed_at_origin(
                         hashes.iter().map(String::as_str), owner,
-                    ).map_err(|e| e.to_string())?;
+                    ) {
+                        return Ok(ConditionalJsonMutation::Complete(Err(error)));
+                    }
                     Ok(mutation)
                 },
             )
-            .map_err(|e| e.to_string())
+            .and_then(std::convert::identity))
         },
     )
 }
@@ -3054,14 +3069,15 @@ fn archive_list_mutation<'a>(
     hashes: &'a [String],
     observe_present: &'a [String],
 ) -> impl FnMut(Option<Vec<String>>) -> std::result::Result<
-    ConditionalJsonMutation<Vec<String>, Vec<String>>, String,
+    ConditionalJsonMutation<Vec<String>, Result<Vec<String>>>, String,
 > + 'a {
     move |current: Option<Vec<String>>| {
         let mut list: Vec<String> = current.unwrap_or_default();
         let before = list.len();
         for hash in hashes {
-            crate::archive_import::owner_allowed(hash, owner)
-                .map_err(|e| e.to_string())?;
+            if let Err(error) = crate::archive_import::owner_allowed(hash, owner) {
+                return Ok(ConditionalJsonMutation::Complete(Err(error)));
+            }
             if !list.contains(hash) {
                 list.push(hash.clone());
             }
@@ -3072,11 +3088,11 @@ fn archive_list_mutation<'a>(
             .cloned()
             .collect();
         if list.len() == before {
-            return Ok(ConditionalJsonMutation::Complete(present));
+            return Ok(ConditionalJsonMutation::Complete(Ok(present)));
         }
         Ok(ConditionalJsonMutation::Write {
             value: list,
-            result: present,
+            result: Ok(present),
             time_to_live: None,
         })
     }
@@ -5366,15 +5382,17 @@ pub fn remove_from_blob_refs(hash: &str, pubkey: &str) -> Result<Vec<String>> {
 /// Keep both discovery entries until the reference is gone. A failure before
 /// this point leaves the hash available to account erasure without a DELETE retry.
 pub(crate) fn unlink_user_blob(hash: &str, pubkey: &str) -> Result<()> {
-    remove_from_blob_refs(hash, pubkey)?;
-    remove_from_user_list(pubkey, hash)
+    let owner = pubkey.to_lowercase();
+    crate::archive_import::begin_unlink(hash, &owner)?;
+    remove_fenced_ref(hash, &owner)?;
+    remove_from_user_list(&owner, hash)?;
+    crate::archive_import::finish_unlink(hash, &owner)
 }
 
 /// A signed retry after reference removal is restricted to the caller's own
 /// pending unlink. Repeat the complete fenced unlink even on an edge refs miss.
 pub(crate) fn can_retry_unlink(hash: &str, pubkey: &str) -> Result<bool> {
-    Ok(crate::archive_import::unlink_marked(hash, &pubkey.to_lowercase())?
-        && get_user_blobs(pubkey)?.iter().any(|item| item.eq_ignore_ascii_case(hash)))
+    crate::archive_import::unlink_pending(hash, &pubkey.to_lowercase())
 }
 
 fn remove_fenced_ref(hash: &str, pubkey: &str) -> Result<Vec<String>> {
@@ -10417,11 +10435,13 @@ mod archive_list_tests {
         assert!(unlink_user_blob(&hash, &owner).is_err());
         assert!(get_blob_refs(&hash).unwrap().is_empty());
         assert!(read_user_list(&extra).unwrap().is_empty());
-        store.insert(&key, list).unwrap();
-        assert_eq!(get_vanish_blobs(&owner).unwrap(), [hash.clone()]);
+        store.insert(&key, "[]").unwrap();
+        assert!(get_vanish_blobs(&owner).unwrap().is_empty());
+        let prepared = store.lookup(&key).unwrap().current_generation();
         assert!(!can_retry_unlink(&hash, &"c".repeat(64)).unwrap());
         assert!(can_retry_unlink(&hash, &owner).unwrap());
         unlink_user_blob(&hash, &owner).unwrap();
+        assert!(store.build_insert().if_generation_match(prepared).execute(&key, list).is_err());
         assert!(!can_retry_unlink(&hash, &owner).unwrap());
         assert!(get_user_blobs(&owner).unwrap().is_empty());
     }
@@ -10447,10 +10467,32 @@ mod archive_list_tests {
                     &mut || Ok(reads.next().map(|g| (r#"["legacy"]"#.into(), g))),
                     &mut |_, _, _| Ok(false),
                 ),
-            )
+            ).map_err(BlossomError::MetadataError)?
         };
         assert!(attempt([1, 2, 2, 2, 2], 2).is_err());
         assert!(attempt([1; 5], 2).is_err());
+        for denied in [true, false] {
+            let result = with_lookup(
+                Box::new(move |key| {
+                    if key.starts_with("list:") {
+                        return Ok(Some(OriginEntry { generation: 1, body: b"[]".to_vec() }));
+                    }
+                    if !denied {
+                        return Err(BlossomError::MetadataError("unavailable".into()));
+                    }
+                    Ok(key.starts_with("archive-owner-removed:").then(|| OriginEntry {
+                        generation: 2, body: b"true".to_vec(),
+                    }))
+                }),
+                || update_archive_list(
+                    &owner, &hashes, &[], &key,
+                    &mut || Ok(Some(("[]".into(), 1))),
+                    &mut |_, _, _| Ok(false),
+                ),
+            ).unwrap();
+            assert!(result.is_err());
+            assert_eq!(matches!(result, Err(BlossomError::Forbidden(_))), denied);
+        }
         assert!(read_user_list(&extra).unwrap().is_empty());
         for _ in 0..2 {
             assert_eq!(attempt([1; 5], 1).unwrap(), hashes);
