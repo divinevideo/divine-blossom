@@ -5060,3 +5060,94 @@ Deno.test("a hold lookup failure on a later scanned blob does not prevent inline
     db.close();
   }
 });
+
+Deno.test("a purge queue backlog does not displace inline CDN invalidation for newly committed vanish deletions", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+    await publicationFixture();
+  try {
+    // Seed 10 older held purge jobs that fill one drain page (maxMutations = 10).
+    const backlog: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const h = `a${i.toString(16).padStart(63, "0")}`;
+      backlog.push(h);
+      await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+      equal(
+        await catalog.cas(
+          h,
+          null,
+          {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now - 100 + i,
+            owners: [],
+            status: "deleted",
+            ageRestricted: false,
+            held: true,
+            gate: null,
+            cleanupPending: true,
+            deletedAt: now - 100,
+          },
+          {
+            purge: {
+              reason: "admin_vanish",
+              deleteB2: true,
+              createdAt: now - 100 + i,
+              vanishOwner: owner,
+            },
+          },
+        ),
+        true,
+      );
+    }
+    // Seed 10 fresh active sole-owner blobs for the same account.
+    const fresh: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const h = `b${i.toString(16).padStart(63, "0")}`;
+      fresh.push(h);
+      await blobs.write(h, new Uint8Array([2]), "image/jpeg");
+      equal(
+        await catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: now + i,
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+
+    const res = await app(
+      new Request(origin + "/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+        body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+      }),
+    );
+    const body = await res.json();
+    equal(res.status, 202);
+    equal(body.vanished, false);
+    // Every newly detached blob must have had its CDN copy invalidated immediately
+    // even though the 10 older backlog jobs occupied the drain page.
+    for (const h of fresh) {
+      equal(purger.purged.includes(h), true);
+      equal((await catalog.get(h))?.status, "deleted");
+      equal((await catalog.get(h))?.cleanupPending, true);
+    }
+    for (const h of backlog) {
+      equal(purger.purged.includes(h), true);
+    }
+    // Each hash is purged at most once per request.
+    equal(purger.purged.length, new Set(purger.purged).size);
+  } finally {
+    db.close();
+  }
+});

@@ -526,6 +526,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   async function executePurgeItem(
     item: PurgeItem,
     completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
   ): Promise<"completed" | "superseded" | "deferred" | "error"> {
     try {
       const currentRow = await config.catalog.get(item.hash);
@@ -571,7 +572,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // durable purge job until both B2 erasure and CDN purge succeed.
       const needsErasure = item.deleteB2 &&
         (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
-      const cdnPurge = Promise.resolve().then(async () => {
+      const cdnPurge = inlineCdnPurges?.get(item.hash) ?? Promise.resolve().then(async () => {
         if (!config.purger) throw new Error("CDN purge unavailable");
         await config.purger.purgeHash(item.hash);
       });
@@ -648,16 +649,19 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   // An interrupted B2 tombstone PUT can leave several durable jobs for
   // one deletion revision. Never spend a second physical batch on it in
   // the same request. Each job still needs its own acknowledgement.
-  function purgeBatch(completedHashes?: Set<string>) {
+  function purgeBatch(
+    completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+  ) {
     const outcomes = new Map<string, Awaited<ReturnType<typeof executePurgeItem>>>();
     return async (item: PurgeItem) => {
       if (!item.vanishOwner || item.deletionRevision === undefined) {
-        return executePurgeItem(item, completedHashes);
+        return executePurgeItem(item, completedHashes, inlineCdnPurges);
       }
       const key = `${item.hash}:${item.deletionRevision}`;
       const prior = outcomes.get(key);
       if (!prior) {
-        const result = await executePurgeItem(item, completedHashes);
+        const result = await executePurgeItem(item, completedHashes, inlineCdnPurges);
         outcomes.set(key, result);
         return result;
       }
@@ -680,8 +684,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   async function runPurgeBatch(
     items: readonly PurgeItem[],
     completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
   ): Promise<Array<{ item: PurgeItem; outcome: Awaited<ReturnType<typeof executePurgeItem>> }>> {
-    const run = purgeBatch(completedHashes);
+    const run = purgeBatch(completedHashes, inlineCdnPurges);
     const groups = new Map<string, PurgeItem[]>();
     for (const item of items) {
       const group = groups.get(item.hash);
@@ -2886,7 +2891,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       };
       const completedHashes = new Set<string>();
       const completedUnlinkHashes = new Set<string>();
-      const committedLastOwnerHashes = new Set<string>();
+      const inlineCdnPurges = new Map<string, Promise<void>>();
       let purgeBatchStarted = false;
       let skippedHeld = 0;
       let malformed = 0;
@@ -3027,7 +3032,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               mutations++;
               if (last) {
                 outstanding.add(row.hash);
-                committedLastOwnerHashes.add(row.hash);
+                if (config.purger && !inlineCdnPurges.has(row.hash)) {
+                  const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                  p.catch(() => {});
+                  inlineCdnPurges.set(row.hash, p);
+                }
                 if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
               } else if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
               else completedUnlinkHashes.add(row.hash);
@@ -3064,7 +3073,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         );
         for (const item of queued) outstanding.add(item.hash);
         purgeBatchStarted = true;
-        const drainedPurges = await runPurgeBatch(queued, completedHashes);
+        const drainedPurges = await runPurgeBatch(queued, completedHashes, inlineCdnPurges);
+        if (inlineCdnPurges.size > 0) {
+          // Ensure every newly committed deletion invalidated the CDN even if
+          // older backlog jobs filled the single drain page.
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
         for (const { item } of drainedPurges) outstanding.delete(item.hash);
         for (const { item, outcome } of drainedPurges) {
           if (outcome === "deferred") outstanding.add(item.hash);
@@ -3162,19 +3176,22 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       } catch {
         // A scan failure (for example a hold lookup outage on a later blob)
         // must not delay CDN invalidation for deletions already committed.
+        if (inlineCdnPurges.size > 0) {
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
         if (!purgeBatchStarted && config.purger) {
-          const toPurge = new Set<string>(committedLastOwnerHashes);
+          const toPurge = new Set<string>();
           try {
             const queued = await config.catalog.listPendingVanishPurges?.(pubkey, 10) ?? [];
             await Promise.allSettled(queued.map(async (item) => {
-              if (toPurge.has(item.hash)) return;
+              if (inlineCdnPurges.has(item.hash) || toPurge.has(item.hash)) return;
               const currentRow = await config.catalog.get(item.hash);
               if (currentRow && currentRow.status === "deleted" && !currentRow.owners.length) {
                 toPurge.add(item.hash);
               }
             }));
           } catch {
-            // Still invalidate deletions committed during this request.
+            // Newly committed deletions already started inline above.
           }
           if (toPurge.size > 0) {
             await Promise.allSettled(
@@ -3186,9 +3203,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // outage must not hide jobs detached by a previous request.
         // The marker for a failed B2 tombstone belongs to the failed
         // attempt. It remains durable for retry, but is not deferred work.
+        const distinctPendingHashes = new Set<string>([
+          ...pendingCleanupHashes,
+          ...outstanding,
+        ]);
         const observedOwned = skippedHeld + remainingOwned + pendingCleanupHashes.size +
           pendingMalformedKeys.size + Number(anotherPage);
-        let pending = observedOwned + outstanding.size;
+        let pending = skippedHeld + remainingOwned + distinctPendingHashes.size +
+          pendingMalformedKeys.size + Number(anotherPage);
         try {
           const counted = await config.catalog.countPendingVanish?.(pubkey, {
             observedOwned,
