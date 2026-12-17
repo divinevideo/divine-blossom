@@ -135,7 +135,7 @@ fn canonical_upload_routing_contract() {
             let generation = store.lookup(&key).unwrap().current_generation();
             let mut record =
                 UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
-            let request = upload_request(true).with_header("Content-Type", mime_type);
+            let request = upload_request(true).with_set_header("Content-Type", mime_type);
             let result = handle_upload(request, &mut record);
             let mut after = store.lookup(&key).unwrap();
             assert_eq!(
