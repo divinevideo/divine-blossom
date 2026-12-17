@@ -287,6 +287,25 @@ fn canonical_upload_routing_contract() {
         let error = require_published_record_eligible(&hash, &uploader, active)
             .expect_err("an erased record must refuse the upload");
         assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // With no copy at this edge, a record banned at the KV origin since
+        // publication read it refuses as well.
+        store.delete(&key).unwrap();
+        let banned_at_origin = record("banned").to_string();
+        let origin_key = key.clone();
+        let active: BlobMetadata = serde_json::from_value(record("active")).unwrap();
+        let error = crate::kv_origin::test_origin::with_lookup(
+            Box::new(move |lookup_key| {
+                Ok(
+                    (lookup_key == origin_key).then(|| blossom_core::kv_origin::OriginEntry {
+                        body: banned_at_origin.clone().into_bytes(),
+                        generation: 1,
+                    }),
+                )
+            }),
+            || require_published_record_eligible(&hash, &uploader, active),
+        )
+        .expect_err("a record banned at the origin must refuse the upload");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
         return;
     }
     if case == "dedupe" {

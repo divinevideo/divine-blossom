@@ -2114,12 +2114,12 @@ pub(crate) fn create_blob_metadata(metadata: &BlobMetadata) -> Result<Option<Blo
     Ok(existing)
 }
 
-/// Whether `blob:<hash>` holds the JSON `null` erasure fence at the KV origin
-/// (when configured) or at this edge. Readers that parse the record return
-/// `None` for both a fence and a missing key; this tells them apart.
-pub(crate) fn blob_metadata_erased(hash: &str) -> Result<bool> {
+/// Every state of `blob:<hash>` read now at the KV origin (when configured)
+/// and at this edge, origin first: `None` for the JSON `null` erasure fence,
+/// `Some(record)` for a record. A missing key adds nothing.
+pub(crate) fn observed_blob_metadata(hash: &str) -> Result<Vec<Option<BlobMetadata>>> {
     let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
-    blob_metadata_erased_with_io(
+    observed_blob_metadata_with_io(
         || crate::kv_origin::lookup(&key),
         || match observe_kv(KvOperation::Lookup, open_store()?.lookup(&key)) {
             Ok(mut lookup) => Ok(Some(lookup.take_body_bytes())),
@@ -2131,29 +2131,26 @@ pub(crate) fn blob_metadata_erased(hash: &str) -> Result<bool> {
     )
 }
 
-/// A fence is terminal, so one at either source counts, and an unreadable body
-/// is an error. `origin` answers as `kv_origin::lookup` does; `edge` returns
-/// this edge's raw body, or `None` for a missing key.
-fn blob_metadata_erased_with_io(
+/// `origin` answers as `kv_origin::lookup` does; `edge` returns this edge's
+/// raw body, or `None` for a missing key. A body that is not blob metadata or
+/// a fence is an error.
+fn observed_blob_metadata_with_io(
     origin: impl FnOnce() -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
     edge: impl FnOnce() -> Result<Option<Vec<u8>>>,
-) -> Result<bool> {
-    let is_fence = |body: &[u8]| {
-        serde_json::from_slice::<serde_json::Value>(body)
-            .map(|value| value.is_null())
-            .map_err(|error| {
-                BlossomError::MetadataError(format!("Failed to parse metadata: {error}"))
-            })
+) -> Result<Vec<Option<BlobMetadata>>> {
+    let parse = |body: &[u8]| {
+        serde_json::from_slice::<Option<BlobMetadata>>(body).map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to parse metadata: {error}"))
+        })
     };
+    let mut observed = Vec::new();
     if let Some(Some(entry)) = origin()? {
-        if is_fence(&entry.body)? {
-            return Ok(true);
-        }
+        observed.push(parse(&entry.body)?);
     }
-    match edge()? {
-        Some(body) => is_fence(&body),
-        None => Ok(false),
+    if let Some(body) = edge()? {
+        observed.push(parse(&body)?);
     }
+    Ok(observed)
 }
 
 /// Store blob metadata and return the actual committed `BlobMetadata` after
@@ -10193,38 +10190,63 @@ mod tests {
     }
 
     #[test]
-    fn blob_metadata_erased_counts_a_fence_at_either_source() {
+    fn observed_blob_metadata_reads_records_and_fences_from_both_sources() {
+        use crate::blossom::BlobStatus;
         use blossom_core::kv_origin::OriginEntry;
+        let record = |status: &str| {
+            serde_json::json!({
+                "sha256": "f0".repeat(32), "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64), "status": status
+            })
+            .to_string()
+        };
         // `origin: None` is a key missing at a configured origin.
-        let erased = |origin: Option<&str>, edge: Option<&str>| {
-            super::blob_metadata_erased_with_io(
-                || {
+        let observed = |origin: Option<String>, edge: Option<String>| {
+            super::observed_blob_metadata_with_io(
+                move || {
                     Ok(Some(origin.map(|body| OriginEntry {
-                        body: body.as_bytes().to_vec(),
+                        body: body.into_bytes(),
                         generation: 1,
                     })))
                 },
-                || Ok(edge.map(|body| body.as_bytes().to_vec())),
+                move || Ok(edge.map(String::into_bytes)),
             )
         };
-        let record = r#"{"status":"active"}"#;
-        assert!(erased(Some("null"), None).unwrap(), "fence at origin");
-        assert!(
-            erased(Some(record), Some("null")).unwrap(),
-            "fence at edge behind an origin record"
+        let statuses = |states: Vec<Option<super::BlobMetadata>>| {
+            states
+                .into_iter()
+                .map(|state| state.map(|record| record.status))
+                .collect::<Vec<_>>()
+        };
+        let both = observed(Some(record("banned")), Some(record("active"))).unwrap();
+        assert_eq!(
+            statuses(both),
+            [Some(BlobStatus::Banned), Some(BlobStatus::Active)],
+            "origin first, then this edge"
         );
-        assert!(erased(None, Some("null")).unwrap(), "fence at edge only");
-        assert!(!erased(None, None).unwrap(), "missing at both");
+        let origin_only = observed(Some(record("banned")), None).unwrap();
+        assert_eq!(statuses(origin_only), [Some(BlobStatus::Banned)]);
+        let fences = observed(Some("null".into()), Some("null".into())).unwrap();
+        assert_eq!(statuses(fences), [None, None], "a fence at either source");
+        let edge_fence = observed(Some(record("active")), Some("null".into())).unwrap();
+        assert_eq!(statuses(edge_fence), [Some(BlobStatus::Active), None]);
+        assert!(observed(None, None).unwrap().is_empty(), "missing at both");
         assert!(
-            !erased(Some(record), Some(record)).unwrap(),
-            "record at both"
+            observed(Some("{".into()), None).is_err(),
+            "unreadable origin body"
         );
-        assert!(erased(Some("{"), None).is_err(), "unreadable origin body");
-        assert!(erased(None, Some("{")).is_err(), "unreadable edge body");
+        assert!(
+            observed(None, Some("{}".into())).is_err(),
+            "edge body that is not metadata"
+        );
         let unconfigured =
-            super::blob_metadata_erased_with_io(|| Ok(None), || Ok(Some(b"null".to_vec())));
-        assert!(unconfigured.unwrap(), "fence at edge without an origin");
-        let failing = super::blob_metadata_erased_with_io(
+            super::observed_blob_metadata_with_io(|| Ok(None), || Ok(Some(b"null".to_vec())));
+        assert_eq!(
+            statuses(unconfigured.unwrap()),
+            [None],
+            "edge without an origin"
+        );
+        let origin_error = super::observed_blob_metadata_with_io(
             || {
                 Err(crate::error::BlossomError::MetadataError(
                     "origin down".into(),
@@ -10232,7 +10254,16 @@ mod tests {
             },
             || Ok(None),
         );
-        assert!(failing.is_err(), "origin read error");
+        assert!(origin_error.is_err(), "origin read error");
+        let edge_error = super::observed_blob_metadata_with_io(
+            || Ok(Some(None)),
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "edge down".into(),
+                ))
+            },
+        );
+        assert!(edge_error.is_err(), "edge read error");
     }
 }
 

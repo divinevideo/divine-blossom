@@ -4898,12 +4898,21 @@ fn require_published_record_eligible(
     if let Some(metadata) = current {
         return Ok(metadata);
     }
-    // This edge has no record although publication just found one: either it
-    // has not arrived yet, or it was erased since. An erasure fence refuses.
-    if crate::metadata::blob_metadata_erased(&hash)? {
-        upload_eligibility_result(&hash, uploader, UploadEligibility::Deleted)?;
+    // This edge has no record although publication just found one: it has not
+    // arrived yet, or it changed or was erased since. Every state read now at
+    // the KV origin and this edge must allow the upload too; a fence refuses.
+    let mut freshest = None;
+    for observed in crate::metadata::observed_blob_metadata(&hash)? {
+        let outcome = match &observed {
+            Some(record) => existing_blob_upload_eligibility(Some(record), false, false, uploader),
+            None => UploadEligibility::Deleted,
+        };
+        upload_eligibility_result(&hash, uploader, outcome)?;
+        if freshest.is_none() {
+            freshest = observed;
+        }
     }
-    Ok(published)
+    Ok(freshest.unwrap_or(published))
 }
 
 fn upload_eligibility_result(
