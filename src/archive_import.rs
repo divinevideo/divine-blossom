@@ -232,17 +232,39 @@ pub(crate) fn owner_allowed(hash: &str, owner: &str) -> Result<()> {
 }
 
 fn owner_allowed_at_origin(hash: &str, owner: &str) -> Result<()> {
-    owners_allowed_at_origin(std::iter::once(hash), owner)
+    owners_allowed_at_origin(std::iter::once(hash), owner, &mut None)
 }
 
-/// Account markers are shared by every member of a coalesced owner update.
+pub(crate) enum OwnerDenial {
+    Account,
+    Hash(String),
+}
+
+impl OwnerDenial {
+    fn applies_to(&self, hash: &str) -> bool {
+        match self {
+            Self::Account => true,
+            Self::Hash(blocked) => blocked == hash,
+        }
+    }
+}
+
+/// Keep the scope of the first authoritative denial. Other items in the
+/// batch can consume the remaining origin budget before this item runs.
 pub(crate) fn owners_allowed_at_origin<'a>(
     hashes: impl Iterator<Item = &'a str>,
     owner: &str,
+    scope: &mut Option<OwnerDenial>,
 ) -> Result<()> {
-    let account = [removed_account_key(owner), format!("vanish_in_progress:v1:{owner}")];
-    for key in account.into_iter().chain(hashes.map(|hash| removed_owner_key(hash, owner))) {
+    for key in [removed_account_key(owner), format!("vanish_in_progress:v1:{owner}")] {
         if crate::kv_origin::required_lookup(&key)?.is_some() {
+            *scope = Some(OwnerDenial::Account);
+            return Err(denied());
+        }
+    }
+    for hash in hashes {
+        if crate::kv_origin::required_lookup(&removed_owner_key(hash, owner))?.is_some() {
+            *scope = Some(OwnerDenial::Hash(hash.into()));
             return Err(denied());
         }
     }
@@ -283,7 +305,7 @@ enum PrebatchOwnerOutcome {
     Registered(BTreeSet<String>),
     RecheckOrigin,
     Denied {
-        hash: String,
+        scope: OwnerDenial,
         diagnostic: Option<archive_diagnostics::Diagnostic>,
     },
     Failed {
@@ -358,7 +380,7 @@ fn admit_with_prebatch(
     let outcome = prebatch.and_then(|map| map.get(&i.owner));
     match outcome {
         Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
-        Some(PrebatchOwnerOutcome::Denied { hash, diagnostic }) if hash == &i.sha256 => {
+        Some(PrebatchOwnerOutcome::Denied { scope, diagnostic }) if scope.applies_to(&i.sha256) => {
             archive_diagnostics::restore(*diagnostic);
             return Err(denied());
         }
@@ -369,7 +391,7 @@ fn admit_with_prebatch(
         _ => {
             with_stage(Stage::OwnerList, || {
                 // A primary hit on retry must not erase the batch's origin denial.
-                if matches!(outcome, Some(PrebatchOwnerOutcome::RecheckOrigin)) {
+                if matches!(outcome, Some(PrebatchOwnerOutcome::RecheckOrigin | PrebatchOwnerOutcome::Denied { .. })) {
                     owner_allowed_at_origin(&i.sha256, &i.owner)?;
                 }
                 metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))
@@ -561,6 +583,7 @@ fn register_original_with_batch(
             &i.owner,
             std::slice::from_ref(&i.sha256),
             observe,
+            &mut None,
         )?;
         if let Some(confirmed) = confirmed_owner_hashes {
             let entry = confirmed.entry(i.owner.clone()).or_default();
@@ -846,9 +869,11 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
             }
         }
         for (owner, hashes) in owners {
+            let mut scope = None;
             let (result, diagnostic) = archive_diagnostics::item(|| {
                 with_stage(Stage::OwnerList, || {
-                    metadata::add_archive_user_hashes(&owner, &hashes)
+                    metadata::add_archive_user_hashes_observing(&owner, &hashes, &[], &mut scope)
+                        .map(|_| ())
                 })
             });
             match result {
@@ -862,8 +887,11 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                     // A multi-item refusal may apply to just one hash. Retry
                     // individually rather than poisoning its siblings.
                     if let [hash] = hashes.as_slice() {
+                        scope.get_or_insert_with(|| OwnerDenial::Hash(hash.clone()));
+                    }
+                    if let Some(scope) = scope {
                         prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::Denied {
-                            hash: hash.clone(), diagnostic,
+                            scope, diagnostic,
                         });
                     } else {
                         prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::RecheckOrigin);
@@ -2290,6 +2318,8 @@ mod tests {
             (vec![blocked.clone()], true),
             (vec![blocked.clone()], false),
             (vec![blocked.clone(), sibling.clone()], false),
+            (vec![make_item(34, 13, 34), make_item(35, 13, 35),
+                  make_item(36, 13, 36), blocked.clone()], false),
         ] {
             if items.len() > 1 {
                 // The blocked hash alone can complete at the edge without
@@ -2311,7 +2341,8 @@ mod tests {
             metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(false));
             let reply: serde_json::Value =
                 serde_json::from_str(&response.into_body().into_string()).unwrap();
-            assert_eq!(reply["items"][0]["error"], if offline { "retry" } else { "policy_denied" });
+            let blocked_idx = items.iter().position(|i| i.sha256 == blocked.sha256).unwrap();
+            assert_eq!(reply["items"][blocked_idx]["error"], if offline { "retry" } else { "policy_denied" });
             if items.len() == 2 {
                 assert_eq!(reply["items"][1]["ok"], true);
             }
