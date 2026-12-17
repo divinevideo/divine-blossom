@@ -114,17 +114,20 @@ fn canonical_upload_routing_contract() {
         let uploader = upload_request_pubkey();
         let list_key = format!("list:{uploader}");
         let other_owner = "b".repeat(64);
-        for (owner, status, allowed) in [
-            (other_owner.as_str(), "banned", false),
-            (other_owner.as_str(), "deleted", false),
-            (other_owner.as_str(), "restricted", false),
-            (other_owner.as_str(), "active", true),
-            (other_owner.as_str(), "pending", true),
-            (other_owner.as_str(), "age_restricted", true),
-            (uploader.as_str(), "restricted", true),
+        for (owner, status, mime_type, allowed) in [
+            (other_owner.as_str(), "banned", "image/jpeg", false),
+            (other_owner.as_str(), "deleted", "image/jpeg", false),
+            (other_owner.as_str(), "restricted", "image/jpeg", false),
+            (other_owner.as_str(), "active", "image/jpeg", true),
+            (other_owner.as_str(), "pending", "image/jpeg", true),
+            (other_owner.as_str(), "age_restricted", "image/jpeg", true),
+            (uploader.as_str(), "restricted", "image/jpeg", true),
+            // No transcoder backend is configured. Dispatch failure must
+            // leave a legacy audio record eligible for a later retry.
+            (other_owner.as_str(), "active", "audio/mpeg", true),
         ] {
             let value = serde_json::json!({
-                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "sha256": hash, "size": 15, "type": mime_type,
                 "uploaded": "2026-01-01T00:00:00Z", "owner": owner, "status": status
             })
             .to_string();
@@ -132,12 +135,13 @@ fn canonical_upload_routing_contract() {
             let generation = store.lookup(&key).unwrap().current_generation();
             let mut record =
                 UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
-            let result = handle_upload(upload_request(true), &mut record);
+            let request = upload_request(true).with_header("Content-Type", mime_type);
+            let result = handle_upload(request, &mut record);
             let mut after = store.lookup(&key).unwrap();
             assert_eq!(
                 after.current_generation(),
                 generation,
-                "{status} record owned by {owner} must not be rewritten"
+                "{status} {mime_type} record owned by {owner} must not be rewritten"
             );
             assert_eq!(after.take_body().into_string(), value);
             let refs = crate::metadata::get_blob_refs(&hash).unwrap();

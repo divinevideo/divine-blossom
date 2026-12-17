@@ -4187,9 +4187,8 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
 
     let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
 
-    // Bytes that already have a record attach to it, as proxied uploads do.
-    // The record decides that the blob is held, whatever GCS reports, so its
-    // owner, status, and moderation state stay as they are.
+    // Reuse the record checked by upload eligibility to preserve ownership
+    // and moderation state even when GCS cannot confirm the object exists.
     if let Some(mut metadata) = existing_metadata {
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
@@ -4199,10 +4198,8 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         let _ = add_to_user_list(&auth.pubkey, &hash);
         let _ = add_to_blob_refs(&hash, &auth.pubkey);
 
-        if is_transcribable_mime_type(&metadata.mime_type) && metadata.transcript_status.is_none() {
-            metadata.transcript_status = Some(TranscriptStatus::Pending);
-            let _ = put_blob_metadata(&metadata);
-        }
+        // An unset transcript status already permits dispatch. Let the shared
+        // trigger record progress after dispatch instead of writing a snapshot.
         eagerly_trigger_transcription_if_needed(
             &hash,
             &auth.pubkey,

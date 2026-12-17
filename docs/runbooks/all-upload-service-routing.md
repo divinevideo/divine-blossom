@@ -77,7 +77,8 @@ invalid config/auth before dispatch and checks default/disabled routing and
 missing-store failure. The cases also cover retry guidance, pre-storage
 tombstone/policy failures, bounded body-size validation, returned-hash mismatch
 and deduplication without rewriting the metadata generation. With routing off,
-inline uploads of bytes that already have a record reuse it without touching
-storage, even when a GCS existence check would miss or fail, and new inline
-blobs are written once. These tests do not establish live storage, processing,
-capacity or native playback parity.
+inline uploads reuse the existing record without probing or rewriting the
+original object. If transcription dispatch is unavailable, re-uploading legacy
+audio leaves its record intact and eligible for retry. New inline blobs are
+written once. These tests do not establish live storage, processing, capacity
+or native playback parity.
