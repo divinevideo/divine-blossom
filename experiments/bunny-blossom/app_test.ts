@@ -1290,8 +1290,8 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
     equal(pendingRepost.status, 503);
     equal(pendingRepost.headers.get("retry-after"), "5");
     equal(seenRequests.length, beforeCleanup);
-    const drain = () =>
-      app(
+    const drain = (handler = app) =>
+      handler(
         new Request(`${origin}/admin/api/b2-cdn-purge/drain`, {
           method: "POST",
           headers: { authorization: `Bearer ${adminToken}` },
@@ -1302,7 +1302,26 @@ Deno.test("delegated PUT /upload publishes to SQL catalog, supports chunked bodi
     equal(blobs.store.has(thumbHash), true);
     await catalog.removeQuarantineHold(thumbHash, "cleanup-hold");
     clock += 60;
-    equal(await (await drain()).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    // Releasing a hold cannot prove that the upstream original is gone.
+    equal(await (await drain()).json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
+    equal((await catalog.get(thumbHash))?.cleanupPending, true);
+    equal(await catalog.countPendingVanish(pub1), 1);
+    equal(blobs.store.has(thumbHash), true);
+    equal(purger.purged.includes(thumbHash), true);
+    // Model a verified migration to B2-only storage, then retry the same job.
+    const migrated = createApp({
+      origin,
+      catalog,
+      blobs,
+      purger,
+      secrets: { adminToken },
+      writesEnabled: true,
+      now: () => clock,
+    });
+    clock += 60;
+    equal(await (await drain(migrated)).json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(blobs.store.has(thumbHash), false);
+    equal(await catalog.countPendingVanish(pub1), 0);
     clock = now;
     // New bytes may arrive before the repost publishes its catalog revision.
     // Retrying an acknowledged deletion must not delete those bytes.
@@ -4630,6 +4649,88 @@ for (const source of ["mirror", "upload"] as const) {
       equal((await catalog.get(hash))?.revision, reserved.revision + 2);
       equal((await vanish()).status, 200);
       equal(blobs.store.has(hash), false);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+for (
+  const mode of ["GCS fallback", "GCS bucket only", "delegated upload", "delegated upload and GCS"]
+) {
+  Deno.test(`admin vanish refuses originals outside B2 (${mode})`, async () => {
+    const { db, catalog, origin, adminToken, purger, now } = await setup();
+    try {
+      const owner = "a".repeat(64);
+      const hash = "b".repeat(64);
+      const row = {
+        hash,
+        owners: [owner],
+        revision: 1,
+        uploaded: now,
+        status: "active" as const,
+        size: 1,
+        type: "image/jpeg",
+        gate: null,
+        ageRestricted: false,
+        held: false,
+        cleanupPending: false,
+      };
+      equal(await catalog.cas(hash, null, row), true);
+      const fallback = mode === "GCS fallback" || mode === "delegated upload and GCS";
+      const blobs = new B2Blobs(
+        {
+          region: "us-east-005",
+          bucket: "synthetic-media",
+          prefix: "",
+          allowCanonicalRoot: true,
+          id: "synthetic",
+          key: "synthetic",
+          gcsFallback: fallback
+            ? { bucket: "originals", id: "synthetic", key: "synthetic" }
+            : mode === "GCS bucket only"
+            ? { bucket: "originals" }
+            : undefined,
+        },
+        (input) =>
+          Promise.resolve(
+            new URL((input as Request).url).hostname === "storage.googleapis.com"
+              ? new Response("x")
+              : new Response(null, { status: 404 }),
+          ),
+      );
+      // A successful empty B2 listing says nothing about the upstream original.
+      let deletes = 0;
+      blobs.deletePrefix = () => {
+        deletes++;
+        return Promise.resolve({ deleted: 0, remaining: false });
+      };
+      const original = await blobs.read(hash, new Request(origin + "/" + hash));
+      equal(original.status, fallback ? 200 : 404);
+      if (fallback) equal(await original.text(), "x");
+      const app = createApp({
+        origin,
+        catalog,
+        blobs,
+        purger,
+        secrets: { adminToken },
+        writesEnabled: true,
+        now: () => now,
+        upstreams: mode.startsWith("delegated")
+          ? { uploadServiceUrl: "https://upload.invalid" }
+          : undefined,
+      });
+      const res = await app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner }),
+        }),
+      );
+      const body = await res.json();
+      equal([res.status, body.vanished, body.fully_deleted, body.errors], [503, false, 0, 1]);
+      equal((await catalog.get(hash))?.owners, [owner]);
+      equal([deletes, purger.purged, await catalog.listDuePurges(now, 1)], [0, [], []]);
     } finally {
       db.close();
     }

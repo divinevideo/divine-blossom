@@ -95,6 +95,18 @@ retryable and count toward `errors` only on this route.
 
 ## Upgrade existing catalogs before enabling admin vanish
 
+**Admin vanish requires B2-only storage.** With `BLOSSOM_GCS_BUCKET` (even without working read
+credentials) or `BLOSSOM_UPLOAD_SERVICE_URL` configured, a valid admin vanish returns HTTP `503`
+with `vanished: false` and zero deletions before changing ownership. The drain still invalidates CDN
+caches but keeps physical cleanup queued. B2 cannot verify deletion of GCS originals.
+
+Before switching any writer, eraser or drain to B2-only mode, freeze upstream writes, drain
+in-flight requests and inventory historical GCS and delegated storage, including resumable uploads,
+versions and derivatives. Preserve holds and ownership, verify migrated media in B2 and reconcile
+all upstream copies through authorized cleanup. Removing configuration alone proves nothing. Keep
+cutover blocked while copies remain, coverage is uncertain or new uploads can recreate them. Only
+then retire both settings on all instances and test erasure with a synthetic account.
+
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
 derivatives (such as `<hash>-thumbnail.jpg`) and permitted a missing CDN purger while still writing

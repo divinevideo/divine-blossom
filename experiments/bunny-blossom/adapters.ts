@@ -1320,8 +1320,8 @@ export interface B2BlobsConfig {
   key: string;
   /** Optional bucket-scoped B2 Native API eraser key (listFiles + deleteFiles). */
   eraser?: { id: string; key: string; bucketId: string };
-  /** Optional GCS HMAC fallback reader for unmigrated blobs. */
-  gcsFallback?: { bucket: string; id: string; key: string };
+  /** An unmigrated GCS bucket blocks erasure even without both read credentials. */
+  gcsFallback?: { bucket: string; id?: string; key?: string };
   /** Allow root prefix "" (production mode). Defaults false unless explicitly enabled. */
   allowCanonicalRoot?: boolean;
 }
@@ -1330,6 +1330,7 @@ export interface B2BlobsConfig {
  * Private Backblaze B2 S3 SigV4 blob adapter with optional GCS fallback and B2 Native all-version erasure.
  */
 export class B2Blobs implements Blobs {
+  readonly hasUncoveredStorage: boolean;
   private readonly aws: AwsClient;
   private readonly gcsAws: AwsClient | null;
   private readonly bucket: string;
@@ -1369,7 +1370,8 @@ export class B2Blobs implements Blobs {
       retries: 0,
     });
     this.eraser = config.eraser;
-    if (config.gcsFallback) {
+    this.hasUncoveredStorage = Boolean(config.gcsFallback);
+    if (config.gcsFallback?.id && config.gcsFallback.key) {
       this.gcsEndpoint = `https://storage.googleapis.com/${config.gcsFallback.bucket}/`;
       this.gcsAws = new AwsClient({
         accessKeyId: config.gcsFallback.id,

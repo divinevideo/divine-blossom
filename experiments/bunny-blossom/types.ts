@@ -193,6 +193,8 @@ export interface Catalog {
 export class StorageWriteRejected extends Error {}
 
 export interface Blobs {
+  /** A configured media store is outside deletePrefix's erasure scope. */
+  readonly hasUncoveredStorage?: boolean;
   read(key: string, request: Request, options?: { expectedSize?: number }): Promise<Response>;
   write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void>;
   deletePrefix?(

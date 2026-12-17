@@ -474,6 +474,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   ]);
   const fixture = config.fixture;
   const directUpload = !config.upstreams?.uploadServiceUrl || Boolean(fixture);
+  // Delegated and resumable uploads can leave originals upstream even with
+  // fallback reads disabled. An empty B2 prefix only proves absence in B2.
+  const uncoveredStorage = config.blobs.hasUncoveredStorage ||
+    Boolean(config.upstreams?.uploadServiceUrl);
   if (
     fixture &&
     (!HASH.test(fixture.hash) || !fixture.owners.length || fixture.owners.length > 4 ||
@@ -571,8 +575,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // write is reconciled. Explicit owner jobs already checked gates above.
       const needsErasure = item.deleteB2 &&
         (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
-      const deferErasure = needsErasure && (currentHolds.length > 0 || currentRow?.held ||
-        (!item.vanishOwner && currentRow && mayStillWrite(currentRow)));
+      const deferErasure = needsErasure &&
+        (uncoveredStorage || currentHolds.length > 0 || currentRow?.held ||
+          (!item.vanishOwner && currentRow && mayStillWrite(currentRow)));
       const allowB2Delete = needsErasure && !deferErasure;
       if (allowB2Delete) {
         if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
@@ -2845,7 +2850,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const explicitCursor = url.searchParams.get("cursor") || null;
         const cursorless = explicitCursor === null;
         if (
-          config.catalog.vanishImportVerified === false ||
+          uncoveredStorage || config.catalog.vanishImportVerified === false ||
           !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
           !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
         ) {
