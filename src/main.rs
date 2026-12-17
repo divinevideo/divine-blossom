@@ -60,11 +60,11 @@ use crate::metadata::{
     delete_blob_metadata, delete_blob_refs, delete_subtitle_data, finish_vanish_blob_lookup,
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
-    get_subtitle_job_by_hash, get_tombstone, get_user_blobs, get_vanish_audit_state,
-    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_in_progress,
+    get_subtitle_job_by_hash, get_tombstone, get_vanish_blobs, get_vanish_audit_state,
+    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_for_operation,
     open_store, put_audio_mapping, put_auth_event, put_blob_metadata, put_subtitle_job,
-    refresh_vanish_audit_state, remove_from_audio_source_refs, remove_from_blob_refs,
-    remove_from_user_index, remove_from_user_list, set_subtitle_job_id_for_hash,
+    refresh_vanish_audit_state, remove_from_audio_source_refs,
+    remove_from_user_index, set_subtitle_job_id_for_hash,
     start_vanish_blob_lookup, update_blob_status, update_stats_on_add, StatusUpdateOutcome,
     TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
@@ -5514,15 +5514,14 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     let metadata =
         get_blob_metadata(&hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     let meta_json = serde_json::to_string(&metadata).ok();
-    let refs = get_blob_refs(&hash).unwrap_or_default();
-
-    let is_owner = metadata.owner.to_lowercase() == auth.pubkey.to_lowercase();
-    let is_ref = refs
-        .iter()
-        .any(|r| r.to_lowercase() == auth.pubkey.to_lowercase());
-
-    if !is_owner && !is_ref {
-        return Err(BlossomError::Forbidden("You don't own this blob".into()));
+    let is_owner = metadata.owner.eq_ignore_ascii_case(&auth.pubkey);
+    if !is_owner {
+        let is_ref = get_blob_refs(&hash)?
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&auth.pubkey));
+        if !is_ref && !crate::metadata::can_retry_unlink(&hash, &auth.pubkey)? {
+            return Err(BlossomError::Forbidden("You don't own this blob".into()));
+        }
     }
 
     // Store provenance: signed delete auth event
@@ -5544,8 +5543,7 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
             eprintln!("[DELETE] Soft-deleted {} by owner {}", hash, auth.pubkey);
         }
         DeletePlan::UnlinkOnly => {
-            let _ = remove_from_user_list(&auth.pubkey, &hash);
-            let _ = remove_from_blob_refs(&hash, &auth.pubkey);
+            crate::metadata::unlink_user_blob(&hash, &auth.pubkey)?;
             eprintln!("[DELETE] Unlinked ref {} from blob {}", auth.pubkey, hash);
         }
     }
@@ -6068,7 +6066,7 @@ fn vanish_timing_record(
 fn execute_vanish(pubkey: &str) -> VanishExecution {
     let started = Instant::now();
     let mut execution = VanishExecution::default();
-    let hashes = match get_user_blobs(pubkey) {
+    let hashes = match get_vanish_blobs(pubkey) {
         Ok(hashes) => hashes,
         Err(error) => {
             eprintln!(
@@ -6728,7 +6726,7 @@ fn complete_open_vanish_audits(
 }
 
 trait VanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()>;
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()>;
     fn execute(&self, pubkey: &str) -> VanishExecution;
     fn complete_audits(
         &self,
@@ -6749,8 +6747,8 @@ trait VanishRequestOps {
 struct DefaultVanishRequestOps;
 
 impl VanishRequestOps for DefaultVanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()> {
-        mark_vanish_in_progress(pubkey)
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()> {
+        mark_vanish_for_operation(pubkey, Some(operation_id))
     }
 
     fn execute(&self, pubkey: &str) -> VanishExecution {
@@ -6828,7 +6826,7 @@ fn run_locked_vanish_request(
     audit_state: &mut VanishAuditState,
     ops: &impl VanishRequestOps,
 ) -> Result<VanishExecution> {
-    ops.mark_in_progress(pubkey)?;
+    ops.mark_in_progress(pubkey, &audit_state.operation_id)?;
     let mut execution = ops.execute(pubkey);
     if execution.vanished() {
         if let Err(error) = ops.complete_audits(pubkey, initiator, audit_state) {
@@ -8988,7 +8986,7 @@ mod tests {
     }
 
     impl VanishRequestOps for TestVanishRequestOps {
-        fn mark_in_progress(&self, _pubkey: &str) -> BlossomResult<()> {
+        fn mark_in_progress(&self, _pubkey: &str, _operation_id: &str) -> BlossomResult<()> {
             self.calls.borrow_mut().push("mark");
             if self.mark_fails {
                 Err(BlossomError::MetadataError("mark failed".into()))
