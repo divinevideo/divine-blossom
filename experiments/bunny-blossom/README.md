@@ -148,11 +148,11 @@ parity gates:**
 - **Runtime subrequest and concurrency budgets (all catalogs):** Bunny Edge Scripting enforces a
   50-total-subrequest ceiling per inbound request and queues excess above 10 concurrent fetches
   FIFO. Multi-step catalog operations (`B2Catalog` S3 calls or `SqlCatalog` queries), B2 Native
-  per-version deletions (up to 100 individual deletes per batch), and CDN purges can exceed 50
-  subrequests in one request. Keep production admin vanish and purge-drain cutover blocked until
-  end-to-end retryable progress is proven within the deployed runtime's actual subrequest,
-  concurrency, and wall-clock budgets across catalog, B2 Native deletions, and CDN purges — or until
-  vanish/drain runs on a dedicated higher-limit erasure worker.
+  per-version deletions (listing up to 100 versions and deleting up to 20 versions individually per
+  batch), and CDN purges can exceed 50 subrequests in one request. Keep production admin vanish and
+  purge-drain cutover blocked until end-to-end retryable progress is proven within the deployed
+  runtime's actual subrequest, concurrency, and wall-clock budgets across catalog, B2 Native
+  deletions, and CDN purges — or until vanish/drain runs on a dedicated higher-limit erasure worker.
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
@@ -330,7 +330,8 @@ support for HKDF and AES-GCM.
 
 ## B2 admin summaries
 
-The B2 admin user summary samples the newest catalog page per account (20 keys by default). It
+The B2 admin user summary samples up to 19 accounts within a 40-subrequest total fetch budget (at
+most 20 records per account by default, staying under Bunny's 50-subrequest per-request ceiling). It
 counts only visible records whose canonical metadata confirms ownership. Use paginated listings for
 inventory. Account erasure checks all pages, including hidden records.
 
@@ -356,9 +357,10 @@ adapter before cutting over canonical `media.divine.video` DNS.
   audit delivery (`/audit/vanish`,
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)), required before enabling
   production `POST /admin/api/vanish` cutover.
-- B2 KV catalog non-current version cleanup for `blob/<hash>.json` and auxiliary KV keys plus
-  `owner_generation/<owner>` handling when using `B2Catalog` (or use `SqlCatalog` / verified
-  single-version KV storage with reconciled metadata).
+- B2 KV catalog fenced `owner_generation/<owner>` handling and non-current version cleanup for
+  `blob/<hash>.json` and auxiliary KV keys when using `B2Catalog` (or use `SqlCatalog`; verified
+  single-version KV storage with reconciled historical metadata avoids non-current version history
+  only and still requires `owner_generation/<owner>` handling).
 - End-to-end subrequest, concurrency, and wall-clock budget validation for admin vanish and purge
   drain within Bunny Edge Scripting limits (50 total subrequests / 10 concurrent fetches FIFO across
   catalog, B2 Native per-version deletes, and CDN purges), or a dedicated higher-limit erasure
