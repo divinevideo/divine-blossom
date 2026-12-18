@@ -6335,3 +6335,122 @@ Deno.test("copy-on-write Fastly KV overlay promotes eligible video for subtitle 
     db.close();
   }
 });
+
+Deno.test("signed DELETE /vanish keeps unsettled upload reservations retryable across pages and detaches after publication", async () => {
+  for (const extraBlobs of [0, 101]) {
+    const ctx = await setup();
+    try {
+      const sk = generateSecretKey();
+      const owner = getPublicKey(sk);
+
+      // Seed older blobs so the 101-blob case spans two vanish pages (page size 100).
+      for (let i = 0; i < extraBlobs; i++) {
+        const h = i.toString(16).padStart(64, "a");
+        await ctx.catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 16,
+          type: "video/mp4",
+          uploaded: ctx.now - 1000 + i,
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        });
+      }
+
+      const bytes = new TextEncoder().encode(`signed-vanish-gated-${extraBlobs}`);
+      const gatedHash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+      const pausedWrite = Promise.withResolvers<void>();
+      const resumeWrite = Promise.withResolvers<void>();
+      const origWrite = ctx.blobs.write.bind(ctx.blobs);
+      ctx.blobs.write = async (key, body, type) => {
+        if (key === gatedHash) {
+          pausedWrite.resolve();
+          await resumeWrite.promise;
+        }
+        return await origWrite(key, body, type);
+      };
+
+      const pendingUpload = ctx.app(
+        new Request(`${ctx.origin}/upload`, {
+          method: "PUT",
+          headers: {
+            "content-type": "video/mp4",
+            authorization: blossomAuth(sk, "upload", ctx.now, gatedHash),
+          },
+          body: bytes,
+        }),
+      );
+      await pausedWrite.promise;
+
+      // Validate malformed revisit cursors are rejected with 400.
+      for (const bad of ["r:", "r:r:1:a"]) {
+        const badRes = await ctx.app(
+          new Request(`${ctx.origin}/vanish?cursor=${encodeURIComponent(bad)}`, {
+            method: "DELETE",
+            headers: { authorization: blossomAuth(sk, "vanish", ctx.now) },
+          }),
+        );
+        equal(badRes.status, 400);
+      }
+
+      const callVanish = async (cursor: string | null) => {
+        const qs = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
+        const res = await ctx.app(
+          new Request(`${ctx.origin}/vanish${qs}`, {
+            method: "DELETE",
+            headers: { authorization: blossomAuth(sk, "vanish", ctx.now) },
+          }),
+        );
+        equal(res.status, 202);
+        return await res.json() as {
+          erased: number;
+          skipped_held: number;
+          remaining: boolean;
+          next_cursor: string | null;
+        };
+      };
+
+      // Follow only the continuations returned by signed DELETE /vanish while upload is paused.
+      const first = await callVanish(null);
+      equal(first.remaining, true);
+      equal(first.skipped_held, 1);
+
+      let nextCursor = first.next_cursor;
+      if (extraBlobs > 0) {
+        equal(nextCursor !== null && nextCursor.startsWith("r:"), true);
+        const second = await callVanish(nextCursor);
+        equal(second.erased, 2);
+        equal(second.remaining, true);
+        equal(second.next_cursor, null);
+        nextCursor = second.next_cursor;
+      } else {
+        equal(nextCursor, null);
+      }
+
+      // Release the paused upload: it publishes (201), then the next signed vanish retry detaches it.
+      resumeWrite.resolve();
+      const upRes = await pendingUpload;
+      equal(upRes.status, 201);
+
+      const finalPass = await callVanish(nextCursor);
+      equal(finalPass.erased, 1);
+      equal(finalPass.remaining, false);
+      equal(finalPass.next_cursor, null);
+
+      const rowAfter = await ctx.catalog.get(gatedHash);
+      equal(rowAfter?.status, "deleted");
+      equal(rowAfter?.owners, []);
+      equal(rowAfter?.cleanupPending, true);
+      equal(
+        ctx.db.prepare("SELECT id FROM purge_outbox WHERE hash = ?").all(gatedHash).length,
+        1,
+      );
+    } finally {
+      ctx.db.close();
+    }
+  }
+});

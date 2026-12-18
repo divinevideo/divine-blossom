@@ -2439,33 +2439,45 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return jsonResp(401, { error: "invalid vanish authorization" });
       }
       const cursor = url.searchParams.get("cursor");
+      let revisit = false;
+      let scanCursor = cursor;
+      if (cursor?.startsWith("r:")) {
+        revisit = true;
+        scanCursor = cursor.slice(2);
+        if (!scanCursor || scanCursor.startsWith("r:")) {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+      }
       // Phase 2 of user vanish: drain deferred owner-index/version cleanup
       // independently after the live owner scan has reached the end.
-      if (cursor?.startsWith("v:")) {
+      if (scanCursor?.startsWith("v:")) {
         if (!config.catalog.drainOwnerIndexCleanup) {
           return jsonResp(400, { error: "invalid cursor" });
         }
         let drained: Awaited<ReturnType<NonNullable<Catalog["drainOwnerIndexCleanup"]>>>;
         try {
-          drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, cursor);
+          drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, scanCursor);
         } catch (err) {
           if (err instanceof Error && err.message === "invalid cursor") {
             return jsonResp(400, { error: "invalid cursor" });
           }
           throw err;
         }
-        const remaining = drained.nextVersionCursor !== null ||
+        const moreCleanup = drained.nextVersionCursor !== null ||
           drained.pendingHashes.length > 0 || drained.pendingMalformedKeys.length > 0;
+        const nextCleanupCursor = drained.nextVersionCursor ?? scanCursor;
         return jsonResp(202, {
           pubkey: owner,
           erased: 0,
           unlinked: drained.completedUnlinkHashes.length,
           skipped_held: 0,
-          remaining,
-          next_cursor: remaining ? (drained.nextVersionCursor ?? cursor) : null,
+          remaining: moreCleanup || revisit,
+          next_cursor: moreCleanup
+            ? (revisit ? `r:${nextCleanupCursor}` : nextCleanupCursor)
+            : null,
         });
       }
-      const page = await listForVanish(owner, cursor);
+      const page = await listForVanish(owner, scanCursor);
       if (!page) return jsonResp(400, { error: "invalid cursor" });
       let erased = 0;
       const completedUnlinkHashes = new Set<string>(page.completedUnlinkHashes ?? []);
@@ -2473,13 +2485,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const pendingMalformedKeys = new Set<string>(page.pendingMalformedKeys ?? []);
       const inlineCdnPurges = new Map<string, Promise<void>>();
       let skippedHeld = 0;
+      let sawGated = false;
       let casSkipped = false;
       for (const row of page.items) {
         if (
-          row.held || gateBlocksErasure(row) ||
-          (await config.catalog.getQuarantineHolds(row.hash)).length > 0
+          row.held || (await config.catalog.getQuarantineHolds(row.hash)).length > 0
         ) {
           skippedHeld++;
+          continue;
+        }
+        if (gateBlocksErasure(row)) {
+          skippedHeld++;
+          sawGated = true;
           continue;
         }
         const owners = row.owners.filter((k) => k !== owner);
@@ -2529,6 +2546,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (inlineCdnPurges.size > 0) {
         await Promise.allSettled(inlineCdnPurges.values());
       }
+      const needsRevisit = revisit || sawGated;
       if (casSkipped) {
         return jsonResp(202, {
           pubkey: owner,
@@ -2536,7 +2554,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           unlinked: completedUnlinkHashes.size,
           skipped_held: skippedHeld,
           remaining: true,
-          next_cursor: cursor,
+          next_cursor: scanCursor !== null && needsRevisit ? `r:${scanCursor}` : scanCursor,
         });
       }
       if (page.nextCursor !== null) {
@@ -2546,7 +2564,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           unlinked: completedUnlinkHashes.size,
           skipped_held: skippedHeld,
           remaining: true,
-          next_cursor: page.nextCursor,
+          next_cursor: needsRevisit ? `r:${page.nextCursor}` : page.nextCursor,
         });
       }
       // Live owner scan finished. Run the first page of deferred/version cleanup
@@ -2564,13 +2582,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const hasPendingCleanup = nextVersionCursor !== null || pendingCleanupHashes.size > 0 ||
         pendingMalformedKeys.size > 0;
+      const nextCleanupCursor = nextVersionCursor ?? "v:";
       return jsonResp(202, {
         pubkey: owner,
         erased,
         unlinked: completedUnlinkHashes.size,
         skipped_held: skippedHeld,
-        remaining: hasPendingCleanup,
-        next_cursor: hasPendingCleanup ? (nextVersionCursor ?? "v:") : null,
+        remaining: hasPendingCleanup || needsRevisit,
+        next_cursor: hasPendingCleanup
+          ? (needsRevisit ? `r:${nextCleanupCursor}` : nextCleanupCursor)
+          : null,
       });
     }
 
