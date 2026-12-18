@@ -21,6 +21,7 @@ import {
 
 const HASH = /^[0-9a-f]{64}$/;
 const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** Compare S3/B2 object keys using UTF-8 byte order (matching S3 ListObjects/ListObjectVersions). */
 function compareUtf8Keys(a: string, b: string): number {
@@ -418,7 +419,23 @@ export class B2Catalog implements Catalog {
           ...nextMatching.filter((entry) => !entry.isDeleteMarker).reverse(),
           ...nextMatching.filter((entry) => entry.isDeleteMarker && !entry.isLatest),
         ];
-        if (nextOrdered.length === 0) return false;
+        if (nextOrdered.length === 0) {
+          // If the continuation proves no further versions exist for relKey
+          // (either not truncated or already moved past relKey in UTF-8 order),
+          // retire the covering latest delete marker(s) now while preserving
+          // deadline and stillAllowed checks.
+          const keyExhausted = nextMatching.length === 0 &&
+            (!nextPage.isTruncated ||
+              nextPage.entries.some((entry) => compareUtf8Keys(entry.key, relKey) > 0));
+          if (!keyExhausted) return false;
+          for (const entry of deleteMarkers) {
+            if (stillAllowed && !await stillAllowed()) return false;
+            if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
+              return false;
+            }
+          }
+          continue;
+        }
         for (const entry of nextOrdered) {
           if (stillAllowed && !await stillAllowed()) return false;
           if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
@@ -973,7 +990,7 @@ export class B2Catalog implements Catalog {
         await this.cursorKey(),
         bytes.slice(12),
       );
-      return prefix + new TextDecoder().decode(plaintext);
+      return prefix + UTF8_DECODER.decode(plaintext);
     } catch {
       throw new Error("invalid cursor");
     }
@@ -996,7 +1013,7 @@ export class B2Catalog implements Catalog {
       // continuation strictly within this owner's prefix.
       try {
         const suffix = decodeURIComponent(cursor.slice(3));
-        if (suffix.length > 1024) throw new Error("invalid cursor");
+        if (UTF8_ENCODER.encode(suffix).length > 1024) throw new Error("invalid cursor");
         startAfter = prefix + suffix;
       } catch {
         throw new Error("invalid cursor");
@@ -1873,7 +1890,7 @@ export class B2Catalog implements Catalog {
         try {
           const suffix = decodeURIComponent(rest.slice(0, sep));
           const ver = decodeURIComponent(rest.slice(sep + 1));
-          if (!suffix || suffix.length > 1024 || ver.length > 256) {
+          if (UTF8_ENCODER.encode(suffix).length > 1024 || ver.length > 256) {
             throw new Error("invalid cursor");
           }
           keyMarker = ownersPrefix + suffix;

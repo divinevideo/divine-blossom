@@ -6956,3 +6956,100 @@ Deno.test("B2 recentPage and owner list compare pagination progress using S3 UTF
   });
   equal(allOwnedPage2.items.map((r) => r.hash), [pubHash]);
 });
+
+Deno.test("B2 pagination retires prefix-sharing delete markers on 1-entry pages, round-trips exact owner-prefix version cursors, and preserves U+FEFF in public cursors", async () => {
+  // 1. Exact-key purgeObjectVersions with 1-entry version pages and sibling key sharing prefix
+  // (`legacy` latest delete marker + `legacy2` data version): retires `legacy` cleanly.
+  {
+    const { fetcher: rawFetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const owner = "a".repeat(64);
+    const key1 = `owners/${owner}/legacy`;
+    const key2 = `owners/${owner}/legacy2`;
+    versions.set(key1, [{ versionId: "v-dm-1", deleteMarker: true }]);
+    versions.set(key2, [{ versionId: "v-data-2", body: "", deleteMarker: false }]);
+    const oneEntryFetcher: typeof fetch = (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.searchParams.has("versions")) {
+        url.searchParams.set("max-keys", "1");
+        return rawFetcher(new Request(url.toString(), req));
+      }
+      return rawFetcher(input, init);
+    };
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      oneEntryFetcher,
+    );
+    const cleaned = await catalog.drainOwnerIndexCleanup(owner, 1);
+    equal(cleaned.pendingMalformedKeys, []);
+    equal(versions.has(key1), false);
+    // Sibling key2 still gets cleaned on the next pass (or same pass if listed); ensure key1 is gone.
+    const cleaned2 = await catalog.drainOwnerIndexCleanup(owner, 10);
+    equal(cleaned2.pendingMalformedKeys, []);
+    equal(versions.has(key2), false);
+  }
+
+  // 2. drainOwnerIndexCleanup with truncated page ending on exact owner prefix `owners/<owner>/`:
+  // emits `v:|<version-id>` and accepts it back without throwing `invalid cursor`.
+  {
+    const { fetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const owner = "b".repeat(64);
+    const exactPrefixKey = `owners/${owner}/`;
+    const laterKey = `owners/${owner}/later`;
+    // 10 hidden versions at the exact owner prefix + 1 later key, paginated with limit=2.
+    versions.set(
+      exactPrefixKey,
+      Array.from({ length: 10 }, (_, i) => ({
+        versionId: `v-${String(i).padStart(2, "0")}`,
+        deleteMarker: true,
+      })),
+    );
+    versions.set(laterKey, [{ versionId: "v-later", body: "", deleteMarker: false }]);
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      fetcher,
+    );
+    const p1 = await catalog.drainOwnerIndexCleanup(owner, 2);
+    equal(p1.pendingMalformedKeys, []);
+    equal(p1.nextVersionCursor !== null && p1.nextVersionCursor.startsWith("v:|"), true);
+    // Passing the exact returned continuation back must succeed (not throw `invalid cursor`).
+    const p2 = await catalog.drainOwnerIndexCleanup(owner, 10, p1.nextVersionCursor);
+    equal(p2.pendingMalformedKeys, []);
+    equal(p2.nextVersionCursor, null);
+    equal(versions.has(exactPrefixKey), false);
+    equal(versions.has(laterKey), false);
+  }
+
+  // 3. Public owner listing preserves leading U+FEFF in encrypted `p1:` cursors and terminates.
+  {
+    const { fetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const owner = "c".repeat(64);
+    objects.set(`owners/${owner}/\uFEFFa`, "");
+    objects.set(`owners/${owner}/\uFEFFb`, "");
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      fetcher,
+    );
+    const page1 = await catalog.list(owner, 1);
+    equal(page1.items, []);
+    equal(page1.nextCursor !== null && page1.nextCursor.startsWith("p1:"), true);
+    const page2 = await catalog.list(owner, 1, page1.nextCursor);
+    equal(page2.items, []);
+    equal(page2.nextCursor, null);
+  }
+});
