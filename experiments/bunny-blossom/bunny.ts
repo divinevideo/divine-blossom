@@ -99,6 +99,7 @@ const catalog = fastlyKvStoreId && fastlyApiToken
     apiToken: fastlyApiToken,
     readQuarantineFallback: fastlyKvReadQuarantine,
     backfillOnRead: fastlyKvBackfillOnRead,
+    vanishImportVerified: env("BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED") === "true",
   })
   : primaryCatalog;
 
@@ -117,9 +118,7 @@ const handler = createApp({
     eraser: eraserId && eraserKey && eraserBucketId
       ? { id: eraserId, key: eraserKey, bucketId: eraserBucketId }
       : undefined,
-    gcsFallback: gcsBucket && gcsId && gcsKey
-      ? { bucket: gcsBucket, id: gcsId, key: gcsKey }
-      : undefined,
+    gcsFallback: gcsBucket ? { bucket: gcsBucket, id: gcsId, key: gcsKey } : undefined,
   }),
   purger: bunnyApiKey && purgeHosts.length > 0
     ? new BunnyPurger(bunnyApiKey, purgeHosts)

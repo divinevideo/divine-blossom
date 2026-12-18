@@ -42,6 +42,11 @@ class MemoryCatalog implements Catalog {
       return Promise.resolve(false);
     }
     this.rows.set(k, structuredClone(value));
+    if (options?.retireSubtitles) {
+      for (const [jobId, sub] of this.subs) {
+        if (sub.video_sha256 === k) this.subs.delete(jobId);
+      }
+    }
     if (options?.purge) {
       const { reason, deleteB2, createdAt } = options.purge;
       return this.enqueuePurge(k, reason, deleteB2, createdAt).then(() => true);
@@ -58,8 +63,13 @@ class MemoryCatalog implements Catalog {
       .sort((a, b) => b.uploaded - a.uploaded || a.hash.localeCompare(b.hash));
     let filtered = all;
     if (cursor) {
-      const [tsStr, lastHash] = cursor.split(":");
+      const parts = cursor.split(":");
+      if (parts.length !== 2) throw new Error("invalid cursor");
+      const [tsStr, lastHash] = parts;
       const ts = Number(tsStr);
+      if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !/^[0-9a-f]{64}$/.test(lastHash)) {
+        throw new Error("invalid cursor");
+      }
       filtered = all.filter((r) => r.uploaded < ts || (r.uploaded === ts && r.hash > lastHash));
     }
     const items = filtered.slice(0, limit).map((r) => structuredClone(r));
@@ -131,9 +141,34 @@ class MemoryCatalog implements Catalog {
     );
     return Promise.resolve(match ?? null);
   }
-  upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    this.subs.set(job.job_id, structuredClone(job));
-    return Promise.resolve();
+  upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const k = job.video_sha256.toLowerCase();
+    if (options?.expectedRevision !== undefined || options?.requireUnquarantined) {
+      const cur = this.rows.get(k);
+      if (
+        !cur || cur.gate !== null || cur.status === "deleted" || cur.status === "banned" ||
+        cur.held ||
+        (options.expectedRevision !== undefined && cur.revision !== options.expectedRevision) ||
+        (options.requireUnquarantined && (this.holds.get(k)?.size ?? 0) > 0)
+      ) {
+        return Promise.resolve(false);
+      }
+    }
+    this.subs.set(job.job_id, structuredClone({ ...job, video_sha256: k }));
+    return Promise.resolve(true);
+  }
+  deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const k = hash.toLowerCase();
+    if (this.rows.has(k) || (this.holds.get(k)?.size ?? 0) > 0) {
+      return Promise.resolve({ remaining: true });
+    }
+    for (const [jobId, sub] of this.subs) {
+      if (sub.video_sha256 === k) this.subs.delete(jobId);
+    }
+    return Promise.resolve({ remaining: false });
   }
   enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
     this.purges.push({
@@ -150,11 +185,11 @@ class MemoryCatalog implements Catalog {
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     return Promise.resolve(this.purges.filter((p) => p.nextRetryAt <= now).slice(0, limit));
   }
-  completePurge(id: number): Promise<void> {
+  completePurge(id: PurgeItem["id"]): Promise<void> {
     this.purges = this.purges.filter((p) => p.id !== id);
     return Promise.resolve();
   }
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     const p = this.purges.find((item) => item.id === id);
     if (p) {
       p.attempts = attempts;

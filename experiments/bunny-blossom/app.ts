@@ -19,10 +19,14 @@ import {
   type BlobRecord,
   type BlobStatus,
   buildDescriptor,
+  type Catalog,
   type Config,
   evaluateAccess,
   normalizeStatus,
+  type PurgeItem,
+  StorageWriteRejected,
   type SubtitleJob,
+  type VanishLease,
 } from "./types.ts";
 
 export type { BlobRecord as RecordState, Blobs, Catalog, Config } from "./types.ts";
@@ -64,7 +68,7 @@ function corsHeaders(existing?: Headers): Headers {
   );
   headers.set(
     "access-control-expose-headers",
-    "Content-Length, Content-Range, Accept-Ranges, X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Blossom-Fallback, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Reason, X-Exists, Retry-After, Content-Language, X-Divine-Machine-Translated",
+    "Content-Length, Content-Range, Accept-Ranges, X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Blossom-Fallback, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Reason, X-Exists, Retry-After, Content-Language, X-Divine-Machine-Translated, X-Next-Cursor",
   );
   return headers;
 }
@@ -73,7 +77,69 @@ function canReplaceOwnerDeletion(row: BlobRecord): boolean {
   return row.status === "deleted" && row.ownerDeleted === true && !row.cleanupPending;
 }
 
-function isUploadUnavailable(row: BlobRecord | null): boolean {
+// A reversible moderation deletion retains its owners. Once the final
+// owner detaches, only the ordinary owner-delete repost path may replace it.
+function isDetachedDeletion(row: BlobRecord | null): boolean {
+  return row?.status === "deleted" && row.owners.length === 0;
+}
+
+function isReservation(gate: string): boolean {
+  return gate.startsWith("mirror:") || gate.startsWith("upload:");
+}
+
+// Withdrawn bytes stay hidden, but no write can land after erasure.
+function isWithdrawn(row: BlobRecord): boolean {
+  return Boolean(
+    row.gate?.startsWith("withdrawn:") && isReservation(row.gate.slice("withdrawn:".length)),
+  );
+}
+
+function mayStillWrite(row: BlobRecord): boolean {
+  return Boolean(row.gate && !isWithdrawn(row) && (!row.owners.length || isReservation(row.gate)));
+}
+
+function isUnpublished(row: BlobRecord): boolean {
+  return mayStillWrite(row) || isWithdrawn(row);
+}
+
+function gateBlocksErasure(row: BlobRecord): boolean {
+  return row.gate !== null && !isWithdrawn(row);
+}
+
+/** Only after the exact writer has stopped. Never infer this from an expired lease. */
+export async function withdrawSettledWrite(
+  catalog: Catalog,
+  hash: string,
+  publication: { gate: string },
+  expectedRevision?: number,
+): Promise<boolean> {
+  const current = await catalog.get(hash);
+  if (
+    !current || current.gate !== publication.gate || !isReservation(publication.gate) ||
+    (expectedRevision !== undefined && current.revision !== expectedRevision)
+  ) return false;
+  return await catalog.cas(hash, current.revision, {
+    ...current,
+    revision: current.revision + 1,
+    gate: `withdrawn:${publication.gate}`,
+  }, { publication });
+}
+
+// A withdrawn, never-published write may be retried only by its recorded owner
+// with authenticated, hash-verified bytes and a new revision CAS. Never dedupe
+// it as live media or let another account replace the recorded owner.
+function canRetryWithdrawal(row: BlobRecord, actorPubkey?: string): boolean {
+  return isWithdrawn(row) && row.status === "pending" && !row.held &&
+    !row.cleanupPending && !row.ageRestricted && row.owners.length === 1 &&
+    (actorPubkey === undefined || row.owners[0] === actorPubkey);
+}
+
+function isUploadUnavailable(
+  row: BlobRecord | null,
+  direct = false,
+  actorPubkey?: string,
+): boolean {
+  if (row && direct && canRetryWithdrawal(row, actorPubkey)) return false;
   return Boolean(row?.gate || (row?.status === "deleted" && !canReplaceOwnerDeletion(row)));
 }
 
@@ -414,6 +480,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     ...(config.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
   ]);
   const fixture = config.fixture;
+  const directUpload = !config.upstreams?.uploadServiceUrl || Boolean(fixture);
+  // Delegated and resumable uploads can leave originals upstream even with
+  // fallback reads disabled. An empty B2 prefix only proves absence in B2.
+  const uncoveredStorage = config.blobs.hasUncoveredStorage ||
+    Boolean(config.upstreams?.uploadServiceUrl);
   if (
     fixture &&
     (!HASH.test(fixture.hash) || !fixture.owners.length || fixture.owners.length > 4 ||
@@ -423,6 +494,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   }
 
   const now = config.now ?? (() => Math.floor(Date.now() / 1000));
+  let drainFinalizationsFirst = false;
   const fetcher = config.upstreams?.fetcher ?? fetch;
   const maxDirectUpload = config.maxDirectUploadBytes ?? config.maxUploadBytes ??
     DEFAULT_MAX_DIRECT_UPLOAD;
@@ -432,16 +504,349 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   const browserMaxAge = config.cache?.browserMaxAgeSecs ?? 300;
   const edgeMaxAge = config.cache?.edgeMaxAgeSecs ?? 86400;
 
-  async function listForVanish(owner: string, cursor: string | null) {
+  async function listForVanish(owner: string, cursor: string | null, limit = 100) {
     try {
-      return await config.catalog.list(owner, 100, cursor, {
+      return await config.catalog.list(owner, limit, cursor, {
         includeRestricted: true,
         includeQuarantined: true,
+        includeAllOwned: true,
       });
     } catch (err) {
       if (err instanceof Error && err.message === "invalid cursor") return null;
       throw err;
     }
+  }
+
+  async function reconcileCommittedDeleteCdn(
+    hash: string,
+    expectedRevision: number,
+    inlineCdnPurges: Map<string, Promise<void>>,
+  ): Promise<void> {
+    if (!config.purger || inlineCdnPurges.has(hash)) return;
+    try {
+      const latest = await config.catalog.get(hash, { backfill: false });
+      if (
+        latest &&
+        (latest.deletionRevision ?? latest.revision) === expectedRevision &&
+        latest.status === "deleted" &&
+        latest.owners.length === 0
+      ) {
+        const p = Promise.resolve().then(() => config.purger!.purgeHash(hash));
+        p.catch(() => {});
+        inlineCdnPurges.set(hash, p);
+      }
+    } catch {
+      // Catalog read also unavailable; retry/drain will invalidate.
+    }
+  }
+
+  // After an isolated failure a client cursor alone cannot tell us
+  // whether an earlier page still contains an owner. Look for one other
+  // entry. A partial or unavailable listing leaves verification pending.
+  async function hasOtherOwnership(owner: string, failedHash: string): Promise<boolean> {
+    let cursor: string | null = null;
+    for (let step = 0; step < 10; step++) {
+      const page = await listForVanish(owner, cursor, 2);
+      if (!page || page.items.some((row) => row.hash !== failedHash)) return true;
+      if (page.nextCursor === null) return false;
+      cursor = page.nextCursor;
+    }
+    return true;
+  }
+
+  type PurgeLimiters = {
+    fast: <T>(fn: () => Promise<T>) => Promise<T>;
+    b2: <T>(fn: () => Promise<T>) => Promise<T>;
+  };
+
+  function createConcurrencyLimiter(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
+    const cap = Math.max(1, max);
+    let active = 0;
+    const waiters: Array<() => void> = [];
+    return async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (active >= cap) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+      active++;
+      try {
+        return await fn();
+      } finally {
+        active--;
+        const next = waiters.shift();
+        if (next) next();
+      }
+    };
+  }
+
+  async function executePurgeItem(
+    item: PurgeItem,
+    completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    limits?: PurgeLimiters,
+  ): Promise<"completed" | "superseded" | "deferred" | "error"> {
+    const withFast = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.fast(fn) : fn();
+    const withB2 = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.b2(fn) : fn();
+    try {
+      // Validate the committed deletion and dispatch CDN invalidation under
+      // the fast limiter so blocked B2 erasures in the separate B2 limiter
+      // never stall CDN invalidation for other queued hashes.
+      const inlineCdn = inlineCdnPurges?.get(item.hash) ?? null;
+      const dispatched = await withFast(async (): Promise<
+        | { early: "superseded" | "deferred" }
+        | {
+          early: null;
+          currentRow: BlobRecord | null;
+          needsErasure: boolean;
+          cdnResult: { ok: true } | { ok: false; reason: unknown } | null;
+          b2Step: Promise<
+            | { ok: true; value: "erased" | "remaining" | "deferred" }
+            | { ok: false; reason: unknown }
+          >;
+        }
+      > => {
+        const currentRow = await config.catalog.get(item.hash, { backfill: false });
+        // A moderation delete can survive a restore and subsequent owner
+        // deletion. Only the attributed job may erase or acknowledge that
+        // tombstone, including its mandatory CDN purge.
+        if (
+          !item.vanishOwner && item.deleteB2 && currentRow?.deletionRevision !== undefined &&
+          isDetachedDeletion(currentRow)
+        ) {
+          await config.catalog.completePurge(item.id);
+          return { early: "superseded" };
+        }
+        // A B2 vanish job is visible before the metadata write. It is not
+        // safe to consume it until the last owner has actually been detached.
+        if (item.vanishOwner) {
+          // A job can outlive a successful erase and even a later repost
+          // and deletion. Match the original detachment, not the mutable
+          // revision of subsequent moderation and cleanup writes.
+          const superseded = item.deletionRevision !== undefined
+            ? currentRow && currentRow.revision >= item.deletionRevision &&
+              currentRow.deletionRevision !== item.deletionRevision
+            : currentRow?.owners.length &&
+              (item.reason === "owner_delete" || !currentRow.owners.includes(item.vanishOwner));
+          if (superseded) {
+            await config.catalog.completePurge(item.id);
+            return { early: "superseded" };
+          }
+          if (
+            !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
+            // An explicit owner DELETE may detach an old gated row. Keep
+            // its publication gate intact while draining that deletion.
+            (gateBlocksErasure(currentRow) && item.reason !== "owner_delete")
+          ) {
+            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+            return { early: "deferred" };
+          }
+        }
+        // Once deletion has committed, start CDN invalidation immediately so
+        // quarantine-hold read failures, active holds, uncovered storage, or
+        // slow/blocked/failing B2 erasures never delay revoking cached copies.
+        // Keep physical erasure fail-closed and retain cleanupPending and the
+        // durable purge job until both B2 erasure and CDN purge succeed.
+        const needsErasure = item.deleteB2 &&
+          (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
+        const b2Step: Promise<
+          | { ok: true; value: "erased" | "remaining" | "deferred" }
+          | { ok: false; reason: unknown }
+        > = needsErasure
+          ? withB2(async (): Promise<"erased" | "remaining" | "deferred"> => {
+            if (
+              uncoveredStorage || currentRow?.held ||
+              (!item.vanishOwner && currentRow && mayStillWrite(currentRow))
+            ) {
+              return "deferred";
+            }
+            const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
+            if (currentHolds.length > 0) {
+              return "deferred";
+            }
+            if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
+            const res = await config.blobs.deletePrefix(item.hash, async () => {
+              // Run revision and hold checks sequentially so each B2 erasure
+              // worker issues at most one fetch at a time.
+              const latest = await config.catalog.get(item.hash, { backfill: false });
+              if ((latest?.revision ?? null) !== (currentRow?.revision ?? null)) return false;
+              const holds = await config.catalog.getQuarantineHolds(item.hash);
+              return holds.length === 0;
+            });
+            return res.remaining ? "remaining" : "erased";
+          }).then(
+            (value) => ({ ok: true as const, value }),
+            (reason) => ({ ok: false as const, reason }),
+          )
+          : Promise.resolve({ ok: true as const, value: "erased" as const });
+
+        if (inlineCdn) {
+          return { early: null, currentRow, needsErasure, cdnResult: null, b2Step };
+        }
+        let cdnResult: { ok: true } | { ok: false; reason: unknown };
+        try {
+          if (!config.purger) throw new Error("CDN purge unavailable");
+          await config.purger.purgeHash(item.hash);
+          cdnResult = { ok: true };
+        } catch (reason) {
+          cdnResult = { ok: false, reason };
+        }
+        return { early: null, currentRow, needsErasure, cdnResult, b2Step };
+      });
+
+      if (dispatched.early !== null) return dispatched.early;
+      const { currentRow, needsErasure, b2Step } = dispatched;
+      const cdnResult = dispatched.cdnResult ?? await inlineCdn!.then(
+        () => ({ ok: true as const }),
+        (reason) => ({ ok: false as const, reason }),
+      );
+      const b2Result = await b2Step;
+      if (!cdnResult.ok) throw cdnResult.reason;
+      if (!b2Result.ok) throw b2Result.reason;
+      if (b2Result.value === "remaining" || b2Result.value === "deferred") {
+        await withFast(() =>
+          config.catalog.deferPurge(
+            item.id,
+            item.attempts + 1,
+            now() + (b2Result.value === "remaining" ? 5 : 60),
+          )
+        );
+        return "deferred";
+      }
+      const allowB2Delete = needsErasure;
+      return await withFast(async () => {
+        if (allowB2Delete) {
+          if (currentRow) {
+            if (
+              !await config.catalog.cas(item.hash, currentRow.revision, {
+                ...currentRow,
+                revision: currentRow.revision + 1,
+                cleanupPending: false,
+              }, { requireUnquarantined: true, retireSubtitles: true })
+            ) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
+            // The cleanup CAS is the single durable transition confirming
+            // physical absence, subtitle retirement, and CDN purge. Credit it
+            // even if removing the queue entry fails. Retries see
+            // cleanupPending=false and cannot claim the same physical deletion
+            // again.
+            completedHashes?.add(item.hash);
+          } else {
+            const latest = await config.catalog.get(item.hash, { backfill: false });
+            if (latest !== null) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
+            const holds = await config.catalog.getQuarantineHolds(item.hash);
+            if (holds.length > 0) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+              return "deferred";
+            }
+            const subRes = await config.catalog.deleteSubtitleJobs?.(item.hash);
+            if (subRes?.remaining) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
+          }
+        }
+        await config.catalog.completePurge(item.id);
+        // Retrying an acknowledgement after cleanup must not count (or erase)
+        // a second generation that may already be uploading.
+        return item.vanishOwner && !allowB2Delete ? "superseded" : "completed";
+      });
+    } catch {
+      const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
+      // The original job stays durable if scheduling fails. Continue the
+      // batch and report this attempt once even if the queue is unavailable.
+      try {
+        await withFast(() =>
+          config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff)
+        );
+      } catch {
+        return "error";
+      }
+      return "error";
+    }
+  }
+
+  // An interrupted B2 tombstone PUT can leave several durable jobs for
+  // one deletion revision. Never spend a second physical batch on it in
+  // the same request. Each job still needs its own acknowledgement.
+  function purgeBatch(
+    completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    limits?: PurgeLimiters,
+  ) {
+    const outcomes = new Map<string, Awaited<ReturnType<typeof executePurgeItem>>>();
+    return async (item: PurgeItem) => {
+      if (!item.vanishOwner || item.deletionRevision === undefined) {
+        return executePurgeItem(item, completedHashes, inlineCdnPurges, limits);
+      }
+      const key = `${item.hash}:${item.deletionRevision}`;
+      const prior = outcomes.get(key);
+      if (!prior) {
+        const result = await executePurgeItem(item, completedHashes, inlineCdnPurges, limits);
+        outcomes.set(key, result);
+        return result;
+      }
+      const withFast = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.fast(fn) : fn();
+      try {
+        if (prior === "completed" || prior === "superseded") {
+          await withFast(() => config.catalog.completePurge(item.id));
+          return "superseded";
+        }
+        await withFast(() => config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5));
+        return prior;
+      } catch {
+        return "error";
+      }
+    };
+  }
+
+  // Schedule validated CDN invalidations and B2 erasures on separate bounded
+  // concurrency limiters (max 4 fast + max 4 B2 <= 8 simultaneous fetches,
+  // within Bunny's 10-concurrent-fetch limit) so occupied or blocked B2 erasure
+  // workers never delay CDN invalidation for remaining queued hashes, while
+  // keeping duplicate jobs for the same hash strictly sequential.
+  async function runPurgeBatch(
+    items: readonly PurgeItem[],
+    completedHashes?: Set<string>,
+    inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    shared?: {
+      limits: PurgeLimiters;
+      run: ReturnType<typeof purgeBatch>;
+      perHashChain: Map<string, Promise<void>>;
+    },
+  ): Promise<Array<{ item: PurgeItem; outcome: Awaited<ReturnType<typeof executePurgeItem>> }>> {
+    const limits: PurgeLimiters = shared?.limits ?? {
+      fast: createConcurrencyLimiter(4),
+      b2: createConcurrencyLimiter(4),
+    };
+    const run = shared?.run ?? purgeBatch(completedHashes, inlineCdnPurges, limits);
+    const perHashChain = shared?.perHashChain ?? new Map<string, Promise<void>>();
+    const groups = new Map<string, PurgeItem[]>();
+    for (const item of items) {
+      const group = groups.get(item.hash);
+      if (group) group.push(item);
+      else groups.set(item.hash, [item]);
+    }
+    const results: Array<{
+      item: PurgeItem;
+      outcome: Awaited<ReturnType<typeof executePurgeItem>>;
+    }> = [];
+    await Promise.all(
+      Array.from(groups.entries(), ([hash, group]) => {
+        const prev = perHashChain.get(hash) ?? Promise.resolve();
+        const next = prev.then(async () => {
+          for (const item of group) {
+            results.push({ item, outcome: await run(item) });
+          }
+        });
+        perHashChain.set(hash, next);
+        return next;
+      }),
+    );
+    return results;
   }
 
   async function bestEffortPurge(hash: string, reason: string, deleteB2 = false): Promise<void> {
@@ -678,7 +1083,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     return out;
   }
 
-  async function checkUpload(hash: string, actorPubkey: string): Promise<{
+  async function checkUpload(hash: string, actorPubkey: string, direct = false): Promise<{
     existing: BlobRecord | null;
     blocked: "forbidden" | "unavailable" | null;
   }> {
@@ -695,7 +1100,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     ) {
       return { existing, blocked: "forbidden" };
     }
-    return { existing, blocked: isUploadUnavailable(existing) ? "unavailable" : null };
+    return {
+      existing,
+      blocked: isUploadUnavailable(existing, direct, actorPubkey) ? "unavailable" : null,
+    };
   }
 
   async function triggerModerationScan(hash: string, pubkey: string): Promise<void> {
@@ -1054,12 +1462,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     if (old?.status === "restricted" && !old.owners.includes(owner)) {
       return jsonResp(403, { error: "content blocked" });
     }
-    if (isUploadUnavailable(old)) {
+    if (isUploadUnavailable(old, true, owner)) {
       return uploadUnavailable("parent unavailable");
     }
 
     // Deduplicate existing live blobs without rewriting storage bytes.
-    if (old && old.status !== "deleted") {
+    if (old && old.status !== "deleted" && !old.gate) {
       const deduped: BlobRecord = {
         ...old,
         revision: old.revision + 1,
@@ -1073,16 +1481,42 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
 
     const contentType = req.headers.get("content-type")?.trim() || "application/octet-stream";
+    return await publishStoredBlob(
+      "upload",
+      hash,
+      owner,
+      body,
+      contentType,
+      encodingRequested,
+      old?.revision ?? null,
+    );
+  }
+
+  async function publishStoredBlob(
+    source: "upload" | "mirror",
+    hash: string,
+    owner: string,
+    body: Uint8Array<ArrayBuffer>,
+    contentType: string,
+    encodingRequested: boolean,
+    previousRevision: number | null,
+  ): Promise<Response> {
     const isVideo = isVideoMimeType(contentType);
     const isTranscribable = isTranscribableMimeType(contentType);
-    const gate = crypto.randomUUID();
+    const mirror = source === "mirror";
+    const unavailable = (error: string) =>
+      mirror ? jsonResp(409, { error }) : uploadUnavailable(error);
+    const gate = `${source}:${crypto.randomUUID()}`;
+    const publication = { gate };
     const row: BlobRecord = {
-      revision: (old?.revision ?? 0) + 1,
+      revision: (previousRevision ?? 0) + 1,
       hash,
       size: body.length,
       type: contentType,
       uploaded: now(),
-      owners: [],
+      // Index the owner before writing so vanish remains pending
+      // until the write settles. The gate hides it from ordinary readers.
+      owners: [owner],
       status: "pending",
       ageRestricted: false,
       held: false,
@@ -1094,20 +1528,34 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     };
 
     if (
-      !await config.catalog.cas(hash, old?.revision ?? null, row, { requireUnquarantined: true })
+      !await config.catalog.cas(hash, previousRevision, row, {
+        requireUnquarantined: true,
+        publication,
+      })
     ) {
-      return uploadUnavailable("concurrent parent change");
+      return unavailable("concurrent parent change");
     }
 
-    // Any lost storage reply retains the gate — never silently cleared.
-    await config.blobs.write(hash, body, row.type);
+    // Only a confirmed outcome lets cleanup proceed. An ambiguous reply
+    // retains the live gate for offline reconciliation.
+    try {
+      await config.blobs.write(hash, body, row.type);
+    } catch (error) {
+      if (error instanceof StorageWriteRejected) {
+        await withdrawSettledWrite(config.catalog, hash, publication);
+      }
+      throw error;
+    }
 
     const current = await config.catalog.get(hash);
     if (
       !current || current.revision !== row.revision || current.gate !== gate ||
       current.status === "deleted" || current.held
     ) {
-      return uploadUnavailable("publication withdrawn");
+      if (current?.gate === gate) {
+        await withdrawSettledWrite(config.catalog, hash, publication, current.revision);
+      }
+      return unavailable("publication withdrawn");
     }
 
     const ready: BlobRecord = {
@@ -1116,13 +1564,19 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       gate: null,
       owners: [...new Set([...current.owners, owner])],
     };
-    if (!await config.catalog.cas(hash, current.revision, ready, { requireUnquarantined: true })) {
-      return uploadUnavailable("publication changed");
+    if (
+      !await config.catalog.cas(hash, current.revision, ready, {
+        requireUnquarantined: true,
+        publication,
+      })
+    ) {
+      await withdrawSettledWrite(config.catalog, hash, publication);
+      return unavailable("publication changed");
     }
-    if (isVideo) {
+    if (!mirror && isVideo) {
       await triggerModerationScan(hash, owner);
     }
-    return jsonResp(201, buildDescriptor(ready, origin));
+    return jsonResp(mirror ? 200 : 201, buildDescriptor(ready, origin));
   }
 
   async function route(req: Request): Promise<Response> {
@@ -1285,14 +1739,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               },
             });
           }
-          if (isUploadUnavailable(existing)) {
+          if (isUploadUnavailable(existing, directUpload)) {
             return new Response(null, {
               status: 409,
               headers: { ...capHeaders, "x-reason": "Parent unavailable" },
             });
           }
           if (
-            existing &&
+            existing && !existing.gate &&
             existing.status !== "deleted" &&
             existing.status !== "restricted"
           ) {
@@ -1400,7 +1854,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const deletionRevisions = new Map<string, number>();
       for (const candidate of precheckHashes) {
-        const { existing, blocked } = await checkUpload(candidate, auth.pubkey);
+        const { existing, blocked } = await checkUpload(
+          candidate,
+          auth.pubkey,
+          directUpload,
+        );
         if (blocked === "forbidden") {
           return jsonResp(403, { error: "content blocked" });
         }
@@ -1798,10 +2256,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !/^[a-z]{2}(?:-[a-z0-9]{2,8})?$/.test(lang)) {
         return jsonResp(400, { error: "invalid video_sha256 or lang" });
       }
-      const blob = await config.catalog.get(hash);
+      let blob = await config.catalog.get(hash);
       const holds = blob ? await config.catalog.getQuarantineHolds(hash) : [];
       if (
-        !blob || blob.status === "deleted" || blob.status === "banned" || blob.held ||
+        !blob || blob.gate !== null || blob.status === "deleted" || blob.status === "banned" ||
+        blob.held ||
         holds.length > 0
       ) {
         return jsonResp(404, { error: "video not found" });
@@ -1809,9 +2268,37 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!isAdmin && (!callerPubkey || !blob.owners.includes(callerPubkey))) {
         return jsonResp(403, { error: "owner or admin authorization required" });
       }
+      // In copy-on-write Fastly KV overlay mode, promote the legacy row
+      // conditionally before guarding subtitle creation against a primary revision.
+      if (blob.revision === 0) {
+        const promoted: BlobRecord = { ...blob, revision: 1 };
+        const inserted = await config.catalog.cas(hash, 0, promoted, {
+          requireUnquarantined: true,
+        });
+        if (inserted) {
+          blob = promoted;
+        } else {
+          blob = await config.catalog.get(hash);
+          const refreshedHolds = blob ? await config.catalog.getQuarantineHolds(hash) : [];
+          if (
+            !blob || blob.revision === 0 || blob.gate !== null || blob.status === "deleted" ||
+            blob.status === "banned" || blob.held || refreshedHolds.length > 0
+          ) {
+            return jsonResp(404, { error: "video not found" });
+          }
+          if (!isAdmin && (!callerPubkey || !blob.owners.includes(callerPubkey))) {
+            return jsonResp(403, { error: "owner or admin authorization required" });
+          }
+        }
+      }
       const existing = await config.catalog.getSubtitleByHash(hash, lang);
       if (existing && !body.force && existing.status !== "failed") {
-        return jsonResp(200, existing);
+        // Confirm the canonical by-job record exists before reusing; recover
+        // any pre-existing partial by-hash entry whose by-job record is absent.
+        const existingById = await config.catalog.getSubtitleJob(existing.job_id);
+        if (existingById) {
+          return jsonResp(200, existingById);
+        }
       }
       const ts = now();
       const job: SubtitleJob = {
@@ -1824,7 +2311,24 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         created_at: ts,
         updated_at: ts,
       };
-      await config.catalog.upsertSubtitleJob(job);
+      const created = await config.catalog.upsertSubtitleJob(job, {
+        expectedRevision: blob.revision,
+        requireUnquarantined: true,
+      });
+      if (!created) {
+        const latest = await config.catalog.get(hash, { backfill: false });
+        const latestHolds = latest ? await config.catalog.getQuarantineHolds(hash) : [];
+        if (
+          !latest || latest.gate !== null || latest.status === "deleted" ||
+          latest.status === "banned" || latest.held || latestHolds.length > 0
+        ) {
+          return jsonResp(404, { error: "video not found" });
+        }
+        if (!isAdmin && (!callerPubkey || !latest.owners.includes(callerPubkey))) {
+          return jsonResp(403, { error: "owner or admin authorization required" });
+        }
+        return jsonResp(409, { error: "video changed; retry subtitle request" });
+      }
       return jsonResp(202, job);
     }
     if (path.startsWith("/v1/subtitles/jobs/") && method === "GET") {
@@ -1921,6 +2425,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "not found" });
       if (!row.owners.includes(owner)) return jsonResp(403, { error: "owner mismatch" });
+      // A live write can still land after a delete. Legacy gated rows
+      // remain eligible for explicit cleanup.
+      if (mayStillWrite(row)) {
+        return jsonResp(409, { error: "publication pending" });
+      }
       const holds = await config.catalog.getQuarantineHolds(hash);
       if (row.held || holds.length > 0) {
         return jsonResp(403, { error: "content under legal hold or quarantine" });
@@ -1940,13 +2449,38 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           ? true
           : undefined,
       };
-      if (
-        !await config.catalog.cas(row.hash, row.revision, next, {
+      const inlineCdnPurges = new Map<string, Promise<void>>();
+      let applied: boolean;
+      try {
+        applied = await config.catalog.cas(row.hash, row.revision, next, {
           requireUnquarantined: true,
-          purge: last ? { reason: "owner_delete", deleteB2: true, createdAt: now() } : undefined,
-        })
-      ) {
+          onCommitted: last && config.purger
+            ? () => {
+              if (!inlineCdnPurges.has(row.hash)) {
+                const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                p.catch(() => {});
+                inlineCdnPurges.set(row.hash, p);
+              }
+            }
+            : undefined,
+          purge: last
+            ? { reason: "owner_delete", deleteB2: true, createdAt: now(), vanishOwner: owner }
+            : undefined,
+        });
+      } catch (err) {
+        if (last) {
+          await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+        }
+        if (inlineCdnPurges.size > 0) {
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
+        throw err;
+      }
+      if (!applied) {
         return jsonResp(409, { error: "concurrent parent change" });
+      }
+      if (inlineCdnPurges.size > 0) {
+        await Promise.allSettled(inlineCdnPurges.values());
       }
       return jsonResp(202, { status: last ? "cleanup_pending" : "reference_removed" });
     }
@@ -1961,51 +2495,169 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return jsonResp(401, { error: "invalid vanish authorization" });
       }
       const cursor = url.searchParams.get("cursor");
-      const page = await listForVanish(owner, cursor);
-      if (!page) return jsonResp(400, { error: "invalid cursor" });
-      let erased = 0;
-      let unlinked = 0;
-      let skippedHeld = 0;
-      let casSkipped = false;
-      for (const row of page.items) {
-        const holds = await config.catalog.getQuarantineHolds(row.hash);
-        if (row.held || holds.length > 0) {
-          skippedHeld++;
-          continue;
-        }
-        const owners = row.owners.filter((k) => k !== owner);
-        const last = owners.length === 0;
-        const next: BlobRecord = {
-          ...row,
-          owners,
-          revision: row.revision + 1,
-          status: last ? "deleted" : row.status,
-          cleanupPending: last || row.cleanupPending,
-          deletedAt: last ? now() : row.deletedAt,
-          ownerDeleted: undefined,
-        };
-        if (
-          await config.catalog.cas(row.hash, row.revision, next, {
-            requireUnquarantined: true,
-            purge: last ? { reason: "user_vanish", deleteB2: true, createdAt: now() } : undefined,
-          })
-        ) {
-          if (last) {
-            erased++;
-          } else {
-            unlinked++;
-          }
-        } else {
-          casSkipped = true;
+      let revisit = false;
+      let scanCursor = cursor;
+      if (cursor?.startsWith("r:")) {
+        revisit = true;
+        scanCursor = cursor.slice(2);
+        if (!scanCursor || scanCursor.startsWith("r:")) {
+          return jsonResp(400, { error: "invalid cursor" });
         }
       }
+      // Phase 2 of user vanish: drain deferred owner-index/version cleanup
+      // independently after the live owner scan has reached the end.
+      if (scanCursor?.startsWith("v:")) {
+        if (!config.catalog.drainOwnerIndexCleanup) {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        let drained: Awaited<ReturnType<NonNullable<Catalog["drainOwnerIndexCleanup"]>>>;
+        try {
+          drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, scanCursor);
+        } catch (err) {
+          if (err instanceof Error && err.message === "invalid cursor") {
+            return jsonResp(400, { error: "invalid cursor" });
+          }
+          throw err;
+        }
+        const moreCleanup = drained.nextVersionCursor !== null ||
+          drained.pendingHashes.length > 0 || drained.pendingMalformedKeys.length > 0;
+        const nextCleanupCursor = drained.nextVersionCursor ?? scanCursor;
+        return jsonResp(202, {
+          pubkey: owner,
+          erased: 0,
+          unlinked: drained.completedUnlinkHashes.length,
+          skipped_held: 0,
+          remaining: moreCleanup || revisit,
+          next_cursor: moreCleanup
+            ? (revisit ? `r:${nextCleanupCursor}` : nextCleanupCursor)
+            : null,
+        });
+      }
+      const page = await listForVanish(owner, scanCursor);
+      if (!page) return jsonResp(400, { error: "invalid cursor" });
+      let erased = 0;
+      const completedUnlinkHashes = new Set<string>(page.completedUnlinkHashes ?? []);
+      const pendingCleanupHashes = new Set<string>(page.pendingIndexCleanupHashes ?? []);
+      const pendingMalformedKeys = new Set<string>(page.pendingMalformedKeys ?? []);
+      const inlineCdnPurges = new Map<string, Promise<void>>();
+      let skippedHeld = 0;
+      let sawGated = false;
+      let casSkipped = false;
+      try {
+        for (const row of page.items) {
+          if (
+            row.held || (await config.catalog.getQuarantineHolds(row.hash)).length > 0
+          ) {
+            skippedHeld++;
+            continue;
+          }
+          if (gateBlocksErasure(row)) {
+            skippedHeld++;
+            sawGated = true;
+            continue;
+          }
+          const owners = row.owners.filter((k) => k !== owner);
+          const last = owners.length === 0;
+          let ownerIndexDeferred = false;
+          const next: BlobRecord = {
+            ...row,
+            owners,
+            revision: row.revision + 1,
+            status: last ? "deleted" : row.status,
+            cleanupPending: last || row.cleanupPending,
+            deletedAt: last ? now() : row.deletedAt,
+            ownerDeleted: undefined,
+          };
+          let applied: boolean;
+          try {
+            applied = await config.catalog.cas(row.hash, row.revision, next, {
+              requireUnquarantined: true,
+              onCommitted: last && config.purger
+                ? () => {
+                  if (!inlineCdnPurges.has(row.hash)) {
+                    const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                    p.catch(() => {});
+                    inlineCdnPurges.set(row.hash, p);
+                  }
+                }
+                : undefined,
+              onOwnerIndexDeferred: () => {
+                ownerIndexDeferred = true;
+              },
+              purge: last
+                ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
+                : undefined,
+            });
+          } catch (err) {
+            if (last) {
+              await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+            }
+            throw err;
+          }
+          if (applied) {
+            if (last) {
+              erased++;
+              if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+            } else if (ownerIndexDeferred) {
+              pendingCleanupHashes.add(row.hash);
+            } else {
+              completedUnlinkHashes.add(row.hash);
+            }
+          } else {
+            casSkipped = true;
+          }
+        }
+      } finally {
+        if (inlineCdnPurges.size > 0) {
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
+      }
+      const needsRevisit = revisit || sawGated;
+      if (casSkipped) {
+        return jsonResp(202, {
+          pubkey: owner,
+          erased,
+          unlinked: completedUnlinkHashes.size,
+          skipped_held: skippedHeld,
+          remaining: true,
+          next_cursor: scanCursor !== null && needsRevisit ? `r:${scanCursor}` : scanCursor,
+        });
+      }
+      if (page.nextCursor !== null) {
+        return jsonResp(202, {
+          pubkey: owner,
+          erased,
+          unlinked: completedUnlinkHashes.size,
+          skipped_held: skippedHeld,
+          remaining: true,
+          next_cursor: needsRevisit ? `r:${page.nextCursor}` : page.nextCursor,
+        });
+      }
+      // Live owner scan finished. Run the first page of deferred/version cleanup
+      // and hand back an explicit "v:..." cursor only if more cleanup remains.
+      let nextVersionCursor: string | null = null;
+      if (config.catalog.drainOwnerIndexCleanup) {
+        const drained = await config.catalog.drainOwnerIndexCleanup(owner, 10, null);
+        for (const h of drained.completedUnlinkHashes) {
+          pendingCleanupHashes.delete(h);
+          completedUnlinkHashes.add(h);
+        }
+        for (const h of drained.pendingHashes) pendingCleanupHashes.add(h);
+        for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
+        nextVersionCursor = drained.nextVersionCursor;
+      }
+      const hasPendingCleanup = nextVersionCursor !== null || pendingCleanupHashes.size > 0 ||
+        pendingMalformedKeys.size > 0;
+      const nextCleanupCursor = nextVersionCursor ?? "v:";
       return jsonResp(202, {
         pubkey: owner,
         erased,
-        unlinked,
+        unlinked: completedUnlinkHashes.size,
         skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || casSkipped,
-        next_cursor: casSkipped ? cursor : page.nextCursor,
+        remaining: hasPendingCleanup || needsRevisit,
+        next_cursor: hasPendingCleanup
+          ? (needsRevisit ? `r:${nextCleanupCursor}` : nextCleanupCursor)
+          : null,
       });
     }
 
@@ -2085,34 +2737,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       ) {
         return jsonResp(403, { error: "content blocked" });
       }
-      if (existing?.status === "deleted" || existing?.gate) {
-        return jsonResp(409, { error: "parent unavailable" });
-      }
-      if (!existing) {
+      if (!existing || canRetryWithdrawal(existing, owner)) {
         const mime = remote.headers.get("content-type")?.trim() || "application/octet-stream";
-        const isVideo = isVideoMimeType(mime);
-        const isTranscribable = isTranscribableMimeType(mime);
-        await config.blobs.write(hash, bytes, mime);
-        const rec: BlobRecord = {
-          revision: 1,
+        return await publishStoredBlob(
+          "mirror",
           hash,
-          size: bytes.length,
-          type: mime,
-          uploaded: now(),
-          owners: [owner],
-          status: "pending",
-          ageRestricted: false,
-          held: false,
-          gate: null,
-          cleanupPending: false,
-          videoEncodingAllowed: encodingRequested && isVideo,
-          transcodeStatus: isVideo ? "pending" : undefined,
-          transcriptStatus: isTranscribable ? "pending" : undefined,
-        };
-        if (!await config.catalog.cas(hash, null, rec, { requireUnquarantined: true })) {
-          return jsonResp(409, { error: "concurrent parent change" });
-        }
-        return jsonResp(200, buildDescriptor(rec, origin));
+          owner,
+          bytes,
+          mime,
+          encodingRequested,
+          existing?.revision ?? null,
+        );
+      }
+      if (existing.status === "deleted" || existing.gate) {
+        return jsonResp(409, { error: "parent unavailable" });
       }
       const needsOwner = !existing.owners.includes(owner);
       const needsRestrict = !encodingRequested && existing.videoEncodingAllowed !== false;
@@ -2154,6 +2792,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !body.status) return jsonResp(400, { error: "invalid payload" });
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "blob not found" });
+      if (isUnpublished(row)) return uploadUnavailable("publication pending");
       if (
         typeof row.transcodeGeneration === "number" &&
         typeof body.generation === "number" &&
@@ -2196,6 +2835,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !body.status) return jsonResp(400, { error: "invalid payload" });
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "blob not found" });
+      if (isUnpublished(row)) return uploadUnavailable("publication pending");
       if (
         typeof row.transcriptGeneration === "number" &&
         typeof body.generation === "number" &&
@@ -2247,6 +2887,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (existing?.held || existing?.status === "banned") {
           return jsonResp(403, { error: "content blocked" });
         }
+        if (existing?.gate) return jsonResp(409, { error: "publication pending" });
+        if (isDetachedDeletion(existing)) return jsonResp(409, { error: "owner removed" });
         const rec: BlobRecord = existing
           ? {
             ...existing,
@@ -2284,71 +2926,223 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const maxParam = Number(url.searchParams.get("max") ?? "5");
       const limit = Number.isInteger(maxParam) && maxParam > 0 ? Math.min(maxParam, 25) : 5;
-      const due = await config.catalog.listDuePurges(now(), limit);
       let completed = 0;
       let deferred = 0;
-      let skippedHeld = 0;
-      for (const item of due) {
-        try {
-          const currentRow = await config.catalog.get(item.hash);
-          const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
-          const waitingForHoldRelease = item.deleteB2 &&
-            ((!currentRow && currentHolds.length > 0) ||
-              (currentRow?.status === "deleted" &&
-                currentRow.cleanupPending &&
-                (currentRow.held || currentHolds.length > 0)));
-          const allowB2Delete = item.deleteB2 &&
-            currentHolds.length === 0 &&
-            (!currentRow ||
-              (!currentRow.held && currentRow.status === "deleted" && currentRow.cleanupPending));
-          if (item.deleteB2 && !allowB2Delete) {
-            skippedHeld++;
-          } else if (allowB2Delete) {
-            if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
-            const res = await config.blobs.deletePrefix(item.hash, async () => {
-              const [latest, holds] = await Promise.all([
-                config.catalog.get(item.hash),
-                config.catalog.getQuarantineHolds(item.hash),
-              ]);
-              return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
-                holds.length === 0;
-            });
-            if (res.remaining) {
-              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-              deferred++;
-              continue;
-            }
-          }
-          if (config.purger) {
-            await config.purger.purgeHash(item.hash);
-          }
-          if (waitingForHoldRelease) {
-            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+      let errors = 0;
+      const failedDrainIds = new Set<string>();
+
+      const recordDrained = (
+        drained: Awaited<ReturnType<typeof runPurgeBatch>>,
+      ) => {
+        for (const { item, outcome } of drained) {
+          if (outcome === "completed" || outcome === "superseded") {
+            completed++;
+          } else if (outcome === "error") {
+            errors++;
             deferred++;
-            continue;
+            failedDrainIds.add(String(item.id));
+          } else {
+            deferred++;
           }
-          if (allowB2Delete && currentRow) {
-            if (
-              !await config.catalog.cas(item.hash, currentRow.revision, {
-                ...currentRow,
-                revision: currentRow.revision + 1,
-                cleanupPending: false,
-              })
-            ) {
-              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-              deferred++;
-              continue;
-            }
-          }
-          await config.catalog.completePurge(item.id);
-          completed++;
+        }
+      };
+
+      const hasFinalizations = Boolean(config.catalog.drainPurgeFinalizations);
+      if (!hasFinalizations) {
+        let due: PurgeItem[];
+        try {
+          due = await config.catalog.listDuePurges(now(), limit);
         } catch {
-          const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
-          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+          return jsonResp(503, { result: 0, pending: 0, errors: 1, unknown: 0 });
+        }
+        recordDrained(await runPurgeBatch(due));
+        return jsonResp(200, { result: completed, pending: deferred, errors, unknown: 0 });
+      }
+
+      if (limit === 1) {
+        // Persist turn priority across cold handler instances when only one work
+        // slot is requested so neither queue can starve the other. Surface
+        // checkpoint failures instead of silently falling back to one queue.
+        let turn: "due" | "finalizations";
+        if (config.catalog.nextDrainTurn) {
+          try {
+            turn = await config.catalog.nextDrainTurn();
+          } catch {
+            return jsonResp(503, { result: 0, pending: 0, errors: 1, unknown: 0 });
+          }
+        } else {
+          turn = drainFinalizationsFirst ? "finalizations" : "due";
+          drainFinalizationsFirst = !drainFinalizationsFirst;
+        }
+        let remainingBudget = 1;
+        if (turn === "finalizations") {
+          try {
+            const finalized = await config.catalog.drainPurgeFinalizations!(1, undefined, 1);
+            completed += finalized.completed;
+            deferred += finalized.pending;
+            errors += finalized.errors;
+            remainingBudget = Math.max(0, remainingBudget - finalized.attempted);
+          } catch {
+            errors++;
+            deferred++;
+            remainingBudget = 0;
+          }
+        }
+        if (remainingBudget > 0) {
+          let due: PurgeItem[];
+          try {
+            due = await config.catalog.listDuePurges(now(), 1);
+          } catch {
+            return jsonResp(503, {
+              result: completed,
+              pending: deferred,
+              errors: errors + 1,
+              unknown: 0,
+            });
+          }
+          const drained = await runPurgeBatch(due);
+          remainingBudget = Math.max(0, remainingBudget - drained.length);
+          recordDrained(drained);
+        }
+        if (turn === "due" && remainingBudget > 0) {
+          try {
+            const finalized = await config.catalog.drainPurgeFinalizations!(1, failedDrainIds, 1);
+            completed += finalized.completed;
+            deferred += finalized.pending;
+            errors += finalized.errors;
+          } catch {
+            errors++;
+            deferred++;
+          }
+        }
+        return jsonResp(200, { result: completed, pending: deferred, errors, unknown: 0 });
+      }
+
+      // List up to `limit` due jobs once up front so no job can ever be
+      // attempted twice in one request and unused finalization slots can
+      // dispatch overflow due jobs immediately without waiting for paused B2
+      // erasures. Mixed execution enforces <= 4 active items and <= 4 concurrent
+      // storage/CDN operations (2 fast/CDN + 1 B2 erasure + 1 finalization).
+      const finAllowance = limit <= 5 ? 1 : Math.min(2, Math.floor(limit / 3));
+      const dueAllowance = limit - finAllowance;
+      let dueListFailed = false;
+      const dueAll: PurgeItem[] = [];
+      const allDueIds = new Set<string>();
+      try {
+        for (const item of await config.catalog.listDuePurges(now(), limit)) {
+          const idKey = String(item.id);
+          if (allDueIds.has(idKey)) continue;
+          allDueIds.add(idKey);
+          dueAll.push(item);
+          if (dueAll.length >= limit) break;
+        }
+      } catch {
+        dueListFailed = true;
+      }
+
+      if (!dueListFailed && dueAll.length === 0) {
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations!(limit);
+          completed += finalized.completed;
+          deferred += finalized.pending;
+          errors += finalized.errors;
+        } catch {
+          errors++;
           deferred++;
         }
+        return jsonResp(200, {
+          result: completed,
+          pending: deferred,
+          errors,
+          unknown: 0,
+        });
       }
-      return jsonResp(200, { drained: due.length, completed, deferred, skipped_held: skippedHeld });
+
+      const duePrimary = dueAll.slice(0, dueAllowance);
+      const dueOverflow = dueAll.slice(dueAllowance);
+      const actualFinAllowance = dueListFailed ? finAllowance : limit - duePrimary.length;
+      const sharedLimits: PurgeLimiters = {
+        fast: createConcurrencyLimiter(2),
+        b2: createConcurrencyLimiter(1),
+      };
+      const sharedBatch = {
+        limits: sharedLimits,
+        run: purgeBatch(undefined, undefined, sharedLimits),
+        perHashChain: new Map<string, Promise<void>>(),
+      };
+
+      const dueTask = duePrimary.length > 0
+        ? (async () => {
+          recordDrained(await runPurgeBatch(duePrimary, undefined, undefined, sharedBatch));
+        })()
+        : Promise.resolve();
+
+      let dispatchedOverflow = 0;
+      const finTask = (async () => {
+        let finAttempted = actualFinAllowance;
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations!(
+            actualFinAllowance,
+            allDueIds,
+            1,
+          );
+          completed += finalized.completed;
+          deferred += finalized.pending;
+          errors += finalized.errors;
+          finAttempted = finalized.attempted;
+        } catch {
+          errors++;
+          deferred++;
+        }
+        // Immediately assign any unused finalization slots to overflow due jobs
+        // without waiting for unrelated paused B2 erasures in duePrimary.
+        const extraSlots = Math.max(0, limit - duePrimary.length - finAttempted);
+        if (!dueListFailed && extraSlots > 0 && dueOverflow.length > 0) {
+          const overflowBatch = dueOverflow.slice(0, extraSlots);
+          dispatchedOverflow = overflowBatch.length;
+          recordDrained(
+            await runPurgeBatch(
+              overflowBatch,
+              undefined,
+              undefined,
+              sharedBatch,
+            ),
+          );
+        }
+      })();
+
+      await Promise.all([dueTask, finTask]);
+      if (dueListFailed) {
+        return jsonResp(503, {
+          result: completed,
+          pending: deferred,
+          errors: errors + 1,
+          unknown: 0,
+        });
+      }
+      // If due jobs were deferred in dueOverflow (for example because finalizations
+      // consumed their reserved slots), checkpoint the due-purge scan right after
+      // the last attempted due job so subsequent drains advance to the unattempted
+      // overflow instead of starving it behind a repeatedly-failing earlier job.
+      if (dispatchedOverflow < dueOverflow.length) {
+        const lastAttempted = dispatchedOverflow > 0
+          ? dueOverflow[dispatchedOverflow - 1]
+          : duePrimary[duePrimary.length - 1];
+        if (lastAttempted && config.catalog.checkpointDuePurgeScan) {
+          try {
+            await config.catalog.checkpointDuePurgeScan(lastAttempted.id);
+          } catch {
+            errors++;
+            deferred++;
+          }
+        }
+      }
+      return jsonResp(200, {
+        result: completed,
+        pending: deferred,
+        errors,
+        unknown: 0,
+      });
     }
 
     // Admin & Moderation endpoints
@@ -2368,6 +3162,33 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
 
+      if (
+        isUnpublished(row) &&
+        (mapped === "active" || mapped === "pending")
+      ) {
+        return jsonResp(409, { error: "upload not published" });
+      }
+      if (isDetachedDeletion(row)) {
+        // Moderation may revoke repost permission without replacing the
+        // tombstone or interrupting an outstanding owner erasure.
+        if (!row.ownerDeleted || mapped === "active" || mapped === "pending") {
+          return jsonResp(409, { error: "owner removed" });
+        }
+        if (
+          !await config.catalog.cas(hash, row.revision, {
+            ...row,
+            revision: row.revision + 1,
+            ownerDeleted: undefined,
+            deleteReason: body.reason ?? row.deleteReason,
+          })
+        ) return jsonResp(409, { error: "concurrent update" });
+        return jsonResp(200, {
+          success: true,
+          sha256: hash,
+          old_status: row.status,
+          new_status: row.status,
+        });
+      }
       const oldStatus = row.status;
       const newStatus: BlobStatus = mapped === "delete" ? "deleted" : mapped;
       const needsPurge = newStatus !== "active" && newStatus !== "pending";
@@ -2453,6 +3274,23 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const row = await config.catalog.get(hash);
       if (!row) return jsonResp(404, { error: "Blob not found" });
+      if (isDetachedDeletion(row) || (row.status === "deleted" && isWithdrawn(row))) {
+        // Release the hold without restoring erased or unpublished media.
+        if (!row.held) return jsonResp(409, { error: "owner removed" });
+        if (
+          !await config.catalog.cas(hash, row.revision, {
+            ...row,
+            revision: row.revision + 1,
+            held: false,
+          })
+        ) {
+          return jsonResp(409, { error: "concurrent update" });
+        }
+        return jsonResp(200, { success: true, sha256: hash, status: "deleted" });
+      }
+      if (isUnpublished(row)) {
+        return jsonResp(409, { error: "upload not published" });
+      }
       const next: BlobRecord = {
         ...row,
         revision: row.revision + 1,
@@ -2516,7 +3354,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const hash = String(raw).toLowerCase();
         if (!HASH.test(hash)) continue;
         const row = await config.catalog.get(hash);
-        if (row && row.status === "pending" && !row.held) {
+        if (row && row.status === "pending" && !row.held && !row.gate) {
           if (
             await config.catalog.cas(hash, row.revision, {
               ...row,
@@ -2535,58 +3373,557 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!isAdminRequest(req, config.secrets)) {
         return jsonResp(401, { error: "Admin authentication required" });
       }
-      const body = await readJson<{ pubkey?: string }>(req);
+      const body = await readJson<{ pubkey?: string; reason?: string }>(req);
       const pubkey = body.pubkey?.toLowerCase() ?? "";
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
-      const cursor = url.searchParams.get("cursor");
-      const page = await listForVanish(pubkey, cursor);
-      if (!page) return jsonResp(400, { error: "invalid cursor" });
-      let erased = 0;
+      const reason = typeof body.reason === "string" ? body.reason : "Admin-initiated vanish";
+      const initial = {
+        pubkey,
+        reason,
+        vanished: false,
+        fully_deleted: 0,
+        unlinked: 0,
+        malformed_hash_exceptions: 0,
+        budget_refused: 0,
+      };
+      const completedHashes = new Set<string>();
+      const completedUnlinkHashes = new Set<string>();
+      const inlineCdnPurges = new Map<string, Promise<void>>();
+      const inlineCdnRevisions = new Map<string, number>();
+      const inlineCdnFailedRevisions = new Map<string, number>();
+      let purgeBatchStarted = false;
       let skippedHeld = 0;
-      let casSkipped = false;
-      for (const row of page.items) {
-        const holds = await config.catalog.getQuarantineHolds(row.hash);
-        if (row.held || holds.length > 0) {
-          skippedHeld++;
-          continue;
+      let malformed = 0;
+      const pendingCleanupHashes = new Set<string>();
+      const pendingMalformedKeys = new Set<string>();
+      let activeHash: string | undefined;
+      const countedDeletions = new Map<string, number>();
+      // A failed B2 write can leave an intent for a still-owned blob.
+      // Account for it once whether scanning or verifying a skipped prefix.
+      const countOwner = (row: BlobRecord) => {
+        if (row.owners.length === 1) countedDeletions.set(row.hash, row.revision + 1);
+      };
+      const failedHashes = new Set<string>();
+      const scanErrorHashes = new Set<string>();
+      const failedIds: PurgeItem["id"][] = [];
+      // If a later dependency fails, retain known work from earlier pages
+      // and the queue without counting the failed attempt as deferred.
+      const outstanding = new Set<string>();
+      const settleInlineCdnPurges = async () => {
+        if (inlineCdnPurges.size === 0) return;
+        const entries = Array.from(inlineCdnPurges.entries());
+        const settled = await Promise.allSettled(entries.map(([, p]) => p));
+        for (let i = 0; i < entries.length; i++) {
+          if (settled[i].status !== "rejected") continue;
+          const hash = entries[i][0];
+          failedHashes.add(hash);
+          outstanding.delete(hash);
+          const rev = inlineCdnRevisions.get(hash);
+          if (rev !== undefined) inlineCdnFailedRevisions.set(hash, rev);
         }
-        const owners = row.owners.filter((k) => k !== pubkey);
-        const last = owners.length === 0;
+      };
+      let anotherPage = false;
+      let unresolvedPrefix = false;
+      let remainingOwned = 0;
+      const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
+      let before: string | null = null;
+      let vanishLease: VanishLease | undefined;
+      try {
+        const explicitCursor = url.searchParams.get("cursor") || null;
+        const cursorless = explicitCursor === null;
         if (
-          await config.catalog.cas(
-            row.hash,
-            row.revision,
-            {
-              ...row,
-              owners,
-              revision: row.revision + 1,
-              status: last ? "deleted" : row.status,
-              cleanupPending: last || row.cleanupPending,
-              deletedAt: last ? now() : row.deletedAt,
-              ownerDeleted: undefined,
-            },
-            {
-              requireUnquarantined: true,
-              purge: last
-                ? { reason: "admin_vanish", deleteB2: true, createdAt: now() }
-                : undefined,
-            },
-          )
+          uncoveredStorage || config.catalog.vanishImportVerified === false ||
+          !config.catalog.listPendingVanishPurges || !config.catalog.countPendingVanish ||
+          !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
         ) {
-          if (last) {
-            erased++;
+          return jsonResp(503, { ...initial, pending: 0, errors: 1 });
+        }
+        // Serialize overlapping admin vanish requests per account so an older
+        // in-flight scan (including Fastly KV overlay kv: checkpoints) cannot
+        // recreate the account cursor after a newer request certifies 200.
+        if (config.catalog.acquireVanishLease) {
+          const acquired = await config.catalog.acquireVanishLease(pubkey, now());
+          if (!acquired) {
+            return jsonResp(202, {
+              ...initial,
+              pending: 1,
+              errors: 0,
+              erased: 0,
+              skipped_held: 0,
+              remaining: true,
+              next_cursor: explicitCursor,
+            });
           }
-        } else {
-          casSkipped = true;
+          vanishLease = acquired;
+        }
+        // Only a server checkpoint can attest that all previous pages were
+        // processed without skipping an owner. Never trust a client cursor for this.
+        before = await generation();
+        if (before === null) {
+          return jsonResp(202, {
+            ...initial,
+            pending: 1,
+            errors: 0,
+            erased: 0,
+            skipped_held: 0,
+            remaining: true,
+            next_cursor: explicitCursor,
+          });
+        }
+        const checkpoint = await config.catalog.getVanishCursor(pubkey);
+        const prefix = `clean:${before}:`;
+        const retryPrefix = "retry:";
+        const retryingFinalPage = cursorless
+          ? (checkpoint?.startsWith(retryPrefix) ?? false)
+          : checkpoint === retryPrefix + explicitCursor;
+        // Switching to an explicit continuation preserves the proof only
+        // when both the cursor and ownership generation match exactly.
+        const cleanPrefix = cursorless
+          ? checkpoint?.startsWith(prefix) ?? false
+          : checkpoint === prefix + explicitCursor;
+        const startCursor = cursorless
+          ? (cleanPrefix
+            ? checkpoint!.slice(prefix.length)
+            : retryingFinalPage
+            ? checkpoint!.slice(retryPrefix.length)
+            : checkpoint?.startsWith("clean:")
+            ? null
+            : checkpoint)
+          : explicitCursor;
+        // A raw checkpoint can follow earlier holds. If this scan fails,
+        // that prefix remains deferred until verification accounts for it.
+        unresolvedPrefix = startCursor !== null && !cleanPrefix;
+        let conflicts = 0;
+        let scheduledFinalPageRetry = false;
+        let scanCursor: string | null = startCursor;
+
+        // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
+        // Explicit-cursor callers advance one page; cursorless callers (like funnelcake-janitor)
+        // advance across leading empty pages within a bounded per-call budget and persist the
+        // resume cursor so retries never stall on empty or held prefix pages.
+        const maxSteps = cursorless ? 10 : 1;
+        const maxMutations = 10;
+        let attempts = 0;
+        let steps = 0;
+        while (steps < maxSteps) {
+          const pageLimit = maxMutations - attempts;
+          const page = await listForVanish(pubkey, scanCursor, pageLimit);
+          if (!page) {
+            if (cursorless && scanCursor !== null) {
+              await config.catalog.setVanishCursor(pubkey, null, now(), vanishLease);
+              scanCursor = null;
+              continue;
+            }
+            return jsonResp(400, { error: "invalid cursor" });
+          }
+          steps++;
+          malformed += page.malformedHashExceptions ?? 0;
+          for (const h of page.pendingIndexCleanupHashes ?? []) pendingCleanupHashes.add(h);
+          for (const k of page.pendingMalformedKeys ?? []) pendingMalformedKeys.add(k);
+          for (const h of page.completedUnlinkHashes ?? []) completedUnlinkHashes.add(h);
+          anotherPage = page.nextCursor !== null;
+          let pageErrors = 0;
+          for (const row of page.items) outstanding.add(row.hash);
+          for (const row of page.items) {
+            activeHash = row.hash;
+            outstanding.delete(row.hash);
+            countOwner(row);
+            let holds: string[];
+            try {
+              holds = row.held || gateBlocksErasure(row)
+                ? []
+                : await config.catalog.getQuarantineHolds(row.hash);
+            } catch {
+              // Keep this hash's bytes protected and retryable, but let the
+              // scan advance so healthy blobs later in the account still erase.
+              failedHashes.add(row.hash);
+              scanErrorHashes.add(row.hash);
+              pageErrors++;
+              attempts++;
+              activeHash = undefined;
+              continue;
+            }
+            if (row.held || gateBlocksErasure(row) || holds.length > 0) {
+              skippedHeld++;
+              activeHash = undefined;
+              continue;
+            }
+            const owners = row.owners.filter((k) => k !== pubkey);
+            const last = owners.length === 0;
+            let ownerIndexDeferred = false;
+            let casApplied: boolean;
+            try {
+              casApplied = await config.catalog.cas(
+                row.hash,
+                row.revision,
+                {
+                  ...row,
+                  owners,
+                  revision: row.revision + 1,
+                  status: last ? "deleted" : row.status,
+                  cleanupPending: last || row.cleanupPending,
+                  deletedAt: last ? now() : row.deletedAt,
+                  ownerDeleted: undefined,
+                },
+                {
+                  requireUnquarantined: true,
+                  onCommitted: last && config.purger
+                    ? () => {
+                      if (!inlineCdnPurges.has(row.hash)) {
+                        const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                        p.catch(() => {});
+                        inlineCdnPurges.set(row.hash, p);
+                        inlineCdnRevisions.set(row.hash, row.revision + 1);
+                      }
+                    }
+                    : undefined,
+                  onOwnerIndexDeferred: () => {
+                    ownerIndexDeferred = true;
+                  },
+                  purge: last
+                    ? {
+                      reason: "admin_vanish",
+                      deleteB2: true,
+                      createdAt: now(),
+                      vanishOwner: pubkey,
+                    }
+                    : undefined,
+                },
+              );
+            } catch {
+              // Keep this hash retryable without crediting deletion so an
+              // ambiguous write reconciles on retry, while letting healthy
+              // blobs on this and later pages continue erasing.
+              failedHashes.add(row.hash);
+              scanErrorHashes.add(row.hash);
+              pageErrors++;
+              attempts++;
+              if (last) {
+                await reconcileCommittedDeleteCdn(row.hash, row.revision + 1, inlineCdnPurges);
+                if (inlineCdnPurges.has(row.hash) && !inlineCdnRevisions.has(row.hash)) {
+                  inlineCdnRevisions.set(row.hash, row.revision + 1);
+                }
+              }
+              activeHash = undefined;
+              continue;
+            }
+            if (casApplied) {
+              countedDeletions.delete(row.hash);
+              attempts++;
+              if (last) {
+                outstanding.add(row.hash);
+                if (config.purger && !inlineCdnPurges.has(row.hash)) {
+                  const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                  p.catch(() => {});
+                  inlineCdnPurges.set(row.hash, p);
+                  inlineCdnRevisions.set(row.hash, row.revision + 1);
+                }
+                if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+              } else if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+              else completedUnlinkHashes.add(row.hash);
+            } else {
+              outstanding.add(row.hash);
+              conflicts++;
+              attempts++;
+            }
+            activeHash = undefined;
+          }
+          scanCursor = page.nextCursor;
+          if (cursorless || cleanPrefix || retryingFinalPage || checkpoint === explicitCursor) {
+            if (scanCursor === null && pageErrors > 0 && startCursor !== null) {
+              // Retry a failing final page once for transient outages, then wrap
+              // back to the start so persistent errors never strand earlier blobs
+              // whose holds have since cleared.
+              if (!retryingFinalPage) scheduledFinalPageRetry = true;
+              await config.catalog.setVanishCursor(
+                pubkey,
+                retryingFinalPage ? null : retryPrefix + startCursor,
+                now(),
+                vanishLease,
+              );
+            } else {
+              const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
+                pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
+                scanErrorHashes.size === 0 && conflicts === 0;
+              const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
+              await config.catalog.setVanishCursor(pubkey, resume, now(), vanishLease);
+            }
+          }
+          if (scanCursor === null || attempts >= maxMutations) {
+            break;
+          }
+        }
+
+        const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
+          pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
+          scanErrorHashes.size === 0 && conflicts === 0;
+
+        // Drain once, after validating the cursor, including work left by
+        // earlier requests. Count distinct blobs even after an interrupted CAS.
+        const queued = (await config.catalog.listPendingVanishPurges(pubkey, maxMutations)).filter(
+          (item) =>
+            !scanErrorHashes.has(item.hash) &&
+            (item.deletionRevision === undefined ||
+              countedDeletions.get(item.hash) !== item.deletionRevision),
+        );
+        for (const item of queued) outstanding.add(item.hash);
+        purgeBatchStarted = true;
+        const drainedPurges = await runPurgeBatch(queued, completedHashes, inlineCdnPurges);
+        for (const { item } of drainedPurges) outstanding.delete(item.hash);
+        for (const { item, outcome } of drainedPurges) {
+          if (outcome === "deferred") outstanding.add(item.hash);
+          if (outcome === "error") {
+            failedIds.push(item.id);
+            failedHashes.add(item.hash);
+          }
+        }
+        // Ensure every newly committed deletion invalidated the CDN even if
+        // older backlog jobs filled the single drain page, and account for
+        // rejected inline CDN purges without losing their durable jobs.
+        await settleInlineCdnPurges();
+        if (config.catalog.drainOwnerIndexCleanup) {
+          const savedVersionCursor = await config.catalog.getVanishVersionCursor?.(pubkey) ?? null;
+          let drained: Awaited<
+            ReturnType<NonNullable<typeof config.catalog.drainOwnerIndexCleanup>>
+          >;
+          try {
+            drained = await config.catalog.drainOwnerIndexCleanup(
+              pubkey,
+              maxMutations,
+              savedVersionCursor,
+            );
+          } catch (error) {
+            if (savedVersionCursor !== null && String(error).includes("invalid cursor")) {
+              await config.catalog.setVanishVersionCursor?.(pubkey, null, now(), vanishLease);
+              drained = await config.catalog.drainOwnerIndexCleanup(pubkey, maxMutations, null);
+            } else {
+              throw error;
+            }
+          }
+          await config.catalog.setVanishVersionCursor?.(
+            pubkey,
+            drained.nextVersionCursor,
+            now(),
+            vanishLease,
+          );
+          for (const h of drained.completedUnlinkHashes) {
+            pendingCleanupHashes.delete(h);
+            completedUnlinkHashes.add(h);
+          }
+          for (const h of drained.pendingHashes) {
+            if (!countedDeletions.has(h)) pendingCleanupHashes.add(h);
+          }
+          for (const k of drained.pendingMalformedKeys) pendingMalformedKeys.add(k);
+        }
+        // Failed attempts remain durable but only deferred work counts as pending.
+        const errors = failedHashes.size;
+        const fullyDeleted = completedHashes.size;
+        const hasMorePages = anotherPage || conflicts > 0;
+        if (
+          !hasMorePages &&
+          skippedHeld === 0 &&
+          pendingCleanupHashes.size === 0 &&
+          pendingMalformedKeys.size === 0
+        ) {
+          // Recheck the head for new primary rows. For explicit or unverified
+          // cursors also prove the skipped prefix is empty. If it exceeds the
+          // budget, the next cursorless sweep can establish that incrementally.
+          let verifyCursor: string | null = null;
+          for (let step = 0; step < 10; step++) {
+            const page = await listForVanish(pubkey, verifyCursor, 100);
+            for (const h of page?.completedUnlinkHashes ?? []) {
+              pendingCleanupHashes.delete(h);
+              completedUnlinkHashes.add(h);
+            }
+            const nonFailedItems = (page?.items ?? []).filter((row) =>
+              !scanErrorHashes.has(row.hash)
+            );
+            if (
+              !page || nonFailedItems.length > 0 ||
+              (page.pendingIndexCleanupHashes?.length ?? 0) > 0 ||
+              (page.pendingMalformedKeys?.length ?? 0) > 0
+            ) {
+              for (const row of nonFailedItems) {
+                countOwner(row);
+                outstanding.delete(row.hash);
+              }
+              for (const h of page?.pendingIndexCleanupHashes ?? []) {
+                pendingCleanupHashes.add(h);
+              }
+              for (const k of page?.pendingMalformedKeys ?? []) {
+                pendingMalformedKeys.add(k);
+              }
+              remainingOwned = page ? nonFailedItems.length : 1;
+              break;
+            }
+            if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
+            verifyCursor = page.nextCursor;
+            if (step === 9) remainingOwned = 1;
+          }
+          unresolvedPrefix = false;
+        }
+
+        // A concurrent deletion can transfer work from the owner index to
+        // the outbox. Count it after scanning, then fence B2 owner additions
+        // through that count, including while another worker drains the queue.
+        const pendingScan = skippedHeld + remainingOwned + pendingCleanupHashes.size +
+          pendingMalformedKeys.size + conflicts + Number(anotherPage);
+        let pending = await config.catalog.countPendingVanish(pubkey, {
+          observedOwned: pendingScan,
+          failedIds,
+          failedHashes: scanErrorHashes,
+          failedDeletions: inlineCdnFailedRevisions,
+          countedDeletions,
+          countedCleanupHashes: pendingCleanupHashes,
+          countedMalformedKeys: pendingMalformedKeys,
+        });
+        if (pending === 0 && before !== await generation()) pending = 1;
+        const vanished = pending === 0 && errors === 0;
+        if (vanished) {
+          // Always confirm any persisted account cursor (both live and version
+          // sweep checkpoints) is removed under the active account vanish lease
+          // before certifying 200.
+          await config.catalog.setVanishVersionCursor?.(pubkey, null, now(), vanishLease);
+          await config.catalog.setVanishCursor(pubkey, null, now(), vanishLease);
+          if (vanishLease && config.catalog.releaseVanishLease) {
+            const lease = vanishLease;
+            vanishLease = undefined;
+            await config.catalog.releaseVanishLease(pubkey, lease, true);
+          }
+        }
+        const unlinked = completedUnlinkHashes.size;
+        const hasPurgeOrCdnError = failedIds.length > 0 ||
+          Array.from(inlineCdnFailedRevisions.keys()).some((h) => !scanErrorHashes.has(h));
+        const status = pending > 0
+          ? 202
+          : errors > 0
+          ? (scanErrorHashes.size > 0 && !hasPurgeOrCdnError ? 503 : 500)
+          : 200;
+        return jsonResp(status, {
+          pubkey,
+          reason,
+          budget_refused: 0,
+          malformed_hash_exceptions: malformed,
+          vanished,
+          fully_deleted: fullyDeleted,
+          unlinked,
+          pending,
+          errors,
+          erased: fullyDeleted,
+          skipped_held: skippedHeld,
+          remaining: hasMorePages,
+          next_cursor: scheduledFinalPageRetry ? startCursor : scanCursor,
+        });
+      } catch {
+        // A scan failure (for example a hold lookup outage on a later blob)
+        // must not delay CDN invalidation for deletions already committed.
+        await settleInlineCdnPurges();
+        if (!purgeBatchStarted && config.purger) {
+          const toPurge = new Map<string, PurgeItem[]>();
+          try {
+            const queued = await config.catalog.listPendingVanishPurges?.(pubkey, 10) ?? [];
+            const rowByHash = new Map<string, BlobRecord | null>();
+            await Promise.allSettled(
+              Array.from(new Set(queued.map((item) => item.hash)), async (hash) => {
+                if (inlineCdnPurges.has(hash)) return;
+                rowByHash.set(hash, await config.catalog.get(hash, { backfill: false }));
+              }),
+            );
+            for (const item of queued) {
+              if (inlineCdnPurges.has(item.hash)) continue;
+              const currentRow = rowByHash.get(item.hash);
+              if (currentRow && currentRow.status === "deleted" && !currentRow.owners.length) {
+                if (
+                  item.deletionRevision !== undefined &&
+                  currentRow.revision >= item.deletionRevision &&
+                  currentRow.deletionRevision !== item.deletionRevision
+                ) {
+                  continue;
+                }
+                const items = toPurge.get(item.hash) ?? [];
+                items.push(item);
+                toPurge.set(item.hash, items);
+              }
+            }
+          } catch {
+            // Newly committed deletions already started inline above.
+          }
+          if (toPurge.size > 0) {
+            const entries = Array.from(toPurge.entries());
+            const settled = await Promise.allSettled(
+              entries.map(([hash]) => Promise.resolve().then(() => config.purger!.purgeHash(hash))),
+            );
+            for (let i = 0; i < entries.length; i++) {
+              const [hash, items] = entries[i];
+              if (settled[i].status !== "rejected") {
+                outstanding.add(hash);
+                continue;
+              }
+              failedHashes.add(hash);
+              outstanding.delete(hash);
+              for (const item of items) {
+                failedIds.push(item.id);
+                if (item.deletionRevision !== undefined) {
+                  inlineCdnFailedRevisions.set(hash, item.deletionRevision);
+                }
+              }
+            }
+          }
+        }
+        // Ownership and the outbox are independently readable. A scan
+        // outage must not hide jobs detached by a previous request.
+        // The marker for a failed B2 tombstone belongs to the failed
+        // attempt. It remains durable for retry, but is not deferred work.
+        const distinctPendingHashes = new Set<string>([
+          ...pendingCleanupHashes,
+          ...outstanding,
+        ]);
+        const observedOwned = skippedHeld + remainingOwned + pendingCleanupHashes.size +
+          pendingMalformedKeys.size + Number(anotherPage);
+        let pending = skippedHeld + remainingOwned + distinctPendingHashes.size +
+          pendingMalformedKeys.size + Number(anotherPage);
+        try {
+          const counted = await config.catalog.countPendingVanish?.(pubkey, {
+            observedOwned,
+            failedIds,
+            failedHash: activeHash,
+            failedHashes: scanErrorHashes,
+            failedDeletions: inlineCdnFailedRevisions,
+            countedDeletions,
+            countedCleanupHashes: pendingCleanupHashes,
+            countedMalformedKeys: pendingMalformedKeys,
+          });
+          pending = Math.max(pending, counted ?? 0);
+        } catch {
+          // Keep the observed lower bound if both reads fail.
+        }
+        if (unresolvedPrefix && pending === 0) {
+          if (!activeHash || await hasOtherOwnership(pubkey, activeHash).catch(() => true)) {
+            pending = 1;
+          }
+        }
+        // A concurrent B2 publication can land behind the scan even if
+        // this request failed before reaching the normal completion fence.
+        if (pending === 0 && before !== null) {
+          try {
+            if (before !== await generation()) pending = 1;
+          } catch {
+            // The request is already failing. Keep the observed lower bound.
+          }
+        }
+        return jsonResp(pending ? 202 : 503, {
+          ...initial,
+          fully_deleted: completedHashes.size,
+          unlinked: completedUnlinkHashes.size,
+          malformed_hash_exceptions: malformed,
+          pending,
+          errors: failedHashes.size + 1,
+        });
+      } finally {
+        if (vanishLease && config.catalog.releaseVanishLease) {
+          await config.catalog.releaseVanishLease(pubkey, vanishLease, false).catch(() => {});
         }
       }
-      return jsonResp(202, {
-        pubkey,
-        erased,
-        skipped_held: skippedHeld,
-        remaining: page.nextCursor !== null || casSkipped,
-        next_cursor: casSkipped ? cursor : page.nextCursor,
-      });
     }
 
     if (path === "/admin/api/stats" && method === "GET") {
@@ -2601,6 +3938,21 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return jsonResp(401, { error: "Admin authentication required" });
       }
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? "50")));
+      const cursor = url.searchParams.get("cursor") || null;
+      if (config.catalog.recentPage) {
+        try {
+          const page = await config.catalog.recentPage(limit, cursor);
+          return jsonResp(200, {
+            blobs: page.items,
+            ...(page.nextCursor ? { next_cursor: page.nextCursor } : {}),
+          });
+        } catch (err) {
+          if (String(err).includes("invalid cursor")) {
+            return jsonResp(400, { error: "invalid cursor" });
+          }
+          throw err;
+        }
+      }
       const rows = await config.catalog.recent(limit);
       return jsonResp(200, { blobs: rows });
     }
@@ -2620,10 +3972,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const pubkey = path.slice("/admin/api/user/".length).toLowerCase();
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
       const cursor = url.searchParams.get("cursor");
-      const page = await config.catalog.list(pubkey, 100, cursor, {
-        includeRestricted: true,
-        includeQuarantined: true,
-      });
+      let page;
+      try {
+        page = await config.catalog.list(pubkey, 100, cursor, {
+          includeRestricted: true,
+          includeQuarantined: true,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === "invalid cursor") {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        throw err;
+      }
       return jsonResp(200, { pubkey, blobs: page.items, next_cursor: page.nextCursor });
     }
 

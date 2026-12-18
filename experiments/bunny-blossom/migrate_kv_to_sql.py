@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -66,19 +66,29 @@ def transform_kv_blob(
     if not HASH_RE.fullmatch(hash_val):
         return None
 
-    raw_status = str(raw_meta.get("status", "pending")).strip().lower()
-    status = STATUS_MAP.get(raw_status)
-    if not status:
-        return None
+    raw_status_val = raw_meta.get("status")
+    has_raw_status = isinstance(raw_status_val, str) and bool(raw_status_val.strip())
+    status = STATUS_MAP.get(raw_status_val.strip().lower()) if has_raw_status else None
+    if not status and not is_tombstone:
+        kind = "unrecognized" if has_raw_status else "missing"
+        raise ValueError(f"{kind} blob status for {hash_val}, reconcile before import")
 
     owners: list[str] = []
-    primary_owner = str(raw_meta.get("owner", "")).strip().lower()
-    if HASH_RE.fullmatch(primary_owner):
-        owners.append(primary_owner)
-    for o in extra_owners:
-        low = str(o).strip().lower()
-        if HASH_RE.fullmatch(low) and low not in owners:
-            owners.append(low)
+    has_owner_key = "owner" in raw_meta
+    raw_owner = raw_meta.get("owner")
+    if has_owner_key or not is_tombstone:
+        if isinstance(raw_owner, str) and HASH_RE.fullmatch(raw_owner.strip().lower()):
+            owners.append(raw_owner.strip().lower())
+        elif not (
+            is_tombstone
+            and (raw_owner is None or (isinstance(raw_owner, str) and not raw_owner.strip()))
+        ):
+            raise ValueError(f"invalid primary owner for {hash_val}, reconcile before import")
+    # Fastly KV can embed co-owners as well as storing separate refs.
+    # Match parseFastlyKvBlob's primary, embedded, then external order.
+    owners.extend(parse_owner_refs(raw_meta.get("owners", [])))
+    owners.extend(parse_owner_refs(list(extra_owners)))
+    owners = list(dict.fromkeys(owners))
 
     uploaded = parse_unix_ts(raw_meta.get("uploaded"))
     size = int(raw_meta.get("size") or 0)
@@ -92,7 +102,7 @@ def transform_kv_blob(
         "uploaded": uploaded,
         "owners": owners,
         "status": "deleted" if is_tombstone else status,
-        "ageRestricted": status == "age_restricted",
+        "ageRestricted": (not is_tombstone) and status == "age_restricted",
         "held": bool(is_tombstone),
         "gate": None,
         "cleanupPending": False,
@@ -125,6 +135,33 @@ def transform_kv_blob(
     return record
 
 
+# Previously imported rows may be missing source owners. Detect conflicts
+# without restoring a reference that the runtime intentionally detached.
+# Trigger a constraint error inside the transaction when a conflict exists so
+# both local SQLite and remote Hrana batches abort and ROLLBACK before COMMIT.
+TOMBSTONE_CONFLICT = """
+INSERT INTO blobs(hash)
+SELECT NULL WHERE NOT EXISTS (
+    SELECT 1 FROM blobs b WHERE b.hash = ? AND b.held = 1 AND b.status = 'deleted'
+      AND json_extract(b.body, '$.held') = 1 AND json_extract(b.body, '$.status') = 'deleted'
+      AND NOT EXISTS (
+          SELECT 1 FROM json_each(?) src
+          WHERE NOT EXISTS (
+              SELECT 1 FROM blob_owners o WHERE o.hash = b.hash AND o.owner = src.value
+          ) OR NOT EXISTS (
+              SELECT 1 FROM json_each(
+                  CASE WHEN json_type(b.body, '$.owners') = 'array'
+                       THEN json_extract(b.body, '$.owners')
+                       ELSE json_array(json_extract(b.body, '$.owner')) END
+              ) canonical WHERE lower(canonical.value) = src.value
+          )
+      )
+)
+"""
+RECONCILE_ERROR = "SQL tombstone differs from source, reconcile ownership and holds before enabling deletes"
+ORPHAN_REFS_ERROR = "nonempty Fastly owner references lack blob metadata or tombstone, reconcile before import"
+
+
 def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]]]:
     """Produce parameterized SQL statements to idempotently seed a missing blob and its owners.
 
@@ -134,15 +171,14 @@ def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]
     encoded = json.dumps(record, separators=(",", ":"), sort_keys=True)
     primary_owner = record["owners"][0] if record["owners"] else ""
     stmts: list[tuple[str, list[Any]]] = []
-    if record["status"] != "deleted" and not record["held"]:
-        for owner in record["owners"]:
-            stmts.append((
-                """INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
-                SELECT ?, ?, ? WHERE NOT EXISTS (
-                    SELECT 1 FROM blobs WHERE hash = ?
-                )""",
-                [owner, record["hash"], record["uploaded"], record["hash"]],
-            ))
+    for owner in record["owners"]:
+        stmts.append((
+            """INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
+            SELECT ?, ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM blobs WHERE hash = ?
+            )""",
+            [owner, record["hash"], record["uploaded"], record["hash"]],
+        ))
     stmts.append((
         """INSERT INTO blobs(
             hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner,
@@ -169,6 +205,8 @@ def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]
             encoded,
         ],
     ))
+    if record["held"]:
+        stmts.append((TOMBSTONE_CONFLICT, [record["hash"], json.dumps(record["owners"])]))
     return stmts
 
 
@@ -182,11 +220,20 @@ def _libsql_arg(val: Any) -> dict[str, Any]:
 
 def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[Any]]]) -> None:
     http_url = sql_url.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
-    requests_list = [
-        {"type": "execute", "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args]}}
-        for sql, args in stmts
-    ]
-    requests_list.append({"type": "close"})
+    # A pipeline alone does not stop later requests on error. Chain Hrana
+    # steps so a failed owner insert cannot commit a blob without its index.
+    steps = [{"stmt": {"sql": "BEGIN IMMEDIATE"}}]
+    for sql, args in [*stmts, ("COMMIT", [])]:
+        steps.append({
+            "condition": {"type": "ok", "step": len(steps) - 1},
+            "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args], "want_rows": False},
+        })
+    commit = len(steps) - 1
+    steps.append({
+        "condition": {"type": "not", "cond": {"type": "ok", "step": commit}},
+        "stmt": {"sql": "ROLLBACK"},
+    })
+    requests_list = [{"type": "batch", "batch": {"steps": steps}}, {"type": "close"}]
     req = urllib.request.Request(
         http_url,
         data=json.dumps({"requests": requests_list}).encode(),
@@ -195,9 +242,17 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         result = json.loads(resp.read().decode())
-    for item in result.get("results", []):
-        if item.get("type") == "error":
-            raise RuntimeError(f"libSQL batch error: {item.get('error')}")
+    results = result.get("results", [])
+    if len(results) != 2 or any(item.get("type") != "ok" for item in results):
+        raise RuntimeError("libSQL pipeline failed or returned an incomplete response")
+    batch = results[0]["response"]["result"]
+    rows = batch["step_results"]
+    step_errors = batch["step_errors"]
+    for i, (sql, _) in enumerate(stmts, start=1):
+        if sql == TOMBSTONE_CONFLICT and i < len(step_errors) and step_errors[i] is not None:
+            raise RuntimeError(RECONCILE_ERROR)
+    if any(step_errors) or len(rows) <= commit or any(r is None for r in rows[:commit + 1]):
+        raise RuntimeError("libSQL import batch failed, verify the catalog before retrying")
 
 
 def list_fastly_kv_keys(
@@ -209,13 +264,27 @@ def list_fastly_kv_keys(
     page_size: int = 100,
     allow_truncated: bool = False,
 ) -> list[str]:
+    return list(iter_fastly_kv_keys(
+        store_id, token, prefix=prefix, max_pages=max_pages, page_size=page_size,
+        allow_truncated=allow_truncated,
+    ))
+
+
+def iter_fastly_kv_keys(
+    store_id: str,
+    token: str,
+    *,
+    prefix: str,
+    max_pages: int = 0,
+    page_size: int = 100,
+    allow_truncated: bool = False,
+) -> Iterable[str]:
     """List Fastly KV keys for a prefix. `max_pages=0` paginates until exhausted.
 
     Fastly's KV store `prefix` query parameter rejects colons (`:`) with HTTP 400, so send the
     colon-free prefix upstream and filter returned keys client-side by the full `prefix`.
     """
     api_prefix = prefix.split(":", 1)[0]
-    keys: list[str] = []
     cursor: str | None = None
     pages = 0
     while True:
@@ -238,12 +307,11 @@ def list_fastly_kv_keys(
             page = json.loads(resp.read().decode())
         for key in page.get("data", []):
             if isinstance(key, str) and key.startswith(prefix):
-                keys.append(key)
+                yield key
         pages += 1
         cursor = page.get("meta", {}).get("next_cursor")
         if not cursor:
             break
-    return keys
 
 
 def fetch_fastly_kv_entries(
@@ -264,6 +332,12 @@ def fetch_fastly_kv_entries(
         page_size=page_size,
         allow_truncated=allow_truncated,
     )
+    # Validate the complete key inventory before discarding null erasure fences.
+    if prefix == "blob:":
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate Fastly blob key")
+        if any(not HASH_RE.fullmatch(key[len(prefix):]) for key in keys):
+            raise ValueError("invalid or noncanonical Fastly blob key")
     for key in keys:
         kreq = urllib.request.Request(
             f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
@@ -364,6 +438,15 @@ def fetch_fastly_kv_quarantine_holds(
     return rows
 
 
+def parse_owner_refs(value: Any) -> list[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(owner, str) or not HASH_RE.fullmatch(owner.strip().lower())
+        for owner in value
+    ):
+        raise ValueError("invalid ownership references")
+    return [owner.strip().lower() for owner in value]
+
+
 def fetch_fastly_kv_refs(
     store_id: str,
     token: str,
@@ -382,9 +465,9 @@ def fetch_fastly_kv_refs(
         allow_truncated=allow_truncated,
     )
     for key in keys:
-        h = key[len("refs:"):].strip().lower()
+        h = key[len("refs:"):]
         if not HASH_RE.fullmatch(h):
-            continue
+            raise ValueError("invalid or noncanonical Fastly refs key")
         kreq = urllib.request.Request(
             f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
             headers={"Fastly-Key": token},
@@ -392,13 +475,59 @@ def fetch_fastly_kv_refs(
         try:
             with urllib.request.urlopen(kreq, timeout=15) as kr:
                 parsed = json.loads(kr.read().decode())
-            if isinstance(parsed, list):
-                refs[h] = [str(o).strip().lower() for o in parsed if isinstance(o, str)]
+            refs[h] = parse_owner_refs(parsed)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 continue
             raise
     return refs
+
+
+DERIVED_AUDIO_ERROR = (
+    "Fastly KV contains derived-audio keys (audio_map:/audio_refs:); "
+    "reconcile derived audio or implement derived-audio parity before importing for Bunny vanish"
+)
+
+
+def assert_no_fastly_derived_audio(
+    store_id: str,
+    token: str,
+    *,
+    page_size: int = 100,
+) -> None:
+    """Fail closed when Fastly KV holds derived-audio mappings not yet enforced by Bunny."""
+    for key in iter_fastly_kv_keys(
+        store_id,
+        token,
+        prefix="audio_",
+        max_pages=0,
+        page_size=page_size,
+        allow_truncated=False,
+    ):
+        if key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
+
+
+def fastly_kv_has_blob_or_tombstone(store_id: str, token: str, h: str) -> bool:
+    """Point-check Fastly KV for a tombstone or non-null blob object on bounded scans."""
+    for key, require_dict in ((f"tombstone:{h}", False), (f"blob:{h}", True)):
+        kreq = urllib.request.Request(
+            f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
+            headers={"Fastly-Key": token},
+        )
+        try:
+            with urllib.request.urlopen(kreq, timeout=15) as kr:
+                raw = kr.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        if not require_dict:
+            return True
+        parsed = json.loads(raw.decode())
+        if isinstance(parsed, dict):
+            return True
+    return False
 
 
 def migrate_entries(
@@ -407,6 +536,7 @@ def migrate_entries(
     tombstones: set[str] | None = None,
     refs_by_hash: dict[str, list[str]] | None = None,
     quarantine_holds: list[tuple[str, str]] | None = None,
+    verify_unmatched_ref: Callable[[str], bool] | None = None,
     sqlite_path: Path | None = None,
     sql_url: str | None = None,
     sql_token: str | None = None,
@@ -419,6 +549,8 @@ def migrate_entries(
     seen_hashes: set[str] = set()
     skipped = 0
     for key, meta in entries:
+        if key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
         h = key[len("blob:"):].strip().lower() if key.startswith("blob:") else ""
         rec = transform_kv_blob(
             key,
@@ -429,15 +561,33 @@ def migrate_entries(
         if rec is None:
             skipped += 1
         else:
+            if rec["hash"] in seen_hashes:
+                raise ValueError("duplicate normalized blob hash, reconcile before import")
             seen_hashes.add(rec["hash"])
             records.append(rec)
 
     # Preserve tombstone-only hashes even when no `blob:<hash>` entry exists.
     for h in sorted(tombstones - seen_hashes):
         if HASH_RE.fullmatch(h):
-            rec = transform_kv_blob(f"blob:{h}", {"status": "deleted"}, is_tombstone=True)
+            rec = transform_kv_blob(
+                f"blob:{h}",
+                {"status": "deleted"},
+                extra_owners=refs_by_hash.get(h, ()),
+                is_tombstone=True,
+            )
             if rec is not None:
+                seen_hashes.add(rec["hash"])
                 records.append(rec)
+
+    # Fail closed when nonempty owner references have no blob metadata or
+    # tombstone (for example, an interrupted erasure leaving refs:<hash> behind
+    # a missing or JSON null blob). On bounded live scans, point-verify
+    # unmatched hashes against Fastly KV before declaring them orphaned.
+    for h, owners in sorted(refs_by_hash.items()):
+        if owners and h not in seen_hashes:
+            if verify_unmatched_ref is not None and verify_unmatched_ref(h):
+                continue
+            raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
     hold_stmts: list[tuple[str, list[Any]]] = [
@@ -455,11 +605,21 @@ def migrate_entries(
             schema = (Path(__file__).parent / "schema.sql").read_text()
             conn = sqlite3.connect(str(sqlite_path))
             try:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(purge_outbox)")}
+                if columns and "vanish_owner" not in columns:
+                    conn.executescript(Path(__file__).with_name("upgrade_vanish.sql").read_text())
+                elif columns and "deletion_revision" not in columns:
+                    conn.execute("ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER")
                 conn.executescript(schema)
                 with conn:
                     for rec in records:
                         for sql, args in build_upsert_statements(rec):
-                            conn.execute(sql, args)
+                            try:
+                                conn.execute(sql, args)
+                            except sqlite3.IntegrityError as exc:
+                                if sql == TOMBSTONE_CONFLICT:
+                                    raise RuntimeError(RECONCILE_ERROR) from exc
+                                raise
                         written += 1
                     for sql, args in hold_stmts:
                         conn.execute(sql, args)
@@ -492,12 +652,80 @@ def migrate_entries(
     return summary
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key in KV backup")
+    return result
+
+
+def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
+    list[tuple[str, dict[str, Any]]], set[str], dict[str, list[str]], list[tuple[str, str]]
+]:
+    """Read a flat KV map or the envelope emitted by scripts/backup_kv_store.py."""
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    if not isinstance(raw, dict):
+        raise ValueError("expected a KV backup object")
+    if "data" in raw and not any(
+        k.startswith(("blob:", "refs:", "tombstone:", "quarantine:v1:", "audio_map:", "audio_refs:"))
+        for k in raw
+    ):
+        data = raw["data"]
+        if not isinstance(data, dict) or raw.get("count", len(data)) != len(data):
+            raise ValueError("incomplete KV backup")
+        raw = data
+
+    blobs: dict[str, dict[str, Any]] = {}
+    seen_blobs: set[str] = set()
+    refs: dict[str, list[str]] = {}
+    tombstones: set[str] = set()
+    holds: list[tuple[str, str]] = []
+    for key, value in raw.items():
+        if key.startswith("quarantine:v1:"):
+            if not isinstance(value, dict):
+                raise ValueError("invalid quarantine state")
+            holds.extend(extract_active_quarantine_holds(key, value))
+            continue
+        if not quarantine_only and key.startswith(("audio_map:", "audio_refs:")):
+            raise ValueError(DERIVED_AUDIO_ERROR)
+        kind, _, suffix = key.partition(":")
+        if quarantine_only or kind not in ("blob", "refs", "tombstone"):
+            continue
+        h = suffix.strip().lower()
+        if not HASH_RE.fullmatch(h):
+            raise ValueError(f"invalid {kind} hash key")
+        if kind == "tombstone":
+            tombstones.add(h)
+        elif kind == "refs":
+            refs.setdefault(h, []).extend(parse_owner_refs(value))
+        else:
+            # A null fence still reserves the hash against stale aliases.
+            if h in seen_blobs:
+                raise ValueError("duplicate normalized blob hash in KV backup")
+            seen_blobs.add(h)
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError("invalid blob metadata")
+            blobs[h] = value
+
+    # A deleted hash may no longer have a blob entry. Preserve its hold
+    # and any remaining references through the same transform as live rows.
+    for h in sorted(tombstones):
+        blobs.setdefault(h, {"status": "deleted"})
+    return [(f"blob:{h}", meta) for h, meta in blobs.items()], tombstones, refs, holds
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Migrate Fastly blossom_metadata KV into Bunny SQL.")
     parser.add_argument("--from-backup", type=Path, help="Local JSON map of KV key -> JSON object")
     parser.add_argument("--kv-store-id", help="Fastly KV store ID (reads FASTLY_API_TOKEN from env)")
     parser.add_argument("--max-pages", type=int, default=0, help="Max Fastly KV list pages (0 = full scan)")
-    parser.add_argument("--allow-truncated", action="store_true", help="Allow stopping early when --max-pages is reached")
+    parser.add_argument(
+        "--allow-truncated",
+        action="store_true",
+        help="Allow stopping early when --max-pages is reached (requires --dry-run)",
+    )
     parser.add_argument("--page-size", type=int, default=100, help="Fastly KV keys per page")
     parser.add_argument("--quarantine-only", action="store_true", help="Migrate only quarantine:v1:* holds (skip blob:* scan)")
     parser.add_argument("--sqlite-path", type=Path, help="Target local SQLite database path")
@@ -505,23 +733,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Transform and validate without writing")
     args = parser.parse_args(argv)
 
+    if args.allow_truncated and not args.dry_run:
+        raise ValueError(
+            "--allow-truncated is only supported with --dry-run; "
+            "writing a truncated sample can omit co-owners, tombstones, or quarantine holds"
+        )
+
     entries: list[tuple[str, dict[str, Any]]] = []
     tombstones: set[str] = set()
     refs_by_hash: dict[str, list[str]] = {}
     quarantine_holds: list[tuple[str, str]] = []
     if args.from_backup:
-        raw = json.loads(args.from_backup.read_text())
-        for k, v in raw.items():
-            if k.startswith("tombstone:"):
-                tombstones.add(k[len("tombstone:"):].strip().lower())
-            elif k.startswith("quarantine:v1:") and isinstance(v, dict):
-                quarantine_holds.extend(extract_active_quarantine_holds(k, v))
-            elif not args.quarantine_only and k.startswith("refs:") and isinstance(v, list):
-                h = k[len("refs:"):].strip().lower()
-                if HASH_RE.fullmatch(h):
-                    refs_by_hash[h] = [str(o).strip().lower() for o in v if isinstance(o, str)]
-            elif not args.quarantine_only and k.startswith("blob:") and isinstance(v, dict):
-                entries.append((k, v))
+        entries, tombstones, refs_by_hash, quarantine_holds = read_kv_backup(
+            args.from_backup, quarantine_only=args.quarantine_only
+        )
     elif args.kv_store_id:
         token = os.environ.get("FASTLY_API_TOKEN", "").strip()
         if not token:
@@ -535,6 +760,11 @@ def main(argv: list[str] | None = None) -> int:
             allow_truncated=args.allow_truncated,
         )
         if not args.quarantine_only:
+            assert_no_fastly_derived_audio(
+                args.kv_store_id,
+                token,
+                page_size=args.page_size,
+            )
             tombstones = fetch_fastly_kv_tombstones(
                 args.kv_store_id,
                 token,
@@ -559,12 +789,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.error("Provide --from-backup or --kv-store-id")
 
+    verify_unmatched_ref: Callable[[str], bool] | None = None
+    if args.kv_store_id and not args.quarantine_only and args.max_pages > 0 and args.allow_truncated:
+        verify_unmatched_ref = lambda h: fastly_kv_has_blob_or_tombstone(args.kv_store_id, token, h)
+
     sql_token = os.environ.get("BLOSSOM_SQL_TOKEN", "").strip() or os.environ.get("SQL_TOKEN", "").strip()
     summary = migrate_entries(
         entries,
         tombstones=tombstones,
         refs_by_hash=refs_by_hash,
         quarantine_holds=quarantine_holds,
+        verify_unmatched_ref=verify_unmatched_ref,
         sqlite_path=args.sqlite_path,
         sql_url=args.sql_url,
         sql_token=sql_token or None,

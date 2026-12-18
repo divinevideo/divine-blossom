@@ -1,6 +1,7 @@
 // Real SQLite + SigV4 + B2 erasure + Bunny purge adapter tests.
 
 import { DatabaseSync } from "node:sqlite";
+import { sqliteExecutor } from "./sql_test_support.ts";
 import {
   B2Blobs,
   BunnyPurger,
@@ -46,13 +47,7 @@ const ROW: BlobRecord = {
 Deno.test("SQL adapter executes atomic CAS, indexed owner pagination, quarantine, subtitles, and purge outbox", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
   try {
     equal(await catalog.get(HASH), null);
     equal(await catalog.cas(HASH, null, ROW), true);
@@ -229,7 +224,7 @@ Deno.test("S3 read signs fixed key and range, strips viewer credentials and prov
   equal(calls, 1);
 });
 
-Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exact + wildcard URLs", async () => {
+function versionedB2Fixture() {
   const deletedIds: string[] = [];
   const blobs = new B2Blobs(
     {
@@ -245,7 +240,16 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
           new Response(
             JSON.stringify({
               authorizationToken: "tok",
-              apiInfo: { storageApi: { apiUrl: "https://api005.backblazeb2.com" } },
+              apiInfo: {
+                storageApi: {
+                  apiUrl: "https://api005.backblazeb2.com",
+                  allowed: {
+                    buckets: [{ id: "bucket-1", name: B2_CONFIG.bucket }],
+                    capabilities: ["listFiles", "deleteFiles"],
+                    namePrefix: null,
+                  },
+                },
+              },
             }),
           ),
         );
@@ -254,10 +258,15 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              files: [
-                { fileName: HASH, fileId: "f1" },
-                { fileName: `${HASH}/hls/master.m3u8`, fileId: "f2" },
-              ],
+              files: deletedIds.length === 3
+                ? [{ fileName: `${HASH}-thumbnail.jpg`, fileId: "late", action: "hide" }]
+                : deletedIds.length
+                ? []
+                : [
+                  { fileName: HASH, fileId: "f1" },
+                  { fileName: `${HASH}-thumbnail.jpg`, fileId: "f3" },
+                  { fileName: `${HASH}/hls/master.m3u8`, fileId: "f2" },
+                ],
               nextFileName: null,
             }),
           ),
@@ -271,13 +280,30 @@ Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exa
       throw new Error(`unexpected fetch ${url}`);
     },
   );
+  return { blobs, deletedIds };
+}
+
+Deno.test("B2 stops a version batch when a hold arrives after the first deletion", async () => {
+  const { blobs, deletedIds } = versionedB2Fixture();
+  const interrupted = await blobs.deletePrefix(
+    HASH,
+    () => Promise.resolve(deletedIds.length === 0),
+  );
+  equal(deletedIds, ["f1"]);
+  equal(interrupted, { deleted: 1, remaining: true });
+});
+
+Deno.test("B2 Native deletePrefix erases all versions and BunnyPurger purges exact + wildcard URLs", async () => {
+  const { blobs, deletedIds } = versionedB2Fixture();
   const withdrawn = await blobs.deletePrefix(HASH, () => Promise.resolve(false));
   equal(withdrawn, { deleted: 0, remaining: true });
   equal(deletedIds, []);
 
   const erased = await blobs.deletePrefix(HASH);
-  equal(erased, { deleted: 2, remaining: false });
-  equal(deletedIds, ["f1", "f2"]);
+  equal(erased, { deleted: 3, remaining: true });
+  equal(deletedIds, ["f1", "f3", "f2"]);
+  equal(await blobs.deletePrefix(HASH), { deleted: 1, remaining: false });
+  equal(deletedIds, ["f1", "f3", "f2", "late"]);
 
   const purgedUrls: string[] = [];
   const purger = new BunnyPurger("synthetic-bunny-key", ["media.divine.video"], (input) => {
@@ -332,13 +358,7 @@ Deno.test("normalizeCachedMediaRange clamps oversized closed and suffix ranges a
 Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombstones/quarantine, and promotes atomically on CAS", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(await Deno.readTextFile("schema.sql"));
-  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", {
-    execute({ sql, args }) {
-      return Promise.resolve({
-        rows: db.prepare(sql).all(...args) as Record<string, unknown>[],
-      });
-    },
-  });
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
 
   const kvHash = "1".repeat(64);
   const tombHash = "2".repeat(64);
@@ -379,6 +399,7 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       }),
     ],
     [`tombstone:${tombHash}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`refs:${tombHash}`, JSON.stringify([OWNER, coOwner.toUpperCase()])],
     [
       `blob:${quarHash}`,
       JSON.stringify({
@@ -402,6 +423,31 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       `blob:${missingStatusHash}`,
       JSON.stringify({ sha256: missingStatusHash, size: 10, owner: OWNER }),
     ],
+    [
+      `blob:${"8".repeat(64)}`,
+      JSON.stringify({ sha256: "8".repeat(64), size: 10, owner: [OWNER], status: "active" }),
+    ],
+    [`refs:${"8".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"9".repeat(64)}`,
+      JSON.stringify({ sha256: "9".repeat(64), size: 10, owner: null, status: "active" }),
+    ],
+    [`refs:${"9".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"a".repeat(64)}`,
+      JSON.stringify({ sha256: "a".repeat(64), size: 10, owner: "   ", status: "active" }),
+    ],
+    [`refs:${"a".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"b".repeat(64)}`,
+      JSON.stringify({ sha256: "b".repeat(64), size: 10, status: "active" }),
+    ],
+    [`refs:${"b".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"c".repeat(64)}`,
+      JSON.stringify({ sha256: "c".repeat(64), size: 10, status: "deleted" }),
+    ],
+    [`refs:${"c".repeat(64)}`, JSON.stringify([coOwner])],
     [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
     [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
   ]);
@@ -450,9 +496,14 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(kvRec?.videoEncodingAllowed, false);
     equal(await sqlCatalog.get(kvHash), null);
 
-    // 1b. Literal JSON "null" erasure fence returns null (not 503); missing status fails closed.
+    // 1b. Literal JSON "null" erasure fence returns null (not 503); missing status or malformed owner fails closed.
     equal(await overlay.get(nullFenceHash), null);
     await rejects(() => overlay.get(missingStatusHash));
+    await rejects(() => overlay.get("8".repeat(64)));
+    await rejects(() => overlay.get("9".repeat(64)));
+    await rejects(() => overlay.get("a".repeat(64)));
+    await rejects(() => overlay.get("b".repeat(64)));
+    await rejects(() => overlay.get("c".repeat(64)));
     await rejects(() => overlay.getQuarantineHolds(badQuarHash));
 
     // 2. Tombstone overrides active KV blob metadata.
@@ -460,6 +511,9 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(tombRec?.status, "deleted");
     equal(tombRec?.held, true);
     equal(tombRec?.revision, 0);
+    equal(tombRec?.owners, [OWNER, coOwner]);
+    kvStore.delete(`blob:${tombHash}`);
+    equal((await overlay.get(tombHash))?.owners, [OWNER, coOwner]);
 
     // 3. Quarantine holds are read from Fastly KV, block requireUnquarantined CAS, and reject silent release.
     equal(await overlay.getQuarantineHolds(quarHash), ["review:1"]);
@@ -567,4 +621,293 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
   } finally {
     db.close();
   }
+});
+
+Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on tombstones while allowing missing refs", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  const missingRefsTomb = "1".repeat(64);
+  const nullRefsTomb = "2".repeat(64);
+  const kvStore = new Map<string, string>([
+    [`tombstone:${missingRefsTomb}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`tombstone:${nullRefsTomb}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`refs:${nullRefsTomb}`, "null"],
+  ]);
+  const overlay = new FastlyKvOverlayCatalog(
+    sqlCatalog,
+    { storeId: "store12345678", apiToken: "synthetic-fastly-token", backfillOnRead: true },
+    (input) => {
+      const url = new URL(typeof input === "string" ? input : (input as Request).url);
+      const rawKey = decodeURIComponent(url.pathname.split("/keys/")[1] ?? "");
+      const val = kvStore.get(rawKey);
+      if (val === undefined) return Promise.resolve(new Response(null, { status: 404 }));
+      return Promise.resolve(new Response(val, { status: 200 }));
+    },
+  );
+  try {
+    // Missing refs: key (404) legitimately supplies [] and promotes the held tombstone.
+    const ok = await overlay.get(missingRefsTomb);
+    equal(ok?.status, "deleted");
+    equal(ok?.held, true);
+    equal(ok?.owners, []);
+    equal((await sqlCatalog.get(missingRefsTomb))?.revision, 1);
+
+    // Present refs: key containing JSON null fails closed and must NOT promote into primary.
+    await rejects(() => overlay.get(nullRefsTomb));
+    equal(await sqlCatalog.get(nullRefsTomb), null);
+
+    // SqlCatalog.recent(1) skips CAS-written pending and withdrawn gates AND
+    // upgraded rows whose gate exists only in the JSON body (blobs.gate IS NULL).
+    const pubHash = "3".repeat(64);
+    const withdrawnHash = "4".repeat(64);
+    const pendingHash = "5".repeat(64);
+    const bodyOnlyGateHash = "6".repeat(64);
+    equal(
+      await sqlCatalog.cas(pubHash, null, {
+        hash: pubHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000200,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    equal(
+      await sqlCatalog.cas(withdrawnHash, null, {
+        hash: withdrawnHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000300,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "withdrawn:upload:1",
+        cleanupPending: false,
+      }),
+      true,
+    );
+    equal(
+      await sqlCatalog.cas(pendingHash, null, {
+        hash: pendingHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000400,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "upload:pending-1",
+        cleanupPending: false,
+      }),
+      true,
+    );
+    // Simulate an upgraded catalog row where blobs.gate column is NULL but body JSON has a gate,
+    // and its inverse where blobs.gate has a pending gate while body JSON gate is NULL.
+    db.prepare(
+      `INSERT INTO blobs (hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner, gate, cleanup_pending, body)
+       VALUES (?, 1, 'pending', 0, 0, 10, 'image/jpeg', 1700000500, ?, NULL, 0, ?)`,
+    ).run(
+      bodyOnlyGateHash,
+      OWNER,
+      JSON.stringify({
+        hash: bodyOnlyGateHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000500,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "upload:legacy-body-gate",
+        cleanupPending: false,
+      }),
+    );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      bodyOnlyGateHash,
+      1700000500,
+    );
+    const colOnlyGateHash = "7".repeat(64);
+    db.prepare(
+      `INSERT INTO blobs (hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner, gate, cleanup_pending, body)
+       VALUES (?, 1, 'pending', 0, 0, 10, 'image/jpeg', 1700000600, ?, 'upload:col-only-gate', 0, ?)`,
+    ).run(
+      colOnlyGateHash,
+      OWNER,
+      JSON.stringify({
+        hash: colOnlyGateHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000600,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      colOnlyGateHash,
+      1700000600,
+    );
+    // Also insert a corrupt row where both column and body gates are empty string "";
+    // public visibility queries must exclude it cleanly instead of breaking the whole page.
+    const emptyGateHash = "99".repeat(32);
+    db.prepare(
+      "INSERT INTO blobs (hash, revision, status, held, gate, cleanup_pending, uploaded, body) VALUES (?, 1, 'active', 0, '', 0, ?, ?)",
+    ).run(
+      emptyGateHash,
+      1700000700,
+      JSON.stringify({
+        hash: emptyGateHash,
+        revision: 1,
+        size: 100,
+        type: "video/mp4",
+        uploaded: 1700000700,
+        owner: OWNER,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: "",
+        cleanupPending: false,
+      }),
+    );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      emptyGateHash,
+      1700000700,
+    );
+    // Visibility queries (recent, public/owner list, users) must hide BOTH gate representations
+    // and exclude empty-string gates so the listing page succeeds cleanly.
+    equal((await sqlCatalog.recent(1)).map((r) => r.hash), [pubHash]);
+    equal((await sqlCatalog.list(OWNER, 10)).items.map((r) => r.hash), [pubHash]);
+    equal(
+      (await sqlCatalog.list(OWNER, 10, null, { includeRestricted: true })).items.map((r) =>
+        r.hash
+      ),
+      [pubHash],
+    );
+    equal(await sqlCatalog.users(10), [{
+      pubkey: OWNER,
+      blob_count: 1,
+      latest_uploaded: 1700000200,
+    }]);
+    // Direct read of the empty-string gate row still fails closed.
+    let emptyGateErr = "";
+    try {
+      await sqlCatalog.get(emptyGateHash);
+    } catch (err) {
+      emptyGateErr = String(err);
+    }
+    equal(emptyGateErr.includes("corrupt gate"), true);
+    // Destructive/vanish reads (get + includeAllOwned list) must preserve column-only gates too.
+    db.prepare("DELETE FROM blob_owners WHERE hash = ?").run(emptyGateHash);
+    db.prepare("DELETE FROM blobs WHERE hash = ?").run(emptyGateHash);
+    equal((await sqlCatalog.get(colOnlyGateHash))?.gate, "upload:col-only-gate");
+    const allOwned = await sqlCatalog.list(OWNER, 10, null, { includeAllOwned: true });
+    equal(
+      allOwned.items.find((r) => r.hash === colOnlyGateHash)?.gate,
+      "upload:col-only-gate",
+    );
+    equal(
+      allOwned.items.find((r) => r.hash === bodyOnlyGateHash)?.gate,
+      "upload:legacy-body-gate",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("B2 erasure rejects unverified bucket pairs, multi-bucket keys, and non-contract capabilities before any listing or deletion", async () => {
+  const target = { id: "bucket-1", name: B2_CONFIG.bucket };
+  const exactCaps = ["listFiles", "deleteFiles"];
+  for (
+    const allowed of [
+      undefined,
+      { buckets: null, capabilities: exactCaps },
+      { buckets: [], capabilities: exactCaps },
+      { buckets: [{ ...target, name: null }], capabilities: exactCaps },
+      {
+        buckets: [{ ...target, name: "another-bucket" }, { ...target, id: "bucket-2" }],
+        capabilities: exactCaps,
+      },
+      {
+        buckets: [target, { id: "bucket-2", name: "another-bucket" }],
+        capabilities: exactCaps,
+      },
+      { buckets: [target] },
+      { buckets: [target], capabilities: ["listFiles"] },
+      { buckets: [target], capabilities: ["deleteFiles"] },
+      { buckets: [target], capabilities: ["listFiles", "listFiles"] },
+      { buckets: [target], capabilities: ["listFiles", "deleteFiles", "writeFiles"] },
+      {
+        buckets: [target],
+        capabilities: exactCaps,
+        namePrefix: B2_CONFIG.prefix + HASH + "/hls/",
+      },
+    ]
+  ) {
+    let calls = 0;
+    const blobs = new B2Blobs({
+      ...B2_CONFIG,
+      eraser: { id: "synthetic", key: "synthetic", bucketId: target.id },
+    }, (input) => {
+      calls++;
+      if (String(input).endsWith("/b2_authorize_account")) {
+        return Promise.resolve(Response.json({
+          authorizationToken: "synthetic",
+          apiInfo: { storageApi: { apiUrl: "https://api.invalid", allowed } },
+        }));
+      }
+      return Promise.resolve(Response.json({ files: [], nextFileName: null }));
+    });
+    await rejects(() => blobs.deletePrefix(HASH));
+    equal(calls, 1);
+  }
+});
+
+Deno.test("B2 erasure refuses a version outside the configured hash prefix", async () => {
+  const target = { id: "bucket-1", name: B2_CONFIG.bucket };
+  let deletes = 0;
+  const blobs = new B2Blobs({
+    ...B2_CONFIG,
+    eraser: { id: "synthetic", key: "synthetic", bucketId: target.id },
+  }, (input) => {
+    if (String(input).endsWith("/b2_authorize_account")) {
+      return Promise.resolve(Response.json({
+        authorizationToken: "synthetic",
+        apiInfo: {
+          storageApi: {
+            apiUrl: "https://api.invalid",
+            allowed: { buckets: [target], capabilities: ["listFiles", "deleteFiles"] },
+          },
+        },
+      }));
+    }
+    if (String(input).endsWith("/b2_delete_file_version")) deletes++;
+    return Promise.resolve(Response.json({
+      files: [{ fileName: B2_CONFIG.prefix + HASH, fileId: "f1" }, {
+        fileName: HASH,
+        fileId: "wrong-prefix",
+      }],
+      nextFileName: null,
+    }));
+  });
+  await rejects(() => blobs.deletePrefix(HASH));
+  equal(deletes, 0);
 });
