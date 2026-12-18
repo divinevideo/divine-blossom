@@ -537,6 +537,74 @@ class MigrateKvToB2Test(unittest.TestCase):
         self.assertEqual(out["blobs"], 0)
         self.assertEqual(store.objects, {})
 
+    def test_live_b2_stream_rejects_non_object_blob_without_advancing_checkpoint(self) -> None:
+        h = "e" * 64
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            prefix = qs.get("prefix", [""])[0]
+            if prefix == "blob":
+                cursor = qs.get("cursor", [None])[0]
+                if cursor == "page-one":
+                    payload = {"data": [f"blob:{h}"], "meta": {"next_cursor": "page-two"}}
+                else:
+                    payload = {"data": [], "meta": {}}
+            else:
+                payload = {"data": [], "meta": {}}
+            return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        for bad in ([], "corrupt", 123, True):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                cursor_file = Path(tmp) / "cursor.txt"
+                cursor_file.write_text("page-one\n", encoding="utf-8")
+                store = FakeB2Store("synthetic-bucket")
+                client = B2S3Client(
+                    region="us-east-005",
+                    bucket=store.bucket,
+                    key_id="synthetic",
+                    app_key="synthetic",
+                    opener=store.opener,
+                )
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch(
+                    "migrate_kv_to_b2.fetch_fastly_key",
+                    side_effect=lambda _, __, k: bad if k == f"blob:{h}" else None,
+                ), self.assertRaisesRegex(ValueError, "cannot verify Fastly blob metadata"):
+                    stream_fastly_blobs_to_b2(
+                        "store", "synthetic", client, cursor_file=cursor_file
+                    )
+                self.assertEqual(store.objects, {})
+                self.assertEqual(cursor_file.read_text(encoding="utf-8").strip(), "page-one")
+
+        # Missing key / JSON null fence with no refs/existing/tombstone still skips and advances.
+        with tempfile.TemporaryDirectory() as tmp:
+            cursor_file = Path(tmp) / "cursor.txt"
+            cursor_file.write_text("page-one\n", encoding="utf-8")
+            store = FakeB2Store("synthetic-bucket")
+            client = B2S3Client(
+                region="us-east-005",
+                bucket=store.bucket,
+                key_id="synthetic",
+                app_key="synthetic",
+                opener=store.opener,
+            )
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch(
+                "migrate_kv_to_b2.fetch_fastly_key",
+                return_value=None,
+            ):
+                out = stream_fastly_blobs_to_b2(
+                    "store",
+                    "synthetic",
+                    client,
+                    cursor_file=cursor_file,
+                    max_pages=1,
+                    allow_truncated=True,
+                )
+            self.assertEqual(out["skipped"], 1)
+            self.assertEqual(store.objects, {})
+            self.assertEqual(cursor_file.read_text(encoding="utf-8").strip(), "page-two")
+
 
 if __name__ == "__main__":
     unittest.main()

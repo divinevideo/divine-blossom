@@ -400,13 +400,15 @@ def stream_fastly_blobs_to_b2(
         raw = fetch_fastly_key(store_id, token, kv_key)
         if raw is None and held:
             raw = {"status": "deleted"}
-        if not isinstance(raw, dict):
-            if held or existing is not None:
+        if raw is None:
+            if existing is not None:
                 raise ValueError("cannot verify Fastly blob metadata")
             refs = fetch_fastly_key(store_id, token, f"refs:{h}")
             if refs is not None and parse_owner_refs(refs):
                 raise ValueError(ORPHAN_REFS_ERROR)
             return "skipped", None, 0
+        if not isinstance(raw, dict):
+            raise ValueError("cannot verify Fastly blob metadata")
         refs = fetch_fastly_key(store_id, token, f"refs:{h}")
         rec = transform_kv_blob(
             kv_key, raw, extra_owners=parse_owner_refs(refs) if refs is not None else [],
