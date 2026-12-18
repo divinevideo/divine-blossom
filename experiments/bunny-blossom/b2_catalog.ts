@@ -1844,16 +1844,44 @@ export class B2Catalog implements Catalog {
       const existing = await this.getJson<PurgeItem>(key);
       const owner = existing?.vanishOwner ?? (vanishOwner ? vanishOwner.toLowerCase() : null);
       if (existing === null && owner) {
-        if (await this.hasActiveVanishMarkerLease(this.vanishMarkerKey(owner, id))) {
+        // Re-check all three namespaces under the exclusive claim so a stale
+        // cleanup sweep for an already-finalized job is a pure no-op and never
+        // writes a fresh purge_cleanup/ marker.
+        const markerKey = this.vanishMarkerKey(owner, id);
+        const cleanupKey = this.purgeCleanupKey(owner, id);
+        const [jobVers, markerVers, cleanupVers] = await Promise.all([
+          this.listObjectVersions(key, { maxKeys: 1 }),
+          this.listObjectVersions(markerKey, { maxKeys: 1 }),
+          this.listObjectVersions(cleanupKey, { maxKeys: 1 }),
+        ]);
+        const hasJobVer = jobVers.entries.some((e) => e.key === key);
+        const hasMarkerVer = markerVers.entries.some((e) => e.key === markerKey);
+        const hasCleanupVer = cleanupVers.entries.some((e) => e.key === cleanupKey);
+        if (!hasJobVer && !hasMarkerVer && !hasCleanupVer) {
+          return;
+        }
+        if (hasMarkerVer && await this.hasActiveVanishMarkerLease(markerKey)) {
           throw new Error("vanish marker writer active");
         }
+        // Only residual versions/markers remain; purge them directly without
+        // issuing another purge_cleanup/ marker PUT.
+        if (hasMarkerVer && !await this.purgeObjectVersions(markerKey, deadline)) {
+          throw new Error("incomplete vanish marker version cleanup");
+        }
+        if (hasJobVer && !await this.purgeObjectVersions(key, deadline)) {
+          throw new Error("incomplete purge job version cleanup");
+        }
+        if (hasCleanupVer && !await this.purgeObjectVersions(cleanupKey, deadline)) {
+          throw new Error("incomplete purge cleanup marker removal");
+        }
+        return;
       }
       if (owner) {
-        // Persist an account-discoverable completion marker before removing
-        // the vanish marker so a subsequent purge-job deletion failure cannot
-        // let vanish certify completion while job metadata still exists.
-        // Retain the claim on an uncertain PUT so a retry cannot certify 200
-        // while a delayed marker PUT is still in flight and could land later.
+        // Live job is being completed: persist an account-discoverable
+        // completion marker before removing the vanish marker so a subsequent
+        // purge-job deletion failure cannot let vanish certify completion while
+        // job metadata still exists. Retain the claim on an uncertain PUT so a
+        // retry cannot certify 200 while a delayed marker PUT is still in flight.
         retainLease = true;
         await this.putBytes(
           this.purgeCleanupKey(owner, id),

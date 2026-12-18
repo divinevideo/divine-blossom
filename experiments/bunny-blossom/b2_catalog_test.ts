@@ -4134,3 +4134,90 @@ Deno.test("B2 completePurge retains writer claim on uncertain purge_cleanup mark
     Date.now = realNow;
   }
 });
+
+Deno.test("B2 stale cleanup sweep cannot recreate purge_cleanup marker after competing vanish completes", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const pausedBeforeClaim = Promise.withResolvers<void>();
+  const resumeBeforeClaim = Promise.withResolvers<void>();
+  let pauseSweepClaim = false;
+  let markerPutsAfterComplete = 0;
+  let completed = false;
+
+  const makeCatalog = (interceptSweep: boolean) =>
+    new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (
+        interceptSweep && pauseSweepClaim && req.method === "PUT" &&
+        req.url.includes("/purge_writers/")
+      ) {
+        pauseSweepClaim = false;
+        pausedBeforeClaim.resolve();
+        await resumeBeforeClaim.promise;
+      }
+      if (
+        completed && req.method === "PUT" && req.url.includes(`/purge_cleanup/${OWNER}/`)
+      ) {
+        markerPutsAfterComplete++;
+      }
+      return await fetcher(input, init);
+    });
+
+  const sweepCatalog = makeCatalog(true);
+  const adminCatalog = makeCatalog(false);
+
+  // Seed a residual purge_cleanup/<OWNER>/<id> marker (as left by an earlier
+  // interrupted completePurge after purge/ and vanish/ were already removed).
+  const residualId = "residual-job-00000001";
+  const residualKey = `purge_cleanup/${OWNER}/${residualId}`;
+  versions.set(residualKey, [{ versionId: "v1", body: "", deleteMarker: false }]);
+
+  // 1. Start a cleanup sweep (as DELETE /vanish does) and pause after listing
+  // the marker but BEFORE completePurge acquires purge_writers/<id>/.
+  pauseSweepClaim = true;
+  const pausedSweep = sweepCatalog.drainOwnerIndexCleanup(OWNER, 10);
+  await pausedBeforeClaim.promise;
+
+  // 2. Competing admin vanish removes the residual marker and returns 200.
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog: adminCatalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+  const adminRes = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+  equal(adminRes.status, 200);
+  const adminBody = await adminRes.json();
+  equal([adminBody.vanished, adminBody.pending, adminBody.errors], [true, 0, 0]);
+  equal(versions.has(residualKey), false);
+  completed = true;
+
+  // 3. Resume the stale cleanup sweep: it must observe the already-finalized
+  // ID as a no-op and issue ZERO PUTs to purge_cleanup/.
+  resumeBeforeClaim.resolve();
+  await pausedSweep;
+
+  equal(markerPutsAfterComplete, 0);
+  equal(await adminCatalog.countPendingVanish(OWNER), 0);
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith(`purge_cleanup/${OWNER}/`)),
+    [],
+  );
+});
