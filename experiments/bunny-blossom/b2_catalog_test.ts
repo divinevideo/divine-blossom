@@ -3937,3 +3937,200 @@ Deno.test("B2 overlapping admin vanish requests cannot recreate vanish_cursor af
     equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
   }
 });
+
+Deno.test("B2 Fastly KV overlay overlapping admin vanish paused before checkpoint write cannot recreate vanish_cursor", async () => {
+  for (const expireLease of [false, true]) {
+    const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+    const other = "c".repeat(64);
+    const primary = new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, fetcher);
+
+    const hashes = Array.from({ length: 10 }, (_, i) => `e${i.toString(16).padStart(63, "0")}`);
+    for (let i = 0; i < hashes.length; i++) {
+      const h = hashes[i];
+      equal(
+        await primary.cas(h, null, {
+          ...ROW,
+          hash: h,
+          uploaded: 1800000100 - i,
+          owners: [OWNER, other],
+        }),
+        true,
+      );
+    }
+
+    const kvFetcher: typeof fetch = (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (decodeURIComponent(url.pathname).endsWith(`/list:${OWNER}`)) {
+        return Promise.resolve(Response.json(hashes));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    };
+    const overlay = new FastlyKvOverlayCatalog(
+      primary,
+      { storeId: "kv-store", apiToken: "kv-token", vanishImportVerified: true },
+      kvFetcher,
+    );
+
+    const pausedBeforeCursor = Promise.withResolvers<void>();
+    const resumeBeforeCursor = Promise.withResolvers<void>();
+    let pauseOnce = true;
+    const origSetCursor = overlay.setVanishCursor.bind(overlay);
+    overlay.setVanishCursor = async (pk, cursor, ts, lease) => {
+      if (pauseOnce && cursor !== null && cursor.includes("kv:")) {
+        pauseOnce = false;
+        pausedBeforeCursor.resolve();
+        await resumeBeforeCursor.promise;
+      }
+      return await origSetCursor(pk, cursor, ts, lease);
+    };
+
+    const adminToken = "synthetic-admin-token-1234567890";
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog: overlay,
+      writesEnabled: true,
+      secrets: { adminToken },
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const post = () =>
+      app(
+        new Request("https://media.invalid/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ pubkey: OWNER }),
+        }),
+      );
+
+    const pendingA = post();
+    await pausedBeforeCursor.promise;
+
+    const realNow = Date.now;
+    try {
+      if (expireLease) {
+        Date.now = () => realNow() + 125_000;
+        const resB = await post();
+        equal(resB.status, 200);
+        equal((await resB.json()).vanished, true);
+
+        resumeBeforeCursor.resolve();
+        const resA = await pendingA;
+        equal(resA.status !== 200, true);
+        equal(
+          Array.from(versions.keys()).filter((k) => k.startsWith(`vanish_cursor/${OWNER}`)),
+          [],
+        );
+      } else {
+        const resB = await post();
+        equal(resB.status, 202);
+        equal((await resB.json()).vanished, false);
+
+        resumeBeforeCursor.resolve();
+        const resA = await pendingA;
+        equal(resA.status, 202);
+
+        const resC = await post();
+        equal(resC.status, 200);
+        equal((await resC.json()).vanished, true);
+        equal(
+          Array.from(versions.keys()).filter((k) => k.startsWith(`vanish_cursor/${OWNER}`)),
+          [],
+        );
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+});
+
+Deno.test("B2 completePurge retains writer claim on uncertain purge_cleanup marker PUT so delayed write cannot restore pending work after 200", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let delayedMarkerPut: (() => Promise<Response>) | null = null;
+  let timeoutMarkerPutOnce = true;
+
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    if (
+      timeoutMarkerPutOnce && req.method === "PUT" &&
+      req.url.includes(`/purge_cleanup/${OWNER}/`)
+    ) {
+      timeoutMarkerPutOnce = false;
+      const cloned = req.clone();
+      delayedMarkerPut = () => fetcher(cloned, init);
+      return Promise.reject(new DOMException("The operation timed out", "TimeoutError"));
+    }
+    return fetcher(input, init);
+  });
+
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER] }), true);
+
+  const post = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+
+  // 1. First request erases B2 and clears cleanupPending, then times out on
+  // PUT purge_cleanup/<OWNER>/<id>, retaining purge_writers/<id>/.
+  const res1 = await post();
+  equal(res1.status, 500);
+  equal((await res1.json()).vanished, false);
+  equal(delayedMarkerPut !== null, true);
+
+  // 2. Immediate retry while the uncertain PUT's lease is still active must
+  // NOT certify 200 (purge_writers/<id>/ is still held).
+  const res2 = await post();
+  equal(res2.status !== 200, true);
+  equal((await res2.json()).vanished, false);
+
+  // 3. Deliver the delayed purge_cleanup/ PUT within the original lease, then
+  // expire the lease so the next retry removes every marker and job version.
+  const putRes = await delayedMarkerPut!();
+  equal(putRes.ok, true);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 125_000;
+  try {
+    const res3 = await post();
+    equal(res3.status, 200);
+    const body3 = await res3.json();
+    equal([body3.vanished, body3.pending, body3.errors], [true, 0, 0]);
+    equal(await catalog.countPendingVanish(OWNER), 0);
+    for (const prefix of ["purge/", `vanish/${OWNER}/`, `purge_cleanup/${OWNER}/`]) {
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});

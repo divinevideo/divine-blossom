@@ -15,6 +15,7 @@ import type {
   SubtitleJob,
   UserSummary,
   VanishCountOptions,
+  VanishLease,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -1625,6 +1626,28 @@ export class B2Catalog implements Catalog {
     return active.keys.length ? null : generation ?? "initial";
   }
 
+  async acquireVanishLease(owner: string, _now: number): Promise<VanishLease | null> {
+    const normalizedOwner = owner.toLowerCase();
+    const { claim, deadline, exclusive } = await this.acquireClaim(
+      `vanish_cursor_writers/${normalizedOwner}/`,
+    );
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      return null;
+    }
+    return { token: claim, expiresAt: deadline };
+  }
+
+  async releaseVanishLease(
+    _owner: string,
+    lease: VanishLease,
+    _clearRow: boolean,
+  ): Promise<void> {
+    if (!lease.retain) {
+      await this.releaseWriterClaim(lease.token);
+    }
+  }
+
   async getVanishCursor(owner: string): Promise<string | null> {
     const doc = await this.getJson<{ cursor?: string; version_cursor?: string }>(
       this.vanishCursorKey(owner),
@@ -1653,23 +1676,33 @@ export class B2Catalog implements Catalog {
     owner: string,
     patch: { cursor?: string | null; versionCursor?: string | null },
     now: number,
+    lease?: VanishLease,
   ): Promise<void> {
     const normalizedOwner = owner.toLowerCase();
     const key = this.vanishCursorKey(normalizedOwner);
     const clearing = patch.cursor === null || patch.versionCursor === null;
-    const { claim, deadline, exclusive } = await this.acquireClaim(
-      `vanish_cursor_writers/${normalizedOwner}/`,
-    );
-    if (!exclusive) {
-      await this.releaseWriterClaim(claim);
-      if (clearing) {
-        // Terminal completion or cursor clear must fail closed while another
-        // request holds the cursor write claim so an in-flight checkpoint PUT
-        // cannot land after HTTP 200.
-        throw new Error("vanish cursor locked");
+    let ownedClaim: string | null = null;
+    let deadline: number;
+    if (lease) {
+      if (Date.now() + this.timeoutMs >= lease.expiresAt) {
+        throw new Error("vanish cursor lease expired");
       }
-      // Best-effort intermediate checkpoint write yields to the active writer.
-      return;
+      deadline = lease.expiresAt;
+    } else {
+      const acquired = await this.acquireClaim(`vanish_cursor_writers/${normalizedOwner}/`);
+      if (!acquired.exclusive) {
+        await this.releaseWriterClaim(acquired.claim);
+        if (clearing) {
+          // Terminal completion or cursor clear must fail closed while another
+          // request holds the cursor write claim so an in-flight checkpoint PUT
+          // cannot land after HTTP 200.
+          throw new Error("vanish cursor locked");
+        }
+        // Best-effort intermediate checkpoint write yields to the active writer.
+        return;
+      }
+      ownedClaim = acquired.claim;
+      deadline = acquired.deadline;
     }
     let retainLease = false;
     try {
@@ -1694,7 +1727,7 @@ export class B2Catalog implements Catalog {
       // Never recreate a primary cursor after a competing request already
       // cleared every owner, purge, and cleanup record for this account.
       const isKvOverlayCursor = nextCursor !== null && nextCursor.includes("kv:");
-      if (!isKvOverlayCursor && !await this.hasRemainingAccountWork(normalizedOwner)) {
+      if (!lease && !isKvOverlayCursor && !await this.hasRemainingAccountWork(normalizedOwner)) {
         if (!await this.purgeObjectVersions(key, deadline)) {
           throw new Error("incomplete vanish cursor version cleanup");
         }
@@ -1703,6 +1736,7 @@ export class B2Catalog implements Catalog {
       // Retain the claim if the PUT has an uncertain outcome so a competing
       // completion cannot certify 200 while a delayed PUT is still in flight.
       retainLease = true;
+      if (lease) lease.retain = true;
       await this.putBytes(
         key,
         JSON.stringify({
@@ -1714,15 +1748,21 @@ export class B2Catalog implements Catalog {
         deadline,
       );
       retainLease = false;
+      if (lease) lease.retain = false;
     } finally {
-      if (!retainLease) {
-        await this.releaseWriterClaim(claim);
+      if (ownedClaim && !retainLease) {
+        await this.releaseWriterClaim(ownedClaim);
       }
     }
   }
 
-  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
-    await this.updateVanishCursor(owner, { cursor }, now);
+  async setVanishCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
+    await this.updateVanishCursor(owner, { cursor }, now, lease);
   }
 
   async getVanishVersionCursor(owner: string): Promise<string | null> {
@@ -1734,8 +1774,13 @@ export class B2Catalog implements Catalog {
       : null;
   }
 
-  async setVanishVersionCursor(owner: string, cursor: string | null, now: number): Promise<void> {
-    await this.updateVanishCursor(owner, { versionCursor: cursor }, now);
+  async setVanishVersionCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
+    await this.updateVanishCursor(owner, { versionCursor: cursor }, now, lease);
   }
 
   private async hasActiveVanishMarkerLease(markerKey: string): Promise<boolean> {
@@ -1794,6 +1839,7 @@ export class B2Catalog implements Catalog {
       await this.releaseWriterClaim(claim);
       throw new Error("purge job locked");
     }
+    let retainLease = false;
     try {
       const existing = await this.getJson<PurgeItem>(key);
       const owner = existing?.vanishOwner ?? (vanishOwner ? vanishOwner.toLowerCase() : null);
@@ -1806,12 +1852,16 @@ export class B2Catalog implements Catalog {
         // Persist an account-discoverable completion marker before removing
         // the vanish marker so a subsequent purge-job deletion failure cannot
         // let vanish certify completion while job metadata still exists.
+        // Retain the claim on an uncertain PUT so a retry cannot certify 200
+        // while a delayed marker PUT is still in flight and could land later.
+        retainLease = true;
         await this.putBytes(
           this.purgeCleanupKey(owner, id),
           "",
           "application/octet-stream",
           deadline,
         );
+        retainLease = false;
         if (!await this.purgeObjectVersions(this.vanishMarkerKey(owner, id), deadline)) {
           throw new Error("incomplete vanish marker version cleanup");
         }
@@ -1825,7 +1875,9 @@ export class B2Catalog implements Catalog {
         }
       }
     } finally {
-      await this.releaseWriterClaim(claim);
+      if (!retainLease) {
+        await this.releaseWriterClaim(claim);
+      }
     }
   }
 

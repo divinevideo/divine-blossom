@@ -18,6 +18,7 @@ import {
   type SubtitleJob,
   type UserSummary,
   type VanishCountOptions,
+  type VanishLease,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -694,16 +695,122 @@ export class SqlCatalog implements Catalog {
     return Number(result.rows[0].cnt);
   }
 
+  private static parseLeasedCursor(raw: string): {
+    expiresAt: number | null;
+    token: string | null;
+    cursor: string | null;
+  } {
+    if (raw.startsWith("lease:")) {
+      const m = /^lease:(\d+):([^:]+):(.*)$/s.exec(raw);
+      if (m) {
+        return {
+          expiresAt: Number(m[1]),
+          token: m[2],
+          cursor: m[3].length > 0 ? m[3] : null,
+        };
+      }
+    }
+    return { expiresAt: null, token: null, cursor: raw.length > 0 ? raw : null };
+  }
+
+  async acquireVanishLease(owner: string, now: number): Promise<VanishLease | null> {
+    const normalizedOwner = owner.toLowerCase();
+    const lease: VanishLease = {
+      token: crypto.randomUUID(),
+      expiresAt: Date.now() + 60_000,
+    };
+    const prefix = `lease:${lease.expiresAt}:${lease.token}:`;
+    const inserted = await this.client.execute({
+      sql:
+        "INSERT OR IGNORE INTO vanish_cursors(owner, cursor, updated_at) VALUES (?, ?, ?) RETURNING owner",
+      args: [normalizedOwner, prefix, now],
+    });
+    if (inserted.rows.length === 1) return lease;
+
+    const existing = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
+      args: [normalizedOwner],
+    });
+    if (!existing.rows.length) return null;
+    const raw = String(existing.rows[0].cursor);
+    const parsed = SqlCatalog.parseLeasedCursor(raw);
+    if (parsed.expiresAt !== null && parsed.expiresAt > Date.now()) {
+      return null;
+    }
+    const nextValue = `${prefix}${parsed.cursor ?? ""}`;
+    const updated = await this.client.execute({
+      sql: `UPDATE vanish_cursors SET cursor = ?, updated_at = ?
+        WHERE owner = ? AND cursor = ? RETURNING owner`,
+      args: [nextValue, now, normalizedOwner, raw],
+    });
+    return updated.rows.length === 1 ? lease : null;
+  }
+
+  async releaseVanishLease(owner: string, lease: VanishLease, clearRow: boolean): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    const pattern = `lease:${lease.expiresAt}:${lease.token}:%`;
+    if (clearRow) {
+      const del = await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ? AND cursor LIKE ? RETURNING owner",
+        args: [normalizedOwner, pattern],
+      });
+      if (del.rows.length !== 1) {
+        throw new Error("vanish cursor lease lost");
+      }
+      return;
+    }
+    const existing = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ? AND cursor LIKE ?",
+      args: [normalizedOwner, pattern],
+    });
+    if (!existing.rows.length) return;
+    const raw = String(existing.rows[0].cursor);
+    const parsed = SqlCatalog.parseLeasedCursor(raw);
+    if (parsed.cursor === null) {
+      await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ? AND cursor = ?",
+        args: [normalizedOwner, raw],
+      });
+    } else {
+      await this.client.execute({
+        sql: "UPDATE vanish_cursors SET cursor = ? WHERE owner = ? AND cursor = ?",
+        args: [parsed.cursor, normalizedOwner, raw],
+      });
+    }
+  }
+
   async getVanishCursor(owner: string): Promise<string | null> {
     const result = await this.client.execute({
       sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
       args: [owner.toLowerCase()],
     });
-    return result.rows.length ? String(result.rows[0].cursor) : null;
+    if (!result.rows.length) return null;
+    return SqlCatalog.parseLeasedCursor(String(result.rows[0].cursor)).cursor;
   }
 
-  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+  async setVanishCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
     const normalizedOwner = owner.toLowerCase();
+    if (lease) {
+      if (Date.now() >= lease.expiresAt) {
+        throw new Error("vanish cursor lease expired");
+      }
+      const prefix = `lease:${lease.expiresAt}:${lease.token}:`;
+      const pattern = `${prefix}%`;
+      const updated = await this.client.execute({
+        sql: `UPDATE vanish_cursors SET cursor = ?, updated_at = ?
+          WHERE owner = ? AND cursor LIKE ? RETURNING owner`,
+        args: [`${prefix}${cursor ?? ""}`, now, normalizedOwner, pattern],
+      });
+      if (updated.rows.length !== 1) {
+        throw new Error("vanish cursor lease lost");
+      }
+      return;
+    }
     if (cursor === null) {
       await this.client.execute({
         sql: "DELETE FROM vanish_cursors WHERE owner = ?",
@@ -1353,15 +1460,32 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.ownerGeneration?.(owner) ?? Promise.resolve("sql");
   }
 
+  acquireVanishLease(owner: string, now: number): Promise<VanishLease | null> {
+    return this.primary.acquireVanishLease
+      ? this.primary.acquireVanishLease(owner, now)
+      : Promise.resolve(null);
+  }
+
+  releaseVanishLease(owner: string, lease: VanishLease, clearRow: boolean): Promise<void> {
+    return this.primary.releaseVanishLease
+      ? this.primary.releaseVanishLease(owner, lease, clearRow)
+      : Promise.resolve();
+  }
+
   getVanishCursor(owner: string): Promise<string | null> {
     return this.primary.getVanishCursor
       ? this.primary.getVanishCursor(owner)
       : Promise.resolve(null);
   }
 
-  setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+  setVanishCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
     return this.primary.setVanishCursor
-      ? this.primary.setVanishCursor(owner, cursor, now)
+      ? this.primary.setVanishCursor(owner, cursor, now, lease)
       : Promise.resolve();
   }
 
@@ -1371,9 +1495,14 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve(null);
   }
 
-  setVanishVersionCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+  setVanishVersionCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
     return this.primary.setVanishVersionCursor
-      ? this.primary.setVanishVersionCursor(owner, cursor, now)
+      ? this.primary.setVanishVersionCursor(owner, cursor, now, lease)
       : Promise.resolve();
   }
 

@@ -5200,9 +5200,9 @@ Deno.test("replayed explicit admin vanish cursor clears persisted cursor before 
     // Fail cursor clearing on the replayed explicit cursor -> must NOT return 200 vanished=true.
     const origSetCursor = catalog.setVanishCursor.bind(catalog);
     let failClear = true;
-    catalog.setVanishCursor = (p, c, ts) => {
+    catalog.setVanishCursor = (p, c, ts, lease) => {
       if (failClear && c === null) return Promise.reject(new Error("cursor delete failed"));
-      return origSetCursor(p, c, ts);
+      return origSetCursor(p, c, ts, lease);
     };
     const failedClear = await post(firstCursor);
     const failedBody = await failedClear.json();
@@ -5609,6 +5609,125 @@ Deno.test("a persistent final-page hold lookup error wraps around so earlier unh
       // The persistently failing final-page blob stays protected.
       equal((await catalog.get(last))?.status, "active");
       equal(blobs.store.has(last), true);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+Deno.test("overlapping Fastly KV overlay admin vanish paused before checkpoint write cannot recreate SQL cursor", async () => {
+  for (const expireLease of [false, true]) {
+    const { db, catalog: primary, blobs, purger, origin, adminToken, owner, now } =
+      await publicationFixture();
+    try {
+      const other = "c".repeat(64);
+      const hashes = Array.from({ length: 10 }, (_, i) => `c${i.toString(16).padStart(63, "0")}`);
+      for (let i = 0; i < hashes.length; i++) {
+        const h = hashes[i];
+        equal(
+          await primary.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now - i,
+            owners: [owner, other],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+
+      const kvFetcher: typeof fetch = (input) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (decodeURIComponent(url.pathname).endsWith(`/list:${owner}`)) {
+          return Promise.resolve(Response.json(hashes));
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      };
+      const overlay = new FastlyKvOverlayCatalog(
+        primary,
+        { storeId: "kv-store", apiToken: "kv-token", vanishImportVerified: true },
+        kvFetcher,
+      );
+
+      // Pause Request A right BEFORE calling setVanishCursor("clean:sql:kv:0").
+      const pausedBeforeCursor = Promise.withResolvers<void>();
+      const resumeBeforeCursor = Promise.withResolvers<void>();
+      let pauseOnce = true;
+      const origSetCursor = overlay.setVanishCursor.bind(overlay);
+      overlay.setVanishCursor = async (pk, cursor, ts, lease) => {
+        if (pauseOnce && cursor !== null && cursor.includes("kv:")) {
+          pauseOnce = false;
+          pausedBeforeCursor.resolve();
+          await resumeBeforeCursor.promise;
+        }
+        return await origSetCursor(pk, cursor, ts, lease);
+      };
+
+      const app = createApp({
+        origin,
+        catalog: overlay,
+        blobs,
+        purger,
+        writesEnabled: true,
+        secrets: { adminToken },
+      });
+      const post = () =>
+        app(
+          new Request(origin + "/admin/api/vanish", {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner }),
+          }),
+        );
+
+      const pendingA = post();
+      await pausedBeforeCursor.promise;
+
+      const realNow = Date.now;
+      try {
+        if (expireLease) {
+          // Simulate Request A hanging past the 60s SQL lease expiry: Request B
+          // takes over, finishes with 200 vanished: true, and deletes vanish_cursors.
+          Date.now = () => realNow() + 65_000;
+          const resB = await post();
+          equal(resB.status, 200);
+          equal((await resB.json()).vanished, true);
+          equal(await primary.getVanishCursor(owner), null);
+
+          // Resuming stale Request A must NOT recreate vanish_cursors.
+          resumeBeforeCursor.resolve();
+          const resA = await pendingA;
+          equal(resA.status !== 200, true);
+          equal(await primary.getVanishCursor(owner), null);
+          const rows = db.prepare("SELECT cursor FROM vanish_cursors WHERE owner = ?").all(owner);
+          equal(rows.length, 0);
+        } else {
+          // While Request A's lease is active, Request B must defer (202) and
+          // never certify 200 ahead of A's in-flight checkpoint write.
+          const resB = await post();
+          equal(resB.status, 202);
+          equal((await resB.json()).vanished, false);
+
+          resumeBeforeCursor.resolve();
+          const resA = await pendingA;
+          equal(resA.status, 202);
+
+          // Follow-up retry finishes cleanly with zero cursor rows left.
+          const resC = await post();
+          equal(resC.status, 200);
+          equal((await resC.json()).vanished, true);
+          const rows = db.prepare("SELECT cursor FROM vanish_cursors WHERE owner = ?").all(owner);
+          equal(rows.length, 0);
+        }
+      } finally {
+        Date.now = realNow;
+      }
     } finally {
       db.close();
     }

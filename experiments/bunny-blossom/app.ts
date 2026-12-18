@@ -26,6 +26,7 @@ import {
   type PurgeItem,
   StorageWriteRejected,
   type SubtitleJob,
+  type VanishLease,
 } from "./types.ts";
 
 export type { BlobRecord as RecordState, Blobs, Catalog, Config } from "./types.ts";
@@ -3068,6 +3069,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let remainingOwned = 0;
       const generation = () => config.catalog.ownerGeneration?.(pubkey) ?? "sql";
       let before: string | null = null;
+      let vanishLease: VanishLease | undefined;
       try {
         const explicitCursor = url.searchParams.get("cursor") || null;
         const cursorless = explicitCursor === null;
@@ -3077,6 +3079,24 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           !config.catalog.getVanishCursor || !config.catalog.setVanishCursor
         ) {
           return jsonResp(503, { ...initial, pending: 0, errors: 1 });
+        }
+        // Serialize overlapping admin vanish requests per account so an older
+        // in-flight scan (including Fastly KV overlay kv: checkpoints) cannot
+        // recreate the account cursor after a newer request certifies 200.
+        if (config.catalog.acquireVanishLease) {
+          const acquired = await config.catalog.acquireVanishLease(pubkey, now());
+          if (!acquired) {
+            return jsonResp(202, {
+              ...initial,
+              pending: 1,
+              errors: 0,
+              erased: 0,
+              skipped_held: 0,
+              remaining: true,
+              next_cursor: explicitCursor,
+            });
+          }
+          vanishLease = acquired;
         }
         // Only a server checkpoint can attest that all previous pages were
         // processed without skipping an owner. Never trust a client cursor for this.
@@ -3132,7 +3152,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           const page = await listForVanish(pubkey, scanCursor, pageLimit);
           if (!page) {
             if (cursorless && scanCursor !== null) {
-              await config.catalog.setVanishCursor(pubkey, null, now());
+              await config.catalog.setVanishCursor(pubkey, null, now(), vanishLease);
               scanCursor = null;
               continue;
             }
@@ -3242,13 +3262,14 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                 pubkey,
                 retryingFinalPage ? null : retryPrefix + startCursor,
                 now(),
+                vanishLease,
               );
             } else {
               const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
                 pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
                 scanErrorHashes.size === 0;
               const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
-              await config.catalog.setVanishCursor(pubkey, resume, now());
+              await config.catalog.setVanishCursor(pubkey, resume, now(), vanishLease);
             }
           }
           if (scanCursor === null || mutations >= maxMutations) {
@@ -3296,13 +3317,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             );
           } catch (error) {
             if (savedVersionCursor !== null && String(error).includes("invalid cursor")) {
-              await config.catalog.setVanishVersionCursor?.(pubkey, null, now());
+              await config.catalog.setVanishVersionCursor?.(pubkey, null, now(), vanishLease);
               drained = await config.catalog.drainOwnerIndexCleanup(pubkey, maxMutations, null);
             } else {
               throw error;
             }
           }
-          await config.catalog.setVanishVersionCursor?.(pubkey, drained.nextVersionCursor, now());
+          await config.catalog.setVanishVersionCursor?.(
+            pubkey,
+            drained.nextVersionCursor,
+            now(),
+            vanishLease,
+          );
           for (const h of drained.completedUnlinkHashes) {
             pendingCleanupHashes.delete(h);
             completedUnlinkHashes.add(h);
@@ -3377,9 +3403,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const vanished = pending === 0 && errors === 0;
         if (vanished) {
           // Always confirm any persisted account cursor (both live and version
-          // sweep checkpoints) is removed before certifying 200.
-          await config.catalog.setVanishVersionCursor?.(pubkey, null, now());
-          await config.catalog.setVanishCursor(pubkey, null, now());
+          // sweep checkpoints) is removed under the active account vanish lease
+          // before certifying 200.
+          await config.catalog.setVanishVersionCursor?.(pubkey, null, now(), vanishLease);
+          await config.catalog.setVanishCursor(pubkey, null, now(), vanishLease);
+          if (vanishLease && config.catalog.releaseVanishLease) {
+            const lease = vanishLease;
+            vanishLease = undefined;
+            await config.catalog.releaseVanishLease(pubkey, lease, true);
+          }
         }
         const unlinked = completedUnlinkHashes.size;
         const status = pending > 0
@@ -3476,6 +3508,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           pending,
           errors: failedHashes.size + 1,
         });
+      } finally {
+        if (vanishLease && config.catalog.releaseVanishLease) {
+          await config.catalog.releaseVanishLease(pubkey, vanishLease, false).catch(() => {});
+        }
       }
     }
 

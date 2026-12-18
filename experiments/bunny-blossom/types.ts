@@ -157,6 +157,12 @@ export interface VanishCountOptions {
   countedMalformedKeys?: ReadonlySet<string>;
 }
 
+export interface VanishLease {
+  token: string;
+  expiresAt: number;
+  retain?: boolean;
+}
+
 export interface Catalog {
   readonly vanishImportVerified?: boolean;
   get(hash: string): Promise<BlobRecord | null>;
@@ -203,10 +209,22 @@ export interface Catalog {
   countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
   /** Object indexes can contain empty pages before a newly added owner key. */
   ownerGeneration?(owner: string): Promise<string | null>;
+  acquireVanishLease?(owner: string, now: number): Promise<VanishLease | null>;
+  releaseVanishLease?(owner: string, lease: VanishLease, clearRow: boolean): Promise<void>;
   getVanishCursor?(owner: string): Promise<string | null>;
-  setVanishCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
+  setVanishCursor?(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void>;
   getVanishVersionCursor?(owner: string): Promise<string | null>;
-  setVanishVersionCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
+  setVanishVersionCursor?(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void>;
   completePurge(id: PurgeItem["id"]): Promise<void>;
   deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
 }
