@@ -683,22 +683,37 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const allowB2Delete = needsErasure;
       return await withFast(async () => {
-        if (allowB2Delete && currentRow) {
-          if (
-            !await config.catalog.cas(item.hash, currentRow.revision, {
-              ...currentRow,
-              revision: currentRow.revision + 1,
-              cleanupPending: false,
-            }, { requireUnquarantined: true })
-          ) {
+        if (allowB2Delete) {
+          const latest = await config.catalog.get(item.hash);
+          const expectedRev = currentRow?.revision ?? null;
+          if ((latest?.revision ?? null) !== expectedRev) {
             await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
             return "deferred";
           }
-          // The cleanup CAS is the single durable transition confirming
-          // physical absence and CDN purge. Credit it even if removing the
-          // queue entry fails. Retries see cleanupPending=false and cannot
-          // claim the same physical deletion again.
-          completedHashes?.add(item.hash);
+          const holds = await config.catalog.getQuarantineHolds(item.hash);
+          if (holds.length > 0) {
+            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+            return "deferred";
+          }
+          await config.catalog.deleteSubtitleJobs?.(item.hash);
+          if (currentRow) {
+            if (
+              !await config.catalog.cas(item.hash, currentRow.revision, {
+                ...currentRow,
+                revision: currentRow.revision + 1,
+                cleanupPending: false,
+              }, { requireUnquarantined: true })
+            ) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
+            // The cleanup CAS is the single durable transition confirming
+            // physical absence, subtitle retirement, and CDN purge. Credit it
+            // even if removing the queue entry fails. Retries see
+            // cleanupPending=false and cannot claim the same physical deletion
+            // again.
+            completedHashes?.add(item.hash);
+          }
         }
         await config.catalog.completePurge(item.id);
         // Retrying an acknowledgement after cleanup must not count (or erase)

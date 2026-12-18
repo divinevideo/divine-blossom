@@ -171,6 +171,16 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       .join("/");
 
     if (method === "GET") {
+      const versionId = url.searchParams.get("versionId");
+      if (versionId !== null) {
+        ensureVersionedView();
+        const found = (versions.get(key) ?? []).find((entry) => entry.versionId === versionId);
+        if (!found || found.deleteMarker) return new Response("NoSuchVersion", { status: 404 });
+        return new Response(found.body ?? "", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
       const val = objects.get(key);
       if (val === undefined) return new Response("NoSuchKey", { status: 404 });
       return new Response(val, { status: 200, headers: { "content-type": "application/json" } });
@@ -4220,4 +4230,256 @@ Deno.test("B2 stale cleanup sweep cannot recreate purge_cleanup marker after com
     Array.from(versions.keys()).filter((k) => k.startsWith(`purge_cleanup/${OWNER}/`)),
     [],
   );
+});
+
+Deno.test("B2Catalog durable last-owner erasure retires versioned subtitle indexes with retry while shared unlinks preserve them", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  let failByJobDeleteOnce = "";
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (
+        failByJobDeleteOnce && req.method === "DELETE" &&
+        req.url.includes(`/subtitles/by-job/${encodeURIComponent(failByJobDeleteOnce)}.json`)
+      ) {
+        failByJobDeleteOnce = "";
+        return new Response("injected subtitle by-job delete failure", { status: 500 });
+      }
+      return await fetcher(input, init);
+    },
+  );
+
+  const blobStore = new Map<string, Uint8Array<ArrayBuffer>>();
+  const adminToken = "synthetic-b2-subtitle-admin-token-123456";
+  let clock = Math.floor(Date.now() / 1000);
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: (key) => {
+        const body = blobStore.get(key);
+        return Promise.resolve(
+          body ? new Response(body, { status: 200 }) : new Response(null, { status: 404 }),
+        );
+      },
+      write: (key, body) => {
+        blobStore.set(key, body);
+        return Promise.resolve();
+      },
+      deletePrefix: (prefix) => {
+        let deleted = 0;
+        for (const k of Array.from(blobStore.keys())) {
+          if (k.startsWith(prefix)) {
+            blobStore.delete(k);
+            deleted++;
+          }
+        }
+        return Promise.resolve({ deleted, remaining: false });
+      },
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  const signAuth = (sk: Uint8Array, verb: string, hash?: string) => {
+    const tags: string[][] = [
+      ["t", verb],
+      ["expiration", String(clock + 300)],
+    ];
+    if (hash) tags.push(["x", hash]);
+    const ev = finalizeEvent({ kind: 24242, created_at: clock, tags, content: verb }, sk);
+    return "Nostr " + btoa(JSON.stringify(ev));
+  };
+  const sha256 = async (bytes: Uint8Array<ArrayBuffer>) =>
+    hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+  const sk1 = generateSecretKey();
+  const sk2 = generateSecretKey();
+  const bytes1 = new TextEncoder().encode("b2-versioned-subtitle-erasure-repost");
+  const hash1 = await sha256(bytes1);
+
+  // 1. Sole-owner upload, create job1, force-replace with ready job2 (two versions in by-hash).
+  const up1 = await app(
+    new Request("https://media.invalid/upload", {
+      method: "PUT",
+      headers: {
+        "content-type": "video/mp4",
+        authorization: signAuth(sk1, "upload", hash1),
+      },
+      body: bytes1,
+    }),
+  );
+  equal(up1.status, 201);
+  blobStore.set(`${hash1}.vtt`, new TextEncoder().encode("WEBVTT\n"));
+
+  const sub1Res = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: signAuth(sk1, "upload", hash1),
+      },
+      body: JSON.stringify({ video_sha256: hash1, lang: "en" }),
+    }),
+  );
+  equal(sub1Res.status, 202);
+  const job1 = await sub1Res.json();
+
+  const sub2Res = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: signAuth(sk1, "upload", hash1),
+      },
+      body: JSON.stringify({ video_sha256: hash1, lang: "en", force: true }),
+    }),
+  );
+  equal(sub2Res.status, 202);
+  const job2 = await sub2Res.json();
+  await catalog.upsertSubtitleJob({ ...job2, status: "ready", updated_at: job2.updated_at + 1 });
+
+  // Delete as sole owner, then fail the by-job purge once: by-hash and cleanupPending must stay intact.
+  const del1 = await app(
+    new Request(`https://media.invalid/${hash1}`, {
+      method: "DELETE",
+      headers: { authorization: signAuth(sk1, "delete", hash1) },
+    }),
+  );
+  equal(del1.status, 202);
+
+  failByJobDeleteOnce = job2.job_id;
+  const drainFail = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drainFail.status, 200);
+  const failBody = await drainFail.json();
+  equal(failBody.errors, 1);
+  equal((await catalog.get(hash1))?.cleanupPending, true);
+  equal(versions.has(`subtitles/by-hash/${hash1}/en.json`), true);
+
+  // Retry after backoff: both job1 and job2 by-job keys and all by-hash versions must be purged.
+  clock += 30;
+  const drainOk = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drainOk.status, 200);
+  equal(await drainOk.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+  equal((await catalog.get(hash1))?.cleanupPending, false);
+  equal(blobStore.has(`${hash1}.vtt`), false);
+  equal(versions.has(`subtitles/by-hash/${hash1}/en.json`), false);
+  equal(versions.has(`subtitles/by-job/${job1.job_id}.json`), false);
+  equal(versions.has(`subtitles/by-job/${job2.job_id}.json`), false);
+  equal(
+    (await app(new Request(`https://media.invalid/v1/subtitles/by-hash/${hash1}`))).status,
+    404,
+  );
+  equal(
+    (await app(new Request(`https://media.invalid/v1/subtitles/jobs/${job2.job_id}`))).status,
+    404,
+  );
+
+  // Reposting the same bytes must queue a brand-new subtitle job instead of returning stale job2.
+  const repost = await app(
+    new Request("https://media.invalid/upload", {
+      method: "PUT",
+      headers: {
+        "content-type": "video/mp4",
+        authorization: signAuth(sk1, "upload", hash1),
+      },
+      body: bytes1,
+    }),
+  );
+  equal(repost.status, 201);
+  const subAfterRepost = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: signAuth(sk1, "upload", hash1),
+      },
+      body: JSON.stringify({ video_sha256: hash1, lang: "en" }),
+    }),
+  );
+  equal(subAfterRepost.status, 202);
+  const job3 = await subAfterRepost.json();
+  equal(job3.status, "queued");
+  equal(job3.job_id !== job1.job_id && job3.job_id !== job2.job_id, true);
+
+  // 2. Shared-owner unlink must preserve B2 subtitle indexes.
+  const bytes2 = new TextEncoder().encode("b2-versioned-subtitle-shared-unlink");
+  const hash2 = await sha256(bytes2);
+  for (const [idx, sk] of [sk1, sk2].entries()) {
+    const up = await app(
+      new Request("https://media.invalid/upload", {
+        method: "PUT",
+        headers: {
+          "content-type": "video/mp4",
+          authorization: signAuth(sk, "upload", hash2),
+        },
+        body: bytes2,
+      }),
+    );
+    equal(up.status, idx === 0 ? 201 : 200);
+  }
+  const sharedSubRes = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: signAuth(sk2, "upload", hash2),
+      },
+      body: JSON.stringify({ video_sha256: hash2, lang: "en" }),
+    }),
+  );
+  equal(sharedSubRes.status, 202);
+  const sharedJob = await sharedSubRes.json();
+  await catalog.upsertSubtitleJob({
+    ...sharedJob,
+    status: "ready",
+    updated_at: sharedJob.updated_at + 1,
+  });
+
+  const unlink1 = await app(
+    new Request(`https://media.invalid/${hash2}`, {
+      method: "DELETE",
+      headers: { authorization: signAuth(sk1, "delete", hash2) },
+    }),
+  );
+  equal(unlink1.status, 202);
+  const drainShared = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drainShared.status, 200);
+  equal(versions.has(`subtitles/by-hash/${hash2}/en.json`), true);
+  equal(versions.has(`subtitles/by-job/${sharedJob.job_id}.json`), true);
+  const sharedSubAfter = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: signAuth(sk2, "upload", hash2),
+      },
+      body: JSON.stringify({ video_sha256: hash2, lang: "en" }),
+    }),
+  );
+  equal(sharedSubAfter.status, 200);
+  equal((await sharedSubAfter.json()).job_id, sharedJob.job_id);
 });

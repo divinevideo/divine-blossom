@@ -187,6 +187,7 @@ export interface Catalog {
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;
   getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null>;
   upsertSubtitleJob(job: SubtitleJob): Promise<void>;
+  deleteSubtitleJobs?(hash: string): Promise<void>;
   enqueuePurge(
     hash: string,
     reason: string,

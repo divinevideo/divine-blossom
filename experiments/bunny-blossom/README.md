@@ -162,17 +162,23 @@ parity gates:**
   purge-drain cutover blocked until end-to-end retryable progress is proven within the deployed
   runtime's actual subrequest, concurrency, and wall-clock budgets across catalog, B2 Native
   deletions, and CDN purges — or until vanish/drain runs on a dedicated higher-limit erasure worker.
-- **Legacy Fastly KV (`blossom_metadata`) account index and archive receipt cleanup / retirement:**
-  Because `FastlyKvOverlayCatalog` keeps legacy Fastly KV read-only and mutates only the Bunny
-  primary catalog, admin vanish can return HTTP `200` `vanished: true` while Fastly KV still retains
-  `list:<pubkey>`, `index:users`, `refs:*`, `blob:*`, and `archive:v1:<hash>` metadata (whereas
+- **Legacy Fastly KV (`blossom_metadata`) account index, provenance, and archive receipt cleanup /
+  retirement:** Because `FastlyKvOverlayCatalog` keeps legacy Fastly KV read-only and mutates only
+  the Bunny primary catalog, admin vanish can return HTTP `200` `vanished: true` while Fastly KV
+  still retains `list:<pubkey>`, `index:users`, `index:recent`, `refs:*`, `blob:*`, signed
+  upload/delete provenance (`auth:<hash>:upload`, `auth:<hash>:delete`), subtitle job records
+  (`subtitle_hash:<hash>`, `subtitle_job:<job_id>`), and `archive:v1:<hash>` metadata (whereas
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md) requires account-list and
-  user-index removal and
+  user-index removal, Fastly's vanish path deletes `auth:<hash>:upload`, `auth:<hash>:delete`,
+  `subtitle_hash:<hash>`, and `subtitle_job:<job_id>` on sole-owner erasure, and
   [docs/contracts/archive-import-v1.md](../../docs/contracts/archive-import-v1.md) requires removing
   owner archive receipts/provenance/settlement bindings). Keep production admin vanish cutover
   blocked while the legacy Fastly KV store remains retained unless verified authorized retirement or
-  retryable cleanup/reconciliation of `list:<pubkey>`, `index:users`, `refs:*`, `blob:*`, and
-  `archive:v1:<hash>` metadata is enforced before certifying terminal completion.
+  retryable cleanup/reconciliation of `list:<pubkey>`, `index:users`, `index:recent`, `refs:*`,
+  `blob:*`, `auth:<hash>:upload`, `auth:<hash>:delete`, `subtitle_hash:<hash>`,
+  `subtitle_job:<job_id>`, and `archive:v1:<hash>` metadata is enforced before certifying terminal
+  completion — including a synthetic sole-owner cutover check verifying their absence (especially
+  `auth:<hash>:upload` and `auth:<hash>:delete`).
 - **Archive import receipts and permanent re-registration fences:** On Bunny, unlinking a shared
   blob does not yet remove owner-linked archive receipts, provenance, or settlement bindings or
   enforce permanent owner/hash and account-erasure archive fences

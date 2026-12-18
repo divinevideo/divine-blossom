@@ -5733,3 +5733,178 @@ Deno.test("overlapping Fastly KV overlay admin vanish paused before checkpoint w
     }
   }
 });
+
+Deno.test("durable last-owner erasure retires SQL subtitle jobs before repost while shared unlinks preserve them", async () => {
+  const ctx = await setup();
+  try {
+    const sk1 = generateSecretKey();
+    const sk2 = generateSecretKey();
+    const bytes1 = new TextEncoder().encode("sql-subtitle-erasure-repost-blob");
+    const hash1 = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes1)));
+
+    // 1. Sole-owner upload, ready subtitle job + VTT, delete, drain, then repost.
+    const up1 = await ctx.app(
+      new Request(`${ctx.origin}/upload`, {
+        method: "PUT",
+        headers: {
+          "content-type": "video/mp4",
+          authorization: blossomAuth(sk1, "upload", ctx.now, hash1),
+        },
+        body: bytes1,
+      }),
+    );
+    equal(up1.status, 201);
+    await ctx.blobs.write(
+      `${hash1}.vtt`,
+      new TextEncoder().encode("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n"),
+      "text/vtt",
+    );
+
+    const subCreate = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk1, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash1, lang: "en" }),
+      }),
+    );
+    equal(subCreate.status, 202);
+    const oldJob = await subCreate.json();
+    await ctx.catalog.upsertSubtitleJob({
+      ...oldJob,
+      status: "ready",
+      updated_at: oldJob.updated_at + 1,
+    });
+
+    // Confirm ready job is reused prior to deletion.
+    const subReuse = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk1, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash1, lang: "en" }),
+      }),
+    );
+    equal(subReuse.status, 200);
+    equal((await subReuse.json()).job_id, oldJob.job_id);
+
+    const del1 = await ctx.app(
+      new Request(`${ctx.origin}/${hash1}`, {
+        method: "DELETE",
+        headers: { authorization: blossomAuth(sk1, "delete", ctx.now, hash1) },
+      }),
+    );
+    equal(del1.status, 202);
+
+    const drain1 = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drain1.status, 200);
+    equal(await drain1.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(ctx.blobs.store.has(`${hash1}.vtt`), false);
+    equal((await ctx.app(new Request(`${ctx.origin}/v1/subtitles/by-hash/${hash1}`))).status, 404);
+    equal(
+      (await ctx.app(new Request(`${ctx.origin}/v1/subtitles/jobs/${oldJob.job_id}`))).status,
+      404,
+    );
+
+    // Reposting the same bytes must queue a fresh subtitle job rather than returning the stale ready job.
+    const repost = await ctx.app(
+      new Request(`${ctx.origin}/upload`, {
+        method: "PUT",
+        headers: {
+          "content-type": "video/mp4",
+          authorization: blossomAuth(sk1, "upload", ctx.now, hash1),
+        },
+        body: bytes1,
+      }),
+    );
+    equal(repost.status, 201);
+
+    const subAfterRepost = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk1, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash1, lang: "en" }),
+      }),
+    );
+    equal(subAfterRepost.status, 202);
+    const freshJob = await subAfterRepost.json();
+    equal(freshJob.status, "queued");
+    equal(freshJob.job_id !== oldJob.job_id, true);
+
+    // 2. Shared-owner unlink must preserve existing subtitle jobs.
+    const bytes2 = new TextEncoder().encode("sql-subtitle-shared-unlink-blob");
+    const hash2 = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes2)));
+    for (const [idx, sk] of [sk1, sk2].entries()) {
+      const up = await ctx.app(
+        new Request(`${ctx.origin}/upload`, {
+          method: "PUT",
+          headers: {
+            "content-type": "video/mp4",
+            authorization: blossomAuth(sk, "upload", ctx.now, hash2),
+          },
+          body: bytes2,
+        }),
+      );
+      equal(up.status, idx === 0 ? 201 : 200);
+    }
+    const sharedSubRes = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk2, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash2, lang: "en" }),
+      }),
+    );
+    equal(sharedSubRes.status, 202);
+    const sharedJob = await sharedSubRes.json();
+    await ctx.catalog.upsertSubtitleJob({
+      ...sharedJob,
+      status: "ready",
+      updated_at: sharedJob.updated_at + 1,
+    });
+
+    const unlink1 = await ctx.app(
+      new Request(`${ctx.origin}/${hash2}`, {
+        method: "DELETE",
+        headers: { authorization: blossomAuth(sk1, "delete", ctx.now, hash2) },
+      }),
+    );
+    equal(unlink1.status, 202);
+    const drain2 = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drain2.status, 200);
+
+    const sharedSubAfter = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk2, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash2, lang: "en" }),
+      }),
+    );
+    equal(sharedSubAfter.status, 200);
+    equal((await sharedSubAfter.json()).job_id, sharedJob.job_id);
+  } finally {
+    ctx.db.close();
+  }
+});

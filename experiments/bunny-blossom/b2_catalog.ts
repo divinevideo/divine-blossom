@@ -240,8 +240,11 @@ export class B2Catalog implements Catalog {
     return `${this.baseUrl}/${encoded}`;
   }
 
-  private async getText(relKey: string): Promise<string | null> {
-    const signed = await this.aws.sign(this.objectUrl(relKey), { method: "GET" });
+  private async getText(relKey: string, versionId?: string): Promise<string | null> {
+    const url = versionId && versionId !== "null"
+      ? `${this.objectUrl(relKey)}?versionId=${encodeURIComponent(versionId)}`
+      : this.objectUrl(relKey);
+    const signed = await this.aws.sign(url, { method: "GET" });
     const res = await this.fetcher(signed, {
       redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
@@ -257,8 +260,8 @@ export class B2Catalog implements Catalog {
     return await res.text();
   }
 
-  private async getJson<T>(relKey: string): Promise<T | null> {
-    const text = await this.getText(relKey);
+  private async getJson<T>(relKey: string, versionId?: string): Promise<T | null> {
+    const text = await this.getText(relKey, versionId);
     if (text === null) return null;
     return JSON.parse(text) as T;
   }
@@ -1216,6 +1219,58 @@ export class B2Catalog implements Catalog {
         encoded,
       ),
     ]);
+  }
+
+  async deleteSubtitleJobs(hash: string): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return;
+    const prefix = `subtitles/by-hash/${normalizedHash}/`;
+    const entriesByKey = new Map<string, string[]>();
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const listed = await this.listObjectVersions(prefix, {
+        maxKeys: 100,
+        keyMarker,
+        versionIdMarker,
+      });
+      for (const entry of listed.entries) {
+        if (!entry.key.startsWith(prefix)) continue;
+        let versions = entriesByKey.get(entry.key);
+        if (!versions) {
+          versions = [];
+          entriesByKey.set(entry.key, versions);
+        }
+        if (!entry.isDeleteMarker) versions.push(entry.versionId);
+      }
+      if (!listed.isTruncated) break;
+      if (page === 19 || !listed.nextKeyMarker) {
+        throw new Error(`incomplete subtitle version listing for ${normalizedHash}`);
+      }
+      keyMarker = listed.nextKeyMarker;
+      versionIdMarker = listed.nextVersionIdMarker ?? undefined;
+    }
+
+    // Purge every referenced by-job key before deleting the by-hash index key
+    // so a mid-cleanup failure leaves all job IDs discoverable on retry.
+    for (const [byHashKey, versionIds] of entriesByKey) {
+      const jobIds = new Set<string>();
+      for (const versionId of versionIds) {
+        const job = await this.getJson<SubtitleJob>(byHashKey, versionId);
+        if (typeof job?.job_id === "string" && job.job_id.length > 0) {
+          jobIds.add(job.job_id);
+        }
+      }
+      for (const jobId of jobIds) {
+        const byJobKey = `subtitles/by-job/${encodeSegment(jobId)}.json`;
+        if (!await this.purgeObjectVersions(byJobKey)) {
+          throw new Error(`incomplete subtitle job cleanup for ${byJobKey}`);
+        }
+      }
+      if (!await this.purgeObjectVersions(byHashKey)) {
+        throw new Error(`incomplete subtitle hash index cleanup for ${byHashKey}`);
+      }
+    }
   }
 
   private vanishMarkerKey(owner: string, id: PurgeItem["id"]): string {

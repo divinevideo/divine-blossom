@@ -603,6 +603,15 @@ export class SqlCatalog implements Catalog {
     });
   }
 
+  async deleteSubtitleJobs(hash: string): Promise<void> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return;
+    await this.client.execute({
+      sql: `DELETE FROM subtitles WHERE video_sha256 = ?`,
+      args: [normalizedHash],
+    });
+  }
+
   async enqueuePurge(
     hash: string,
     reason: string,
@@ -1406,6 +1415,12 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
   upsertSubtitleJob(job: SubtitleJob): Promise<void> {
     return this.primary.upsertSubtitleJob(job);
+  }
+
+  deleteSubtitleJobs(hash: string): Promise<void> {
+    return this.primary.deleteSubtitleJobs
+      ? this.primary.deleteSubtitleJobs(hash)
+      : Promise.resolve();
   }
 
   enqueuePurge(
