@@ -3077,6 +3077,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         })()
         : Promise.resolve();
 
+      let dispatchedOverflow = 0;
       const finTask = (async () => {
         let finAttempted = actualFinAllowance;
         try {
@@ -3097,9 +3098,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // without waiting for unrelated paused B2 erasures in duePrimary.
         const extraSlots = Math.max(0, limit - duePrimary.length - finAttempted);
         if (!dueListFailed && extraSlots > 0 && dueOverflow.length > 0) {
+          const overflowBatch = dueOverflow.slice(0, extraSlots);
+          dispatchedOverflow = overflowBatch.length;
           recordDrained(
             await runPurgeBatch(
-              dueOverflow.slice(0, extraSlots),
+              overflowBatch,
               undefined,
               undefined,
               sharedBatch,
@@ -3116,6 +3119,23 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           errors: errors + 1,
           unknown: 0,
         });
+      }
+      // If due jobs were deferred in dueOverflow (for example because finalizations
+      // consumed their reserved slots), checkpoint the due-purge scan right after
+      // the last attempted due job so subsequent drains advance to the unattempted
+      // overflow instead of starving it behind a repeatedly-failing earlier job.
+      if (dispatchedOverflow < dueOverflow.length) {
+        const lastAttempted = dispatchedOverflow > 0
+          ? dueOverflow[dispatchedOverflow - 1]
+          : duePrimary[duePrimary.length - 1];
+        if (lastAttempted && config.catalog.checkpointDuePurgeScan) {
+          try {
+            await config.catalog.checkpointDuePurgeScan(lastAttempted.id);
+          } catch {
+            errors++;
+            deferred++;
+          }
+        }
       }
       return jsonResp(200, {
         result: completed,

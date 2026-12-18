@@ -1604,6 +1604,12 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.nextDrainTurn ? this.primary.nextDrainTurn() : Promise.resolve("due");
   }
 
+  checkpointDuePurgeScan(afterId: PurgeItem["id"]): Promise<void> {
+    return this.primary.checkpointDuePurgeScan
+      ? this.primary.checkpointDuePurgeScan(afterId)
+      : Promise.resolve();
+  }
+
   listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
     return this.primary.listPendingVanishPurges
       ? this.primary.listPendingVanishPurges(owner, limit)

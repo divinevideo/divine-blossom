@@ -246,6 +246,8 @@ export interface Catalog {
   ): Promise<{ completed: number; pending: number; errors: number; attempted: number }>;
   /** Durable cross-instance turn selector when global drain has a single-item budget. */
   nextDrainTurn?(): Promise<"due" | "finalizations">;
+  /** Checkpoint the due-purge scan after the last attempted job when overflow is deferred. */
+  checkpointDuePurgeScan?(afterId: PurgeItem["id"]): Promise<void>;
 }
 
 /** The storage service explicitly refused the write. Timeouts are not rejections. */

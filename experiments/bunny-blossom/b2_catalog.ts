@@ -20,6 +20,18 @@ import {
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
+const UTF8_ENCODER = new TextEncoder();
+
+/** Compare S3/B2 object keys using UTF-8 byte order (matching S3 ListObjects/ListObjectVersions). */
+function compareUtf8Keys(a: string, b: string): number {
+  const ab = UTF8_ENCODER.encode(a);
+  const bb = UTF8_ENCODER.encode(b);
+  const len = Math.min(ab.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    if (ab[i] !== bb[i]) return ab[i] - bb[i];
+  }
+  return ab.length - bb.length;
+}
 const MAX_UPLOADED_TS = 9_999_999_999;
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_TIMEOUT_MS = 12_000;
@@ -379,13 +391,14 @@ export class B2Catalog implements Catalog {
       const listed = await this.listObjectVersions(relKey, { maxKeys: 100 });
       const matching = listed.entries.filter((entry) => entry.key === relKey);
       if (matching.length === 0) {
-        return !listed.isTruncated || listed.entries.some((entry) => entry.key > relKey);
+        return !listed.isTruncated ||
+          listed.entries.some((entry) => compareUtf8Keys(entry.key, relKey) > 0);
       }
       // Keep any covering latest delete marker intact while more versions of
       // this key remain on subsequent pages so an interrupted purge never
       // exposes an older hidden version as live.
       const hasMoreForKey = listed.isTruncated &&
-        !listed.entries.some((entry) => entry.key > relKey);
+        !listed.entries.some((entry) => compareUtf8Keys(entry.key, relKey) > 0);
       const dataVersions = matching.filter((entry) => !entry.isDeleteMarker).reverse();
       const deleteMarkers = matching.filter((entry) => entry.isDeleteMarker);
       const markersToDelete = hasMoreForKey
@@ -423,7 +436,8 @@ export class B2Catalog implements Catalog {
     }
     const finalCheck = await this.listObjectVersions(relKey, { maxKeys: 100 });
     return finalCheck.entries.every((entry) => entry.key !== relKey) &&
-      (!finalCheck.isTruncated || finalCheck.entries.some((entry) => entry.key > relKey));
+      (!finalCheck.isTruncated ||
+        finalCheck.entries.some((entry) => compareUtf8Keys(entry.key, relKey) > 0));
   }
 
   private async listObjects(
@@ -903,7 +917,9 @@ export class B2Catalog implements Catalog {
       scanned += page.keys.length;
       if (!page.isTruncated) return scanned;
       const last = page.keys.at(-1);
-      if (!last || last === startAfter) throw new Error("incomplete blob listing");
+      if (!last || (startAfter && compareUtf8Keys(last, startAfter) <= 0)) {
+        throw new Error("incomplete blob listing");
+      }
       startAfter = last;
     }
   }
@@ -1060,7 +1076,9 @@ export class B2Catalog implements Catalog {
     if (hasMore) {
       const last = pageKeys.at(-1);
       const match = last && /^(\d{10})_([a-f0-9]{64})$/.exec(last.slice(prefix.length));
-      if (!last || !last.startsWith(prefix) || (startAfter && last <= startAfter)) {
+      if (
+        !last || !last.startsWith(prefix) || (startAfter && compareUtf8Keys(last, startAfter) <= 0)
+      ) {
         throw new Error("invalid B2 owner continuation key");
       }
       nextCursor = !options?.includeAllOwned
@@ -1109,7 +1127,7 @@ export class B2Catalog implements Catalog {
     if (
       cursor !== null &&
       (!cursor.startsWith("recent/") || cursor.length <= "recent/".length ||
-        new TextEncoder().encode(cursor).length > 1024 || cursor.includes("\0"))
+        UTF8_ENCODER.encode(cursor).length > 1024 || cursor.includes("\0"))
     ) {
       throw new Error("invalid cursor");
     }
@@ -1165,7 +1183,7 @@ export class B2Catalog implements Catalog {
         break;
       }
       const last = listed.keys.at(-1);
-      if (!last || (startAfter && last <= startAfter)) {
+      if (!last || (startAfter && compareUtf8Keys(last, startAfter) <= 0)) {
         nextCursor = null;
         break;
       }
@@ -1674,10 +1692,15 @@ export class B2Catalog implements Catalog {
   private async purgePage(prefix: string, limit: number): Promise<string[]> {
     const cursorKey = `purge_scan/${prefix}cursor.json`;
     const cursor = await this.getJson<{ after: string }>(cursorKey);
-    const page = await this.listObjects(prefix, {
-      maxKeys: Math.max(1, Math.min(limit, 50)),
+    const maxKeys = Math.max(1, Math.min(limit, 50));
+    let page = await this.listObjects(prefix, {
+      maxKeys,
       startAfter: cursor?.after,
     });
+    if (page.keys.length === 0 && cursor) {
+      await this.deleteObject(cursorKey);
+      page = await this.listObjects(prefix, { maxKeys });
+    }
     const last = page.keys.at(-1);
     if (last && page.isTruncated) {
       await this.putBytes(cursorKey, JSON.stringify({ after: last }));
@@ -1685,6 +1708,13 @@ export class B2Catalog implements Catalog {
       await this.deleteObject(cursorKey);
     }
     return page.keys;
+  }
+
+  async checkpointDuePurgeScan(afterId: PurgeItem["id"]): Promise<void> {
+    await this.putBytes(
+      "purge_scan/purge/cursor.json",
+      JSON.stringify({ after: this.purgeKey(afterId) }),
+    );
   }
 
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
@@ -2028,7 +2058,7 @@ export class B2Catalog implements Catalog {
         break;
       }
       const last = listed.keys.at(-1);
-      if (!last || (startAfter && last <= startAfter)) break;
+      if (!last || (startAfter && compareUtf8Keys(last, startAfter) <= 0)) break;
       startAfter = last;
     }
     if (!vanishFound) {

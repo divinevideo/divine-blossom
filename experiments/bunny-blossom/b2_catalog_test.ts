@@ -12,6 +12,17 @@ function equal(a: unknown, b: unknown) {
   }
 }
 
+const TEST_UTF8 = new TextEncoder();
+function compareUtf8(a: string, b: string): number {
+  const ab = TEST_UTF8.encode(a);
+  const bb = TEST_UTF8.encode(b);
+  const len = Math.min(ab.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    if (ab[i] !== bb[i]) return ab[i] - bb[i];
+  }
+  return ab.length - bb.length;
+}
+
 function xmlEscape(s: string): string {
   return s
     .replaceAll("&", "&amp;")
@@ -67,7 +78,7 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       const maxKeys = Number(url.searchParams.get("max-keys") ?? "1000");
       const matchingKeys = Array.from(versions.keys())
         .filter((k) => k.startsWith(prefix))
-        .sort();
+        .sort(compareUtf8);
       const allEntries: { key: string; ver: FakeS3Version; isLatest: boolean }[] = [];
       for (const k of matchingKeys) {
         const list = versions.get(k) ?? [];
@@ -78,7 +89,7 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       let startIdx = 0;
       if (keyMarker) {
         startIdx = allEntries.findIndex(({ key, ver }) =>
-          key > keyMarker ||
+          compareUtf8(key, keyMarker) > 0 ||
           (key === keyMarker && (!versionIdMarker || ver.versionId === versionIdMarker))
         );
         if (startIdx === -1) {
@@ -128,8 +139,8 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       const maxKeys = Number(url.searchParams.get("max-keys") ?? "1000");
 
       const allSorted = Array.from(objects.keys())
-        .filter((k) => k.startsWith(prefix) && (!startAfter || k > startAfter))
-        .sort();
+        .filter((k) => k.startsWith(prefix) && (!startAfter || compareUtf8(k, startAfter) > 0))
+        .sort(compareUtf8);
 
       const contents: string[] = [];
       const commonPrefixes = new Set<string>();
@@ -147,7 +158,7 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       const total = contents.length + commonPrefixes.size;
       const truncated = total > maxKeys;
       const slicedKeys = contents.slice(0, maxKeys);
-      const slicedPrefixes = Array.from(commonPrefixes).sort().slice(0, maxKeys);
+      const slicedPrefixes = Array.from(commonPrefixes).sort(compareUtf8).slice(0, maxKeys);
       const xml = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         "<ListBucketResult>",
@@ -6769,4 +6780,179 @@ Deno.test("B2 mixed drain immediately assigns unused finalization slots, avoids 
     equal(res.status, 503);
     equal(await res.json(), { result: 0, pending: 0, errors: 1, unknown: 0 });
   }
+});
+
+Deno.test("B2 mixed drain advances past persistently failing due job and finalization to reach deferred overflow due job", async () => {
+  const { fetcher: rawFetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const failingFinOwner = "f".repeat(64);
+  const failingFinId = "99".padStart(18, "0");
+  // Block deletion of the residual finalization marker so it always consumes the finalization slot.
+  const fetcher: typeof fetch = (input, init) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    if (
+      req.method === "DELETE" &&
+      req.url.includes(`purge_cleanup/${failingFinOwner}/${failingFinId}`)
+    ) {
+      return Promise.resolve(new Response("Service Unavailable", { status: 503 }));
+    }
+    return rawFetcher(input, init);
+  };
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  // Seed one persistently failing residual finalization marker.
+  equal(
+    (await rawFetcher(
+      new Request(
+        `https://s3.us-west-004.backblazeb2.com/kv-bucket/purge_cleanup/${failingFinOwner}/${failingFinId}`,
+        { method: "PUT", body: "" },
+      ),
+    )).status,
+    200,
+  );
+  let clock = 1800004000;
+  const h1 = "a".repeat(64);
+  const h2 = "b".repeat(64);
+  for (const [idx, h] of [h1, h2].entries()) {
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 10,
+          type: "video/mp4",
+          uploaded: clock + idx,
+          owners: [],
+          status: "deleted",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: true,
+          deletedAt: clock,
+        },
+        { purge: { reason: "moderation_delete", deleteB2: true, createdAt: clock } },
+      ),
+      true,
+    );
+  }
+  const purged: string[] = [];
+  const erased: string[] = [];
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken: "tok" },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: (p) => {
+        if (p === h1) return Promise.reject(new Error("persistent B2 failure for job 1"));
+        erased.push(p);
+        return Promise.resolve({ deleted: 1, remaining: false });
+      },
+    },
+    purger: {
+      purgeHash: (h) => {
+        purged.push(h);
+        if (h === h1) return Promise.reject(new Error("persistent CDN failure for job 1"));
+        return Promise.resolve();
+      },
+    },
+  });
+
+  // Drain 1 at max=2: job 1 fails, residual finalization consumes slot 2 and fails,
+  // job 2 sits in dueOverflow -> scan checkpoints right after job 1.
+  const r1 = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=2", {
+      method: "POST",
+      headers: { authorization: "Bearer tok" },
+    }),
+  );
+  equal(r1.status, 200);
+  equal(purged, [h1]);
+  equal(erased, []);
+
+  // Drain 2 301s later (job 1 is due again, finalization still fails):
+  // must advance past job 1 and complete healthy job 2!
+  clock += 301;
+  const r2 = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=2", {
+      method: "POST",
+      headers: { authorization: "Bearer tok" },
+    }),
+  );
+  equal(r2.status, 200);
+  const b2 = await r2.json();
+  equal(b2.result, 1);
+  equal(purged.includes(h2), true);
+  equal(erased, [h2]);
+  equal((await catalog.get(h2))?.cleanupPending, false);
+});
+
+Deno.test("B2 recentPage and owner list compare pagination progress using S3 UTF-8 byte order across U+E000/U+10000 boundary", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const owner = "c".repeat(64);
+  const pubHash = "d".repeat(64);
+  const uploaded = 1700000500;
+  equal(
+    await catalog.cas(pubHash, null, {
+      hash: pubHash,
+      revision: 1,
+      size: 16,
+      type: "video/mp4",
+      uploaded,
+      owners: [owner],
+      status: "active",
+      ageRestricted: false,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+    }),
+    true,
+  );
+
+  // 1. recentPage across >512-byte cursor ending in U+E000 -> truncated 100-key page
+  // ending in U+10000 (which sorts AFTER U+E000 in UTF-8 bytes, BEFORE U+E000 in JS UTF-16)
+  // followed by a published canonical record sorting after U+10000.
+  const longPrefix = "recent/" + "0".repeat(520);
+  const startCursor = `${longPrefix}\uE000`;
+  for (let i = 0; i < 100; i++) {
+    objects.set(`${longPrefix}\u{10000}-${String(i).padStart(3, "0")}`, "");
+  }
+  const page1 = await catalog.recentPage(1, startCursor);
+  equal(page1.items.map((r) => r.hash), [pubHash]);
+
+  // 2. Owner list across U+E000 -> U+10000 boundary on truncated pages.
+  const ownerPrefix = `owners/${owner}/`;
+  objects.set(`${ownerPrefix}0000000000_\uE000`, "");
+  objects.set(`${ownerPrefix}0000000000_\u{10000}`, "");
+  const allOwnedPage1 = await catalog.list(
+    owner,
+    1,
+    `b2:${encodeURIComponent("0000000000_\uE000")}`,
+    { includeAllOwned: true },
+  );
+  equal(allOwnedPage1.nextCursor !== null, true);
+  const allOwnedPage2 = await catalog.list(owner, 1, allOwnedPage1.nextCursor, {
+    includeAllOwned: true,
+  });
+  equal(allOwnedPage2.items.map((r) => r.hash), [pubHash]);
 });
