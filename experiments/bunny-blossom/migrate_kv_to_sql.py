@@ -74,9 +74,15 @@ def transform_kv_blob(
         raise ValueError(f"{kind} blob status for {hash_val}, reconcile before import")
 
     owners: list[str] = []
-    primary_owner = str(raw_meta.get("owner", "")).strip().lower()
-    if HASH_RE.fullmatch(primary_owner):
-        owners.append(primary_owner)
+    raw_owner = raw_meta.get("owner")
+    if raw_owner is not None:
+        if not isinstance(raw_owner, str):
+            raise ValueError(f"invalid primary owner for {hash_val}, reconcile before import")
+        primary_owner = raw_owner.strip().lower()
+        if primary_owner:
+            if not HASH_RE.fullmatch(primary_owner):
+                raise ValueError(f"invalid primary owner for {hash_val}, reconcile before import")
+            owners.append(primary_owner)
     # Fastly KV can embed co-owners as well as storing separate refs.
     # Match parseFastlyKvBlob's primary, embedded, then external order.
     owners.extend(parse_owner_refs(raw_meta.get("owners", [])))

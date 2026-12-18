@@ -294,6 +294,26 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_malformed_primary_owner_rejected_even_with_valid_co_owner(self):
+        co_owner = "f" * 64
+        for bad_owner in ([OWNER], "not-a-pubkey", 123, {"pubkey": OWNER}):
+            with self.subTest(owner=bad_owner), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "catalog.db"
+                with self.assertRaisesRegex(ValueError, "invalid primary owner"):
+                    migrate_entries(
+                        [(f"blob:{H1}", {"owner": bad_owner, "status": "active", "uploaded": 123})],
+                        sqlite_path=path,
+                        refs_by_hash={H1: [co_owner]},
+                    )
+                self.assertFalse(path.exists())
+        # Tombstone-only records legitimately lacking `owner` (or with empty/None `owner`) still import.
+        for ok_meta in ({"status": "deleted"}, {"owner": "", "status": "deleted"}, {"owner": None, "status": "deleted"}):
+            with self.subTest(ok_meta=ok_meta):
+                rec = transform_kv_blob(f"blob:{H1}", ok_meta, extra_owners=[co_owner], is_tombstone=True)
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                self.assertEqual(rec["owners"], [co_owner])
+
     def test_reconcile_older_sql_import_missing_tombstone_owners_without_reattaching(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "catalog.db"

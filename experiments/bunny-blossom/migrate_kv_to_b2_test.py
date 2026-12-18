@@ -783,6 +783,57 @@ class MigrateKvToB2Test(unittest.TestCase):
                 self.assertIn(f"blob/{h}.json", store.objects)
                 self.assertIn(f"owners/{owner}/{rev_timestamp(uploaded)}_{h}", store.objects)
 
+    def test_malformed_primary_owner_rejected_with_co_owner_in_backup_and_live_b2(self) -> None:
+        h, primary, co_owner = "6" * 64, "c" * 64, "d" * 64
+        for bad_owner in ([primary], "not-a-pubkey", 123, {"k": primary}):
+            with self.subTest(backup_owner=bad_owner), self.assertRaisesRegex(
+                ValueError, "invalid primary owner"
+            ):
+                self.import_backup(
+                    {
+                        f"blob:{h}": {"owner": bad_owner, "status": "active", "uploaded": 100},
+                        f"refs:{h}": [co_owner],
+                    }
+                )
+
+        # Live B2 stream also rejects malformed primary owner with valid co-owner
+        # before writing any objects or advancing the checkpoint.
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            prefix = qs.get("prefix", [""])[0]
+            if prefix == "blob":
+                payload = {"data": [f"blob:{h}"], "meta": {"next_cursor": "page-two"}}
+            elif prefix == "refs:":
+                payload = {"data": [f"refs:{h}"], "meta": {}}
+            else:
+                payload = {"data": [], "meta": {}}
+            return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        source = {
+            f"blob:{h}": {"owner": [primary], "status": "active", "uploaded": 100},
+            f"refs:{h}": [co_owner],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cursor_file = Path(tmp) / "cursor.txt"
+            cursor_file.write_text("page-one\n", encoding="utf-8")
+            store = FakeB2Store("synthetic-bucket")
+            client = B2S3Client(
+                region="us-east-005",
+                bucket=store.bucket,
+                key_id="synthetic",
+                app_key="synthetic",
+                opener=store.opener,
+            )
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch(
+                "migrate_kv_to_b2.fetch_fastly_key",
+                side_effect=lambda _, __, k: source.get(k),
+            ), self.assertRaisesRegex(ValueError, "invalid primary owner"):
+                stream_fastly_blobs_to_b2("store", "synthetic", client, cursor_file=cursor_file)
+            self.assertEqual(store.objects, {})
+            self.assertEqual(cursor_file.read_text(encoding="utf-8").strip(), "page-one")
+
 
 if __name__ == "__main__":
     unittest.main()

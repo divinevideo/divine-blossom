@@ -422,6 +422,11 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       `blob:${missingStatusHash}`,
       JSON.stringify({ sha256: missingStatusHash, size: 10, owner: OWNER }),
     ],
+    [
+      `blob:${"8".repeat(64)}`,
+      JSON.stringify({ sha256: "8".repeat(64), size: 10, owner: [OWNER], status: "active" }),
+    ],
+    [`refs:${"8".repeat(64)}`, JSON.stringify([coOwner])],
     [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
     [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
   ]);
@@ -470,9 +475,10 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(kvRec?.videoEncodingAllowed, false);
     equal(await sqlCatalog.get(kvHash), null);
 
-    // 1b. Literal JSON "null" erasure fence returns null (not 503); missing status fails closed.
+    // 1b. Literal JSON "null" erasure fence returns null (not 503); missing status or malformed owner fails closed.
     equal(await overlay.get(nullFenceHash), null);
     await rejects(() => overlay.get(missingStatusHash));
+    await rejects(() => overlay.get("8".repeat(64)));
     await rejects(() => overlay.getQuarantineHolds(badQuarHash));
 
     // 2. Tombstone overrides active KV blob metadata.

@@ -1014,13 +1014,27 @@ export function parseFastlyKvBlob(
   const uploaded = parseFastlyUnixTs(raw.uploaded);
   const owners: string[] = [];
   const addOwner = (candidate: unknown) => {
-    if (typeof candidate === "string" && HASH.test(candidate.toLowerCase())) {
-      const lower = candidate.toLowerCase();
-      if (!owners.includes(lower)) owners.push(lower);
+    if (typeof candidate !== "string") {
+      throw new Error("corrupt metadata owner");
     }
+    const lower = candidate.trim().toLowerCase();
+    if (!HASH.test(lower)) {
+      throw new Error("corrupt metadata owner");
+    }
+    if (!owners.includes(lower)) owners.push(lower);
   };
-  addOwner(raw.owner);
-  if (Array.isArray(raw.owners)) {
+  if (raw.owner !== undefined && raw.owner !== null) {
+    if (typeof raw.owner !== "string") {
+      throw new Error("corrupt metadata owner");
+    }
+    if (raw.owner.trim().length > 0) {
+      addOwner(raw.owner);
+    }
+  }
+  if (raw.owners !== undefined) {
+    if (!Array.isArray(raw.owners)) {
+      throw new Error("corrupt metadata owners");
+    }
     for (const o of raw.owners) addOwner(o);
   }
   for (const o of extraOwners) addOwner(o);
