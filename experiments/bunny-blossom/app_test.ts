@@ -5152,6 +5152,288 @@ Deno.test("a purge queue backlog does not displace inline CDN invalidation for n
   }
 });
 
+Deno.test("admin vanish reports failed off-page inline CDN purges as errors, deduplicates drain failures, and retains jobs for retry", async () => {
+  // 1. 10 older held backlog jobs fill the drain page; all 10 newly detached
+  //    off-page hashes reject inline CDN purge -> 202, errors: 10, pending: 10,
+  //    all 20 durable jobs retained, and retry erases all 10 once CDN recovers.
+  {
+    const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+      await publicationFixture();
+    try {
+      const freshSet = new Set<string>();
+      for (let i = 0; i < 10; i++) {
+        const h = `a${i.toString(16).padStart(63, "0")}`;
+        await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+        equal(
+          await catalog.cas(
+            h,
+            null,
+            {
+              hash: h,
+              revision: 1,
+              size: 1,
+              type: "image/jpeg",
+              uploaded: now - 100 + i,
+              owners: [],
+              status: "deleted",
+              ageRestricted: false,
+              held: true,
+              gate: null,
+              cleanupPending: true,
+              deletedAt: now - 100,
+            },
+            {
+              purge: {
+                reason: "admin_vanish",
+                deleteB2: true,
+                createdAt: now - 100 + i,
+                vanishOwner: owner,
+              },
+            },
+          ),
+          true,
+        );
+      }
+      for (let i = 0; i < 10; i++) {
+        const h = `b${i.toString(16).padStart(63, "0")}`;
+        freshSet.add(h);
+        await blobs.write(h, new Uint8Array([2]), "image/jpeg");
+        equal(
+          await catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + i,
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+      let failFreshCdn = true;
+      const origPurge = purger.purgeHash.bind(purger);
+      purger.purgeHash = (hash: string) => {
+        if (failFreshCdn && freshSet.has(hash)) {
+          return Promise.reject(new Error("cdn unavailable"));
+        }
+        return origPurge(hash);
+      };
+
+      const first = await app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+      const firstBody = await first.json();
+      equal(first.status, 202);
+      equal(firstBody.vanished, false);
+      equal(firstBody.fully_deleted, 0);
+      equal(firstBody.errors, 10);
+      equal(firstBody.pending, 10);
+      equal((await catalog.listPendingVanishPurges(owner, 50)).length, 20);
+
+      // Once CDN recovers, retrying drains and erases the 10 retained jobs.
+      failFreshCdn = false;
+      const retry = await app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+      const retryBody = await retry.json();
+      equal(retry.status, 202);
+      equal(retryBody.vanished, false);
+      equal(retryBody.fully_deleted, 10);
+      equal(retryBody.errors, 0);
+      equal(retryBody.pending, 10);
+      equal((await catalog.listPendingVanishPurges(owner, 50)).length, 10);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Partial backlog (5 held + 10 newly detached failing CDN): 5 fresh hashes
+  //    fail on the drain page and 5 fail off-page -> deduplicated errors: 10,
+  //    pending: 5, all 15 jobs retained.
+  {
+    const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+      await publicationFixture();
+    try {
+      const freshSet = new Set<string>();
+      for (let i = 0; i < 5; i++) {
+        const h = `c${i.toString(16).padStart(63, "0")}`;
+        await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+        equal(
+          await catalog.cas(
+            h,
+            null,
+            {
+              hash: h,
+              revision: 1,
+              size: 1,
+              type: "image/jpeg",
+              uploaded: now - 100 + i,
+              owners: [],
+              status: "deleted",
+              ageRestricted: false,
+              held: true,
+              gate: null,
+              cleanupPending: true,
+              deletedAt: now - 100,
+            },
+            {
+              purge: {
+                reason: "admin_vanish",
+                deleteB2: true,
+                createdAt: now - 100 + i,
+                vanishOwner: owner,
+              },
+            },
+          ),
+          true,
+        );
+      }
+      for (let i = 0; i < 10; i++) {
+        const h = `d${i.toString(16).padStart(63, "0")}`;
+        freshSet.add(h);
+        await blobs.write(h, new Uint8Array([2]), "image/jpeg");
+        equal(
+          await catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + i,
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+      const origPurge = purger.purgeHash.bind(purger);
+      purger.purgeHash = (hash: string) => {
+        if (freshSet.has(hash)) return Promise.reject(new Error("cdn unavailable"));
+        return origPurge(hash);
+      };
+
+      const res = await app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+      const body = await res.json();
+      equal(res.status, 202);
+      equal(body.vanished, false);
+      equal(body.errors, 10);
+      equal(body.pending, 5);
+      equal((await catalog.listPendingVanishPurges(owner, 50)).length, 15);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 3. When 10 older unheld backlog jobs complete while 10 off-page inline CDN
+  //    purges reject, pending is 0 and errors is 10 -> HTTP 500, vanished: false,
+  //    and the 10 failed jobs remain durable.
+  {
+    const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+      await publicationFixture();
+    try {
+      const freshSet = new Set<string>();
+      for (let i = 0; i < 10; i++) {
+        const h = `e${i.toString(16).padStart(63, "0")}`;
+        await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+        equal(
+          await catalog.cas(
+            h,
+            null,
+            {
+              hash: h,
+              revision: 1,
+              size: 1,
+              type: "image/jpeg",
+              uploaded: now - 100 + i,
+              owners: [],
+              status: "deleted",
+              ageRestricted: false,
+              held: false,
+              gate: null,
+              cleanupPending: true,
+              deletedAt: now - 100,
+            },
+            {
+              purge: {
+                reason: "admin_vanish",
+                deleteB2: true,
+                createdAt: now - 100 + i,
+                vanishOwner: owner,
+              },
+            },
+          ),
+          true,
+        );
+      }
+      for (let i = 0; i < 10; i++) {
+        const h = `f${i.toString(16).padStart(63, "0")}`;
+        freshSet.add(h);
+        await blobs.write(h, new Uint8Array([2]), "image/jpeg");
+        equal(
+          await catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + i,
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+      const origPurge = purger.purgeHash.bind(purger);
+      purger.purgeHash = (hash: string) => {
+        if (freshSet.has(hash)) return Promise.reject(new Error("cdn unavailable"));
+        return origPurge(hash);
+      };
+
+      const res = await app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+      const body = await res.json();
+      equal(res.status, 500);
+      equal(body.vanished, false);
+      equal(body.fully_deleted, 10);
+      equal(body.errors, 10);
+      equal(body.pending, 0);
+      equal((await catalog.listPendingVanishPurges(owner, 50)).length, 10);
+    } finally {
+      db.close();
+    }
+  }
+});
+
 Deno.test("replayed explicit admin vanish cursor clears persisted cursor before 200 and blocks 200 if cursor removal fails", async () => {
   const { db, app, origin, adminToken, catalog, blobs, owner, now } = await publicationFixture();
   try {

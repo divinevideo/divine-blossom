@@ -5547,3 +5547,141 @@ Deno.test("purge drain with Fastly copy-on-read overlay and B2 primary stays wit
     equal(objects.has(`blob/${h}.json`), false);
   }
 });
+
+Deno.test("B2 admin vanish accounts for failed off-page inline CDN purges without losing durable jobs", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const clock = 1_700_000_000;
+  const freshSet = new Set<string>();
+  const blobs = new Map<string, Uint8Array>();
+
+  // 10 older held backlog jobs fill the drain page.
+  for (let i = 0; i < 10; i++) {
+    const h = `a${i.toString(16).padStart(63, "0")}`;
+    blobs.set(h, new Uint8Array([1]));
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 1,
+          type: "image/jpeg",
+          uploaded: clock - 100 + i,
+          owners: [],
+          status: "deleted",
+          ageRestricted: false,
+          held: true,
+          gate: null,
+          cleanupPending: true,
+          deletedAt: clock - 100,
+        },
+        {
+          purge: {
+            reason: "admin_vanish",
+            deleteB2: true,
+            createdAt: clock - 100 + i,
+            vanishOwner: OWNER,
+          },
+        },
+      ),
+      true,
+    );
+  }
+
+  // 10 fresh active sole-owner blobs whose inline CDN purges reject.
+  for (let i = 0; i < 10; i++) {
+    const h = `b${i.toString(16).padStart(63, "0")}`;
+    freshSet.add(h);
+    blobs.set(h, new Uint8Array([2]));
+    equal(
+      await catalog.cas(h, null, {
+        hash: h,
+        revision: 1,
+        size: 1,
+        type: "image/jpeg",
+        uploaded: clock + i,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+  }
+
+  const adminToken = "synthetic-b2-offpage-cdn-token";
+  let failFreshCdn = true;
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: (prefix) => {
+        blobs.delete(prefix);
+        return Promise.resolve({ deleted: 1, remaining: false });
+      },
+    },
+    purger: {
+      purgeHash: (h) =>
+        failFreshCdn && freshSet.has(h)
+          ? Promise.reject(new Error("cdn unavailable"))
+          : Promise.resolve(),
+    },
+  });
+
+  const first = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER, reason: "gdpr" }),
+    }),
+  );
+  const firstBody = await first.json();
+  equal(first.status, 202);
+  equal(firstBody.vanished, false);
+  equal(firstBody.fully_deleted, 0);
+  equal(firstBody.errors, 10);
+  equal(firstBody.pending, 10);
+  const countVanishMarkers = () =>
+    Array.from(objects.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`)).length;
+  equal(countVanishMarkers(), 20);
+  equal(await catalog.countPendingVanish(OWNER), 20);
+
+  // Once CDN recovers, retrying drains and erases the 10 retained B2 jobs
+  // (B2's rolling purge_scan cursor advances across the 10 held backlog jobs).
+  failFreshCdn = false;
+  let totalErased = 0;
+  for (let attempt = 0; attempt < 2 && totalErased < 10; attempt++) {
+    const retry = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER, reason: "gdpr" }),
+      }),
+    );
+    const retryBody = await retry.json();
+    equal(retry.status, 202);
+    equal(retryBody.vanished, false);
+    equal(retryBody.errors, 0);
+    totalErased += retryBody.fully_deleted;
+  }
+  equal(totalErased, 10);
+  equal(countVanishMarkers(), 10);
+  equal(await catalog.countPendingVanish(OWNER), 10);
+});

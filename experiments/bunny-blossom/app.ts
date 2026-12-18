@@ -3177,6 +3177,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const completedHashes = new Set<string>();
       const completedUnlinkHashes = new Set<string>();
       const inlineCdnPurges = new Map<string, Promise<void>>();
+      const inlineCdnRevisions = new Map<string, number>();
+      const inlineCdnFailedRevisions = new Map<string, number>();
       let purgeBatchStarted = false;
       let skippedHeld = 0;
       let malformed = 0;
@@ -3195,6 +3197,19 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       // If a later dependency fails, retain known work from earlier pages
       // and the queue without counting the failed attempt as deferred.
       const outstanding = new Set<string>();
+      const settleInlineCdnPurges = async () => {
+        if (inlineCdnPurges.size === 0) return;
+        const entries = Array.from(inlineCdnPurges.entries());
+        const settled = await Promise.allSettled(entries.map(([, p]) => p));
+        for (let i = 0; i < entries.length; i++) {
+          if (settled[i].status !== "rejected") continue;
+          const hash = entries[i][0];
+          failedHashes.add(hash);
+          outstanding.delete(hash);
+          const rev = inlineCdnRevisions.get(hash);
+          if (rev !== undefined) inlineCdnFailedRevisions.set(hash, rev);
+        }
+      };
       let anotherPage = false;
       let unresolvedPrefix = false;
       let remainingOwned = 0;
@@ -3346,6 +3361,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                         const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
                         p.catch(() => {});
                         inlineCdnPurges.set(row.hash, p);
+                        inlineCdnRevisions.set(row.hash, row.revision + 1);
                       }
                     }
                     : undefined,
@@ -3372,6 +3388,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               attempts++;
               if (last) {
                 await reconcileCommittedDeleteCdn(row.hash, row.revision + 1, inlineCdnPurges);
+                if (inlineCdnPurges.has(row.hash) && !inlineCdnRevisions.has(row.hash)) {
+                  inlineCdnRevisions.set(row.hash, row.revision + 1);
+                }
               }
               activeHash = undefined;
               continue;
@@ -3385,6 +3404,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                   const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
                   p.catch(() => {});
                   inlineCdnPurges.set(row.hash, p);
+                  inlineCdnRevisions.set(row.hash, row.revision + 1);
                 }
                 if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
               } else if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
@@ -3437,11 +3457,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         for (const item of queued) outstanding.add(item.hash);
         purgeBatchStarted = true;
         const drainedPurges = await runPurgeBatch(queued, completedHashes, inlineCdnPurges);
-        if (inlineCdnPurges.size > 0) {
-          // Ensure every newly committed deletion invalidated the CDN even if
-          // older backlog jobs filled the single drain page.
-          await Promise.allSettled(inlineCdnPurges.values());
-        }
         for (const { item } of drainedPurges) outstanding.delete(item.hash);
         for (const { item, outcome } of drainedPurges) {
           if (outcome === "deferred") outstanding.add(item.hash);
@@ -3450,6 +3465,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             failedHashes.add(item.hash);
           }
         }
+        // Ensure every newly committed deletion invalidated the CDN even if
+        // older backlog jobs filled the single drain page, and account for
+        // rejected inline CDN purges without losing their durable jobs.
+        await settleInlineCdnPurges();
         if (config.catalog.drainOwnerIndexCleanup) {
           const savedVersionCursor = await config.catalog.getVanishVersionCursor?.(pubkey) ?? null;
           let drained: Awaited<
@@ -3541,6 +3560,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           observedOwned: pendingScan,
           failedIds,
           failedHashes: scanErrorHashes,
+          failedDeletions: inlineCdnFailedRevisions,
           countedDeletions,
           countedCleanupHashes: pendingCleanupHashes,
           countedMalformedKeys: pendingMalformedKeys,
@@ -3560,10 +3580,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
         }
         const unlinked = completedUnlinkHashes.size;
+        const hasPurgeOrCdnError = failedIds.length > 0 ||
+          Array.from(inlineCdnFailedRevisions.keys()).some((h) => !scanErrorHashes.has(h));
         const status = pending > 0
           ? 202
           : errors > 0
-          ? (scanErrorHashes.size > 0 && failedIds.length === 0 ? 503 : 500)
+          ? (scanErrorHashes.size > 0 && !hasPurgeOrCdnError ? 503 : 500)
           : 200;
         return jsonResp(status, {
           pubkey,
@@ -3583,9 +3605,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       } catch {
         // A scan failure (for example a hold lookup outage on a later blob)
         // must not delay CDN invalidation for deletions already committed.
-        if (inlineCdnPurges.size > 0) {
-          await Promise.allSettled(inlineCdnPurges.values());
-        }
+        await settleInlineCdnPurges();
         if (!purgeBatchStarted && config.purger) {
           const toPurge = new Set<string>();
           try {
@@ -3624,6 +3644,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             failedIds,
             failedHash: activeHash,
             failedHashes: scanErrorHashes,
+            failedDeletions: inlineCdnFailedRevisions,
             countedDeletions,
             countedCleanupHashes: pendingCleanupHashes,
             countedMalformedKeys: pendingMalformedKeys,

@@ -1804,6 +1804,7 @@ export class B2Catalog implements Catalog {
       failedIds = [],
       failedHash,
       failedHashes,
+      failedDeletions,
       observedOwned = 0,
       countedDeletions,
       countedCleanupHashes,
@@ -1823,6 +1824,13 @@ export class B2Catalog implements Catalog {
     if (failedHash) excludedHashes.add(failedHash.toLowerCase());
     if (failedHashes) {
       for (const hash of failedHashes) excludedHashes.add(hash.toLowerCase());
+    }
+    if (failedDeletions) {
+      await Promise.all(Array.from(failedDeletions, async ([hash, revision]) => {
+        const id = await deletionIntentId(normalizedOwner, hash, revision);
+        excluded.add(this.vanishMarkerKey(owner, id));
+        excludedPurgeCleanups.add(this.purgeCleanupKey(owner, id));
+      }));
     }
     if (countedCleanupHashes) {
       for (const hash of countedCleanupHashes) {

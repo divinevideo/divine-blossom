@@ -741,18 +741,35 @@ export class SqlCatalog implements Catalog {
   }
 
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
-    const { failedIds = [], failedHash = null, failedHashes, observedOwned } = options;
+    const {
+      failedIds = [],
+      failedHash = null,
+      failedHashes,
+      failedDeletions,
+      observedOwned,
+    } = options;
     const excludedHashes = Array.from(
       new Set([
         ...(failedHash ? [failedHash.toLowerCase()] : []),
         ...(failedHashes ? Array.from(failedHashes, (h) => h.toLowerCase()) : []),
       ]),
     );
+    const excludedDeletionArgs: (string | number)[] = [];
+    const excludedDeletionTerms: string[] = [];
+    if (failedDeletions) {
+      for (const [hash, revision] of failedDeletions) {
+        excludedDeletionTerms.push("(hash = ? AND deletion_revision IS ?)");
+        excludedDeletionArgs.push(hash.toLowerCase(), revision);
+      }
+    }
     const excludeIds = failedIds.length
       ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})`
       : "";
     const excludeHashSql = excludedHashes.length
       ? `AND hash NOT IN (${excludedHashes.map(() => "?").join(",")})`
+      : "";
+    const excludeDeletionsSql = excludedDeletionTerms.length
+      ? `AND NOT (${excludedDeletionTerms.join(" OR ")})`
       : "";
     // Count both sources in one snapshot, including owners added before
     // the scan cursor. A rolled-back mutation or per-hash lookup error remains
@@ -761,13 +778,14 @@ export class SqlCatalog implements Catalog {
     const result = await this.client.execute({
       sql: `SELECT
         (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox
-          WHERE vanish_owner = ? ${excludeHashSql} ${excludeIds} LIMIT 100))
+          WHERE vanish_owner = ? ${excludeHashSql} ${excludeIds} ${excludeDeletionsSql} LIMIT 100))
         + MAX(?, (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners
           WHERE owner = ? ${excludeHashSql} LIMIT 100))) AS cnt`,
       args: [
         owner.toLowerCase(),
         ...excludedHashes,
         ...failedIds,
+        ...excludedDeletionArgs,
         observedOwned ?? 0,
         observedOwned === undefined ? null : owner.toLowerCase(),
         ...excludedHashes,
