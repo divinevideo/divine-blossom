@@ -6401,11 +6401,23 @@ Deno.test("B2 recent listing respects edge fetch budget across pending reservati
   }
   equal(foundHash, published[published.length - 1]);
 
-  // 4. Noncanonical keys under recent/ must still emit resumable next_cursor values.
-  for (let i = 0; i < 60; i++) {
+  // 4. Noncanonical keys under recent/ (including >512-byte keys up to S3's 1024-byte limit)
+  // right at a 100-key page boundary must emit resumable next_cursor values that round-trip cleanly.
+  for (let i = 0; i < 43; i++) {
+    const missingHash = `7${i.toString(16).padStart(63, "0")}`;
     const put = await rawFetcher(
       new Request(
-        `https://s3.us-west-004.backblazeb2.com/kv-bucket/recent/0000000000_noncanonical-${
+        `https://s3.us-west-004.backblazeb2.com/kv-bucket/recent/0000000000_${missingHash}`,
+        { method: "PUT", body: "" },
+      ),
+    );
+    equal(put.status, 200);
+  }
+  const longPad = "x".repeat(520);
+  for (let i = 0; i < 57; i++) {
+    const put = await rawFetcher(
+      new Request(
+        `https://s3.us-west-004.backblazeb2.com/kv-bucket/recent/0000000001_${longPad}-${
           String(i).padStart(3, "0")
         }`,
         { method: "PUT", body: "" },
@@ -6413,9 +6425,8 @@ Deno.test("B2 recent listing respects edge fetch budget across pending reservati
     );
     equal(put.status, 200);
   }
-  // Seed 44 canonical pending keys sorting right before the noncanonical keys so the
-  // 45-fetch budget stops right at a noncanonical key.
   cursor = null;
+  let sawLongCursor = false;
   let reachedPublishedAfterNoncanonical = false;
   for (let step = 0; step < 12; step++) {
     fetches = 0;
@@ -6435,6 +6446,327 @@ Deno.test("B2 recent listing respects edge fetch budget across pending reservati
     }
     cursor = body.next_cursor ?? null;
     equal(cursor !== null, true);
+    if (cursor && cursor.length > 512) sawLongCursor = true;
   }
+  equal(sawLongCursor, true);
   equal(reachedPublishedAfterNoncanonical, true);
+});
+
+Deno.test("B2 mixed drain immediately assigns unused finalization slots, avoids duplicate attempts, bounds active concurrency and storage fan-out, and surfaces max=1 turn failures", async () => {
+  // 1. Default max=5 with finalization-capable B2Catalog and empty finalization queue:
+  // all 5 CDN purges complete immediately while B2 erasures for hashes 0..3 are paused.
+  {
+    const { fetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      fetcher,
+    );
+    const now = 1800000000;
+    const hashes = Array.from({ length: 5 }, (_, i) => `1${i.toString(16).padStart(63, "0")}`);
+    for (let i = 0; i < hashes.length; i++) {
+      equal(
+        await catalog.cas(
+          hashes[i],
+          null,
+          {
+            hash: hashes[i],
+            revision: 1,
+            size: 10,
+            type: "video/mp4",
+            uploaded: now + i,
+            owners: [],
+            status: "deleted",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: true,
+            deletedAt: now,
+          },
+          { purge: { reason: "moderation_delete", deleteB2: true, createdAt: now } },
+        ),
+        true,
+      );
+    }
+    const blocked = new Set(hashes.slice(0, 4));
+    const releaseB2 = Promise.withResolvers<void>();
+    const allFivePurged = Promise.withResolvers<void>();
+    const purged: string[] = [];
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken: "tok" },
+      now: () => now + 10,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: async (p) => {
+          if (blocked.has(p)) await releaseB2.promise;
+          return { deleted: 1, remaining: false };
+        },
+      },
+      purger: {
+        purgeHash: (h) => {
+          purged.push(h);
+          if (purged.length === 5) allFivePurged.resolve();
+          return Promise.resolve();
+        },
+      },
+    });
+    const pending = app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: "Bearer tok" },
+      }),
+    );
+    const timedOut = await Promise.race([
+      allFivePurged.promise.then(() => false),
+      new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
+    ]);
+    equal(timedOut, false);
+    equal(purged.length, 5);
+    releaseB2.resolve();
+    const res = await pending;
+    equal(res.status, 200);
+    equal(await res.json(), { result: 5, pending: 0, errors: 0, unknown: 0 });
+  }
+
+  // 2. max=2 with one deferred job and advancing clock must never attempt that job twice.
+  {
+    const { fetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      fetcher,
+    );
+    let clock = 1800001000;
+    const h = "2".repeat(64);
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 10,
+          type: "video/mp4",
+          uploaded: clock,
+          owners: [],
+          status: "deleted",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: true,
+          deletedAt: clock,
+        },
+        { purge: { reason: "moderation_delete", deleteB2: true, createdAt: clock } },
+      ),
+      true,
+    );
+    let deleteCalls = 0;
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken: "tok" },
+      now: () => clock,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => {
+          deleteCalls++;
+          clock += 6;
+          return Promise.resolve({ deleted: 1, remaining: deleteCalls === 1 });
+        },
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const res = await app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=2", {
+        method: "POST",
+        headers: { authorization: "Bearer tok" },
+      }),
+    );
+    equal(res.status, 200);
+    equal(await res.json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
+    equal(deleteCalls, 1);
+  }
+
+  // 3. Mixed max=6 enforces <= 4 active items across B2 + CDN + finalizations, and
+  // solo 4-marker B2Catalog.drainPurgeFinalizations enforces <= 4 simultaneous storage fetches.
+  {
+    const { fetcher: rawFetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    let inflightStorage = 0;
+    let peakStorage = 0;
+    const trackingFetcher: typeof fetch = async (input, init) => {
+      inflightStorage++;
+      if (inflightStorage > peakStorage) peakStorage = inflightStorage;
+      try {
+        await new Promise((r) => setTimeout(r, 2));
+        return await rawFetcher(input, init);
+      } finally {
+        inflightStorage--;
+      }
+    };
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      trackingFetcher,
+    );
+    const owner = "a".repeat(64);
+    for (let i = 1; i <= 4; i++) {
+      const id = String(i).padStart(18, "0");
+      equal(
+        (await rawFetcher(
+          new Request(
+            `https://s3.us-west-004.backblazeb2.com/kv-bucket/purge_cleanup/${owner}/${id}`,
+            { method: "PUT", body: "" },
+          ),
+        )).status,
+        200,
+      );
+    }
+    peakStorage = 0;
+    const solo = await catalog.drainPurgeFinalizations(4);
+    equal(solo.completed, 4);
+    equal(peakStorage <= 4, true);
+
+    // Mixed max=6 active item bound check (2 paused B2 + 2 paused CDN + 2 paused finalizations).
+    const now = 1800002000;
+    const hashes = Array.from({ length: 4 }, (_, i) => `3${i.toString(16).padStart(63, "0")}`);
+    for (let i = 0; i < hashes.length; i++) {
+      equal(
+        await catalog.cas(
+          hashes[i],
+          null,
+          {
+            hash: hashes[i],
+            revision: 1,
+            size: 10,
+            type: "video/mp4",
+            uploaded: now + i,
+            owners: [],
+            status: "deleted",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: true,
+            deletedAt: now,
+          },
+          { purge: { reason: "moderation_delete", deleteB2: true, createdAt: now } },
+        ),
+        true,
+      );
+    }
+    let activeItems = 0;
+    let peakActiveItems = 0;
+    const enter = () => {
+      activeItems++;
+      if (activeItems > peakActiveItems) peakActiveItems = activeItems;
+    };
+    const leave = () => {
+      activeItems--;
+    };
+    const origDrainFin = catalog.drainPurgeFinalizations.bind(catalog);
+    catalog.drainPurgeFinalizations = async (limit, _excludeIds, maxConcurrency) => {
+      equal(maxConcurrency, 1);
+      const count = Math.min(limit, 2);
+      for (let i = 0; i < count; i++) {
+        enter();
+        await new Promise((r) => setTimeout(r, 15));
+        leave();
+      }
+      return { completed: count, pending: 0, errors: 0, attempted: count };
+    };
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken: "tok" },
+      now: () => now + 10,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: async () => {
+          enter();
+          await new Promise((r) => setTimeout(r, 15));
+          leave();
+          return { deleted: 1, remaining: false };
+        },
+      },
+      purger: {
+        purgeHash: async () => {
+          enter();
+          await new Promise((r) => setTimeout(r, 15));
+          leave();
+        },
+      },
+    });
+    const res = await app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=6", {
+        method: "POST",
+        headers: { authorization: "Bearer tok" },
+      }),
+    );
+    equal(res.status, 200);
+    equal(await res.json(), { result: 6, pending: 0, errors: 0, unknown: 0 });
+    equal(peakActiveItems <= 4, true);
+    catalog.drainPurgeFinalizations = origDrainFin;
+  }
+
+  // 4. max=1 surfaces HTTP 503 when purge_scan/drain_turn.txt PUT fails instead of
+  // silently succeeding and starving finalizations across cold instances.
+  {
+    const { fetcher: rawFetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const failingTurnFetcher: typeof fetch = (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.method === "PUT" && req.url.includes("purge_scan/drain_turn.txt")) {
+        return Promise.resolve(new Response("Service Unavailable", { status: 503 }));
+      }
+      return rawFetcher(input, init);
+    };
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      failingTurnFetcher,
+    );
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken: "tok" },
+      now: () => 1800003000,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const res = await app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=1", {
+        method: "POST",
+        headers: { authorization: "Bearer tok" },
+      }),
+    );
+    equal(res.status, 503);
+    equal(await res.json(), { result: 0, pending: 0, errors: 1, unknown: 0 });
+  }
 });

@@ -28,5 +28,14 @@ WHERE (
       OR lower(json_extract(b.body, '$.owner')) GLOB '*[^0-9a-f]*'
     END
   )
-  OR COALESCE(NULLIF(b.gate, ''), '') != COALESCE(NULLIF(json_extract(b.body, '$.gate'), ''), '')
+  OR (b.gate IS NOT NULL AND (typeof(b.gate) != 'text' OR length(b.gate) = 0))
+  OR (
+    json_type(b.body, '$.gate') IS NOT NULL
+    AND json_type(b.body, '$.gate') != 'null'
+    AND (
+      json_type(b.body, '$.gate') != 'text'
+      OR length(json_extract(b.body, '$.gate')) = 0
+    )
+  )
+  OR (b.gate IS NOT json_extract(b.body, '$.gate'))
 );

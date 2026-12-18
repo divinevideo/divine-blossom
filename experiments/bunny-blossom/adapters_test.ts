@@ -763,7 +763,36 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
       colOnlyGateHash,
       1700000600,
     );
-    // Visibility queries (recent, public/owner list, users) must hide BOTH gate representations.
+    // Also insert a corrupt row where both column and body gates are empty string "";
+    // public visibility queries must exclude it cleanly instead of breaking the whole page.
+    const emptyGateHash = "99".repeat(32);
+    db.prepare(
+      "INSERT INTO blobs (hash, revision, status, held, gate, cleanup_pending, uploaded, body) VALUES (?, 1, 'active', 0, '', 0, ?, ?)",
+    ).run(
+      emptyGateHash,
+      1700000700,
+      JSON.stringify({
+        hash: emptyGateHash,
+        revision: 1,
+        size: 100,
+        type: "video/mp4",
+        uploaded: 1700000700,
+        owner: OWNER,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: "",
+        cleanupPending: false,
+      }),
+    );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      emptyGateHash,
+      1700000700,
+    );
+    // Visibility queries (recent, public/owner list, users) must hide BOTH gate representations
+    // and exclude empty-string gates so the listing page succeeds cleanly.
     equal((await sqlCatalog.recent(1)).map((r) => r.hash), [pubHash]);
     equal((await sqlCatalog.list(OWNER, 10)).items.map((r) => r.hash), [pubHash]);
     equal(
@@ -777,7 +806,17 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
       blob_count: 1,
       latest_uploaded: 1700000200,
     }]);
+    // Direct read of the empty-string gate row still fails closed.
+    let emptyGateErr = "";
+    try {
+      await sqlCatalog.get(emptyGateHash);
+    } catch (err) {
+      emptyGateErr = String(err);
+    }
+    equal(emptyGateErr.includes("corrupt gate"), true);
     // Destructive/vanish reads (get + includeAllOwned list) must preserve column-only gates too.
+    db.prepare("DELETE FROM blob_owners WHERE hash = ?").run(emptyGateHash);
+    db.prepare("DELETE FROM blobs WHERE hash = ?").run(emptyGateHash);
     equal((await sqlCatalog.get(colOnlyGateHash))?.gate, "upload:col-only-gate");
     const allOwned = await sqlCatalog.list(OWNER, 10, null, { includeAllOwned: true });
     equal(

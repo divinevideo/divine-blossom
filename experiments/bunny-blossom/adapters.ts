@@ -254,14 +254,19 @@ export interface SqlExecutor {
  */
 function decodeSqlRow(body: unknown, colGate: unknown, expectedHash?: string): BlobRecord {
   const rec = decodeRecord(body, expectedHash);
-  if (typeof colGate === "string" && colGate.length > 0 && !rec.gate) {
-    return { ...rec, gate: colGate };
+  if (colGate !== null && colGate !== undefined) {
+    if (typeof colGate !== "string" || colGate.length === 0) {
+      throw new Error("corrupt gate");
+    }
+    if (!rec.gate) {
+      return { ...rec, gate: colGate };
+    }
   }
   return rec;
 }
 
 const SQL_UNGATED_CLAUSE =
-  "(b.gate IS NULL OR b.gate = '') AND (json_extract(b.body, '$.gate') IS NULL OR json_extract(b.body, '$.gate') = '')";
+  "b.gate IS NULL AND (json_type(b.body, '$.gate') IS NULL OR json_type(b.body, '$.gate') = 'null')";
 
 export class SqlCatalog implements Catalog {
   private readonly client: SqlExecutor;
@@ -1588,9 +1593,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
   drainPurgeFinalizations(
     limit: number,
     excludeIds?: ReadonlySet<string>,
+    maxConcurrency?: number,
   ): Promise<{ completed: number; pending: number; errors: number; attempted: number }> {
     return this.primary.drainPurgeFinalizations
-      ? this.primary.drainPurgeFinalizations(limit, excludeIds)
+      ? this.primary.drainPurgeFinalizations(limit, excludeIds, maxConcurrency)
       : Promise.resolve({ completed: 0, pending: 0, errors: 0, attempted: 0 });
   }
 

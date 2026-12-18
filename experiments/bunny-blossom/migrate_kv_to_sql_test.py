@@ -67,12 +67,20 @@ class MigrateKvToSqlTests(unittest.TestCase):
         col_only = "a" * 64
         body_only = "b" * 64
         mismatched = "d" * 64
+        both_empty = "1" * 64
+        col_empty = "2" * 64
+        body_empty = "3" * 64
+        body_non_string = "4" * 64
         consistent_gated = "e" * 64
         consistent_ungated = "f" * 64
         rows = [
             (col_only, gate, {"gate": None, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
             (body_only, None, {"gate": gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
             (mismatched, gate, {"gate": other_gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
+            (both_empty, "", {"gate": "", "owner": OWNER, "owners": [OWNER], "status": "active"}),
+            (col_empty, "", {"gate": None, "owner": OWNER, "owners": [OWNER], "status": "active"}),
+            (body_empty, None, {"gate": "", "owner": OWNER, "owners": [OWNER], "status": "active"}),
+            (body_non_string, None, {"gate": 123, "owner": OWNER, "owners": [OWNER], "status": "active"}),
             (consistent_gated, gate, {"gate": gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
             (consistent_ungated, None, {"gate": None, "owner": OWNER, "owners": [OWNER], "status": "active"}),
         ]
@@ -87,7 +95,15 @@ class MigrateKvToSqlTests(unittest.TestCase):
         preflight = Path(__file__).with_name("preflight_vanish.sql").read_text()
         self.assertCountEqual(
             db.execute(preflight).fetchall(),
-            [(col_only,), (body_only,), (mismatched,)],
+            [
+                (col_only,),
+                (body_only,),
+                (mismatched,),
+                (both_empty,),
+                (col_empty,),
+                (body_empty,),
+                (body_non_string,),
+            ],
         )
 
     def test_parse_unix_ts(self) -> None:

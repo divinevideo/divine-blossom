@@ -242,6 +242,7 @@ export interface Catalog {
   drainPurgeFinalizations?(
     limit: number,
     excludeIds?: ReadonlySet<string>,
+    maxConcurrency?: number,
   ): Promise<{ completed: number; pending: number; errors: number; attempted: number }>;
   /** Durable cross-instance turn selector when global drain has a single-item budget. */
   nextDrainTurn?(): Promise<"due" | "finalizations">;

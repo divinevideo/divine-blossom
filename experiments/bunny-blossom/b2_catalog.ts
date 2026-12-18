@@ -1108,8 +1108,8 @@ export class B2Catalog implements Catalog {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
     if (
       cursor !== null &&
-      (!cursor.startsWith("recent/") || cursor.length <= "recent/".length || cursor.length > 512 ||
-        /[\r\n\0]/.test(cursor))
+      (!cursor.startsWith("recent/") || cursor.length <= "recent/".length ||
+        new TextEncoder().encode(cursor).length > 1024 || cursor.includes("\0"))
     ) {
       throw new Error("invalid cursor");
     }
@@ -1691,7 +1691,7 @@ export class B2Catalog implements Catalog {
     const keys = await this.purgePage("purge/", limit);
     const items = await mapWithConcurrency(
       keys,
-      this.concurrency,
+      Math.min(this.concurrency, 4),
       (key) => this.getJson<PurgeItem>(key),
     );
     return items.filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
@@ -1702,13 +1702,14 @@ export class B2Catalog implements Catalog {
     const current = (await this.getText(turnKey))?.trim();
     const turn: "due" | "finalizations" = current === "finalizations" ? "finalizations" : "due";
     const next = turn === "due" ? "finalizations" : "due";
-    await this.putBytes(turnKey, next, "text/plain").catch(() => {});
+    await this.putBytes(turnKey, next, "text/plain");
     return turn;
   }
 
   async drainPurgeFinalizations(
     limit: number,
     excludeIds?: ReadonlySet<string>,
+    maxConcurrency?: number,
   ): Promise<{ completed: number; pending: number; errors: number; attempted: number }> {
     const bounded = Math.max(1, Math.min(limit, 25));
     const prefix = "purge_cleanup/";
@@ -1774,9 +1775,10 @@ export class B2Catalog implements Catalog {
     const hadCursor = cursor !== null;
     let pending = malformed + (overflowIndex >= 0 || listed.isTruncated || hadCursor ? 1 : 0);
     const selected = Array.from(targets.values());
+    const workerCap = maxConcurrency === undefined ? 4 : Math.max(1, Math.min(maxConcurrency, 4));
     await mapWithConcurrency(
       selected,
-      Math.min(this.concurrency, Math.max(1, Math.min(bounded, 4))),
+      Math.min(this.concurrency, Math.max(1, Math.min(bounded, workerCap))),
       async ({ owner, id }) => {
         try {
           await this.completePurge(id, owner);
@@ -2336,11 +2338,11 @@ export class B2Catalog implements Catalog {
         // writes a fresh purge_cleanup/ marker.
         const markerKey = this.vanishMarkerKey(owner, id);
         const cleanupKey = this.purgeCleanupKey(owner, id);
-        const [jobVers, markerVers, cleanupVers] = await Promise.all([
-          this.listObjectVersions(key, { maxKeys: 1 }),
-          this.listObjectVersions(markerKey, { maxKeys: 1 }),
-          this.listObjectVersions(cleanupKey, { maxKeys: 1 }),
-        ]);
+        // Check each namespace sequentially so each finalization worker keeps
+        // transport fan-out strictly to one storage fetch at a time.
+        const jobVers = await this.listObjectVersions(key, { maxKeys: 1 });
+        const markerVers = await this.listObjectVersions(markerKey, { maxKeys: 1 });
+        const cleanupVers = await this.listObjectVersions(cleanupKey, { maxKeys: 1 });
         const hasJobVer = jobVers.entries.some((e) => e.key === key);
         const hasMarkerVer = markerVers.entries.some((e) => e.key === markerKey);
         const hasCleanupVer = cleanupVers.entries.some((e) => e.key === cleanupKey);
