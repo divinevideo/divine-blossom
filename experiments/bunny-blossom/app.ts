@@ -2213,7 +2213,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (!HASH.test(hash) || !/^[a-z]{2}(?:-[a-z0-9]{2,8})?$/.test(lang)) {
         return jsonResp(400, { error: "invalid video_sha256 or lang" });
       }
-      const blob = await config.catalog.get(hash);
+      let blob = await config.catalog.get(hash);
       const holds = blob ? await config.catalog.getQuarantineHolds(hash) : [];
       if (
         !blob || blob.gate !== null || blob.status === "deleted" || blob.status === "banned" ||
@@ -2224,6 +2224,29 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       if (!isAdmin && (!callerPubkey || !blob.owners.includes(callerPubkey))) {
         return jsonResp(403, { error: "owner or admin authorization required" });
+      }
+      // In copy-on-write Fastly KV overlay mode, promote the legacy row
+      // conditionally before guarding subtitle creation against a primary revision.
+      if (blob.revision === 0) {
+        const promoted: BlobRecord = { ...blob, revision: 1 };
+        const inserted = await config.catalog.cas(hash, 0, promoted, {
+          requireUnquarantined: true,
+        });
+        if (inserted) {
+          blob = promoted;
+        } else {
+          blob = await config.catalog.get(hash);
+          const refreshedHolds = blob ? await config.catalog.getQuarantineHolds(hash) : [];
+          if (
+            !blob || blob.revision === 0 || blob.gate !== null || blob.status === "deleted" ||
+            blob.status === "banned" || blob.held || refreshedHolds.length > 0
+          ) {
+            return jsonResp(404, { error: "video not found" });
+          }
+          if (!isAdmin && (!callerPubkey || !blob.owners.includes(callerPubkey))) {
+            return jsonResp(403, { error: "owner or admin authorization required" });
+          }
+        }
       }
       const existing = await config.catalog.getSubtitleByHash(hash, lang);
       if (existing && !body.force && existing.status !== "failed") {
@@ -2241,7 +2264,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         updated_at: ts,
       };
       const created = await config.catalog.upsertSubtitleJob(job, {
-        ...(blob.revision > 0 ? { expectedRevision: blob.revision } : {}),
+        expectedRevision: blob.revision,
         requireUnquarantined: true,
       });
       if (!created) {
@@ -2252,6 +2275,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           latest.status === "banned" || latest.held || latestHolds.length > 0
         ) {
           return jsonResp(404, { error: "video not found" });
+        }
+        if (!isAdmin && (!callerPubkey || !latest.owners.includes(callerPubkey))) {
+          return jsonResp(403, { error: "owner or admin authorization required" });
         }
         return jsonResp(409, { error: "video changed; retry subtitle request" });
       }

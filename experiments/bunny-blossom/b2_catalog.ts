@@ -4,27 +4,22 @@
 
 import { AwsClient } from "aws4fetch";
 import { decodeRecord, encodeRecord } from "./adapters.ts";
-import type {
-  BlobRecord,
-  CasOptions,
-  Catalog,
-  GlobalStats,
-  ListOptions,
-  ListPage,
-  PurgeItem,
-  SubtitleJob,
-  UserSummary,
-  VanishCountOptions,
-  VanishLease,
+import {
+  type BlobRecord,
+  type CasOptions,
+  type Catalog,
+  type GlobalStats,
+  type ListOptions,
+  type ListPage,
+  type PurgeItem,
+  StorageWriteRejected,
+  type SubtitleJob,
+  type UserSummary,
+  type VanishCountOptions,
+  type VanishLease,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
-
-class B2HttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
 const MAX_UPLOADED_TS = 9_999_999_999;
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_TIMEOUT_MS = 12_000;
@@ -291,8 +286,12 @@ export class B2Catalog implements Catalog {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     await res.body?.cancel();
+    // A timeout, transport failure, or 5xx response can still leave an in-flight write.
+    if ([400, 401, 403, 413].includes(res.status)) {
+      throw new StorageWriteRejected(`B2 KV write rejected (${res.status}) for ${relKey}`);
+    }
     if (!res.ok) {
-      throw new B2HttpError(res.status, `B2 KV write failed (${res.status}) for ${relKey}`);
+      throw new Error(`B2 KV write failed (${res.status}) for ${relKey}`);
     }
   }
 
@@ -1274,11 +1273,12 @@ export class B2Catalog implements Catalog {
         deadline,
       );
     } catch (err) {
-      if (err instanceof B2HttpError) await this.releaseWriterClaim(claim);
+      if (err instanceof StorageWriteRejected) await this.releaseWriterClaim(claim);
       throw err;
     }
     // Settle BOTH payload PUTs before releasing the claim or reporting failure
-    // so neither sibling remains in flight across claim release.
+    // so neither sibling remains in flight across claim release. Retain the
+    // writer claim on any ambiguous failure (5xx, timeout, or transport error).
     const settled = await Promise.allSettled([
       this.putBytes(
         `subtitles/by-job/${encodeSegment(job.job_id)}.json`,
@@ -1295,7 +1295,7 @@ export class B2Catalog implements Catalog {
     ]);
     const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
     if (rejected.length > 0) {
-      if (rejected.every((r) => r.reason instanceof B2HttpError)) {
+      if (rejected.every((r) => r.reason instanceof StorageWriteRejected)) {
         await this.releaseWriterClaim(claim);
       }
       throw rejected[0].reason;

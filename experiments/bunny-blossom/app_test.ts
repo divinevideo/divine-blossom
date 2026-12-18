@@ -6168,3 +6168,170 @@ Deno.test("late quarantine hold defers SQL metadata-less subtitle purge until ho
     ctx.db.close();
   }
 });
+
+Deno.test("copy-on-write Fastly KV overlay promotes eligible video for subtitle creation and handles competing primary mutations", async () => {
+  const { db, catalog: primary } = await setup();
+  try {
+    const sk = generateSecretKey();
+    const owner = getPublicKey(sk);
+    const otherSk = generateSecretKey();
+    const otherOwner = getPublicKey(otherSk);
+    const nowTs = 1770000100;
+    const hashOk = "1".repeat(64);
+    const hashDeleted = "2".repeat(64);
+    const hashPromoted = "3".repeat(64);
+    const kv = new Map<string, string>([
+      [
+        `blob:${hashOk}`,
+        JSON.stringify({
+          sha256: hashOk,
+          size: 128,
+          type: "video/mp4",
+          uploaded: nowTs,
+          owner,
+          status: "active",
+        }),
+      ],
+      [
+        `blob:${hashDeleted}`,
+        JSON.stringify({
+          sha256: hashDeleted,
+          size: 128,
+          type: "video/mp4",
+          uploaded: nowTs,
+          owner,
+          status: "active",
+        }),
+      ],
+      [
+        `blob:${hashPromoted}`,
+        JSON.stringify({
+          sha256: hashPromoted,
+          size: 128,
+          type: "video/mp4",
+          uploaded: nowTs,
+          owner,
+          status: "active",
+        }),
+      ],
+    ]);
+
+    const overlay = new FastlyKvOverlayCatalog(
+      primary,
+      {
+        apiToken: "synthetic",
+        storeId: "synthetic",
+        backfillOnRead: false,
+      },
+      (input) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        const key = decodeURIComponent(url.pathname.split("/keys/")[1] ?? "");
+        const val = kv.get(key);
+        return Promise.resolve(
+          val !== undefined
+            ? new Response(val, { status: 200 })
+            : new Response("", { status: 404 }),
+        );
+      },
+    );
+
+    const origin = "https://media.invalid";
+    const app = createApp({
+      origin,
+      catalog: overlay,
+      writesEnabled: true,
+      now: () => nowTs,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+
+    // 1. Eligible legacy video at revision 0 promotes on write -> 202, then 200 reuse.
+    equal(await primary.get(hashOk), null);
+    const sub1 = await app(
+      new Request(`${origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", nowTs),
+        },
+        body: JSON.stringify({ video_sha256: hashOk, lang: "en" }),
+      }),
+    );
+    equal(sub1.status, 202);
+    const job1 = await sub1.json();
+    equal((await primary.get(hashOk))?.revision, 1);
+
+    const sub1Reuse = await app(
+      new Request(`${origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", nowTs),
+        },
+        body: JSON.stringify({ video_sha256: hashOk, lang: "en" }),
+      }),
+    );
+    equal(sub1Reuse.status, 200);
+    equal((await sub1Reuse.json()).job_id, job1.job_id);
+
+    // 2. Competing primary deletion during copy-on-write promotion -> 404 and zero subtitle rows.
+    const origCas = overlay.cas.bind(overlay);
+    let raceDeleteOnce = true;
+    let racePromoteOnce = true;
+    overlay.cas = async (h, expected, value, options) => {
+      if (raceDeleteOnce && h === hashDeleted && expected === 0) {
+        raceDeleteOnce = false;
+        await primary.cas(hashDeleted, null, {
+          ...value,
+          revision: 1,
+          owners: [],
+          status: "deleted",
+          cleanupPending: true,
+        });
+      }
+      if (racePromoteOnce && h === hashPromoted && expected === 0) {
+        racePromoteOnce = false;
+        await primary.cas(hashPromoted, null, {
+          ...value,
+          revision: 1,
+          owners: [owner, otherOwner],
+        });
+      }
+      return await origCas(h, expected, value, options);
+    };
+
+    const subDeleted = await app(
+      new Request(`${origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", nowTs),
+        },
+        body: JSON.stringify({ video_sha256: hashDeleted, lang: "en" }),
+      }),
+    );
+    equal(subDeleted.status, 404);
+    equal(db.prepare("SELECT job_id FROM subtitles WHERE video_sha256 = ?").all(hashDeleted), []);
+
+    // 3. Competing benign primary promotion keeping the caller as owner -> 202 guarded on primary revision.
+    const subPromoted = await app(
+      new Request(`${origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", nowTs),
+        },
+        body: JSON.stringify({ video_sha256: hashPromoted, lang: "en" }),
+      }),
+    );
+    equal(subPromoted.status, 202);
+    const jobPromoted = await subPromoted.json();
+    equal((await overlay.getSubtitleByHash(hashPromoted, "en"))?.job_id, jobPromoted.job_id);
+  } finally {
+    db.close();
+  }
+});

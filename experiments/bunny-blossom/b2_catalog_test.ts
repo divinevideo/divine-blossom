@@ -4512,14 +4512,14 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
         req.url.endsWith(`/${failByHashLang}.json`)
       ) {
         failByHashLang = "";
-        return new Response("injected partial by-hash write failure", { status: 500 });
+        return new Response("injected definite by-hash write rejection", { status: 403 });
       }
       if (
         failByJobId && req.method === "PUT" &&
         req.url.includes(`/subtitles/by-job/${encodeURIComponent(failByJobId)}.json`)
       ) {
         failByJobId = "";
-        return new Response("injected partial by-job write failure", { status: 500 });
+        return new Response("injected definite by-job write rejection", { status: 403 });
       }
       return await fetcher(input, init);
     },
@@ -5116,4 +5116,138 @@ Deno.test("B2Catalog quarantine hold acknowledged mid-subtitle-sweep preserves r
   equal(await drainOk.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
   equal((await catalog.get(hash))?.cleanupPending, false);
   equal(Array.from(versions.keys()).filter((k) => k.startsWith("subtitles/")), []);
+});
+
+Deno.test("B2Catalog retains writer claim on ambiguous 504 during subtitle creation until lease expiry", async () => {
+  for (const failStage of ["membership", "by-job"] as const) {
+    const { fetcher, objects, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    let inject504 = false;
+    let clock = Math.floor(Date.now() / 1000);
+    const catalog = new B2Catalog(
+      {
+        bucket: "kv-bucket",
+        region: "us-west-004",
+        id: "synthetic",
+        key: "synthetic",
+      },
+      async (input, init) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        if (inject504 && req.method === "PUT") {
+          const match = failStage === "membership"
+            ? req.url.includes("/subtitles/by-hash-jobs/")
+            : req.url.includes("/subtitles/by-job/");
+          if (match) {
+            inject504 = false;
+            return new Response("Gateway Timeout", { status: 504 });
+          }
+        }
+        return await fetcher(input, init);
+      },
+    );
+
+    const sk = generateSecretKey();
+    const bytes = new TextEncoder().encode(`b2-ambiguous-504-${failStage}`);
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+    const adminToken = "synthetic-504-claim-admin-123456";
+    const app = createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken },
+      now: () => clock,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+    const signAuth = (verb: string, h?: string) => {
+      const tags: string[][] = [
+        ["t", verb],
+        ["expiration", String(clock + 300)],
+      ];
+      if (h) tags.push(["x", h]);
+      const ev = finalizeEvent({ kind: 24242, created_at: clock, tags, content: verb }, sk);
+      return "Nostr " + btoa(JSON.stringify(ev));
+    };
+
+    equal(
+      (await app(
+        new Request("https://media.invalid/upload", {
+          method: "PUT",
+          headers: { "content-type": "video/mp4", authorization: signAuth("upload", hash) },
+          body: bytes,
+        }),
+      )).status,
+      201,
+    );
+
+    inject504 = true;
+    let threw = false;
+    try {
+      await catalog.upsertSubtitleJob(
+        {
+          job_id: `ambiguous-${failStage}`,
+          video_sha256: hash,
+          lang: "en",
+          status: "queued",
+          vtt_key: `${hash}.vtt`,
+          error: null,
+          created_at: clock,
+          updated_at: clock,
+        },
+        { expectedRevision: 2, requireUnquarantined: true },
+      );
+    } catch {
+      threw = true;
+    }
+    equal(threw, true);
+
+    // The active writer claim MUST remain live after HTTP 504 (not released early).
+    const activeClaims = Array.from(objects.keys()).filter((k) => k.startsWith(`writers/${hash}/`));
+    equal(activeClaims.length, 1);
+    if (failStage === "by-job") {
+      // Promise.allSettled must have settled the sibling by-hash write before throwing.
+      equal(objects.has(`subtitles/by-hash/${hash}/en.json`), true);
+    }
+
+    // While the claim is active, a competing delete cannot mutate the blob.
+    equal(
+      (await app(
+        new Request(`https://media.invalid/${hash}`, {
+          method: "DELETE",
+          headers: { authorization: signAuth("delete", hash) },
+        }),
+      )).status,
+      409,
+    );
+
+    // After the 120s writer lease expires, deletion and drain succeed and purge all subtitle state.
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 125_000;
+      clock += 130;
+      equal(
+        (await app(
+          new Request(`https://media.invalid/${hash}`, {
+            method: "DELETE",
+            headers: { authorization: signAuth("delete", hash) },
+          }),
+        )).status,
+        202,
+      );
+      const drain = await app(
+        new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}` },
+        }),
+      );
+      equal(drain.status, 200);
+      equal(await drain.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith("subtitles/")), []);
+    } finally {
+      Date.now = realNow;
+    }
+  }
 });
