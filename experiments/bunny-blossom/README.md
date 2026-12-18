@@ -114,7 +114,7 @@ proves nothing. Keep cutover blocked while non-B2 copies remain, coverage is unc
 can recreate them. Only then retire both settings on all instances and test erasure with a synthetic
 account.
 
-**Production admin vanish cutover also remains blocked on seven vanish-contract and runtime-budget
+**Production admin vanish cutover also remains blocked on eight vanish-contract and runtime-budget
 parity gates:**
 
 - **Derived-audio references (`audio_map:*`, `audio_refs:*`):** Bunny does not yet track or enforce
@@ -183,6 +183,17 @@ parity gates:**
   or permanent archive fences are implemented and verified (including a cutover test with a shared
   archived blob confirming that the other owner survives and a delayed archive registration cannot
   restore the vanished owner).
+- **Asynchronous derivative writers (transcode, thumbnail, subtitle/ASR, sound analysis, and
+  translation workers — all catalogs):** Independent derivative workers (such as
+  `cloud-run-transcoder/src/translation_jobs.rs`) can read a source blob or transcript, wait for
+  processing, and later write derived objects into the same B2 `<hash>` prefix after admin vanish
+  has verified the prefix empty, cleared `cleanupPending`, and returned HTTP `200` `vanished: true`,
+  leaving late derived media undiscoverable on both `SqlCatalog` and `B2Catalog`. Keep production
+  physical erasure and admin vanish cutover blocked until queued and in-flight derivative writers
+  for affected hashes are drained and fenced against late publication, or durable reconciliation
+  covers late derivative writes before terminal completion. Include a cutover acceptance test that
+  pauses a derivative worker after its source read and verifies its output cannot survive successful
+  erasure.
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
@@ -309,13 +320,18 @@ The [B2 v4 authorization response](https://www.backblaze.com/apidocs/b2-authoriz
 Unrestricted keys without a bucket mapping and mismatched configurations leave erasure pending
 without listing or deleting versions.
 
-**Block all account writes upstream and drain in-flight requests before relying on admin vanish.**
-Direct `PUT /upload` and `PUT /mirror` authenticate, read or fetch the body, and compute the hash
-before reserving the row; with `BLOSSOM_UPLOAD_SERVICE_URL` set, delegated uploads and resumable
-completions also store bytes upstream before this catalog indexes ownership. Because the catalog
-cannot observe any write before its reservation CAS commits, an already-admitted direct
-`PUT /upload`, direct `PUT /mirror`, delegated upload, or resumable completion could otherwise
-commit after `POST /admin/api/vanish` returns HTTP `200` with `vanished: true`.
+**Block all account writes and drain in-flight requests and asynchronous derivative writers before
+relying on admin vanish.** Direct `PUT /upload` and `PUT /mirror` authenticate, read or fetch the
+body, and compute the hash before reserving the row; with `BLOSSOM_UPLOAD_SERVICE_URL` set,
+delegated uploads and resumable completions also store bytes upstream before this catalog indexes
+ownership; and independent derivative workers (transcode, thumbnail, subtitle/ASR, sound analysis,
+and translation workers) can publish derived artifacts into the same B2 `<hash>` prefix after a
+source read without going through per-account upload admission. Because the catalog cannot observe
+pre-reservation uploads or fence independent derivative writers, an already-admitted upload, mirror,
+resumable completion, or in-flight derivative job could otherwise write bytes after
+`POST /admin/api/vanish` returns HTTP `200` with `vanished: true`. Keep production physical erasure
+blocked until queued and in-flight derivative writers are drained and fenced (or covered by durable
+reconciliation before terminal completion) and verified with a paused-worker cutover test.
 
 Once a direct `PUT /upload` or `PUT /mirror` commits its reservation CAS, the hash is reserved and
 its owner is indexed before writing media. During the write, admin vanish returns `202`, a competing
@@ -406,4 +422,8 @@ adapter before cutting over canonical `media.divine.video` DNS.
   `archive:v1:<hash>` retirement or retryable cleanup, plus retiring `/internal/archive/v1/*`
   writers or enforcing permanent owner/hash and account-erasure archive fences (including a shared
   archived blob cutover test confirming co-owner survival and delayed registration rejection).
+- Draining and fencing queued/in-flight asynchronous derivative writers (transcode, thumbnail,
+  subtitle/ASR, sound analysis, and translation workers) against late B2 publication (or durable
+  reconciliation before terminal completion) across both `SqlCatalog` and `B2Catalog`, verified with
+  a paused-worker cutover acceptance test.
 - Production durability validation of the selected SQL primary under failover and sustained load.
