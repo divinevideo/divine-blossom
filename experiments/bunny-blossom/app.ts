@@ -3277,8 +3277,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             const owners = row.owners.filter((k) => k !== pubkey);
             const last = owners.length === 0;
             let ownerIndexDeferred = false;
-            if (
-              await config.catalog.cas(
+            let casApplied: boolean;
+            try {
+              casApplied = await config.catalog.cas(
                 row.hash,
                 row.revision,
                 {
@@ -3313,8 +3314,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
                     }
                     : undefined,
                 },
-              )
-            ) {
+              );
+            } catch {
+              // Keep this hash retryable without crediting deletion so an
+              // ambiguous write reconciles on retry, while letting healthy
+              // blobs on this and later pages continue erasing.
+              failedHashes.add(row.hash);
+              scanErrorHashes.add(row.hash);
+              pageErrors++;
+              activeHash = undefined;
+              continue;
+            }
+            if (casApplied) {
               countedDeletions.delete(row.hash);
               mutations++;
               if (last) {
@@ -3370,8 +3381,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // earlier requests. Count distinct blobs even after an interrupted CAS.
         const queued = (await config.catalog.listPendingVanishPurges(pubkey, maxMutations)).filter(
           (item) =>
-            item.deletionRevision === undefined ||
-            countedDeletions.get(item.hash) !== item.deletionRevision,
+            !scanErrorHashes.has(item.hash) &&
+            (item.deletionRevision === undefined ||
+              countedDeletions.get(item.hash) !== item.deletionRevision),
         );
         for (const item of queued) outstanding.add(item.hash);
         purgeBatchStarted = true;

@@ -1567,11 +1567,10 @@ Deno.test("B2 pending accounting deduplicates failed sole-owner index cleanup an
     equal(body.malformed_hash_exceptions, 1);
   }
 
-  // 3. Failed owner-index delete on h1 + fatal CAS failure on h2 must report pending=1, errors=1 (not pending=2).
+  // 3. Failed owner-index delete on h1 + fatal scan cursor failure must report pending=1, errors=1 (not pending=2).
   {
     const { fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
     const h1 = "1".repeat(64);
-    const h2 = "2".repeat(64);
     const catalog = new B2Catalog({
       region: "us-east-005",
       bucket: "divine-blossom-kv",
@@ -1584,12 +1583,7 @@ Deno.test("B2 pending accounting deduplicates failed sole-owner index cleanup an
       return fetcher(input, init);
     });
     equal(await catalog.cas(h1, null, { ...ROW, hash: h1, uploaded: ROW.uploaded + 1 }), true);
-    equal(await catalog.cas(h2, null, { ...ROW, hash: h2, uploaded: ROW.uploaded }), true);
-    const origCas = catalog.cas.bind(catalog);
-    catalog.cas = (h, expectedRevision, value, options) =>
-      h === h2
-        ? Promise.reject(new Error("catalog write failed"))
-        : origCas(h, expectedRevision, value, options);
+    catalog.setVanishCursor = () => Promise.reject(new Error("catalog cursor write failed"));
     const res = await requestAdminVanish(catalog);
     const body = await res.json();
     equal(res.status, 202);

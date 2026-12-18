@@ -5008,12 +5008,12 @@ Deno.test("a fatal catalog write failure on a later scanned blob does not preven
       );
     }
 
-    const origCas = catalog.cas.bind(catalog);
-    let failSecond = true;
-    catalog.cas = (h, expectedRevision, value, options) =>
-      failSecond && h === h2
-        ? Promise.reject(new Error("catalog write unavailable"))
-        : origCas(h, expectedRevision, value, options);
+    const origSetCursor = catalog.setVanishCursor.bind(catalog);
+    let failCursor = true;
+    catalog.setVanishCursor = (pk, cursor, ts, lease) =>
+      failCursor
+        ? Promise.reject(new Error("catalog cursor write unavailable"))
+        : origSetCursor(pk, cursor, ts, lease);
 
     const postVanish = () =>
       app(
@@ -5024,25 +5024,25 @@ Deno.test("a fatal catalog write failure on a later scanned blob does not preven
         }),
       );
 
-    // First attempt commits deletion of h1 then throws on h2's CAS.
-    // CDN invalidation for h1 must still run inline while its durable job remains queued.
+    // First attempt commits deletion of h1 and h2 then throws on cursor persistence.
+    // CDN invalidation for committed deletions must still run inline while durable jobs remain queued.
     const first = await postVanish();
     const firstBody = await first.json();
     equal(first.status, 202);
     equal(firstBody.vanished, false);
     equal(firstBody.errors, 1);
-    equal(purger.purged, [h1]);
+    equal(purger.purged, [h1, h2]);
     equal((await catalog.get(h1))?.status, "deleted");
     equal((await catalog.get(h1))?.cleanupPending, true);
-    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 1);
+    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 2);
 
-    // Second attempt still throws on h2; h1's queued committed deletion still gets purged.
+    // Second attempt still throws on cursor persistence; queued committed deletions still get purged.
     const second = await postVanish();
     equal(second.status, 202);
-    equal(purger.purged, [h1, h1]);
+    equal(purger.purged, [h1, h2, h1, h2]);
 
-    // Once h2 writes recover, retry erases both blobs and completes vanish.
-    failSecond = false;
+    // Once cursor writes recover, retry erases both blobs and completes vanish.
+    failCursor = false;
     const done = await postVanish();
     const doneBody = await done.json();
     equal(done.status, 200);
@@ -6460,6 +6460,151 @@ Deno.test("signed DELETE /vanish keeps unsettled upload reservations retryable a
       );
     } finally {
       ctx.db.close();
+    }
+  }
+});
+
+Deno.test("admin vanish continues past a rejected CAS to erase healthy blobs and reconciles ambiguous CAS writes on retry", async () => {
+  // 1. 11 sole-owner blobs: persistent CAS failure on the first blob must not block
+  //    erasure of the 10 healthy blobs, and cursorless retry finishes the account once restored.
+  {
+    const { db, app, origin, adminToken, catalog, blobs, owner, now } = await publicationFixture();
+    try {
+      const hashes = Array.from({ length: 11 }, (_, i) => i.toString(16).padStart(64, "b"));
+      for (const [idx, h] of hashes.entries()) {
+        await blobs.write(h, new Uint8Array([idx + 1]), "image/jpeg");
+        equal(
+          await catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + (11 - idx),
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+
+      const failingHash = hashes[0];
+      let rejectFirst = true;
+      const origCas = catalog.cas.bind(catalog);
+      catalog.cas = (h, expectedRevision, value, options) =>
+        rejectFirst && h === failingHash
+          ? Promise.reject(new Error("injected single-row CAS rejection"))
+          : origCas(h, expectedRevision, value, options);
+
+      const post = () =>
+        app(
+          new Request(origin + "/admin/api/vanish", {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+          }),
+        );
+
+      let totalDeleted = 0;
+      for (let i = 0; i < 3; i++) {
+        const res = await post();
+        const body = await res.json();
+        equal(body.vanished, false);
+        equal(body.errors, 1);
+        totalDeleted += body.fully_deleted;
+      }
+      // All 10 healthy blobs must have been completely erased despite the first blob failing.
+      equal(totalDeleted, 10);
+      for (const healthy of hashes.slice(1)) {
+        const rec = await catalog.get(healthy);
+        equal(rec?.status, "deleted");
+        equal(rec?.owners, []);
+        equal(rec?.cleanupPending, false);
+      }
+      equal((await catalog.get(failingHash))?.owners, [owner]);
+
+      // Restore the write: cursorless retry finishes the failing blob and returns 200 vanished=true.
+      rejectFirst = false;
+      const done = await post();
+      equal(done.status, 200);
+      const doneBody = await done.json();
+      equal([doneBody.vanished, doneBody.fully_deleted, doneBody.pending, doneBody.errors], [
+        true,
+        1,
+        0,
+        0,
+      ]);
+      equal((await catalog.get(failingHash))?.cleanupPending, false);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Ambiguous CAS failure (write commits and queues purge, then throws):
+  //    must NOT credit deletion on the failing request, and retry reconciles cleanly.
+  {
+    const { db, app, origin, adminToken, catalog, blobs, owner, now } = await publicationFixture();
+    try {
+      const h = "d".repeat(64);
+      await blobs.write(h, new Uint8Array([9, 8, 7]), "image/jpeg");
+      equal(
+        await catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 3,
+          type: "image/jpeg",
+          uploaded: now,
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+
+      let throwAfterCommit = true;
+      const origCas = catalog.cas.bind(catalog);
+      catalog.cas = async (hash, expectedRevision, value, options) => {
+        const applied = await origCas(hash, expectedRevision, value, options);
+        if (throwAfterCommit && hash === h) {
+          throwAfterCommit = false;
+          throw new Error("ambiguous commit timeout");
+        }
+        return applied;
+      };
+
+      const post = () =>
+        app(
+          new Request(origin + "/admin/api/vanish", {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+          }),
+        );
+
+      const first = await post();
+      const firstBody = await first.json();
+      equal(first.status, 503);
+      equal([firstBody.vanished, firstBody.fully_deleted, firstBody.errors], [false, 0, 1]);
+      equal((await catalog.get(h))?.cleanupPending, true);
+
+      const retry = await post();
+      equal(retry.status, 200);
+      const retryBody = await retry.json();
+      equal([retryBody.vanished, retryBody.fully_deleted, retryBody.pending, retryBody.errors], [
+        true,
+        1,
+        0,
+        0,
+      ]);
+      equal((await catalog.get(h))?.cleanupPending, false);
+    } finally {
+      db.close();
     }
   }
 });
