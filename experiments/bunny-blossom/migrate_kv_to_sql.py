@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -499,12 +499,35 @@ def assert_no_fastly_derived_audio(
             raise ValueError(DERIVED_AUDIO_ERROR)
 
 
+def fastly_kv_has_blob_or_tombstone(store_id: str, token: str, h: str) -> bool:
+    """Point-check Fastly KV for a tombstone or non-null blob object on bounded scans."""
+    for key, require_dict in ((f"tombstone:{h}", False), (f"blob:{h}", True)):
+        kreq = urllib.request.Request(
+            f"https://api.fastly.com/resources/stores/kv/{store_id}/keys/{urllib.parse.quote(key, safe='')}",
+            headers={"Fastly-Key": token},
+        )
+        try:
+            with urllib.request.urlopen(kreq, timeout=15) as kr:
+                raw = kr.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        if not require_dict:
+            return True
+        parsed = json.loads(raw.decode())
+        if isinstance(parsed, dict):
+            return True
+    return False
+
+
 def migrate_entries(
     entries: list[tuple[str, dict[str, Any]]],
     *,
     tombstones: set[str] | None = None,
     refs_by_hash: dict[str, list[str]] | None = None,
     quarantine_holds: list[tuple[str, str]] | None = None,
+    verify_unmatched_ref: Callable[[str], bool] | None = None,
     sqlite_path: Path | None = None,
     sql_url: str | None = None,
     sql_token: str | None = None,
@@ -549,9 +572,12 @@ def migrate_entries(
 
     # Fail closed when nonempty owner references have no blob metadata or
     # tombstone (for example, an interrupted erasure leaving refs:<hash> behind
-    # a missing or JSON null blob).
+    # a missing or JSON null blob). On bounded live scans, point-verify
+    # unmatched hashes against Fastly KV before declaring them orphaned.
     for h, owners in sorted(refs_by_hash.items()):
         if owners and h not in seen_hashes:
+            if verify_unmatched_ref is not None and verify_unmatched_ref(h):
+                continue
             raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
@@ -744,12 +770,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.error("Provide --from-backup or --kv-store-id")
 
+    verify_unmatched_ref: Callable[[str], bool] | None = None
+    if args.kv_store_id and not args.quarantine_only and args.max_pages > 0 and args.allow_truncated:
+        verify_unmatched_ref = lambda h: fastly_kv_has_blob_or_tombstone(args.kv_store_id, token, h)
+
     sql_token = os.environ.get("BLOSSOM_SQL_TOKEN", "").strip() or os.environ.get("SQL_TOKEN", "").strip()
     summary = migrate_entries(
         entries,
         tombstones=tombstones,
         refs_by_hash=refs_by_hash,
         quarantine_holds=quarantine_holds,
+        verify_unmatched_ref=verify_unmatched_ref,
         sqlite_path=args.sqlite_path,
         sql_url=args.sql_url,
         sql_token=sql_token or None,

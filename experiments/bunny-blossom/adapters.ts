@@ -432,9 +432,11 @@ export class SqlCatalog implements Catalog {
     let args: (string | number | null)[];
 
     if (cursor) {
-      const [tsStr, lastHash] = cursor.split(":");
+      const parts = cursor.split(":");
+      if (parts.length !== 2) throw new Error("invalid cursor");
+      const [tsStr, lastHash] = parts;
       const ts = Number(tsStr);
-      if (!Number.isInteger(ts) || !lastHash || !HASH.test(lastHash)) {
+      if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !HASH.test(lastHash)) {
         throw new Error("invalid cursor");
       }
       sql = `SELECT b.body FROM blob_owners o

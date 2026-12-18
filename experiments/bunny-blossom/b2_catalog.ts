@@ -980,9 +980,11 @@ export class B2Catalog implements Catalog {
         throw new Error("invalid cursor");
       }
     } else if (cursor) {
-      const [tsStr, lastHash] = cursor.split(":");
+      const parts = cursor.split(":");
+      if (parts.length !== 2) throw new Error("invalid cursor");
+      const [tsStr, lastHash] = parts;
       const ts = Number(tsStr);
-      if (!Number.isInteger(ts) || !lastHash || !HASH.test(lastHash)) {
+      if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !HASH.test(lastHash)) {
         throw new Error("invalid cursor");
       }
       startAfter = this.ownerKey(normalizedOwner, ts, lastHash);

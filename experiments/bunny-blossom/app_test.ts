@@ -6386,8 +6386,8 @@ Deno.test("signed DELETE /vanish keeps unsettled upload reservations retryable a
       );
       await pausedWrite.promise;
 
-      // Validate malformed revisit cursors are rejected with 400.
-      for (const bad of ["r:", "r:r:1:a"]) {
+      // Validate malformed revisit and trailing-field cursors are rejected with 400.
+      for (const bad of ["r:", "r:r:1:a", `1:${gatedHash}:extra`, `r:1:${gatedHash}:extra`]) {
         const badRes = await ctx.app(
           new Request(`${ctx.origin}/vanish?cursor=${encodeURIComponent(bad)}`, {
             method: "DELETE",

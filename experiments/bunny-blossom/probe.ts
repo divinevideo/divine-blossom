@@ -63,8 +63,13 @@ class MemoryCatalog implements Catalog {
       .sort((a, b) => b.uploaded - a.uploaded || a.hash.localeCompare(b.hash));
     let filtered = all;
     if (cursor) {
-      const [tsStr, lastHash] = cursor.split(":");
+      const parts = cursor.split(":");
+      if (parts.length !== 2) throw new Error("invalid cursor");
+      const [tsStr, lastHash] = parts;
       const ts = Number(tsStr);
+      if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !/^[0-9a-f]{64}$/.test(lastHash)) {
+        throw new Error("invalid cursor");
+      }
       filtered = all.filter((r) => r.uploaded < ts || (r.uploaded === ts && r.hash > lastHash));
     }
     const items = filtered.slice(0, limit).map((r) => structuredClone(r));

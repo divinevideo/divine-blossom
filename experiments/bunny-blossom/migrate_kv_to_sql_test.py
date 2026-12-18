@@ -586,6 +586,64 @@ class MigrateKvToSqlTests(unittest.TestCase):
             rc = migrate_kv_to_sql.main(["--from-backup", str(empty_path), "--sqlite-path", str(empty_db)])
             self.assertEqual(rc, 0)
 
+    def test_bounded_live_scan_verifies_unmatched_refs_against_later_pages_and_rejects_true_orphans(self) -> None:
+        # Store has two valid blobs (H1, H2) and refs:H2 pointing to the second blob,
+        # which falls outside --page-size 1 --max-pages 1 --allow-truncated.
+        def make_urlopen(store: dict[str, Any]):
+            def fake_urlopen(req, timeout=15):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                parsed = migrate_kv_to_sql.urllib.parse.urlparse(url)
+                qs = migrate_kv_to_sql.urllib.parse.parse_qs(parsed.query)
+                if parsed.path.endswith("/keys"):
+                    prefix = qs.get("prefix", [""])[0]
+                    limit = int(qs.get("limit", ["100"])[0])
+                    cursor = qs.get("cursor", [None])[0]
+                    keys = sorted(k for k in store if k.startswith(prefix))
+                    start = int(cursor) if cursor is not None else 0
+                    page = keys[start : start + limit]
+                    meta = {"next_cursor": str(start + limit)} if start + limit < len(keys) else {}
+                    return io.BytesIO(json.dumps({"data": page, "meta": meta}).encode())
+                key = migrate_kv_to_sql.urllib.parse.unquote(parsed.path.split("/keys/", 1)[1])
+                if key not in store:
+                    raise migrate_kv_to_sql.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                return io.BytesIO(json.dumps(store[key]).encode())
+            return fake_urlopen
+
+        valid_store = {
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER},
+            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER},
+            f"refs:{H2}": [OWNER],
+        }
+        with mock.patch.dict("os.environ", {"FASTLY_API_TOKEN": "synthetic"}), mock.patch.object(
+            migrate_kv_to_sql.urllib.request, "urlopen", side_effect=make_urlopen(valid_store)
+        ):
+            rc = migrate_kv_to_sql.main([
+                "--kv-store-id", "store",
+                "--page-size", "1",
+                "--max-pages", "1",
+                "--allow-truncated",
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+
+        # A genuinely missing or JSON-null blob with nonempty refs still fails closed on bounded scans.
+        for label, bad_store in (
+            ("missing", {f"blob:{H1}": valid_store[f"blob:{H1}"], f"refs:{H2}": [OWNER]}),
+            ("null", {f"blob:{H1}": valid_store[f"blob:{H1}"], f"blob:{H2}": None, f"refs:{H2}": [OWNER]}),
+        ):
+            with self.subTest(orphan=label), mock.patch.dict(
+                "os.environ", {"FASTLY_API_TOKEN": "synthetic"}
+            ), mock.patch.object(
+                migrate_kv_to_sql.urllib.request, "urlopen", side_effect=make_urlopen(bad_store)
+            ), self.assertRaisesRegex(ValueError, "owner references lack blob metadata"):
+                migrate_kv_to_sql.main([
+                    "--kv-store-id", "store",
+                    "--page-size", "1",
+                    "--max-pages", "1",
+                    "--allow-truncated",
+                    "--dry-run",
+                ])
+
 
 if __name__ == "__main__":
     unittest.main()
