@@ -678,13 +678,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     };
   }
 
-  // Dispatch distinct hashes concurrently within the bounded batch so a slow or
-  // blocked B2 erasure for one hash never delays CDN invalidation for others,
-  // while keeping duplicate jobs for the same hash strictly sequential.
+  // Dispatch distinct hashes with bounded concurrency (max 4 groups, each running
+  // CDN purge and B2 erasure concurrently -> <= 8 concurrent fetches, within Bunny's
+  // 10-concurrent-fetch limit) so a slow or blocked B2 erasure for one hash never
+  // delays CDN invalidation for other hashes, while keeping duplicate jobs for the
+  // same hash strictly sequential.
   async function runPurgeBatch(
     items: readonly PurgeItem[],
     completedHashes?: Set<string>,
     inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    maxConcurrentGroups = 4,
   ): Promise<Array<{ item: PurgeItem; outcome: Awaited<ReturnType<typeof executePurgeItem>> }>> {
     const run = purgeBatch(completedHashes, inlineCdnPurges);
     const groups = new Map<string, PurgeItem[]>();
@@ -693,14 +696,20 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       if (group) group.push(item);
       else groups.set(item.hash, [item]);
     }
+    const queue = Array.from(groups.values());
     const results: Array<{
       item: PurgeItem;
       outcome: Awaited<ReturnType<typeof executePurgeItem>>;
     }> = [];
+    const workers = Math.min(Math.max(1, maxConcurrentGroups), queue.length);
+    let next = 0;
     await Promise.all(
-      Array.from(groups.values(), async (group) => {
-        for (const item of group) {
-          results.push({ item, outcome: await run(item) });
+      Array.from({ length: workers }, async () => {
+        while (next < queue.length) {
+          const group = queue[next++];
+          for (const item of group) {
+            results.push({ item, outcome: await run(item) });
+          }
         }
       }),
     );

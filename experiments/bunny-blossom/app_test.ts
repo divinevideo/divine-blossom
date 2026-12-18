@@ -5222,3 +5222,73 @@ Deno.test("replayed explicit admin vanish cursor clears persisted cursor before 
     db.close();
   }
 });
+
+Deno.test("purge drain bounds concurrent hash workers within the 10-fetch concurrency budget across a 25-job batch", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, purger, now } = await publicationFixture();
+  try {
+    for (let i = 0; i < 25; i++) {
+      const h = `d${i.toString(16).padStart(63, "0")}`;
+      await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+      equal(
+        await catalog.cas(
+          h,
+          null,
+          {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + i,
+            owners: [],
+            status: "deleted",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: true,
+            deletedAt: now,
+          },
+          {
+            purge: {
+              reason: "moderation_delete",
+              deleteB2: true,
+              createdAt: now,
+            },
+          },
+        ),
+        true,
+      );
+    }
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const origPurge = purger.purgeHash.bind(purger);
+    const origDelete = blobs.deletePrefix.bind(blobs);
+    const track = async <T>(fn: () => Promise<T>): Promise<T> => {
+      inFlight++;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      try {
+        await new Promise((r) => setTimeout(r, 2));
+        return await fn();
+      } finally {
+        inFlight--;
+      }
+    };
+    purger.purgeHash = (h) => track(() => origPurge(h));
+    blobs.deletePrefix = (p) => track(() => origDelete(p));
+
+    const res = await app(
+      new Request(origin + "/admin/api/b2-cdn-purge/drain?max=25", {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+      }),
+    );
+    equal(res.status, 200);
+    const body = await res.json();
+    equal([body.result, body.pending, body.errors], [25, 0, 0]);
+    // 4 bounded hash groups * 2 concurrent ops (CDN purge + B2 delete) <= 8 (under Bunny's 10-fetch cap).
+    equal(peakInFlight <= 8, true);
+    equal(peakInFlight >= 2, true);
+  } finally {
+    db.close();
+  }
+});
