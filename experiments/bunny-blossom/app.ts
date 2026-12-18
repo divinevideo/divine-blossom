@@ -523,122 +523,195 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     return true;
   }
 
+  type PurgeLimiters = {
+    fast: <T>(fn: () => Promise<T>) => Promise<T>;
+    b2: <T>(fn: () => Promise<T>) => Promise<T>;
+  };
+
+  function createConcurrencyLimiter(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
+    const cap = Math.max(1, max);
+    let active = 0;
+    const waiters: Array<() => void> = [];
+    return async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (active >= cap) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+      active++;
+      try {
+        return await fn();
+      } finally {
+        active--;
+        const next = waiters.shift();
+        if (next) next();
+      }
+    };
+  }
+
   async function executePurgeItem(
     item: PurgeItem,
     completedHashes?: Set<string>,
     inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    limits?: PurgeLimiters,
   ): Promise<"completed" | "superseded" | "deferred" | "error"> {
+    const withFast = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.fast(fn) : fn();
+    const withB2 = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.b2(fn) : fn();
     try {
-      const currentRow = await config.catalog.get(item.hash);
-      // A moderation delete can survive a restore and subsequent owner
-      // deletion. Only the attributed job may erase or acknowledge that
-      // tombstone, including its mandatory CDN purge.
-      if (
-        !item.vanishOwner && item.deleteB2 && currentRow?.deletionRevision !== undefined &&
-        isDetachedDeletion(currentRow)
-      ) {
-        await config.catalog.completePurge(item.id);
-        return "superseded";
-      }
-      // A B2 vanish job is visible before the metadata write. It is not
-      // safe to consume it until the last owner has actually been detached.
-      if (item.vanishOwner) {
-        // A job can outlive a successful erase and even a later repost
-        // and deletion. Match the original detachment, not the mutable
-        // revision of subsequent moderation and cleanup writes.
-        const superseded = item.deletionRevision !== undefined
-          ? currentRow && currentRow.revision >= item.deletionRevision &&
-            currentRow.deletionRevision !== item.deletionRevision
-          : currentRow?.owners.length &&
-            (item.reason === "owner_delete" || !currentRow.owners.includes(item.vanishOwner));
-        if (superseded) {
-          await config.catalog.completePurge(item.id);
-          return "superseded";
+      // Validate the committed deletion and dispatch CDN invalidation under
+      // the fast limiter so blocked B2 erasures in the separate B2 limiter
+      // never stall CDN invalidation for other queued hashes.
+      const inlineCdn = inlineCdnPurges?.get(item.hash) ?? null;
+      const dispatched = await withFast(async (): Promise<
+        | { early: "superseded" | "deferred" }
+        | {
+          early: null;
+          currentRow: BlobRecord | null;
+          needsErasure: boolean;
+          cdnResult: { ok: true } | { ok: false; reason: unknown } | null;
+          b2Step: Promise<
+            | { ok: true; value: "erased" | "remaining" | "deferred" }
+            | { ok: false; reason: unknown }
+          >;
         }
+      > => {
+        const currentRow = await config.catalog.get(item.hash);
+        // A moderation delete can survive a restore and subsequent owner
+        // deletion. Only the attributed job may erase or acknowledge that
+        // tombstone, including its mandatory CDN purge.
         if (
-          !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
-          // An explicit owner DELETE may detach an old gated row. Keep
-          // its publication gate intact while draining that deletion.
-          (gateBlocksErasure(currentRow) && item.reason !== "owner_delete")
+          !item.vanishOwner && item.deleteB2 && currentRow?.deletionRevision !== undefined &&
+          isDetachedDeletion(currentRow)
         ) {
-          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-          return "deferred";
+          await config.catalog.completePurge(item.id);
+          return { early: "superseded" };
         }
-      }
-      // Once deletion has committed, start CDN invalidation immediately so
-      // quarantine-hold read failures, active holds, uncovered storage, or
-      // slow/blocked/failing B2 erasures never delay revoking cached copies.
-      // Keep physical erasure fail-closed and retain cleanupPending and the
-      // durable purge job until both B2 erasure and CDN purge succeed.
-      const needsErasure = item.deleteB2 &&
-        (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
-      const cdnPurge = inlineCdnPurges?.get(item.hash) ?? Promise.resolve().then(async () => {
-        if (!config.purger) throw new Error("CDN purge unavailable");
-        await config.purger.purgeHash(item.hash);
-      });
-      const b2Step = needsErasure
-        ? Promise.resolve().then(async (): Promise<"erased" | "remaining" | "deferred"> => {
+        // A B2 vanish job is visible before the metadata write. It is not
+        // safe to consume it until the last owner has actually been detached.
+        if (item.vanishOwner) {
+          // A job can outlive a successful erase and even a later repost
+          // and deletion. Match the original detachment, not the mutable
+          // revision of subsequent moderation and cleanup writes.
+          const superseded = item.deletionRevision !== undefined
+            ? currentRow && currentRow.revision >= item.deletionRevision &&
+              currentRow.deletionRevision !== item.deletionRevision
+            : currentRow?.owners.length &&
+              (item.reason === "owner_delete" || !currentRow.owners.includes(item.vanishOwner));
+          if (superseded) {
+            await config.catalog.completePurge(item.id);
+            return { early: "superseded" };
+          }
           if (
-            uncoveredStorage || currentRow?.held ||
-            (!item.vanishOwner && currentRow && mayStillWrite(currentRow))
+            !currentRow || currentRow.status !== "deleted" || currentRow.owners.length ||
+            // An explicit owner DELETE may detach an old gated row. Keep
+            // its publication gate intact while draining that deletion.
+            (gateBlocksErasure(currentRow) && item.reason !== "owner_delete")
           ) {
-            return "deferred";
+            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+            return { early: "deferred" };
           }
-          const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
-          if (currentHolds.length > 0) {
-            return "deferred";
-          }
-          if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
-          const res = await config.blobs.deletePrefix(item.hash, async () => {
-            const [latest, holds] = await Promise.all([
-              config.catalog.get(item.hash),
-              config.catalog.getQuarantineHolds(item.hash),
-            ]);
-            return (latest?.revision ?? null) === (currentRow?.revision ?? null) &&
-              holds.length === 0;
-          });
-          return res.remaining ? "remaining" : "erased";
-        })
-        : Promise.resolve("erased" as const);
-      const [cdnResult, b2Result] = await Promise.allSettled([cdnPurge, b2Step]);
-      if (cdnResult.status === "rejected") throw cdnResult.reason;
-      if (b2Result.status === "rejected") throw b2Result.reason;
+        }
+        // Once deletion has committed, start CDN invalidation immediately so
+        // quarantine-hold read failures, active holds, uncovered storage, or
+        // slow/blocked/failing B2 erasures never delay revoking cached copies.
+        // Keep physical erasure fail-closed and retain cleanupPending and the
+        // durable purge job until both B2 erasure and CDN purge succeed.
+        const needsErasure = item.deleteB2 &&
+          (!currentRow || (currentRow.status === "deleted" && currentRow.cleanupPending));
+        const b2Step: Promise<
+          | { ok: true; value: "erased" | "remaining" | "deferred" }
+          | { ok: false; reason: unknown }
+        > = needsErasure
+          ? withB2(async (): Promise<"erased" | "remaining" | "deferred"> => {
+            if (
+              uncoveredStorage || currentRow?.held ||
+              (!item.vanishOwner && currentRow && mayStillWrite(currentRow))
+            ) {
+              return "deferred";
+            }
+            const currentHolds = await config.catalog.getQuarantineHolds(item.hash);
+            if (currentHolds.length > 0) {
+              return "deferred";
+            }
+            if (!config.blobs.deletePrefix) throw new Error("blob erasure unavailable");
+            const res = await config.blobs.deletePrefix(item.hash, async () => {
+              // Run revision and hold checks sequentially so each B2 erasure
+              // worker issues at most one fetch at a time.
+              const latest = await config.catalog.get(item.hash);
+              if ((latest?.revision ?? null) !== (currentRow?.revision ?? null)) return false;
+              const holds = await config.catalog.getQuarantineHolds(item.hash);
+              return holds.length === 0;
+            });
+            return res.remaining ? "remaining" : "erased";
+          }).then(
+            (value) => ({ ok: true as const, value }),
+            (reason) => ({ ok: false as const, reason }),
+          )
+          : Promise.resolve({ ok: true as const, value: "erased" as const });
+
+        if (inlineCdn) {
+          return { early: null, currentRow, needsErasure, cdnResult: null, b2Step };
+        }
+        let cdnResult: { ok: true } | { ok: false; reason: unknown };
+        try {
+          if (!config.purger) throw new Error("CDN purge unavailable");
+          await config.purger.purgeHash(item.hash);
+          cdnResult = { ok: true };
+        } catch (reason) {
+          cdnResult = { ok: false, reason };
+        }
+        return { early: null, currentRow, needsErasure, cdnResult, b2Step };
+      });
+
+      if (dispatched.early !== null) return dispatched.early;
+      const { currentRow, needsErasure, b2Step } = dispatched;
+      const cdnResult = dispatched.cdnResult ?? await inlineCdn!.then(
+        () => ({ ok: true as const }),
+        (reason) => ({ ok: false as const, reason }),
+      );
+      const b2Result = await b2Step;
+      if (!cdnResult.ok) throw cdnResult.reason;
+      if (!b2Result.ok) throw b2Result.reason;
       if (b2Result.value === "remaining" || b2Result.value === "deferred") {
-        await config.catalog.deferPurge(
-          item.id,
-          item.attempts + 1,
-          now() + (b2Result.value === "remaining" ? 5 : 60),
+        await withFast(() =>
+          config.catalog.deferPurge(
+            item.id,
+            item.attempts + 1,
+            now() + (b2Result.value === "remaining" ? 5 : 60),
+          )
         );
         return "deferred";
       }
       const allowB2Delete = needsErasure;
-      if (allowB2Delete && currentRow) {
-        if (
-          !await config.catalog.cas(item.hash, currentRow.revision, {
-            ...currentRow,
-            revision: currentRow.revision + 1,
-            cleanupPending: false,
-          }, { requireUnquarantined: true })
-        ) {
-          await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-          return "deferred";
+      return await withFast(async () => {
+        if (allowB2Delete && currentRow) {
+          if (
+            !await config.catalog.cas(item.hash, currentRow.revision, {
+              ...currentRow,
+              revision: currentRow.revision + 1,
+              cleanupPending: false,
+            }, { requireUnquarantined: true })
+          ) {
+            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+            return "deferred";
+          }
+          // The cleanup CAS is the single durable transition confirming
+          // physical absence and CDN purge. Credit it even if removing the
+          // queue entry fails. Retries see cleanupPending=false and cannot
+          // claim the same physical deletion again.
+          completedHashes?.add(item.hash);
         }
-        // The cleanup CAS is the single durable transition confirming
-        // physical absence and CDN purge. Credit it even if removing the
-        // queue entry fails. Retries see cleanupPending=false and cannot
-        // claim the same physical deletion again.
-        completedHashes?.add(item.hash);
-      }
-      await config.catalog.completePurge(item.id);
-      // Retrying an acknowledgement after cleanup must not count (or erase)
-      // a second generation that may already be uploading.
-      return item.vanishOwner && !allowB2Delete ? "superseded" : "completed";
+        await config.catalog.completePurge(item.id);
+        // Retrying an acknowledgement after cleanup must not count (or erase)
+        // a second generation that may already be uploading.
+        return item.vanishOwner && !allowB2Delete ? "superseded" : "completed";
+      });
     } catch {
       const backoff = Math.min(300, 10 * Math.pow(2, Math.min(item.attempts, 5)));
       // The original job stays durable if scheduling fails. Continue the
       // batch and report this attempt once even if the queue is unavailable.
       try {
-        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff);
+        await withFast(() =>
+          config.catalog.deferPurge(item.id, item.attempts + 1, now() + backoff)
+        );
       } catch {
         return "error";
       }
@@ -652,25 +725,27 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   function purgeBatch(
     completedHashes?: Set<string>,
     inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
+    limits?: PurgeLimiters,
   ) {
     const outcomes = new Map<string, Awaited<ReturnType<typeof executePurgeItem>>>();
     return async (item: PurgeItem) => {
       if (!item.vanishOwner || item.deletionRevision === undefined) {
-        return executePurgeItem(item, completedHashes, inlineCdnPurges);
+        return executePurgeItem(item, completedHashes, inlineCdnPurges, limits);
       }
       const key = `${item.hash}:${item.deletionRevision}`;
       const prior = outcomes.get(key);
       if (!prior) {
-        const result = await executePurgeItem(item, completedHashes, inlineCdnPurges);
+        const result = await executePurgeItem(item, completedHashes, inlineCdnPurges, limits);
         outcomes.set(key, result);
         return result;
       }
+      const withFast = <T>(fn: () => Promise<T>): Promise<T> => limits ? limits.fast(fn) : fn();
       try {
         if (prior === "completed" || prior === "superseded") {
-          await config.catalog.completePurge(item.id);
+          await withFast(() => config.catalog.completePurge(item.id));
           return "superseded";
         }
-        await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+        await withFast(() => config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5));
         return prior;
       } catch {
         return "error";
@@ -678,38 +753,36 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     };
   }
 
-  // Dispatch distinct hashes with bounded concurrency (max 4 groups, each running
-  // CDN purge and B2 erasure concurrently -> <= 8 concurrent fetches, within Bunny's
-  // 10-concurrent-fetch limit) so a slow or blocked B2 erasure for one hash never
-  // delays CDN invalidation for other hashes, while keeping duplicate jobs for the
-  // same hash strictly sequential.
+  // Schedule validated CDN invalidations and B2 erasures on separate bounded
+  // concurrency limiters (max 4 fast + max 4 B2 <= 8 simultaneous fetches,
+  // within Bunny's 10-concurrent-fetch limit) so occupied or blocked B2 erasure
+  // workers never delay CDN invalidation for remaining queued hashes, while
+  // keeping duplicate jobs for the same hash strictly sequential.
   async function runPurgeBatch(
     items: readonly PurgeItem[],
     completedHashes?: Set<string>,
     inlineCdnPurges?: ReadonlyMap<string, Promise<void>>,
     maxConcurrentGroups = 4,
   ): Promise<Array<{ item: PurgeItem; outcome: Awaited<ReturnType<typeof executePurgeItem>> }>> {
-    const run = purgeBatch(completedHashes, inlineCdnPurges);
+    const limits: PurgeLimiters = {
+      fast: createConcurrencyLimiter(maxConcurrentGroups),
+      b2: createConcurrencyLimiter(maxConcurrentGroups),
+    };
+    const run = purgeBatch(completedHashes, inlineCdnPurges, limits);
     const groups = new Map<string, PurgeItem[]>();
     for (const item of items) {
       const group = groups.get(item.hash);
       if (group) group.push(item);
       else groups.set(item.hash, [item]);
     }
-    const queue = Array.from(groups.values());
     const results: Array<{
       item: PurgeItem;
       outcome: Awaited<ReturnType<typeof executePurgeItem>>;
     }> = [];
-    const workers = Math.min(Math.max(1, maxConcurrentGroups), queue.length);
-    let next = 0;
     await Promise.all(
-      Array.from({ length: workers }, async () => {
-        while (next < queue.length) {
-          const group = queue[next++];
-          for (const item of group) {
-            results.push({ item, outcome: await run(item) });
-          }
+      Array.from(groups.values(), async (group) => {
+        for (const item of group) {
+          results.push({ item, outcome: await run(item) });
         }
       }),
     );

@@ -5223,7 +5223,7 @@ Deno.test("replayed explicit admin vanish cursor clears persisted cursor before 
   }
 });
 
-Deno.test("purge drain bounds concurrent hash workers within the 10-fetch concurrency budget across a 25-job batch", async () => {
+Deno.test("purge drain bounds simultaneous catalog, B2, and CDN fetches within the 10-fetch concurrency budget across a 25-job batch", async () => {
   const { db, app, origin, adminToken, catalog, blobs, purger, now } = await publicationFixture();
   try {
     for (let i = 0; i < 25; i++) {
@@ -5259,10 +5259,10 @@ Deno.test("purge drain bounds concurrent hash workers within the 10-fetch concur
       );
     }
 
+    // Track every underlying transport-level call (catalog reads/writes, holds,
+    // B2 erasure + beforeDelete callback, and CDN purges) at the fetch boundary.
     let inFlight = 0;
     let peakInFlight = 0;
-    const origPurge = purger.purgeHash.bind(purger);
-    const origDelete = blobs.deletePrefix.bind(blobs);
     const track = async <T>(fn: () => Promise<T>): Promise<T> => {
       inFlight++;
       if (inFlight > peakInFlight) peakInFlight = inFlight;
@@ -5273,8 +5273,31 @@ Deno.test("purge drain bounds concurrent hash workers within the 10-fetch concur
         inFlight--;
       }
     };
+    const origGet = catalog.get.bind(catalog);
+    const origHolds = catalog.getQuarantineHolds.bind(catalog);
+    const origCas = catalog.cas.bind(catalog);
+    const origComplete = catalog.completePurge.bind(catalog);
+    const origDefer = catalog.deferPurge.bind(catalog);
+    const origPurge = purger.purgeHash.bind(purger);
+    const origDelete = blobs.deletePrefix.bind(blobs);
+    catalog.get = (h) => track(() => origGet(h));
+    catalog.getQuarantineHolds = (h) => track(() => origHolds(h));
+    catalog.cas = (...args) => track(() => origCas(...args));
+    catalog.completePurge = (...args) => track(() => origComplete(...args));
+    catalog.deferPurge = (...args) => track(() => origDefer(...args));
     purger.purgeHash = (h) => track(() => origPurge(h));
-    blobs.deletePrefix = (p) => track(() => origDelete(p));
+    (blobs as {
+      deletePrefix: (
+        prefix: string,
+        stillDeletable?: () => Promise<boolean>,
+      ) => Promise<{ deleted: number; remaining: boolean }>;
+    }).deletePrefix = async (p: string, stillDeletable?: () => Promise<boolean>) => {
+      if (stillDeletable) {
+        const ok = await stillDeletable();
+        if (!ok) return { deleted: 0, remaining: true };
+      }
+      return await track(() => origDelete(p));
+    };
 
     const res = await app(
       new Request(origin + "/admin/api/b2-cdn-purge/drain?max=25", {
@@ -5285,9 +5308,95 @@ Deno.test("purge drain bounds concurrent hash workers within the 10-fetch concur
     equal(res.status, 200);
     const body = await res.json();
     equal([body.result, body.pending, body.errors], [25, 0, 0]);
-    // 4 bounded hash groups * 2 concurrent ops (CDN purge + B2 delete) <= 8 (under Bunny's 10-fetch cap).
+    // Separate fast (max 4) and B2 (max 4) limiters keep peak simultaneous
+    // transport fetches <= 8 (strictly within Bunny's 10-concurrent-fetch limit).
     equal(peakInFlight <= 8, true);
     equal(peakInFlight >= 2, true);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("purge drain invalidates a fifth queued hash on CDN while four earlier B2 erasures are blocked", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, purger, now } = await publicationFixture();
+  try {
+    const hashes = Array.from({ length: 5 }, (_, i) => `e${i.toString(16).padStart(63, "0")}`);
+    for (let i = 0; i < hashes.length; i++) {
+      const h = hashes[i];
+      await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+      equal(
+        await catalog.cas(
+          h,
+          null,
+          {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now + i,
+            owners: [],
+            status: "deleted",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: true,
+            deletedAt: now,
+          },
+          {
+            purge: {
+              reason: "moderation_delete",
+              deleteB2: true,
+              createdAt: now,
+            },
+          },
+        ),
+        true,
+      );
+    }
+
+    const blockedSet = new Set(hashes.slice(0, 4));
+    const startedBlocked = new Set<string>();
+    const releaseBlocked = Promise.withResolvers<void>();
+    const allFivePurged = Promise.withResolvers<void>();
+    const purgedOrder: string[] = [];
+
+    const origPurge = purger.purgeHash.bind(purger);
+    const origDelete = blobs.deletePrefix.bind(blobs);
+    purger.purgeHash = async (h) => {
+      await origPurge(h);
+      purgedOrder.push(h);
+      if (purgedOrder.length === 5) allFivePurged.resolve();
+    };
+    blobs.deletePrefix = async (p: string) => {
+      if (blockedSet.has(p)) {
+        startedBlocked.add(p);
+        await releaseBlocked.promise;
+      }
+      return await origDelete(p);
+    };
+
+    const pendingRes = app(
+      new Request(origin + "/admin/api/b2-cdn-purge/drain?max=10", {
+        method: "POST",
+        headers: { authorization: "Bearer " + adminToken },
+      }),
+    );
+
+    // Wait for all 5 CDN purges to finish BEFORE releasing any of the 4 blocked B2 erasures.
+    const timedOut = await Promise.race([
+      allFivePurged.promise.then(() => false),
+      new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
+    ]);
+    equal(timedOut, false);
+    equal(purgedOrder.length, 5);
+    equal(purgedOrder.includes(hashes[4]), true);
+    equal(startedBlocked.size, 4);
+
+    releaseBlocked.resolve();
+    const res = await pendingRes;
+    equal(res.status, 200);
+    const body = await res.json();
+    equal([body.result, body.pending, body.errors], [5, 0, 0]);
   } finally {
     db.close();
   }
