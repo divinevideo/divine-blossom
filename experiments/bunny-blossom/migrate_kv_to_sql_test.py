@@ -234,8 +234,15 @@ class MigrateKvToSqlTests(unittest.TestCase):
             migrate_entries([], **options)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM blob_owners").fetchone(), (2,))
             db.execute("DELETE FROM blob_owners")
+            # Put a conflicting tombstone (H1) and a brand-new blob (H2) in the
+            # same remote batch: the conflict must abort and ROLLBACK before COMMIT
+            # so H2 and its owner are absent afterward.
+            new_blob = (f"blob:{H2}", {"owner": OWNER, "status": "active", "uploaded": 1700000001})
             with self.assertRaisesRegex(RuntimeError, "reconcile"):
-                migrate_entries([], **options)
+                migrate_entries([new_blob], **options)
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(db.execute("SELECT hash FROM blobs WHERE hash = ?", (H2,)).fetchall(), [])
+            self.assertEqual(db.execute("SELECT owner FROM blob_owners WHERE hash = ?", (H2,)).fetchall(), [])
 
     def test_index_embedded_owners_alongside_primary_and_refs(self):
         shared, ref = "d" * 64, "e" * 64
@@ -553,6 +560,31 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     migrate_kv_to_sql.urllib.request, "urlopen", side_effect=pages
                 ), self.assertRaisesRegex(ValueError, "derived-audio"):
                     migrate_kv_to_sql.main(["--kv-store-id", "store", "--dry-run"])
+
+    def test_orphan_refs_without_blob_or_tombstone_fail_closed_while_empty_refs_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Absent blob:<hash> with nonempty refs:<hash> must fail closed.
+            absent_path = Path(tmp) / "absent.json"
+            absent_db = Path(tmp) / "absent.db"
+            absent_path.write_text(json.dumps({f"list:{OWNER}": [H1], f"refs:{H1}": [OWNER]}))
+            with self.assertRaisesRegex(ValueError, "owner references lack blob metadata"):
+                migrate_kv_to_sql.main(["--from-backup", str(absent_path), "--sqlite-path", str(absent_db)])
+            self.assertFalse(absent_db.exists())
+
+            # 2. Null blob:<hash> fence with nonempty refs:<hash> and no tombstone must fail closed.
+            null_path = Path(tmp) / "null.json"
+            null_db = Path(tmp) / "null.db"
+            null_path.write_text(json.dumps({f"list:{OWNER}": [H1], f"blob:{H1}": None, f"refs:{H1}": [OWNER]}))
+            with self.assertRaisesRegex(ValueError, "owner references lack blob metadata"):
+                migrate_kv_to_sql.main(["--from-backup", str(null_path), "--sqlite-path", str(null_db)])
+            self.assertFalse(null_db.exists())
+
+            # 3. Genuinely empty refs:<hash> with absent or null blob:<hash> passes cleanly.
+            empty_path = Path(tmp) / "empty.json"
+            empty_db = Path(tmp) / "empty.db"
+            empty_path.write_text(json.dumps({f"blob:{H1}": None, f"refs:{H1}": [], f"refs:{H2}": []}))
+            rc = migrate_kv_to_sql.main(["--from-backup", str(empty_path), "--sqlite-path", str(empty_db)])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

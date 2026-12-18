@@ -128,8 +128,11 @@ def transform_kv_blob(
 
 # Previously imported rows may be missing source owners. Detect conflicts
 # without restoring a reference that the runtime intentionally detached.
+# Trigger a constraint error inside the transaction when a conflict exists so
+# both local SQLite and remote Hrana batches abort and ROLLBACK before COMMIT.
 TOMBSTONE_CONFLICT = """
-SELECT 1 WHERE NOT EXISTS (
+INSERT INTO blobs(hash)
+SELECT NULL WHERE NOT EXISTS (
     SELECT 1 FROM blobs b WHERE b.hash = ? AND b.held = 1 AND b.status = 'deleted'
       AND json_extract(b.body, '$.held') = 1 AND json_extract(b.body, '$.status') = 'deleted'
       AND NOT EXISTS (
@@ -147,6 +150,7 @@ SELECT 1 WHERE NOT EXISTS (
 )
 """
 RECONCILE_ERROR = "SQL tombstone differs from source, reconcile ownership and holds before enabling deletes"
+ORPHAN_REFS_ERROR = "nonempty Fastly owner references lack blob metadata or tombstone, reconcile before import"
 
 
 def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]]]:
@@ -213,7 +217,7 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
     for sql, args in [*stmts, ("COMMIT", [])]:
         steps.append({
             "condition": {"type": "ok", "step": len(steps) - 1},
-            "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args], "want_rows": sql == TOMBSTONE_CONFLICT},
+            "stmt": {"sql": sql, "args": [_libsql_arg(a) for a in args], "want_rows": False},
         })
     commit = len(steps) - 1
     steps.append({
@@ -234,11 +238,12 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
         raise RuntimeError("libSQL pipeline failed or returned an incomplete response")
     batch = results[0]["response"]["result"]
     rows = batch["step_results"]
-    if any(batch["step_errors"]) or len(rows) <= commit or any(r is None for r in rows[:commit + 1]):
-        raise RuntimeError("libSQL import batch failed, verify the catalog before retrying")
+    step_errors = batch["step_errors"]
     for i, (sql, _) in enumerate(stmts, start=1):
-        if sql == TOMBSTONE_CONFLICT and rows[i].get("rows") != []:
+        if sql == TOMBSTONE_CONFLICT and i < len(step_errors) and step_errors[i] is not None:
             raise RuntimeError(RECONCILE_ERROR)
+    if any(step_errors) or len(rows) <= commit or any(r is None for r in rows[:commit + 1]):
+        raise RuntimeError("libSQL import batch failed, verify the catalog before retrying")
 
 
 def list_fastly_kv_keys(
@@ -539,7 +544,15 @@ def migrate_entries(
                 is_tombstone=True,
             )
             if rec is not None:
+                seen_hashes.add(rec["hash"])
                 records.append(rec)
+
+    # Fail closed when nonempty owner references have no blob metadata or
+    # tombstone (for example, an interrupted erasure leaving refs:<hash> behind
+    # a missing or JSON null blob).
+    for h, owners in sorted(refs_by_hash.items()):
+        if owners and h not in seen_hashes:
+            raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
     hold_stmts: list[tuple[str, list[Any]]] = [
@@ -566,9 +579,12 @@ def migrate_entries(
                 with conn:
                     for rec in records:
                         for sql, args in build_upsert_statements(rec):
-                            cursor = conn.execute(sql, args)
-                            if sql == TOMBSTONE_CONFLICT and cursor.fetchone() is not None:
-                                raise RuntimeError(RECONCILE_ERROR)
+                            try:
+                                conn.execute(sql, args)
+                            except sqlite3.IntegrityError as exc:
+                                if sql == TOMBSTONE_CONFLICT:
+                                    raise RuntimeError(RECONCILE_ERROR) from exc
+                                raise
                         written += 1
                     for sql, args in hold_stmts:
                         conn.execute(sql, args)

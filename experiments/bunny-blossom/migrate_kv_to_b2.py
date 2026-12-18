@@ -34,6 +34,7 @@ import urllib.request
 from migrate_kv_to_sql import (
     DERIVED_AUDIO_ERROR,
     HASH_RE,
+    ORPHAN_REFS_ERROR,
     assert_no_fastly_derived_audio,
     extract_active_quarantine_holds,
     fetch_fastly_kv_quarantine_holds,
@@ -290,6 +291,11 @@ def migrate_to_b2(
                 blob_records[rec["hash"]] = rec
                 all_objects.extend(build_b2_objects_for_record(rec))
 
+    # Fail closed when nonempty owner references lack blob metadata or a tombstone.
+    for h, owners in sorted(refs_by_hash.items()):
+        if owners and h not in blob_records:
+            raise ValueError(ORPHAN_REFS_ERROR)
+
     # Deduplicate quarantine holds preserving order
     seen_holds: set[tuple[str, str]] = set()
     unique_holds: list[tuple[str, str]] = []
@@ -333,6 +339,29 @@ def migrate_to_b2(
     }
 
 
+def assert_no_orphan_fastly_refs(
+    store_id: str,
+    token: str,
+    tombstones: set[str],
+    *,
+    page_size: int = 1000,
+) -> None:
+    """Fail closed if any nonempty `refs:<hash>` lacks both `blob:<hash>` metadata and a tombstone."""
+    for key in iter_fastly_kv_keys(store_id, token, prefix="refs:", page_size=page_size):
+        h = key[len("refs:") :]
+        if not HASH_RE.fullmatch(h):
+            raise ValueError("invalid or noncanonical Fastly refs key")
+        if h in tombstones:
+            continue
+        refs = fetch_fastly_key(store_id, token, key)
+        owners = parse_owner_refs(refs) if refs is not None else []
+        if not owners:
+            continue
+        raw_blob = fetch_fastly_key(store_id, token, f"blob:{h}")
+        if not isinstance(raw_blob, dict):
+            raise ValueError(ORPHAN_REFS_ERROR)
+
+
 def stream_fastly_blobs_to_b2(
     store_id: str,
     token: str,
@@ -351,6 +380,7 @@ def stream_fastly_blobs_to_b2(
     """Stream Fastly KV `blob:*` pages directly into B2 with resumable cursor checkpoints."""
     assert_no_fastly_derived_audio(store_id, token, page_size=page_size)
     tombstones = tombstones or set()
+    assert_no_orphan_fastly_refs(store_id, token, tombstones, page_size=page_size)
     cursor: str | None = None
     if cursor_file and cursor_file.exists():
         saved = cursor_file.read_text(encoding="utf-8").strip()
@@ -373,6 +403,9 @@ def stream_fastly_blobs_to_b2(
         if not isinstance(raw, dict):
             if held or existing is not None:
                 raise ValueError("cannot verify Fastly blob metadata")
+            refs = fetch_fastly_key(store_id, token, f"refs:{h}")
+            if refs is not None and parse_owner_refs(refs):
+                raise ValueError(ORPHAN_REFS_ERROR)
             return "skipped", None, 0
         refs = fetch_fastly_key(store_id, token, f"refs:{h}")
         rec = transform_kv_blob(

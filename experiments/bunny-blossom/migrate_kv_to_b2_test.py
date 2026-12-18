@@ -23,12 +23,18 @@ from migrate_kv_to_b2 import (
 )
 
 
-def _fastly_list_router(blob_keys: list[str], audio_keys: list[str] | None = None):
+def _fastly_list_router(
+    blob_keys: list[str],
+    audio_keys: list[str] | None = None,
+    refs_keys: list[str] | None = None,
+):
     def fake_urlopen(req, timeout=20):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
         prefix = qs.get("prefix", [""])[0]
         if prefix == "audio_":
             return io.BytesIO(json.dumps({"data": list(audio_keys or [])}).encode())
+        if prefix == "refs":
+            return io.BytesIO(json.dumps({"data": list(refs_keys or [])}).encode())
         return io.BytesIO(json.dumps({"data": list(blob_keys)}).encode())
 
     return fake_urlopen
@@ -442,6 +448,70 @@ class MigrateKvToB2Test(unittest.TestCase):
                             cursor_file=cursor,
                         )
                     self.assertEqual(store.objects, {})
+
+    def test_orphan_refs_without_blob_or_tombstone_fail_closed_while_empty_refs_pass(self) -> None:
+        h1, h2 = "a" * 64, "b" * 64
+        owner = "c" * 64
+        # 1. Backup import: absent blob and null blob with nonempty refs fail closed.
+        for name, payload in (
+            ("absent_blob", {f"list:{owner}": [h1], f"refs:{h1}": [owner]}),
+            ("null_blob", {f"list:{owner}": [h1], f"blob:{h1}": None, f"refs:{h1}": [owner]}),
+        ):
+            with self.subTest(backup=name), self.assertRaisesRegex(
+                ValueError, "owner references lack blob metadata"
+            ):
+                self.import_backup(payload)
+
+        # 2. Backup import: genuinely empty refs with absent or null blob passes cleanly.
+        objs = self.import_backup({f"blob:{h1}": None, f"refs:{h1}": [], f"refs:{h2}": []})
+        self.assertEqual(objs, {})
+
+        # 3. Direct live B2 stream: absent or null blob with nonempty refs fails before any writes.
+        for name, source in (
+            ("live_absent", {f"refs:{h1}": [owner]}),
+            ("live_null", {f"blob:{h1}": None, f"refs:{h1}": [owner]}),
+        ):
+            with self.subTest(live=name):
+                store = FakeB2Store("synthetic-bucket")
+                client = B2S3Client(
+                    region="us-east-005",
+                    bucket=store.bucket,
+                    key_id="synthetic",
+                    app_key="synthetic",
+                    opener=store.opener,
+                )
+                with patch(
+                    "urllib.request.urlopen",
+                    side_effect=_fastly_list_router(
+                        [f"blob:{h1}"] if f"blob:{h1}" in source else [],
+                        refs_keys=[f"refs:{h1}"],
+                    ),
+                ), patch(
+                    "migrate_kv_to_b2.fetch_fastly_key",
+                    side_effect=lambda _, __, k: source.get(k),
+                ), self.assertRaisesRegex(ValueError, "owner references lack blob metadata"):
+                    stream_fastly_blobs_to_b2("store", "synthetic", client)
+                self.assertEqual(store.objects, {})
+
+        # 4. Direct live B2 stream: empty refs with missing/null blob passes cleanly.
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(
+            region="us-east-005",
+            bucket=store.bucket,
+            key_id="synthetic",
+            app_key="synthetic",
+            opener=store.opener,
+        )
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=_fastly_list_router([f"blob:{h1}"], refs_keys=[f"refs:{h1}", f"refs:{h2}"]),
+        ), patch(
+            "migrate_kv_to_b2.fetch_fastly_key",
+            side_effect=lambda _, __, k: [] if k.startswith("refs:") else None,
+        ):
+            out = stream_fastly_blobs_to_b2("store", "synthetic", client)
+        self.assertEqual(out["blobs"], 0)
+        self.assertEqual(store.objects, {})
 
 
 if __name__ == "__main__":
