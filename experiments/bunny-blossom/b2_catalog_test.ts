@@ -88,18 +88,22 @@ function createFakeS3Fetcher(bucket: string, options?: { versioned?: boolean }):
       }
       let startIdx = 0;
       if (keyMarker) {
-        startIdx = allEntries.findIndex(({ key, ver }) =>
-          compareUtf8(key, keyMarker) > 0 ||
-          (key === keyMarker && (!versionIdMarker || ver.versionId === versionIdMarker))
-        );
-        if (startIdx === -1) {
-          startIdx = allEntries.length;
-        } else if (
-          allEntries[startIdx].key === keyMarker &&
-          versionIdMarker &&
-          allEntries[startIdx].ver.versionId === versionIdMarker
-        ) {
-          startIdx++;
+        if (!versionIdMarker) {
+          startIdx = allEntries.findIndex(({ key }) => compareUtf8(key, keyMarker) > 0);
+          if (startIdx === -1) startIdx = allEntries.length;
+        } else {
+          startIdx = allEntries.findIndex(({ key, ver }) =>
+            compareUtf8(key, keyMarker) > 0 ||
+            (key === keyMarker && ver.versionId === versionIdMarker)
+          );
+          if (startIdx === -1) {
+            startIdx = allEntries.length;
+          } else if (
+            allEntries[startIdx].key === keyMarker &&
+            allEntries[startIdx].ver.versionId === versionIdMarker
+          ) {
+            startIdx++;
+          }
         }
       }
       const remainingEntries = allEntries.slice(startIdx);
@@ -6820,6 +6824,7 @@ Deno.test("B2 mixed drain advances past persistently failing due job and finaliz
   const h1 = "a".repeat(64);
   const h2 = "b".repeat(64);
   for (const [idx, h] of [h1, h2].entries()) {
+    if (idx > 0) await new Promise((r) => setTimeout(r, 2));
     equal(
       await catalog.cas(
         h,
@@ -7051,5 +7056,213 @@ Deno.test("B2 pagination retires prefix-sharing delete markers on 1-entry pages,
     const page2 = await catalog.list(owner, 1, page1.nextCursor);
     equal(page2.items, []);
     equal(page2.nextCursor, null);
+  }
+});
+
+Deno.test("B2 subtitle cleanup and global finalization handle Backblaze XML grouping of DeleteMarker before Version", async () => {
+  // 1. Subtitle cleanup: mixed XML where <DeleteMarker> for later key `z.json` precedes
+  // <Version> for earlier key `a.json` on BOTH initial and continuation truncated pages
+  // must preserve the boundary key's covering delete marker until its older version is gone.
+  {
+    const { fetcher: rawFetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const hash = "e".repeat(64);
+    const byHashPrefix = `subtitles/by-hash/${hash}/`;
+    const deleted: string[] = [];
+    let phase = 0;
+    const mixedXmlFetcher: typeof fetch = (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.searchParams.has("versions")) {
+        const prefix = url.searchParams.get("prefix") ?? "";
+        const keyMarker = url.searchParams.get("key-marker") ?? "";
+        if (prefix === byHashPrefix && phase === 0) {
+          // Initial truncated page: DeleteMarker for later key `z.json` emitted BEFORE Version for `a.json`.
+          // NextKeyMarker is `z.json`, proving `z.json` may still have older versions on the next page.
+          return Promise.resolve(
+            new Response(
+              `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult>` +
+                `<IsTruncated>true</IsTruncated>` +
+                `<NextKeyMarker>${byHashPrefix}z.json</NextKeyMarker>` +
+                `<NextVersionIdMarker>dm-z</NextVersionIdMarker>` +
+                `<DeleteMarker><Key>${byHashPrefix}z.json</Key><VersionId>dm-z</VersionId><IsLatest>true</IsLatest></DeleteMarker>` +
+                `<Version><Key>${byHashPrefix}a.json</Key><VersionId>v-a</VersionId><IsLatest>true</IsLatest></Version>` +
+                `</ListVersionsResult>`,
+              { status: 200, headers: { "content-type": "application/xml" } },
+            ),
+          );
+        }
+        if (prefix === byHashPrefix && phase === 1 && !keyMarker) {
+          // Initial truncated page with ONLY covering delete marker for `b.json` so we enter
+          // the continuation branch.
+          return Promise.resolve(
+            new Response(
+              `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult>` +
+                `<IsTruncated>true</IsTruncated>` +
+                `<NextKeyMarker>${byHashPrefix}b.json</NextKeyMarker>` +
+                `<NextVersionIdMarker>dm-b</NextVersionIdMarker>` +
+                `<DeleteMarker><Key>${byHashPrefix}b.json</Key><VersionId>dm-b</VersionId><IsLatest>true</IsLatest></DeleteMarker>` +
+                `</ListVersionsResult>`,
+              { status: 200, headers: { "content-type": "application/xml" } },
+            ),
+          );
+        }
+        if (prefix === byHashPrefix && phase === 1 && keyMarker === `${byHashPrefix}b.json`) {
+          // Continuation truncated page with Backblaze XML order: DeleteMarker for later key `z.json`
+          // BEFORE Version for `b.json` (older version of `b.json`). Must delete `v-b` and preserve
+          // BOTH `dm-b` and `dm-z`!
+          return Promise.resolve(
+            new Response(
+              `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult>` +
+                `<IsTruncated>true</IsTruncated>` +
+                `<NextKeyMarker>${byHashPrefix}z.json</NextKeyMarker>` +
+                `<NextVersionIdMarker>dm-z</NextVersionIdMarker>` +
+                `<DeleteMarker><Key>${byHashPrefix}z.json</Key><VersionId>dm-z</VersionId><IsLatest>true</IsLatest></DeleteMarker>` +
+                `<Version><Key>${byHashPrefix}b.json</Key><VersionId>v-b</VersionId><IsLatest>false</IsLatest></Version>` +
+                `</ListVersionsResult>`,
+              { status: 200, headers: { "content-type": "application/xml" } },
+            ),
+          );
+        }
+      }
+      if (req.method === "DELETE" && url.pathname.startsWith(`/kv-bucket/${byHashPrefix}`)) {
+        deleted.push(`${url.pathname}?${url.searchParams.get("versionId") ?? ""}`);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return rawFetcher(input, init);
+    };
+    const catalog = new B2Catalog(
+      { bucket: "kv-bucket", region: "us-west-004", id: "synthetic", key: "synthetic" },
+      mixedXmlFetcher,
+    );
+    const res0 = await catalog.deleteSubtitleJobs(hash);
+    equal(res0.remaining, true);
+    equal(deleted, [`/kv-bucket/${byHashPrefix}a.json?v-a`]);
+
+    deleted.length = 0;
+    phase = 1;
+    const res1 = await catalog.deleteSubtitleJobs(hash);
+    equal(res1.remaining, true);
+    equal(deleted, [`/kv-bucket/${byHashPrefix}b.json?v-b`]);
+  }
+
+  // 2. Global finalization drain: Backblaze XML emitting DeleteMarker for later failing key `B`
+  // BEFORE Version for earlier healthy key `A` (and vice versa) with limit=1 must select and
+  // checkpoint in UTF-8 traversal order so the healthy job runs and completes while the failing
+  // job continues failing.
+  {
+    const { fetcher: rawFetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const ownerA = "a".repeat(64);
+    const ownerB = "b".repeat(64);
+    const idA = "1".padStart(18, "0");
+    const idB = "2".padStart(18, "0");
+    const keyA = `purge_cleanup/${ownerA}/${idA}`;
+    const keyB = `purge_cleanup/${ownerB}/${idB}`;
+    // keyA (earlier, failing): Version; keyB (later, healthy): DeleteMarker emitted FIRST in XML!
+    versions.set(keyA, [{ versionId: "v-a", body: "", deleteMarker: false }]);
+    versions.set(keyB, [{ versionId: "dm-b", deleteMarker: true }]);
+
+    const groupedXmlFetcher: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === "DELETE" && url.pathname.includes(keyA)) {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      const res = await rawFetcher(input, init);
+      if (
+        req.method === "GET" &&
+        url.searchParams.has("versions") &&
+        (url.searchParams.get("prefix") ?? "") === "purge_cleanup/"
+      ) {
+        // Reorder XML to put all <DeleteMarker> elements before <Version> elements (Backblaze style).
+        const xml = await res.text();
+        const markers = Array.from(xml.matchAll(/<DeleteMarker>[\s\S]*?<\/DeleteMarker>/g)).map((
+          m,
+        ) => m[0]);
+        const vers = Array.from(xml.matchAll(/<Version>[\s\S]*?<\/Version>/g)).map((m) => m[0]);
+        const stripped = xml
+          .replace(/<DeleteMarker>[\s\S]*?<\/DeleteMarker>/g, "")
+          .replace(/<Version>[\s\S]*?<\/Version>/g, "");
+        const reordered = stripped.replace(
+          "</ListVersionsResult>",
+          `${markers.join("")}${vers.join("")}</ListVersionsResult>`,
+        );
+        return new Response(reordered, {
+          status: res.status,
+          headers: { "content-type": "application/xml" },
+        });
+      }
+      return res;
+    };
+    const catalog = new B2Catalog(
+      { bucket: "kv-bucket", region: "us-west-004", id: "synthetic", key: "synthetic" },
+      groupedXmlFetcher,
+    );
+
+    // Drain 1 (limit=1): attempts earlier keyA (fails) and checkpoints after keyA.
+    const d1 = await catalog.drainPurgeFinalizations(1);
+    equal(d1.completed, 0);
+    equal(d1.errors, 1);
+    equal(versions.has(keyB), true);
+
+    // Drain 2 (limit=1): advances past keyA to keyB and completes healthy keyB!
+    const d2 = await catalog.drainPurgeFinalizations(1);
+    equal(d2.completed, 1);
+    equal(d2.errors, 0);
+    equal(versions.has(keyB), false);
+    equal(versions.has(keyA), true);
+  }
+
+  // 3. Same Backblaze XML grouping where the later DeleteMarker (keyB) is failing and
+  // the earlier Version (keyA) is healthy: UTF-8 traversal selects and completes keyA
+  // instead of looping forever on keyB.
+  {
+    const { fetcher: rawFetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+    const ownerA = "a".repeat(64);
+    const ownerB = "b".repeat(64);
+    const idA = "1".padStart(18, "0");
+    const idB = "2".padStart(18, "0");
+    const keyA = `purge_cleanup/${ownerA}/${idA}`;
+    const keyB = `purge_cleanup/${ownerB}/${idB}`;
+    versions.set(keyA, [{ versionId: "v-a", body: "", deleteMarker: false }]);
+    versions.set(keyB, [{ versionId: "dm-b", deleteMarker: true }]);
+    const groupedXmlFetcher: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === "DELETE" && url.pathname.includes(keyB)) {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      const res = await rawFetcher(input, init);
+      if (
+        req.method === "GET" &&
+        url.searchParams.has("versions") &&
+        (url.searchParams.get("prefix") ?? "") === "purge_cleanup/"
+      ) {
+        const xml = await res.text();
+        const markers = Array.from(xml.matchAll(/<DeleteMarker>[\s\S]*?<\/DeleteMarker>/g)).map((
+          m,
+        ) => m[0]);
+        const vers = Array.from(xml.matchAll(/<Version>[\s\S]*?<\/Version>/g)).map((m) => m[0]);
+        const stripped = xml
+          .replace(/<DeleteMarker>[\s\S]*?<\/DeleteMarker>/g, "")
+          .replace(/<Version>[\s\S]*?<\/Version>/g, "");
+        return new Response(
+          stripped.replace(
+            "</ListVersionsResult>",
+            `${markers.join("")}${vers.join("")}</ListVersionsResult>`,
+          ),
+          { status: res.status, headers: { "content-type": "application/xml" } },
+        );
+      }
+      return res;
+    };
+    const catalog = new B2Catalog(
+      { bucket: "kv-bucket", region: "us-west-004", id: "synthetic", key: "synthetic" },
+      groupedXmlFetcher,
+    );
+    const d1 = await catalog.drainPurgeFinalizations(1);
+    equal(d1.completed, 1);
+    equal(d1.errors, 0);
+    equal(versions.has(keyA), false);
+    equal(versions.has(keyB), true);
   }
 });

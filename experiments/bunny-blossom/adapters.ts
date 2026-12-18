@@ -1883,6 +1883,7 @@ export class B2Blobs implements Blobs {
           apiUrl: string;
           allowed?: {
             buckets?: { id: string; name: string | null }[] | null;
+            capabilities?: string[] | null;
             namePrefix?: string | null;
           };
         };
@@ -1893,12 +1894,22 @@ export class B2Blobs implements Blobs {
     const fullPrefix = `${this.prefix}${hashPrefix}`;
 
     const { bucketId } = this.eraser;
+    const capabilities = Array.isArray(allowed?.capabilities) ? allowed.capabilities : null;
+    const hasExactCapabilities = capabilities !== null &&
+      capabilities.length === 2 &&
+      new Set(capabilities).size === 2 &&
+      capabilities.includes("listFiles") &&
+      capabilities.includes("deleteFiles");
     // S3 addresses the media bucket by name, while Native lists by ID.
-    // An empty listing proves nothing unless both identify the same bucket
-    // and the scoped eraser can see the entire requested prefix.
+    // Enforce the vanish contract: a dedicated credential restricted solely to
+    // the configured media bucket with exactly `listFiles` and `deleteFiles`,
+    // and prefix visibility covering the entire requested hash prefix.
     if (
       !bucketId || !Array.isArray(allowed?.buckets) ||
-      !allowed.buckets.some((bucket) => bucket.id === bucketId && bucket.name === this.bucket) ||
+      allowed.buckets.length !== 1 ||
+      allowed.buckets[0]?.id !== bucketId ||
+      allowed.buckets[0]?.name !== this.bucket ||
+      !hasExactCapabilities ||
       (allowed.namePrefix != null && (typeof allowed.namePrefix !== "string" ||
         !fullPrefix.startsWith(allowed.namePrefix)))
     ) {

@@ -245,6 +245,7 @@ function versionedB2Fixture() {
                   apiUrl: "https://api005.backblazeb2.com",
                   allowed: {
                     buckets: [{ id: "bucket-1", name: B2_CONFIG.bucket }],
+                    capabilities: ["listFiles", "deleteFiles"],
                     namePrefix: null,
                   },
                 },
@@ -832,16 +833,33 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
   }
 });
 
-Deno.test("B2 erasure rejects unverified bucket pairs before any listing or deletion", async () => {
+Deno.test("B2 erasure rejects unverified bucket pairs, multi-bucket keys, and non-contract capabilities before any listing or deletion", async () => {
   const target = { id: "bucket-1", name: B2_CONFIG.bucket };
+  const exactCaps = ["listFiles", "deleteFiles"];
   for (
     const allowed of [
       undefined,
-      { buckets: null },
-      { buckets: [] },
-      { buckets: [{ ...target, name: null }] },
-      { buckets: [{ ...target, name: "another-bucket" }, { ...target, id: "bucket-2" }] },
-      { buckets: [target], namePrefix: B2_CONFIG.prefix + HASH + "/hls/" },
+      { buckets: null, capabilities: exactCaps },
+      { buckets: [], capabilities: exactCaps },
+      { buckets: [{ ...target, name: null }], capabilities: exactCaps },
+      {
+        buckets: [{ ...target, name: "another-bucket" }, { ...target, id: "bucket-2" }],
+        capabilities: exactCaps,
+      },
+      {
+        buckets: [target, { id: "bucket-2", name: "another-bucket" }],
+        capabilities: exactCaps,
+      },
+      { buckets: [target] },
+      { buckets: [target], capabilities: ["listFiles"] },
+      { buckets: [target], capabilities: ["deleteFiles"] },
+      { buckets: [target], capabilities: ["listFiles", "listFiles"] },
+      { buckets: [target], capabilities: ["listFiles", "deleteFiles", "writeFiles"] },
+      {
+        buckets: [target],
+        capabilities: exactCaps,
+        namePrefix: B2_CONFIG.prefix + HASH + "/hls/",
+      },
     ]
   ) {
     let calls = 0;
@@ -873,7 +891,12 @@ Deno.test("B2 erasure refuses a version outside the configured hash prefix", asy
     if (String(input).endsWith("/b2_authorize_account")) {
       return Promise.resolve(Response.json({
         authorizationToken: "synthetic",
-        apiInfo: { storageApi: { apiUrl: "https://api.invalid", allowed: { buckets: [target] } } },
+        apiInfo: {
+          storageApi: {
+            apiUrl: "https://api.invalid",
+            allowed: { buckets: [target], capabilities: ["listFiles", "deleteFiles"] },
+          },
+        },
       }));
     }
     if (String(input).endsWith("/b2_delete_file_version")) deletes++;

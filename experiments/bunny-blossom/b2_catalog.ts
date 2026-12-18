@@ -368,8 +368,21 @@ export class B2Catalog implements Catalog {
     const strip = (
       k: string,
     ) => (this.prefix && k.startsWith(this.prefix) ? k.slice(this.prefix.length) : k);
+    // Backblaze S3 ListObjectVersions can emit <DeleteMarker> and <Version>
+    // elements in separate XML groups rather than globally interleaved key order.
+    // Normalize entries into UTF-8 storage traversal order (with isLatest first
+    // within each key) so all pagination, boundary, and checkpoint checks agree
+    // with provider traversal order.
+    const entries = parsed.entries
+      .map((entry) => ({ ...entry, key: strip(entry.key) }))
+      .sort((a, b) => {
+        const keyCmp = compareUtf8Keys(a.key, b.key);
+        if (keyCmp !== 0) return keyCmp;
+        if (a.isLatest !== b.isLatest) return a.isLatest ? -1 : 1;
+        return 0;
+      });
     return {
-      entries: parsed.entries.map((entry) => ({ ...entry, key: strip(entry.key) })),
+      entries,
       isTruncated: parsed.isTruncated,
       nextKeyMarker: parsed.nextKeyMarker ? strip(parsed.nextKeyMarker) : null,
       nextVersionIdMarker: parsed.nextVersionIdMarker,
@@ -1543,9 +1556,21 @@ export class B2Catalog implements Catalog {
       return false;
     };
 
+    const isBoundaryKey = (
+      key: string,
+      idx: number,
+      sortedKeys: readonly string[],
+      page: ListVersionsResult,
+    ): boolean =>
+      page.isTruncated && (
+        page.nextKeyMarker
+          ? compareUtf8Keys(key, page.nextKeyMarker) >= 0
+          : idx === sortedKeys.length - 1
+      );
+
     for (let ki = 0; ki < keys.length; ki++) {
       const byHashKey = keys[ki];
-      const hasMoreForKey = listedHash.isTruncated && ki === keys.length - 1;
+      const hasMoreForKey = isBoundaryKey(byHashKey, ki, keys, listedHash);
       if (await deleteEntrySlice(byHashKey, byKey.get(byHashKey)!, hasMoreForKey)) {
         return true;
       }
@@ -1562,9 +1587,14 @@ export class B2Catalog implements Catalog {
         versionIdMarker: listedHash.nextVersionIdMarker ?? undefined,
       });
       const nextEntries = nextPage.entries.filter((entry) => entry.key.startsWith(byHashPrefix));
-      const lastKey = keys[keys.length - 1];
+      const lastKey = byKey.has(listedHash.nextKeyMarker)
+        ? listedHash.nextKeyMarker
+        : keys[keys.length - 1];
       const lastKeyContinues = nextEntries.some((entry) => entry.key === lastKey);
-      if (!lastKeyContinues) {
+      const lastKeyExhausted = !lastKeyContinues &&
+        (!nextPage.isTruncated ||
+          nextEntries.some((entry) => compareUtf8Keys(entry.key, lastKey) > 0));
+      if (lastKeyExhausted) {
         const marker = byKey.get(lastKey)?.find((entry) => entry.isDeleteMarker && entry.isLatest);
         if (marker) {
           if (
@@ -1591,7 +1621,7 @@ export class B2Catalog implements Catalog {
       const nextKeys = Array.from(nextByKey.keys());
       for (let ni = 0; ni < nextKeys.length; ni++) {
         const k = nextKeys[ni];
-        const hasMoreForNextKey = nextPage.isTruncated && ni === nextKeys.length - 1;
+        const hasMoreForNextKey = isBoundaryKey(k, ni, nextKeys, nextPage);
         if (await deleteEntrySlice(k, nextByKey.get(k)!, hasMoreForNextKey)) return true;
       }
       return true;
@@ -1779,6 +1809,7 @@ export class B2Catalog implements Catalog {
     const targets = new Map<string, { owner: string; id: PurgeItem["id"] }>();
     let malformed = 0;
     let overflowIndex = -1;
+    let lastSelectedKey: string | null = null;
     for (let i = 0; i < listed.entries.length; i++) {
       const entry = listed.entries[i];
       if (targets.has(entry.key)) continue;
@@ -1797,14 +1828,15 @@ export class B2Catalog implements Catalog {
         break;
       }
       targets.set(entry.key, { owner, id });
+      lastSelectedKey = entry.key;
     }
-    // Persist the rolling scan position past attempted markers before wrapping
-    // back to earlier failed work so a persistent failure never starves later accounts.
-    if (overflowIndex > 0) {
-      const prev = listed.entries[overflowIndex - 1];
+    // Persist the rolling scan position past attempted markers in UTF-8 storage
+    // traversal order before wrapping back to earlier failed work so a
+    // persistent failure never starves later accounts.
+    if (overflowIndex >= 0 && lastSelectedKey) {
       await this.putBytes(
         cursorKey,
-        JSON.stringify({ keyMarker: prev.key, versionIdMarker: prev.versionId }),
+        JSON.stringify({ keyMarker: lastSelectedKey }),
       );
     } else if (listed.isTruncated && listed.nextKeyMarker) {
       await this.putBytes(

@@ -4056,10 +4056,11 @@ Deno.test("admin vanish retries a bucket mismatch before crediting an empty B2 l
               storageApi: {
                 apiUrl: "https://api.invalid",
                 allowed: {
-                  buckets: [{ id: "metadata-id", name: "synthetic-metadata" }, {
-                    id: "media-id",
-                    name: bucket,
+                  buckets: [{
+                    id: bucketId,
+                    name: bucketId === "media-id" ? bucket : "synthetic-metadata",
                   }],
+                  capabilities: ["listFiles", "deleteFiles"],
                   namePrefix: "media/",
                 },
               },
