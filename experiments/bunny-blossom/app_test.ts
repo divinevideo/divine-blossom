@@ -6765,4 +6765,80 @@ Deno.test("signed DELETE /<sha256> and DELETE /vanish reconcile CDN purge when C
       ctx.db.close();
     }
   }
+
+  // Signed DELETE /vanish must also settle an earlier committed row's inline CDN purge
+  // when a subsequent row's quarantine-hold lookup throws before returning 503.
+  {
+    const ctx = await setup();
+    try {
+      const sk = generateSecretKey();
+      const owner = getPublicKey(sk);
+      const h1 = "1".repeat(64);
+      const h2 = "2".repeat(64);
+      for (const [idx, h] of [h1, h2].entries()) {
+        equal(
+          await ctx.catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 16,
+            type: "video/mp4",
+            uploaded: ctx.now + (2 - idx),
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: false,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+
+      const purgeStarted = Promise.withResolvers<void>();
+      const releasePurge = Promise.withResolvers<void>();
+      let purgeSettled = false;
+      const origPurge = ctx.purger.purgeHash.bind(ctx.purger);
+      ctx.purger.purgeHash = async (h) => {
+        if (h === h1) {
+          purgeStarted.resolve();
+          await releasePurge.promise;
+          purgeSettled = true;
+        }
+        return await origPurge(h);
+      };
+
+      const origGetHolds = ctx.catalog.getQuarantineHolds.bind(ctx.catalog);
+      ctx.catalog.getQuarantineHolds = (h) =>
+        h === h2
+          ? Promise.reject(new Error("second-row hold lookup unavailable"))
+          : origGetHolds(h);
+
+      let responseResolved = false;
+      const pendingRes = ctx.app(
+        new Request(`${ctx.origin}/vanish`, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(sk, "vanish", ctx.now) },
+        }),
+      ).then((r) => {
+        responseResolved = true;
+        return r;
+      });
+
+      await purgeStarted.promise;
+      // Flush microtasks: 503 must NOT resolve while h1's inline CDN purge is still open.
+      await new Promise((r) => setTimeout(r, 20));
+      equal(responseResolved, false);
+      equal(purgeSettled, false);
+
+      releasePurge.resolve();
+      const res = await pendingRes;
+      equal(res.status, 503);
+      equal(purgeSettled, true);
+      equal(ctx.purger.purged, [h1]);
+      equal((await ctx.catalog.get(h1))?.cleanupPending, true);
+      equal(ctx.db.prepare("SELECT id FROM purge_outbox WHERE hash = ?").all(h1).length, 1);
+    } finally {
+      ctx.db.close();
+    }
+  }
 });

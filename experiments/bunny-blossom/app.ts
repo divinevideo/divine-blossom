@@ -2523,74 +2523,74 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let skippedHeld = 0;
       let sawGated = false;
       let casSkipped = false;
-      for (const row of page.items) {
-        if (
-          row.held || (await config.catalog.getQuarantineHolds(row.hash)).length > 0
-        ) {
-          skippedHeld++;
-          continue;
-        }
-        if (gateBlocksErasure(row)) {
-          skippedHeld++;
-          sawGated = true;
-          continue;
-        }
-        const owners = row.owners.filter((k) => k !== owner);
-        const last = owners.length === 0;
-        let ownerIndexDeferred = false;
-        const next: BlobRecord = {
-          ...row,
-          owners,
-          revision: row.revision + 1,
-          status: last ? "deleted" : row.status,
-          cleanupPending: last || row.cleanupPending,
-          deletedAt: last ? now() : row.deletedAt,
-          ownerDeleted: undefined,
-        };
-        let applied: boolean;
-        try {
-          applied = await config.catalog.cas(row.hash, row.revision, next, {
-            requireUnquarantined: true,
-            onCommitted: last && config.purger
-              ? () => {
-                if (!inlineCdnPurges.has(row.hash)) {
-                  const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
-                  p.catch(() => {});
-                  inlineCdnPurges.set(row.hash, p);
+      try {
+        for (const row of page.items) {
+          if (
+            row.held || (await config.catalog.getQuarantineHolds(row.hash)).length > 0
+          ) {
+            skippedHeld++;
+            continue;
+          }
+          if (gateBlocksErasure(row)) {
+            skippedHeld++;
+            sawGated = true;
+            continue;
+          }
+          const owners = row.owners.filter((k) => k !== owner);
+          const last = owners.length === 0;
+          let ownerIndexDeferred = false;
+          const next: BlobRecord = {
+            ...row,
+            owners,
+            revision: row.revision + 1,
+            status: last ? "deleted" : row.status,
+            cleanupPending: last || row.cleanupPending,
+            deletedAt: last ? now() : row.deletedAt,
+            ownerDeleted: undefined,
+          };
+          let applied: boolean;
+          try {
+            applied = await config.catalog.cas(row.hash, row.revision, next, {
+              requireUnquarantined: true,
+              onCommitted: last && config.purger
+                ? () => {
+                  if (!inlineCdnPurges.has(row.hash)) {
+                    const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                    p.catch(() => {});
+                    inlineCdnPurges.set(row.hash, p);
+                  }
                 }
-              }
-              : undefined,
-            onOwnerIndexDeferred: () => {
-              ownerIndexDeferred = true;
-            },
-            purge: last
-              ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
-              : undefined,
-          });
-        } catch (err) {
-          if (last) {
-            await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+                : undefined,
+              onOwnerIndexDeferred: () => {
+                ownerIndexDeferred = true;
+              },
+              purge: last
+                ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
+                : undefined,
+            });
+          } catch (err) {
+            if (last) {
+              await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+            }
+            throw err;
           }
-          if (inlineCdnPurges.size > 0) {
-            await Promise.allSettled(inlineCdnPurges.values());
-          }
-          throw err;
-        }
-        if (applied) {
-          if (last) {
-            erased++;
-            if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
-          } else if (ownerIndexDeferred) {
-            pendingCleanupHashes.add(row.hash);
+          if (applied) {
+            if (last) {
+              erased++;
+              if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
+            } else if (ownerIndexDeferred) {
+              pendingCleanupHashes.add(row.hash);
+            } else {
+              completedUnlinkHashes.add(row.hash);
+            }
           } else {
-            completedUnlinkHashes.add(row.hash);
+            casSkipped = true;
           }
-        } else {
-          casSkipped = true;
         }
-      }
-      if (inlineCdnPurges.size > 0) {
-        await Promise.allSettled(inlineCdnPurges.values());
+      } finally {
+        if (inlineCdnPurges.size > 0) {
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
       }
       const needsRevisit = revisit || sawGated;
       if (casSkipped) {
