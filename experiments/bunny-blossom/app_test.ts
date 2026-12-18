@@ -5581,11 +5581,21 @@ Deno.test("a persistent final-page hold lookup error wraps around so earlier unh
       // Next call retries the final page once, sees the persistent error again,
       // clears the retry checkpoint, and returns next_cursor: null so the
       // following call wraps back to page 1.
+      const lastAckCursor = cursor as string | null;
       const retryFinal = await postVanish();
       equal(retryFinal.status, 202);
       equal(retryFinal.body.errors, 1);
       equal(retryFinal.body.next_cursor, null);
       if (mode === "explicit") {
+        equal(cursor, null);
+        // Simulate losing the reset response: replaying the last acknowledged
+        // explicit cursor when the checkpoint is already cleared must still
+        // return next_cursor: null so the caller restarts at page 1.
+        cursor = lastAckCursor;
+        const replayed = await postVanish();
+        equal(replayed.status, 202);
+        equal(replayed.body.errors, 1);
+        equal(replayed.body.next_cursor, null);
         equal(cursor, null);
       }
 

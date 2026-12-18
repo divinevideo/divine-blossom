@@ -3116,6 +3116,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // that prefix remains deferred until verification accounts for it.
         unresolvedPrefix = startCursor !== null && !cleanPrefix;
         let conflicts = 0;
+        let scheduledFinalPageRetry = false;
         let scanCursor: string | null = startCursor;
 
         // Scan owned blobs (including banned, held, gated, and legal-hold soft-deleted).
@@ -3236,6 +3237,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               // Retry a failing final page once for transient outages, then wrap
               // back to the start so persistent errors never strand earlier blobs
               // whose holds have since cleared.
+              if (!retryingFinalPage) scheduledFinalPageRetry = true;
               await config.catalog.setVanishCursor(
                 pubkey,
                 retryingFinalPage ? null : retryPrefix + startCursor,
@@ -3379,11 +3381,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           erased: fullyDeleted,
           skipped_held: skippedHeld,
           remaining: hasMorePages,
-          next_cursor: conflicts > 0 ||
-              (scanCursor === null && scanErrorHashes.size > 0 && startCursor !== null &&
-                !retryingFinalPage)
-            ? startCursor
-            : scanCursor,
+          next_cursor: conflicts > 0 || scheduledFinalPageRetry ? startCursor : scanCursor,
         });
       } catch {
         // A scan failure (for example a hold lookup outage on a later blob)
