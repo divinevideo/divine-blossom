@@ -138,13 +138,15 @@ parity gates:**
   `purge/`, `purge_cleanup/`, and `vanish_cursor/` keys, but overwriting canonical
   `blob/<hash>.json` (and ordinary deletes of auxiliary `owner_writes/` / `recent/` / `writers/` /
   `purge_writers/` keys) leaves non-current versions in a versioned B2 KV bucket that can still link
-  a vanished account to prior hashes, and `owner_generation/<owner>` remains as a current
-  account-scoped key even on single-version storage. Keep production `B2Catalog` vanish cutover
-  blocked until fenced `owner_generation/<owner>` handling and non-current `blob/` and auxiliary KV
-  version cleanup are implemented and verified for both historical and future writes (or production
-  uses `SqlCatalog`; verified single-version KV storage with reconciled historical metadata avoids
-  non-current version history only and still requires `owner_generation/<owner>` handling),
-  preserving holds and audit obligations.
+  a vanished account to prior hashes, and `owner_generation/<owner>` plus expired
+  `owner_writes/<owner>/*` intent keys (when best-effort cleanup fails) can remain as current
+  account-scoped keys even on single-version storage. Keep production `B2Catalog` vanish cutover
+  blocked until fenced cleanup of `owner_generation/<owner>` and expired `owner_writes/<owner>/*`
+  plus non-current `blob/` and auxiliary KV version cleanup are implemented and verified for both
+  historical and future writes (or production uses `SqlCatalog`; verified single-version KV storage
+  with reconciled historical metadata avoids non-current version history only and still requires
+  `owner_generation/<owner>` and expired `owner_writes/<owner>/*` cleanup), preserving holds and
+  audit obligations.
 - **Runtime subrequest and concurrency budgets (all catalogs):** Bunny Edge Scripting enforces a
   50-total-subrequest ceiling per inbound request and queues excess above 10 concurrent fetches
   FIFO. Multi-step catalog operations (`B2Catalog` S3 calls or `SqlCatalog` queries), B2 Native
@@ -357,10 +359,11 @@ adapter before cutting over canonical `media.divine.video` DNS.
   audit delivery (`/audit/vanish`,
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md)), required before enabling
   production `POST /admin/api/vanish` cutover.
-- B2 KV catalog fenced `owner_generation/<owner>` handling and non-current version cleanup for
-  `blob/<hash>.json` and auxiliary KV keys when using `B2Catalog` (or use `SqlCatalog`; verified
-  single-version KV storage with reconciled historical metadata avoids non-current version history
-  only and still requires `owner_generation/<owner>` handling).
+- B2 KV catalog fenced cleanup of `owner_generation/<owner>` and expired `owner_writes/<owner>/*`
+  plus non-current version cleanup for `blob/<hash>.json` and auxiliary KV keys when using
+  `B2Catalog` (or use `SqlCatalog`; verified single-version KV storage with reconciled historical
+  metadata avoids non-current version history only and still requires `owner_generation/<owner>` and
+  expired `owner_writes/<owner>/*` cleanup).
 - End-to-end subrequest, concurrency, and wall-clock budget validation for admin vanish and purge
   drain within Bunny Edge Scripting limits (50 total subrequests / 10 concurrent fetches FIFO across
   catalog, B2 Native per-version deletes, and CDN purges), or a dedicated higher-limit erasure
