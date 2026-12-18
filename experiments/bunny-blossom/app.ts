@@ -517,7 +517,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   ): Promise<void> {
     if (!config.purger || inlineCdnPurges.has(hash)) return;
     try {
-      const latest = await config.catalog.get(hash);
+      const latest = await config.catalog.get(hash, { backfill: false });
       if (
         latest &&
         (latest.deletionRevision ?? latest.revision) === expectedRevision &&
@@ -597,7 +597,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           >;
         }
       > => {
-        const currentRow = await config.catalog.get(item.hash);
+        const currentRow = await config.catalog.get(item.hash, { backfill: false });
         // A moderation delete can survive a restore and subsequent owner
         // deletion. Only the attributed job may erase or acknowledge that
         // tombstone, including its mandatory CDN purge.
@@ -659,7 +659,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             const res = await config.blobs.deletePrefix(item.hash, async () => {
               // Run revision and hold checks sequentially so each B2 erasure
               // worker issues at most one fetch at a time.
-              const latest = await config.catalog.get(item.hash);
+              const latest = await config.catalog.get(item.hash, { backfill: false });
               if ((latest?.revision ?? null) !== (currentRow?.revision ?? null)) return false;
               const holds = await config.catalog.getQuarantineHolds(item.hash);
               return holds.length === 0;
@@ -725,7 +725,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             // again.
             completedHashes?.add(item.hash);
           } else {
-            const latest = await config.catalog.get(item.hash);
+            const latest = await config.catalog.get(item.hash, { backfill: false });
             if (latest !== null) {
               await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
               return "deferred";
@@ -2296,7 +2296,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         requireUnquarantined: true,
       });
       if (!created) {
-        const latest = await config.catalog.get(hash);
+        const latest = await config.catalog.get(hash, { backfill: false });
         const latestHolds = latest ? await config.catalog.getQuarantineHolds(hash) : [];
         if (
           !latest || latest.gate !== null || latest.status === "deleted" ||
@@ -3592,7 +3592,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             const queued = await config.catalog.listPendingVanishPurges?.(pubkey, 10) ?? [];
             await Promise.allSettled(queued.map(async (item) => {
               if (inlineCdnPurges.has(item.hash) || toPurge.has(item.hash)) return;
-              const currentRow = await config.catalog.get(item.hash);
+              const currentRow = await config.catalog.get(item.hash, { backfill: false });
               if (currentRow && currentRow.status === "deleted" && !currentRow.owners.length) {
                 toPurge.add(item.hash);
               }

@@ -5430,3 +5430,120 @@ Deno.test("B2Catalog subtitle cleanup retires adjacent delete markers on 1-entry
   const dmIdx = deletedOrder.indexOf(`subtitles/by-hash/${hash}/en.json@dm-en`);
   equal(v1Idx >= 0 && dmIdx > v1Idx, true);
 });
+
+Deno.test("purge drain with Fastly copy-on-read overlay and B2 primary stays within transport fetch concurrency bound", async () => {
+  const { fetcher: rawS3Fetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  let inFlightB2 = 0;
+  let peakB2 = 0;
+  let inFlightTotal = 0;
+  let peakTotal = 0;
+
+  const track = <T>(isB2: boolean, fn: () => Promise<T>): Promise<T> => {
+    inFlightTotal++;
+    if (inFlightTotal > peakTotal) peakTotal = inFlightTotal;
+    if (isB2) {
+      inFlightB2++;
+      if (inFlightB2 > peakB2) peakB2 = inFlightB2;
+    }
+    return fn().finally(() => {
+      inFlightTotal--;
+      if (isB2) inFlightB2--;
+    });
+  };
+
+  const b2Primary = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    (input, init) =>
+      track(true, async () => {
+        await new Promise((r) => setTimeout(r, 2));
+        return await rawS3Fetcher(input, init);
+      }),
+  );
+
+  const hashes = Array.from({ length: 4 }, (_, i) => (i + 1).toString(16).padStart(64, "9"));
+  const coOwners = Array.from({ length: 8 }, (_, i) => (i + 1).toString(16).padStart(64, "a"));
+  const kv = new Map<string, string>();
+  const clock = Math.floor(Date.now() / 1000);
+  for (const h of hashes) {
+    kv.set(
+      `blob:${h}`,
+      JSON.stringify({
+        sha256: h,
+        size: 64,
+        type: "video/mp4",
+        uploaded: clock,
+        owner: coOwners[0],
+        status: "active",
+      }),
+    );
+    kv.set(`refs:${h}`, JSON.stringify(coOwners));
+    await b2Primary.enqueuePurge(h, "moderation_purge", false, clock);
+  }
+
+  const overlay = new FastlyKvOverlayCatalog(
+    b2Primary,
+    {
+      apiToken: "synthetic",
+      storeId: "synthetic",
+      backfillOnRead: true,
+    },
+    (input) =>
+      track(false, async () => {
+        await new Promise((r) => setTimeout(r, 2));
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        const key = decodeURIComponent(url.pathname.split("/keys/")[1] ?? "");
+        const val = kv.get(key);
+        return val !== undefined
+          ? new Response(val, { status: 200 })
+          : new Response("", { status: 404 });
+      }),
+  );
+
+  // Reset peak counters right before executing the purge drain.
+  peakB2 = 0;
+  peakTotal = 0;
+
+  const adminToken = "synthetic-overlay-drain-concurrency-token";
+  const purged: string[] = [];
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog: overlay,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+    },
+    purger: {
+      purgeHash: (h) =>
+        track(false, async () => {
+          await new Promise((r) => setTimeout(r, 2));
+          purged.push(h);
+        }),
+    },
+  });
+
+  const res = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(res.status, 200);
+  equal(await res.json(), { result: 4, pending: 0, errors: 0, unknown: 0 });
+  equal(purged.length, 4);
+  // 4 fast workers with backfill disabled on purge reads: strictly <= 4 simultaneous B2 and total fetches.
+  equal(peakB2 <= 4, true);
+  equal(peakTotal <= 4, true);
+  // Copy-on-read must NOT have promoted any legacy blob into B2 during the purge drain.
+  for (const h of hashes) {
+    equal(objects.has(`blob/${h}.json`), false);
+  }
+});

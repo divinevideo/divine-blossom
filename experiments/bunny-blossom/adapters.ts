@@ -1274,8 +1274,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
     }
   }
 
-  async get(hash: string): Promise<BlobRecord | null> {
-    return await this.getInternal(hash, this.backfillOnRead);
+  async get(hash: string, options?: { backfill?: boolean }): Promise<BlobRecord | null> {
+    return await this.getInternal(
+      hash,
+      options?.backfill === undefined ? this.backfillOnRead : options.backfill,
+    );
   }
 
   async cas(

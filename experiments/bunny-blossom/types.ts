@@ -167,7 +167,7 @@ export interface VanishLease {
 
 export interface Catalog {
   readonly vanishImportVerified?: boolean;
-  get(hash: string): Promise<BlobRecord | null>;
+  get(hash: string, options?: { backfill?: boolean }): Promise<BlobRecord | null>;
   cas(
     hash: string,
     expectedRevision: number | null,
