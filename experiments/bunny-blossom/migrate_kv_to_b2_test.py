@@ -671,10 +671,11 @@ class MigrateKvToB2Test(unittest.TestCase):
                 self.assertIn(f"owners/{owner}/{rev_timestamp(uploaded)}_{h}", store.objects)
 
     def test_failed_readback_verification_does_not_advance_write_checkpoint(self) -> None:
-        h1, h2, owner = "3" * 64, "4" * 64, "b" * 64
+        h1, h2, h3, owner = "3" * 64, "4" * 64, "5" * 64, "b" * 64
         source = {
             f"blob:{h1}": {"owner": owner, "uploaded": 100, "status": "active"},
-            f"blob:{h2}": {"owner": owner, "uploaded": 200, "status": "active"},
+            f"blob:{h2}": {"owner": owner, "uploaded": 150, "status": "active"},
+            f"blob:{h3}": {"owner": owner, "uploaded": 200, "status": "active"},
         }
 
         def fake_urlopen(req, timeout=20):
@@ -685,9 +686,12 @@ class MigrateKvToB2Test(unittest.TestCase):
             if prefix == "blob":
                 cursor = qs.get("cursor", [None])[0]
                 if cursor is None:
-                    payload = {"data": [f"blob:{h1}"], "meta": {"next_cursor": "page-two"}}
+                    payload = {
+                        "data": [f"blob:{h1}", f"blob:{h2}"],
+                        "meta": {"next_cursor": "page-two"},
+                    }
                 elif cursor == "page-two":
-                    payload = {"data": [f"blob:{h2}"], "meta": {}}
+                    payload = {"data": [f"blob:{h3}"], "meta": {}}
                 else:
                     payload = {"data": [], "meta": {}}
             else:
@@ -705,49 +709,77 @@ class MigrateKvToB2Test(unittest.TestCase):
                 opener=store.opener,
             )
             orig_get = client.get_bytes
-            fail_first_readback = True
+            fail_h1_readback = True
 
             def flaky_get(key: str) -> bytes | None:
-                nonlocal fail_first_readback
-                if fail_first_readback and key == f"blob/{h1}.json":
-                    fail_first_readback = False
+                if fail_h1_readback and key == f"blob/{h1}.json":
                     store.objects.pop(key, None)
                     return None
                 return orig_get(key)
 
             client.get_bytes = flaky_get  # type: ignore[method-assign]
 
+            delay_key: str | None = None
+
+            def ordered_fetch(_store_id: str, _token: str, key: str):
+                if delay_key == key:
+                    import time
+
+                    time.sleep(0.05)
+                return source.get(key)
+
             with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch(
                 "migrate_kv_to_b2.fetch_fastly_key",
-                side_effect=lambda _, __, k: source.get(k),
+                side_effect=ordered_fetch,
             ):
+                # Attempt 1: h1 finishes before h2; h1 fails readback -> checkpoint stays absent.
+                delay_key = f"blob:{h2}"
                 with self.assertRaisesRegex(RuntimeError, "Verification failed"):
                     stream_fastly_blobs_to_b2(
                         "store",
                         "synthetic",
                         client,
                         cursor_file=cursor_file,
+                        workers=2,
                         max_pages=1,
                         allow_truncated=True,
                         verify_sample=1,
                     )
-                # Failed verification must leave the checkpoint unadvanced.
                 self.assertFalse(cursor_file.exists())
 
-                # Retrying with the same checkpoint revisits page one, verifies it,
-                # and completes both pages cleanly.
+                # Attempt 2: reverse worker completion order (h2 finishes before h1) while
+                # h1 still fails readback -> deterministic sample selection MUST still sample h1
+                # and refuse to advance the checkpoint.
+                delay_key = f"blob:{h1}"
+                with self.assertRaisesRegex(RuntimeError, "Verification failed"):
+                    stream_fastly_blobs_to_b2(
+                        "store",
+                        "synthetic",
+                        client,
+                        cursor_file=cursor_file,
+                        workers=2,
+                        max_pages=1,
+                        allow_truncated=True,
+                        verify_sample=1,
+                    )
+                self.assertFalse(cursor_file.exists())
+
+                # Attempt 3: once h1 passes readback, retry completes both pages cleanly.
+                delay_key = None
+                fail_h1_readback = False
                 resumed = stream_fastly_blobs_to_b2(
                     "store",
                     "synthetic",
                     client,
                     cursor_file=cursor_file,
-                    verify_sample=2,
+                    workers=2,
+                    verify_sample=3,
                 )
-                self.assertEqual(resumed["blobs"], 2)
-                self.assertEqual(resumed["verified"], 2)
+                self.assertEqual(resumed["blobs"], 3)
+                self.assertEqual(resumed["verified"], 3)
                 self.assertEqual(cursor_file.read_text(encoding="utf-8").strip(), "")
 
-            for h, uploaded in ((h1, 100), (h2, 200)):
+            for h, uploaded in ((h1, 100), (h2, 150), (h3, 200)):
                 self.assertIn(f"blob/{h}.json", store.objects)
                 self.assertIn(f"owners/{owner}/{rev_timestamp(uploaded)}_{h}", store.objects)
 

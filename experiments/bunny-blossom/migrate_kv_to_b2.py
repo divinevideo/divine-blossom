@@ -446,7 +446,9 @@ def stream_fastly_blobs_to_b2(
         batch_samples: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futs = [pool.submit(process_key, k) for k in blob_keys]
-            for fut in as_completed(futs):
+            # Collect in deterministic input order rather than worker completion
+            # order so retries of a frozen inventory verify the exact same samples.
+            for fut in futs:
                 outcome, rec, written = fut.result()
                 if rec is None:
                     totals["skipped"] += 1
@@ -459,8 +461,9 @@ def stream_fastly_blobs_to_b2(
         verify_records(batch_samples)
 
     # The blob cursor cannot cover tombstone-only hashes. Replay the full hold
-    # inventory on resume, fetching any surviving metadata before falling back.
-    held_keys = (f"blob:{h}" for h in tombstones)
+    # inventory in deterministic order on resume, fetching any surviving metadata
+    # before falling back.
+    held_keys = (f"blob:{h}" for h in sorted(tombstones))
     while batch := list(islice(held_keys, max(1, page_size))):
         process_batch(batch)
 
