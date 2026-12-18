@@ -1250,19 +1250,48 @@ export class B2Catalog implements Catalog {
       vanishOwner: normalizedOwner,
       deletionRevision,
     };
-    // Retried detachments share an intent ID. Persist the account marker FIRST
-    // (carrying the writer lease deadline) so a failed job write can never leave
-    // an undiscoverable account-linked purge job, and marker-only recovery stays
-    // fenced while the writer lease is still active.
-    if (normalizedOwner) {
+    if (!normalizedOwner) {
+      await this.putBytes(this.purgeKey(id), JSON.stringify(item), "application/json", deadline);
+      return;
+    }
+    // Serialize enqueue against abandoned-marker recovery and completion on the
+    // same intent ID. Persist the account marker FIRST (carrying the writer
+    // lease deadline) and retain the claim on uncertain writes so a failed job
+    // write never leaves an undiscoverable job or races a retry of the same ID.
+    const { claim, deadline: claimDeadline, exclusive } = await this.acquireClaim(
+      `purge_writers/${encodeSegment(String(id))}/`,
+    );
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      throw new Error("purge job locked");
+    }
+    const writeDeadline = deadline !== undefined
+      ? Math.min(deadline, claimDeadline)
+      : claimDeadline;
+    let retainPurgeClaim = false;
+    try {
+      if (await this.getText(this.purgeCleanupKey(normalizedOwner, id)) !== null) {
+        throw new Error("purge intent already finalized");
+      }
+      retainPurgeClaim = true;
       await this.putBytes(
         this.vanishMarkerKey(normalizedOwner, id),
-        JSON.stringify({ hash: normalizedHash, deadline: deadline ?? null }),
+        JSON.stringify({ hash: normalizedHash, deadline: writeDeadline }),
         "application/json",
-        deadline,
+        writeDeadline,
       );
+      await this.putBytes(
+        this.purgeKey(id),
+        JSON.stringify(item),
+        "application/json",
+        writeDeadline,
+      );
+      retainPurgeClaim = false;
+    } finally {
+      if (!retainPurgeClaim) {
+        await this.releaseWriterClaim(claim);
+      }
     }
-    await this.putBytes(this.purgeKey(id), JSON.stringify(item), "application/json", deadline);
   }
 
   // Advance even when every job on this page is held or in backoff.
@@ -1303,14 +1332,9 @@ export class B2Catalog implements Catalog {
       const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
       const job = await this.getJson<PurgeItem>(this.purgeKey(id));
       if (job === null) {
-        if (await this.hasActiveVanishMarkerLease(key)) {
-          // A writer holding this lease may still be writing the purge job.
-          // Keep the marker intact so completion stays pending until expiry.
-          return null;
-        }
-        // Recover a marker-only retry left if purge job removal succeeded earlier
-        // or if an earlier enqueue failed after persisting the account marker.
-        await this.completePurge(id, normalizedOwner).catch(() => {});
+        // Recover only an abandoned marker whose writer lease has expired and
+        // for which no live purge job exists under the shared intent claim.
+        await this.recoverAbandonedVanishMarker(id, normalizedOwner).catch(() => {});
         return null;
       }
       return job;
@@ -1621,6 +1645,42 @@ export class B2Catalog implements Catalog {
       return typeof parsed.deadline === "number" && Date.now() <= parsed.deadline;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Clean up an abandoned account vanish marker left when an earlier enqueue
+   * failed after writing the marker and before writing the purge job. Unlike
+   * completePurge(), this path never writes a purge_cleanup/ finalization
+   * marker and stops immediately if a live purge job or active writer lease is
+   * observed under the exclusive purge_writers/<id>/ claim.
+   */
+  private async recoverAbandonedVanishMarker(
+    id: PurgeItem["id"],
+    vanishOwner: string,
+  ): Promise<void> {
+    const owner = vanishOwner.toLowerCase();
+    const key = this.purgeKey(id);
+    const markerKey = this.vanishMarkerKey(owner, id);
+    const { claim, deadline, exclusive } = await this.acquireClaim(
+      `purge_writers/${encodeSegment(String(id))}/`,
+    );
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      return;
+    }
+    try {
+      // Never touch a live job (for example, a same-revision retry that landed
+      // after the caller's initial unlocked read observed null).
+      if (await this.getJson<PurgeItem>(key) !== null) return;
+      if (await this.hasActiveVanishMarkerLease(markerKey)) return;
+      // Purge any non-current versions of the job key first while the marker
+      // stays discoverable, then remove the abandoned marker itself without
+      // writing a purge_cleanup/ completion marker.
+      if (!await this.purgeObjectVersions(key, deadline)) return;
+      await this.purgeObjectVersions(markerKey, deadline);
+    } finally {
+      await this.releaseWriterClaim(claim);
     }
   }
 

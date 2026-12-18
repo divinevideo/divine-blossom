@@ -1094,10 +1094,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     if (!this.readQuarantineFallback) {
       return await this.primary.getQuarantineHolds(normalizedHash);
     }
-    const [localHolds, kvHolds] = await Promise.all([
-      this.primary.getQuarantineHolds(normalizedHash),
-      this.fetchKvQuarantineHolds(normalizedHash),
-    ]);
+    // Read primary and legacy holds sequentially so each bounded purge worker
+    // issues at most one fetch at a time.
+    const localHolds = await this.primary.getQuarantineHolds(normalizedHash);
+    const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
     if (kvHolds.length === 0) return localHolds;
     const merged = new Set([...localHolds, ...kvHolds]);
     return Array.from(merged).sort();

@@ -3263,7 +3263,7 @@ Deno.test("B2 vanish persists account marker before job and fences marker-only r
     const failedJobId = markerKeys[0].slice(`vanish/${OWNER}/`.length);
 
     // While the writer lease is still active, marker-only recovery must keep the
-    // marker intact and completePurge must reject.
+    // marker intact and completePurge must reject under the retained purge claim.
     equal(await catalog.listPendingVanishPurges(OWNER, 10), []);
     equal(
       Array.from(versions.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`)).length,
@@ -3275,7 +3275,7 @@ Deno.test("B2 vanish persists account marker before job and fences marker-only r
     } catch (error) {
       directError = String(error);
     }
-    equal(directError.includes("vanish marker writer active"), true);
+    equal(directError.includes("purge job locked"), true);
     equal((await catalog.countPendingVanish(OWNER)) >= 1, true);
 
     // Advance past lease expiry, mutate the still-owned row (simulating an admin
@@ -3498,6 +3498,239 @@ Deno.test("B2 version purge preserves the covering delete marker across truncate
     const second = await catalog.drainOwnerIndexCleanup(OWNER, 10);
     equal(second.pendingHashes, []);
     equal(versions.has(staleOwnerKey), false);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("B2 interrupted abandoned-marker recovery never finalizes a same-revision retry before erasure completes", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failPurgeJobPutOnce = false;
+  let failVanishMarkerDeleteOnce = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    if (failPurgeJobPutOnce && req.method === "PUT" && req.url.includes("/purge/")) {
+      failPurgeJobPutOnce = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    if (
+      failVanishMarkerDeleteOnce && req.method === "DELETE" &&
+      req.url.includes(`/vanish/${OWNER}/`)
+    ) {
+      failVanishMarkerDeleteOnce = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return fetcher(input, init);
+  });
+
+  let b2Remaining = true;
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: b2Remaining }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER] }), true);
+
+  // 1. Fail purge/ job PUT after vanish/ marker succeeds.
+  failPurgeJobPutOnce = true;
+  const res1 = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+  equal(res1.status, 503);
+  equal(failPurgeJobPutOnce, false);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 125_000;
+  try {
+    // 2. Expire the lease, add a quarantine hold, and fail vanish/ marker removal
+    // during abandoned-marker recovery (without advancing the blob's revision).
+    await catalog.addQuarantineHold(HASH, "hold-1", 1800000001);
+    failVanishMarkerDeleteOnce = true;
+    const res2 = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(res2.status, 202);
+    equal(failVanishMarkerDeleteOnce, false);
+    // Abandoned-marker recovery must NOT have written a purge_cleanup/ marker.
+    equal(
+      Array.from(versions.keys()).filter((k) => k.startsWith(`purge_cleanup/${OWNER}/`)),
+      [],
+    );
+
+    // 3. Release the hold and retry the SAME revision while B2 returns remaining=true.
+    await catalog.removeQuarantineHold(HASH, "hold-1");
+    b2Remaining = true;
+    const res3 = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(res3.status, 202);
+    const body3 = await res3.json();
+    equal(body3.vanished, false);
+    equal(body3.pending, 1);
+    equal(body3.errors, 0);
+    const rowAfter3 = (await catalog.get(HASH))!;
+    equal(rowAfter3.status, "deleted");
+    equal(rowAfter3.cleanupPending, true);
+    equal((await catalog.listPendingVanishPurges(OWNER, 10)).length, 1);
+
+    // 4. Subsequent retry finishes B2 erasure and completes cleanly.
+    b2Remaining = false;
+    const res4 = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(res4.status, 200);
+    const body4 = await res4.json();
+    equal(body4.vanished, true);
+    equal(body4.pending, 0);
+    equal(body4.errors, 0);
+    equal((await catalog.get(HASH))?.cleanupPending, false);
+    for (const prefix of ["purge/", `vanish/${OWNER}/`, `purge_cleanup/${OWNER}/`]) {
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("B2 paused abandoned-marker recovery cannot delete a live job from a same-revision retry", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failPurgeJobPutOnce = false;
+  let pauseNextRecoveryClaim = false;
+  const recoveryPaused = Promise.withResolvers<void>();
+  const resumeRecovery = Promise.withResolvers<void>();
+
+  const makeCatalog = (interceptPause: boolean) =>
+    new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (failPurgeJobPutOnce && req.method === "PUT" && req.url.includes("/purge/")) {
+        failPurgeJobPutOnce = false;
+        return new Response(null, { status: 503 });
+      }
+      if (
+        interceptPause && pauseNextRecoveryClaim &&
+        req.method === "PUT" && req.url.includes("/purge_writers/")
+      ) {
+        pauseNextRecoveryClaim = false;
+        recoveryPaused.resolve();
+        await resumeRecovery.promise;
+      }
+      return await fetcher(input, init);
+    });
+
+  const recoveryCatalog = makeCatalog(true);
+  const workerCatalog = makeCatalog(false);
+
+  let b2Remaining = true;
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog: workerCatalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: b2Remaining }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  equal(await workerCatalog.cas(HASH, null, { ...ROW, owners: [OWNER] }), true);
+
+  // 1. Fail purge/ job PUT after vanish/ marker succeeds.
+  failPurgeJobPutOnce = true;
+  const res1 = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+  equal(res1.status, 503);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 125_000;
+  try {
+    // 2. Start abandoned-marker recovery on recoveryCatalog and pause right before
+    // acquiring purge_writers/<id>/.
+    pauseNextRecoveryClaim = true;
+    const pausedRecovery = recoveryCatalog.listPendingVanishPurges(OWNER, 10);
+    await recoveryPaused.promise;
+
+    // 3. While recovery is paused, another request retries the SAME revision with
+    // B2 returning remaining=true, creating a live job under the same intent ID.
+    b2Remaining = true;
+    const resRetry = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(resRetry.status, 202);
+    equal((await resRetry.json()).pending, 1);
+
+    // 4. Resume the paused abandoned-marker recovery. It must observe the live
+    // job under the exclusive claim and preserve both the job and its marker.
+    resumeRecovery.resolve();
+    await pausedRecovery;
+
+    equal(await workerCatalog.countPendingVanish(OWNER), 1);
+    equal((await workerCatalog.listPendingVanishPurges(OWNER, 10)).length, 1);
+    equal((await workerCatalog.get(HASH))?.cleanupPending, true);
+
+    // 5. Complete erasure on retry and verify clean removal of all versions.
+    b2Remaining = false;
+    const resFinal = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(resFinal.status, 200);
+    const finalBody = await resFinal.json();
+    equal(finalBody.vanished, true);
+    equal(finalBody.pending, 0);
+    equal(finalBody.errors, 0);
+    for (const prefix of ["purge/", `vanish/${OWNER}/`, `purge_cleanup/${OWNER}/`]) {
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+    }
   } finally {
     Date.now = realNow;
   }
