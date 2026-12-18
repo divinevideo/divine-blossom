@@ -334,7 +334,7 @@ def migrate_to_b2(
     return {
         "blobs": len(blob_records),
         "quarantine_holds": len(unique_holds),
-        "objects_written": len(all_objects),
+        "objects_written": 0 if dry_run else len(all_objects),
         "skipped": skipped,
     }
 
@@ -427,7 +427,7 @@ def stream_fastly_blobs_to_b2(
             assert b2 is not None
             for rel_key, body, ctype in objs:
                 b2.put_bytes(rel_key, body, ctype)
-        return "existing" if existing is not None else "written", rec, len(objs)
+        return "existing" if existing is not None else "written", rec, 0 if dry_run else len(objs)
 
     def process_batch(blob_keys: list[str]) -> None:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -489,7 +489,7 @@ def stream_fastly_blobs_to_b2(
             file=sys.stderr,
         )
         cursor = (page.get("meta") or {}).get("next_cursor")
-        if cursor_file:
+        if cursor_file and not dry_run:
             cursor_file.write_text((cursor or "") + "\n", encoding="utf-8")
         if not cursor:
             break
