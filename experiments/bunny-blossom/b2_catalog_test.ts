@@ -6047,3 +6047,283 @@ Deno.test("B2 recent listing skips newer pending and withdrawn reservations to r
     [publishedHash],
   );
 });
+
+Deno.test("B2 global drain shares max budget across due jobs and finalizations and rolls past failing markers", async () => {
+  const { fetcher: rawFetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const failingOwner = "a".repeat(64);
+  const healthyOwner = "b".repeat(64);
+  let blockFailingOwner = true;
+  const fetcher: typeof fetch = (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+    if (
+      blockFailingOwner &&
+      req.method === "DELETE" &&
+      url.pathname.includes(`/purge_cleanup/${failingOwner}/`)
+    ) {
+      return Promise.resolve(new Response("transient delete failure", { status: 503 }));
+    }
+    return rawFetcher(input, init);
+  };
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const clock = 1_700_000_000;
+  const seedMarker = async (key: string) => {
+    const res = await rawFetcher(
+      new Request(`https://s3.us-west-004.backblazeb2.com/kv-bucket/${key}`, {
+        method: "PUT",
+        body: "",
+      }),
+    );
+    equal(res.status, 200);
+  };
+  // Seed 5 persistently failing finalization markers sorting ahead of 1 healthy marker.
+  for (let i = 1; i <= 5; i++) {
+    await seedMarker(`purge_cleanup/${failingOwner}/${String(i).padStart(18, "0")}`);
+  }
+  await seedMarker(`purge_cleanup/${healthyOwner}/${"6".padStart(18, "0")}`);
+
+  // Pass 1 with limit=5 attempts the 5 failing markers and advances the rolling cursor.
+  const first = await catalog.drainPurgeFinalizations(5);
+  equal(first.completed, 0);
+  equal(first.errors, 5);
+  equal(first.attempted, 5);
+  equal(first.pending >= 5, true);
+  equal(objects.has(`purge_cleanup/${healthyOwner}/${"6".padStart(18, "0")}`), true);
+
+  // Pass 2 reaches and completes the 6th healthy marker while the 5 failing markers stay active.
+  const second = await catalog.drainPurgeFinalizations(5);
+  equal(second.completed, 1);
+  equal(second.errors, 0);
+  equal(second.attempted, 1);
+  equal(objects.has(`purge_cleanup/${healthyOwner}/${"6".padStart(18, "0")}`), false);
+
+  // Pass 3 wraps back to the 5 failing markers and clears them once the failure resolves.
+  blockFailingOwner = false;
+  const third = await catalog.drainPurgeFinalizations(5);
+  equal(third.completed, 5);
+  equal(third.errors, 0);
+  equal(third.pending, 0);
+  equal(Array.from(objects.keys()).some((k) => k.startsWith("purge_cleanup/")), false);
+
+  // Mixed-queue shared max=1 budget: 1 due job + 1 residual finalization must never exceed max=1.
+  const dueHash = "9".repeat(64);
+  await catalog.enqueuePurge(dueHash, "moderation_purge", false, clock);
+  await seedMarker(`purge_cleanup/${healthyOwner}/${"7".padStart(18, "0")}`);
+  const adminToken = "synthetic-shared-budget-token";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+  const drainOne = () =>
+    app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=1", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+  const r1 = await drainOne();
+  equal(r1.status, 200);
+  const b1 = await r1.json();
+  equal(b1.result, 1);
+  equal(b1.errors, 0);
+
+  // Even if another due job arrives continuously, the alternating turn gives finalization a turn
+  // while strictly honoring max=1.
+  const dueHash2 = "8".repeat(64);
+  await catalog.enqueuePurge(dueHash2, "moderation_purge", false, clock);
+  const r2 = await drainOne();
+  equal(r2.status, 200);
+  const b2 = await r2.json();
+  equal(b2.result, 1);
+  equal(b2.errors, 0);
+  equal(objects.has(`purge_cleanup/${healthyOwner}/${"7".padStart(18, "0")}`), false);
+});
+
+Deno.test("B2 recent listing respects edge fetch budget across pending reservations and cleans withdrawn recent keys", async () => {
+  const { fetcher: rawFetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  let fetches = 0;
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    (input, init) => {
+      fetches++;
+      return rawFetcher(input, init);
+    },
+  );
+  const clock = 1_700_000_000;
+
+  // 1. 20 older published blobs + 21 newer pending reservations -> recent(20) stays <= 45 fetches.
+  const published: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const h = `1${i.toString(16).padStart(63, "0")}`;
+    published.push(h);
+    equal(
+      await catalog.cas(h, null, {
+        hash: h,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: clock + i,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+  }
+  const pendingPubs: {
+    hash: string;
+    gate: string;
+    publication: { gate: string };
+    uploaded: number;
+  }[] = [];
+  for (let i = 0; i < 21; i++) {
+    const h = `2${i.toString(16).padStart(63, "0")}`;
+    const gate = `upload:00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`;
+    const publication = { gate };
+    const uploaded = clock + 100 + i;
+    pendingPubs.push({ hash: h, gate, publication, uploaded });
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 10,
+          type: "image/jpeg",
+          uploaded,
+          owners: [OWNER],
+          status: "pending",
+          ageRestricted: false,
+          held: false,
+          gate,
+          cleanupPending: false,
+        },
+        { publication },
+      ),
+      true,
+    );
+  }
+
+  fetches = 0;
+  const page20 = await catalog.recent(20);
+  equal(page20.length, 20);
+  equal(fetches <= 45, true);
+
+  // 2. Withdrawing those reservations removes their recent/ entries so recent(20) takes 21 fetches.
+  for (const p of pendingPubs) {
+    equal(
+      await catalog.cas(
+        p.hash,
+        1,
+        {
+          hash: p.hash,
+          revision: 2,
+          size: 10,
+          type: "image/jpeg",
+          uploaded: p.uploaded,
+          owners: [OWNER],
+          status: "pending",
+          ageRestricted: false,
+          held: false,
+          gate: `withdrawn:${p.gate}`,
+          cleanupPending: false,
+        },
+        { publication: p.publication },
+      ),
+      true,
+    );
+  }
+  fetches = 0;
+  equal((await catalog.recent(20)).length, 20);
+  equal(fetches, 21);
+
+  // 3. Even with 200 newer STILL-PENDING reservations ahead of published rows,
+  //    GET /admin/api/recent?limit=1 stays <= 45 fetches per call and reaches published via next_cursor.
+  for (let i = 0; i < 200; i++) {
+    const h = `3${i.toString(16).padStart(63, "0")}`;
+    const gate = `upload:00000000-0000-4000-9000-${i.toString(16).padStart(12, "0")}`;
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 10,
+          type: "image/jpeg",
+          uploaded: clock + 500 + i,
+          owners: [OWNER],
+          status: "pending",
+          ageRestricted: false,
+          held: false,
+          gate,
+          cleanupPending: false,
+        },
+        { publication: { gate } },
+      ),
+      true,
+    );
+  }
+
+  const adminToken = "synthetic-recent-cursor-token";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock + 1000,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+    },
+  });
+
+  let cursor: string | null = null;
+  let foundHash: string | null = null;
+  for (let step = 0; step < 10; step++) {
+    fetches = 0;
+    const qs = cursor ? `?limit=1&cursor=${encodeURIComponent(cursor)}` : "?limit=1";
+    const res = await app(
+      new Request(`https://media.invalid/admin/api/recent${qs}`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+    equal(res.status, 200);
+    equal(fetches <= 45, true);
+    const body = await res.json() as { blobs: { hash: string }[]; next_cursor?: string };
+    if (body.blobs.length > 0) {
+      foundHash = body.blobs[0].hash;
+      break;
+    }
+    cursor = body.next_cursor ?? null;
+    equal(cursor !== null, true);
+  }
+  equal(foundHash, published[published.length - 1]);
+});

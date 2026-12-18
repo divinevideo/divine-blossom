@@ -182,6 +182,10 @@ export interface Catalog {
     options?: ListOptions,
   ): Promise<ListPage>;
   recent(limit: number): Promise<BlobRecord[]>;
+  recentPage?(
+    limit: number,
+    cursor?: string | null,
+  ): Promise<{ items: BlobRecord[]; nextCursor: string | null }>;
   stats(): Promise<GlobalStats>;
   users(limit: number): Promise<UserSummary[]>;
   getQuarantineHolds(hash: string): Promise<string[]>;
@@ -238,7 +242,7 @@ export interface Catalog {
   drainPurgeFinalizations?(
     limit: number,
     excludeIds?: ReadonlySet<string>,
-  ): Promise<{ completed: number; pending: number; errors: number }>;
+  ): Promise<{ completed: number; pending: number; errors: number; attempted: number }>;
 }
 
 /** The storage service explicitly refused the write. Timeouts are not rejections. */

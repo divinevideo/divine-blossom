@@ -838,6 +838,12 @@ export class B2Catalog implements Catalog {
     }
 
     const oldRecent = current ? this.recentKey(current.uploaded, normalizedHash) : null;
+    const withdrawn = decoded.gate?.startsWith("withdrawn:") ?? false;
+    if (withdrawn) {
+      ops.push(async () => {
+        await this.deleteObject(newRecent, deadline).catch(() => {});
+      });
+    }
     if (oldRecent && oldRecent !== newRecent) {
       ops.push(async () => {
         try {
@@ -845,11 +851,11 @@ export class B2Catalog implements Catalog {
         } catch (error) {
           // The reservation has committed. A stale recent entry is ignored
           // by readers and must not prevent the subsequent media write.
-          if (!reserving) throw error;
+          if (!reserving && !withdrawn) throw error;
         }
       });
     }
-    if (!options?.publication && oldRecent !== newRecent) {
+    if (!options?.publication && !withdrawn && oldRecent !== newRecent) {
       ops.push(() => this.putBytes(newRecent, "", "application/octet-stream"));
     }
 
@@ -1095,37 +1101,79 @@ export class B2Catalog implements Catalog {
     };
   }
 
-  async recent(limit: number): Promise<BlobRecord[]> {
+  async recentPage(
+    limit: number,
+    cursor: string | null = null,
+  ): Promise<{ items: BlobRecord[]; nextCursor: string | null }> {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
+    if (cursor !== null && !/^recent\/\d{10}_[0-9a-f]{64}$/.test(cursor)) {
+      throw new Error("invalid cursor");
+    }
+    // Keep total storage requests strictly within Bunny Edge Scripting's
+    // 50-subrequest per-request ceiling; callers resume via nextCursor.
+    const MAX_FETCHES = 45;
     const prefix = "recent/";
-    const results: BlobRecord[] = [];
-    let startAfter: string | undefined;
-    // Scan past gated, withdrawn, or stale recent/ entries so unpublished
-    // reservations never hide published media.
-    for (let page = 0; page < 10 && results.length < bounded; page++) {
-      const listed = await this.listObjects(prefix, {
-        maxKeys: Math.min(100, Math.max(bounded * 2, 20)),
-        startAfter,
-      });
-      if (!listed.keys.length) break;
-      const records = await mapWithConcurrency(listed.keys, this.concurrency, async (key) => {
-        const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
-        if (!hash) return null;
-        const row = await this.get(hash);
-        return row && !row.gate && this.recentKey(row.uploaded, hash) === key ? row : null;
-      });
-      for (const rec of records) {
-        if (rec) {
-          results.push(rec);
-          if (results.length >= bounded) break;
+    const items: BlobRecord[] = [];
+    let fetches = 0;
+    let startAfter = cursor ?? undefined;
+    let nextCursor: string | null = null;
+
+    while (items.length < bounded && fetches < MAX_FETCHES) {
+      fetches++;
+      const listed = await this.listObjects(prefix, { maxKeys: 100, startAfter });
+      if (!listed.keys.length) {
+        nextCursor = null;
+        break;
+      }
+      let idx = 0;
+      let lastScannedKey: string | undefined = startAfter;
+      while (idx < listed.keys.length && items.length < bounded) {
+        const remainingBudget = MAX_FETCHES - fetches;
+        if (remainingBudget <= 0) break;
+        const needed = bounded - items.length;
+        const chunkKeys: string[] = [];
+        let validGets = 0;
+        while (idx < listed.keys.length && validGets < needed && validGets < remainingBudget) {
+          const key = listed.keys[idx++];
+          chunkKeys.push(key);
+          if (/^recent\/\d{10}_([0-9a-f]{64})$/.test(key)) validGets++;
+        }
+        fetches += validGets;
+        const records = await mapWithConcurrency(chunkKeys, this.concurrency, async (key) => {
+          const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
+          if (!hash) return null;
+          const row = await this.get(hash);
+          return row && !row.gate && this.recentKey(row.uploaded, hash) === key ? row : null;
+        });
+        for (let i = 0; i < chunkKeys.length; i++) {
+          lastScannedKey = chunkKeys[i];
+          const rec = records[i];
+          if (rec) items.push(rec);
         }
       }
-      if (!listed.isTruncated) break;
+      const moreInPage = idx < listed.keys.length;
+      if (moreInPage) {
+        nextCursor = lastScannedKey ?? null;
+        break;
+      }
+      if (!listed.isTruncated) {
+        nextCursor = null;
+        break;
+      }
       const last = listed.keys.at(-1);
-      if (!last || (startAfter && last <= startAfter)) break;
+      if (!last || (startAfter && last <= startAfter)) {
+        nextCursor = null;
+        break;
+      }
       startAfter = last;
+      nextCursor = last;
     }
-    return results;
+
+    return { items, nextCursor };
+  }
+
+  async recent(limit: number): Promise<BlobRecord[]> {
+    return (await this.recentPage(limit, null)).items;
   }
 
   async stats(): Promise<GlobalStats> {
@@ -1648,17 +1696,30 @@ export class B2Catalog implements Catalog {
   async drainPurgeFinalizations(
     limit: number,
     excludeIds?: ReadonlySet<string>,
-  ): Promise<{ completed: number; pending: number; errors: number }> {
+  ): Promise<{ completed: number; pending: number; errors: number; attempted: number }> {
     const bounded = Math.max(1, Math.min(limit, 25));
     const prefix = "purge_cleanup/";
-    const listed = await this.listObjectVersions(prefix, { maxKeys: Math.min(100, bounded * 4) });
+    const cursorKey = `purge_scan/${prefix}cursor.json`;
+    let cursor = await this.getJson<{ keyMarker: string; versionIdMarker?: string }>(cursorKey);
+    const listMax = Math.min(100, Math.max(bounded * 4, 20));
+    let listed = await this.listObjectVersions(prefix, {
+      maxKeys: listMax,
+      keyMarker: cursor?.keyMarker,
+      versionIdMarker: cursor?.versionIdMarker,
+    });
+    if (listed.entries.length === 0 && cursor) {
+      await this.deleteObject(cursorKey);
+      cursor = null;
+      listed = await this.listObjectVersions(prefix, { maxKeys: listMax });
+    }
     if (listed.entries.length === 0) {
-      return { completed: 0, pending: 0, errors: 0 };
+      return { completed: 0, pending: 0, errors: 0, attempted: 0 };
     }
     const targets = new Map<string, { owner: string; id: PurgeItem["id"] }>();
     let malformed = 0;
-    let overflow = false;
-    for (const entry of listed.entries) {
+    let overflowIndex = -1;
+    for (let i = 0; i < listed.entries.length; i++) {
+      const entry = listed.entries[i];
       if (targets.has(entry.key)) continue;
       const rest = entry.key.slice(prefix.length);
       const slash = rest.indexOf("/");
@@ -1671,16 +1732,37 @@ export class B2Catalog implements Catalog {
       const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
       if (excludeIds?.has(String(id))) continue;
       if (targets.size >= bounded) {
-        overflow = true;
+        overflowIndex = i;
         break;
       }
       targets.set(entry.key, { owner, id });
     }
+    // Persist the rolling scan position past attempted markers before wrapping
+    // back to earlier failed work so a persistent failure never starves later accounts.
+    if (overflowIndex > 0) {
+      const prev = listed.entries[overflowIndex - 1];
+      await this.putBytes(
+        cursorKey,
+        JSON.stringify({ keyMarker: prev.key, versionIdMarker: prev.versionId }),
+      );
+    } else if (listed.isTruncated && listed.nextKeyMarker) {
+      await this.putBytes(
+        cursorKey,
+        JSON.stringify({
+          keyMarker: listed.nextKeyMarker,
+          ...(listed.nextVersionIdMarker ? { versionIdMarker: listed.nextVersionIdMarker } : {}),
+        }),
+      );
+    } else if (cursor) {
+      await this.deleteObject(cursorKey);
+    }
     let completed = 0;
     let errors = malformed;
-    let pending = malformed + (listed.isTruncated || overflow ? 1 : 0);
+    const hadCursor = cursor !== null;
+    let pending = malformed + (overflowIndex >= 0 || listed.isTruncated || hadCursor ? 1 : 0);
+    const selected = Array.from(targets.values());
     await mapWithConcurrency(
-      Array.from(targets.values()),
+      selected,
       Math.min(this.concurrency, 4),
       async ({ owner, id }) => {
         try {
@@ -1692,7 +1774,7 @@ export class B2Catalog implements Catalog {
         }
       },
     );
-    return { completed, pending, errors };
+    return { completed, pending, errors, attempted: selected.length };
   }
 
   async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {

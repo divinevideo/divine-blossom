@@ -494,6 +494,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
   }
 
   const now = config.now ?? (() => Math.floor(Date.now() / 1000));
+  let drainFinalizationsFirst = false;
   const fetcher = config.upstreams?.fetcher ?? fetch;
   const maxDirectUpload = config.maxDirectUploadBytes ?? config.maxUploadBytes ??
     DEFAULT_MAX_DIRECT_UPLOAD;
@@ -2915,30 +2916,61 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const maxParam = Number(url.searchParams.get("max") ?? "5");
       const limit = Number.isInteger(maxParam) && maxParam > 0 ? Math.min(maxParam, 25) : 5;
-      let due: PurgeItem[];
-      try {
-        due = await config.catalog.listDuePurges(now(), limit);
-      } catch {
-        return jsonResp(503, { result: 0, pending: 0, errors: 1, unknown: 0 });
-      }
       let completed = 0;
       let deferred = 0;
       let errors = 0;
+      let remainingBudget = limit;
       const failedDrainIds = new Set<string>();
-      for (const { item, outcome } of await runPurgeBatch(due)) {
-        if (outcome === "completed" || outcome === "superseded") {
-          completed++;
-        } else if (outcome === "error") {
+      const finalizeFirst = Boolean(config.catalog.drainPurgeFinalizations) &&
+        drainFinalizationsFirst;
+      if (config.catalog.drainPurgeFinalizations) {
+        drainFinalizationsFirst = !drainFinalizationsFirst;
+      }
+      if (finalizeFirst && config.catalog.drainPurgeFinalizations) {
+        const finalizationAllowance = Math.max(1, Math.ceil(limit / 2));
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations(finalizationAllowance);
+          completed += finalized.completed;
+          deferred += finalized.pending;
+          errors += finalized.errors;
+          remainingBudget = Math.max(0, remainingBudget - finalized.attempted);
+        } catch {
           errors++;
-          deferred++;
-          failedDrainIds.add(String(item.id));
-        } else {
           deferred++;
         }
       }
-      if (config.catalog.drainPurgeFinalizations) {
+      if (remainingBudget > 0) {
+        let due: PurgeItem[];
         try {
-          const finalized = await config.catalog.drainPurgeFinalizations(limit, failedDrainIds);
+          due = await config.catalog.listDuePurges(now(), remainingBudget);
+        } catch {
+          return jsonResp(503, {
+            result: completed,
+            pending: deferred,
+            errors: errors + 1,
+            unknown: 0,
+          });
+        }
+        const drained = await runPurgeBatch(due);
+        remainingBudget = Math.max(0, remainingBudget - drained.length);
+        for (const { item, outcome } of drained) {
+          if (outcome === "completed" || outcome === "superseded") {
+            completed++;
+          } else if (outcome === "error") {
+            errors++;
+            deferred++;
+            failedDrainIds.add(String(item.id));
+          } else {
+            deferred++;
+          }
+        }
+      }
+      if (!finalizeFirst && remainingBudget > 0 && config.catalog.drainPurgeFinalizations) {
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations(
+            remainingBudget,
+            failedDrainIds,
+          );
           completed += finalized.completed;
           deferred += finalized.pending;
           errors += finalized.errors;
@@ -3748,6 +3780,21 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         return jsonResp(401, { error: "Admin authentication required" });
       }
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? "50")));
+      const cursor = url.searchParams.get("cursor") || null;
+      if (config.catalog.recentPage) {
+        try {
+          const page = await config.catalog.recentPage(limit, cursor);
+          return jsonResp(200, {
+            blobs: page.items,
+            ...(page.nextCursor ? { next_cursor: page.nextCursor } : {}),
+          });
+        } catch (err) {
+          if (String(err).includes("invalid cursor")) {
+            return jsonResp(400, { error: "invalid cursor" });
+          }
+          throw err;
+        }
+      }
       const rows = await config.catalog.recent(limit);
       return jsonResp(200, { blobs: rows });
     }

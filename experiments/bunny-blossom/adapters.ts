@@ -469,7 +469,10 @@ export class SqlCatalog implements Catalog {
   async recent(limit: number): Promise<BlobRecord[]> {
     const bounded = Math.max(1, Math.min(limit, 200));
     const result = await this.client.execute({
-      sql: "SELECT body FROM blobs WHERE gate IS NULL ORDER BY uploaded DESC, hash ASC LIMIT ?",
+      sql: `SELECT body FROM blobs
+        WHERE (gate IS NULL OR gate = '')
+          AND (json_extract(body, '$.gate') IS NULL OR json_extract(body, '$.gate') = '')
+        ORDER BY uploaded DESC, hash ASC LIMIT ?`,
       args: [bounded],
     });
     return result.rows.map((r) => decodeRecord(r.body));
@@ -1491,6 +1494,15 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.recent(limit);
   }
 
+  recentPage(
+    limit: number,
+    cursor?: string | null,
+  ): Promise<{ items: BlobRecord[]; nextCursor: string | null }> {
+    return this.primary.recentPage
+      ? this.primary.recentPage(limit, cursor)
+      : this.primary.recent(limit).then((items) => ({ items, nextCursor: null }));
+  }
+
   stats(): Promise<GlobalStats> {
     return this.primary.stats();
   }
@@ -1564,10 +1576,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
   drainPurgeFinalizations(
     limit: number,
     excludeIds?: ReadonlySet<string>,
-  ): Promise<{ completed: number; pending: number; errors: number }> {
+  ): Promise<{ completed: number; pending: number; errors: number; attempted: number }> {
     return this.primary.drainPurgeFinalizations
       ? this.primary.drainPurgeFinalizations(limit, excludeIds)
-      : Promise.resolve({ completed: 0, pending: 0, errors: 0 });
+      : Promise.resolve({ completed: 0, pending: 0, errors: 0, attempted: 0 });
   }
 
   listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {

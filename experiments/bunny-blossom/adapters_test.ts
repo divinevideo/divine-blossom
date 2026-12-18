@@ -656,9 +656,12 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
     await rejects(() => overlay.get(nullRefsTomb));
     equal(await sqlCatalog.get(nullRefsTomb), null);
 
-    // SqlCatalog.recent(1) skips gated reservations and returns the published blob.
+    // SqlCatalog.recent(1) skips CAS-written pending and withdrawn gates AND
+    // upgraded rows whose gate exists only in the JSON body (blobs.gate IS NULL).
     const pubHash = "3".repeat(64);
-    const gateHash = "4".repeat(64);
+    const withdrawnHash = "4".repeat(64);
+    const pendingHash = "5".repeat(64);
+    const bodyOnlyGateHash = "6".repeat(64);
     equal(
       await sqlCatalog.cas(pubHash, null, {
         hash: pubHash,
@@ -676,8 +679,8 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
       true,
     );
     equal(
-      await sqlCatalog.cas(gateHash, null, {
-        hash: gateHash,
+      await sqlCatalog.cas(withdrawnHash, null, {
+        hash: withdrawnHash,
         revision: 1,
         size: 10,
         type: "image/jpeg",
@@ -690,6 +693,43 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
         cleanupPending: false,
       }),
       true,
+    );
+    equal(
+      await sqlCatalog.cas(pendingHash, null, {
+        hash: pendingHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000400,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "upload:pending-1",
+        cleanupPending: false,
+      }),
+      true,
+    );
+    // Simulate an upgraded catalog row where blobs.gate column is NULL but body JSON has a gate.
+    db.prepare(
+      `INSERT INTO blobs (hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner, gate, cleanup_pending, body)
+       VALUES (?, 1, 'pending', 0, 0, 10, 'image/jpeg', 1700000500, ?, NULL, 0, ?)`,
+    ).run(
+      bodyOnlyGateHash,
+      OWNER,
+      JSON.stringify({
+        hash: bodyOnlyGateHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000500,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "upload:legacy-body-gate",
+        cleanupPending: false,
+      }),
     );
     equal((await sqlCatalog.recent(1)).map((r) => r.hash), [pubHash]);
   } finally {
