@@ -670,6 +670,87 @@ class MigrateKvToB2Test(unittest.TestCase):
                 self.assertIn(f"blob/{h}.json", store.objects)
                 self.assertIn(f"owners/{owner}/{rev_timestamp(uploaded)}_{h}", store.objects)
 
+    def test_failed_readback_verification_does_not_advance_write_checkpoint(self) -> None:
+        h1, h2, owner = "3" * 64, "4" * 64, "b" * 64
+        source = {
+            f"blob:{h1}": {"owner": owner, "uploaded": 100, "status": "active"},
+            f"blob:{h2}": {"owner": owner, "uploaded": 200, "status": "active"},
+        }
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            prefix = qs.get("prefix", [""])[0]
+            if prefix == "blob":
+                cursor = qs.get("cursor", [None])[0]
+                if cursor is None:
+                    payload = {"data": [f"blob:{h1}"], "meta": {"next_cursor": "page-two"}}
+                elif cursor == "page-two":
+                    payload = {"data": [f"blob:{h2}"], "meta": {}}
+                else:
+                    payload = {"data": [], "meta": {}}
+            else:
+                payload = {"data": [], "meta": {}}
+            return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cursor_file = Path(tmp) / "cursor.txt"
+            store = FakeB2Store("synthetic-bucket")
+            client = B2S3Client(
+                region="us-east-005",
+                bucket=store.bucket,
+                key_id="synthetic",
+                app_key="synthetic",
+                opener=store.opener,
+            )
+            orig_get = client.get_bytes
+            fail_first_readback = True
+
+            def flaky_get(key: str) -> bytes | None:
+                nonlocal fail_first_readback
+                if fail_first_readback and key == f"blob/{h1}.json":
+                    fail_first_readback = False
+                    store.objects.pop(key, None)
+                    return None
+                return orig_get(key)
+
+            client.get_bytes = flaky_get  # type: ignore[method-assign]
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch(
+                "migrate_kv_to_b2.fetch_fastly_key",
+                side_effect=lambda _, __, k: source.get(k),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Verification failed"):
+                    stream_fastly_blobs_to_b2(
+                        "store",
+                        "synthetic",
+                        client,
+                        cursor_file=cursor_file,
+                        max_pages=1,
+                        allow_truncated=True,
+                        verify_sample=1,
+                    )
+                # Failed verification must leave the checkpoint unadvanced.
+                self.assertFalse(cursor_file.exists())
+
+                # Retrying with the same checkpoint revisits page one, verifies it,
+                # and completes both pages cleanly.
+                resumed = stream_fastly_blobs_to_b2(
+                    "store",
+                    "synthetic",
+                    client,
+                    cursor_file=cursor_file,
+                    verify_sample=2,
+                )
+                self.assertEqual(resumed["blobs"], 2)
+                self.assertEqual(resumed["verified"], 2)
+                self.assertEqual(cursor_file.read_text(encoding="utf-8").strip(), "")
+
+            for h, uploaded in ((h1, 100), (h2, 200)):
+                self.assertIn(f"blob/{h}.json", store.objects)
+                self.assertIn(f"owners/{owner}/{rev_timestamp(uploaded)}_{h}", store.objects)
+
 
 if __name__ == "__main__":
     unittest.main()

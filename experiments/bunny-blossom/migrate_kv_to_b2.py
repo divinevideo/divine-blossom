@@ -389,7 +389,19 @@ def stream_fastly_blobs_to_b2(
     pages = 0
     started = time.monotonic()
     totals = {"pages": 0, "blobs": 0, "objects_written": 0, "skipped": 0, "existing": 0, "verified": 0}
-    sample_records: list[dict[str, Any]] = []
+    samples_budget = max(0, verify_sample)
+
+    def verify_records(records: list[dict[str, Any]]) -> None:
+        if dry_run or b2 is None or not records:
+            return
+        for expected in records:
+            h = expected["hash"]
+            raw_bytes = b2.get_bytes(f"blob/{h}.json")
+            if raw_bytes is None:
+                raise RuntimeError(f"Verification failed: blob/{h}.json missing in B2")
+            if json.loads(raw_bytes.decode("utf-8")) != expected:
+                raise RuntimeError(f"Verification mismatch for blob/{h}.json")
+            totals["verified"] += 1
 
     def process_key(kv_key: str) -> tuple[str, dict[str, Any] | None, int]:
         h = kv_key[len("blob:") :].strip().lower()
@@ -430,6 +442,8 @@ def stream_fastly_blobs_to_b2(
         return "existing" if existing is not None else "written", rec, 0 if dry_run else len(objs)
 
     def process_batch(blob_keys: list[str]) -> None:
+        nonlocal samples_budget
+        batch_samples: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futs = [pool.submit(process_key, k) for k in blob_keys]
             for fut in as_completed(futs):
@@ -439,8 +453,10 @@ def stream_fastly_blobs_to_b2(
                 else:
                     totals["existing" if outcome == "existing" else "blobs"] += 1
                     totals["objects_written"] += written
-                    if len(sample_records) < verify_sample:
-                        sample_records.append(rec)
+                    if samples_budget > 0:
+                        batch_samples.append(rec)
+                        samples_budget -= 1
+        verify_records(batch_samples)
 
     # The blob cursor cannot cover tombstone-only hashes. Replay the full hold
     # inventory on resume, fetching any surviving metadata before falling back.
@@ -493,16 +509,6 @@ def stream_fastly_blobs_to_b2(
             cursor_file.write_text((cursor or "") + "\n", encoding="utf-8")
         if not cursor:
             break
-
-    if not dry_run and b2 is not None and verify_sample > 0:
-        for expected in sample_records[:verify_sample]:
-            h = expected["hash"]
-            raw_bytes = b2.get_bytes(f"blob/{h}.json")
-            if raw_bytes is None:
-                raise RuntimeError(f"Verification failed: blob/{h}.json missing in B2")
-            if json.loads(raw_bytes.decode("utf-8")) != expected:
-                raise RuntimeError(f"Verification mismatch for blob/{h}.json")
-            totals["verified"] += 1
 
     return totals
 
