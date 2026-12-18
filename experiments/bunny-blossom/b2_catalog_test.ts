@@ -3187,3 +3187,318 @@ Deno.test("B2 backfill refuses ownerless gated uploads and detached cleanupPendi
   equal((await catalog.get(hash3))?.cleanupPending, false);
   equal((await catalog.list(OWNER, 10, null)).items, []);
 });
+
+Deno.test("B2 vanish persists account marker before job and fences marker-only recovery while writer lease is active", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failVanishMarkerPut = false;
+  let failPurgeJobPut = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    if (req.method === "PUT") {
+      if (failVanishMarkerPut && req.url.includes(`/vanish/${OWNER}/`)) {
+        failVanishMarkerPut = false;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      if (failPurgeJobPut && req.url.includes("/purge/")) {
+        failPurgeJobPut = false;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+    }
+    return fetcher(input, init);
+  });
+
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER] }), true);
+
+  // Part A: Failing the vanish/ marker PUT must not leave an orphaned purge/ job.
+  failVanishMarkerPut = true;
+  const resMarkerFail = await app(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    }),
+  );
+  equal(resMarkerFail.status, 503);
+  equal(
+    Array.from(versions.keys()).filter((k) => k.startsWith("purge/")),
+    [],
+  );
+
+  // Advance past the failed writer's 120s lease, then fail the purge/ job PUT
+  // after the vanish/ marker succeeds.
+  const realNow = Date.now;
+  let offsetMs = 125_000;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    failPurgeJobPut = true;
+    const resJobFail = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(resJobFail.status, 503);
+    const markerKeys = Array.from(versions.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`));
+    equal(markerKeys.length, 1);
+    const failedJobId = markerKeys[0].slice(`vanish/${OWNER}/`.length);
+
+    // While the writer lease is still active, marker-only recovery must keep the
+    // marker intact and completePurge must reject.
+    equal(await catalog.listPendingVanishPurges(OWNER, 10), []);
+    equal(
+      Array.from(versions.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`)).length,
+      1,
+    );
+    let directError = "";
+    try {
+      await catalog.completePurge(failedJobId, OWNER);
+    } catch (error) {
+      directError = String(error);
+    }
+    equal(directError.includes("vanish marker writer active"), true);
+    equal((await catalog.countPendingVanish(OWNER)) >= 1, true);
+
+    // Advance past lease expiry, mutate the still-owned row (simulating an admin
+    // approve so the next vanish gets a new revision/job ID), then retry vanish.
+    offsetMs += 125_000;
+    const current = (await catalog.get(HASH))!;
+    equal(
+      await catalog.cas(HASH, current.revision, {
+        ...current,
+        revision: current.revision + 1,
+        status: "active",
+      }),
+      true,
+    );
+
+    const resComplete = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(resComplete.status, 200);
+    const body = await resComplete.json();
+    equal(body.vanished, true);
+    equal(body.fully_deleted, 1);
+    equal(body.pending, 0);
+    equal(body.errors, 0);
+    // Both the superseded marker-only attempt and the completed job must be gone.
+    for (const prefix of ["purge/", `vanish/${OWNER}/`, `purge_cleanup/${OWNER}/`]) {
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("B2 timestamp key rotation marks old owner key stale and never credits a shared unlink", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  let failOldOwnerDelete = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    if (
+      failOldOwnerDelete && req.method === "DELETE" &&
+      req.url.includes(`/owners/${OWNER}/`)
+    ) {
+      failOldOwnerDelete = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return fetcher(input, init);
+  });
+
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  // Initial sole-owner record at T1, then rotate its timestamp to T2 (same owner)
+  // while the old owner-index key DELETE fails.
+  equal(await catalog.cas(HASH, null, { ...ROW, owners: [OWNER], uploaded: 1700000001 }), true);
+  failOldOwnerDelete = true;
+  equal(
+    await catalog.cas(HASH, 1, {
+      ...ROW,
+      revision: 2,
+      owners: [OWNER],
+      uploaded: 1700000002,
+    }),
+    true,
+  );
+  equal(failOldOwnerDelete, false);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 125_000;
+  try {
+    const res = await app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+    equal(res.status, 200);
+    const body = await res.json();
+    equal(body.vanished, true);
+    equal(body.unlinked, 0);
+    equal(body.fully_deleted, 1);
+    equal(body.pending, 0);
+    equal(body.errors, 0);
+    for (const prefix of [`owners/${OWNER}/`, `owner_cleanup/${OWNER}/`]) {
+      equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+Deno.test("B2 admin user summary stays within the 50-subrequest ceiling across three 20-blob accounts", async () => {
+  const { fetcher } = createFakeS3Fetcher("divine-blossom-kv");
+  let requestCount = 0;
+  let enforceBudget = false;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    if (enforceBudget) {
+      requestCount++;
+      if (requestCount > 50) {
+        return Promise.resolve(new Response("subrequest limit exceeded", { status: 503 }));
+      }
+    }
+    return fetcher(input, init);
+  });
+
+  const owners = ["1".repeat(64), "2".repeat(64), "3".repeat(64)];
+  for (let o = 0; o < owners.length; o++) {
+    for (let i = 0; i < 20; i++) {
+      const h = `${o + 1}${i.toString(16).padStart(63, "0")}`;
+      equal(
+        await catalog.cas(h, null, {
+          ...ROW,
+          hash: h,
+          owners: [owners[o]],
+          uploaded: 1700000000 + o * 100 + i,
+        }),
+        true,
+      );
+    }
+  }
+
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+    },
+  });
+
+  enforceBudget = true;
+  requestCount = 0;
+  const res = await app(
+    new Request("https://media.invalid/admin/api/users?limit=50", {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(res.status, 200);
+  const body = await res.json();
+  equal(body.users.length, 3);
+  equal(requestCount <= 40, true);
+});
+
+Deno.test("B2 version purge preserves the covering delete marker across truncated 100-version pages", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const staleOwnerKey = `owners/${OWNER}/${
+    String(9999999999 - ROW.uploaded).padStart(10, "0")
+  }_${HASH}`;
+  // 1 latest covering delete marker + 100 underlying versions = 101 total entries,
+  // forcing v1 onto page 2 of a 100-entry ListObjectVersions response.
+  const seeded: FakeS3Version[] = [{ versionId: "dm-latest", deleteMarker: true }];
+  for (let i = 100; i >= 1; i--) {
+    seeded.push({ versionId: `v${i}`, body: "", deleteMarker: false });
+  }
+  versions.set(staleOwnerKey, seeded);
+
+  let failOldestVersionOnce = true;
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+    if (
+      failOldestVersionOnce && req.method === "DELETE" &&
+      url.searchParams.get("versionId") === "v1"
+    ) {
+      failOldestVersionOnce = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return fetcher(input, init);
+  });
+
+  // First sweep fails while deleting v1 on page 2. The covering delete marker
+  // must remain latest so v1 is never exposed as live.
+  const first = await catalog.drainOwnerIndexCleanup(OWNER, 10);
+  equal(failOldestVersionOnce, false);
+  equal(first.pendingHashes, [HASH]);
+  const remainingAfterFail = versions.get(staleOwnerKey) ?? [];
+  equal(remainingAfterFail[0]?.deleteMarker, true);
+  equal(remainingAfterFail[0]?.versionId, "dm-latest");
+  equal(remainingAfterFail.some((v) => v.versionId === "v1"), true);
+
+  // Retry after lease expiry and storage recovery: both v1 and the covering
+  // delete marker are removed.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 125_000;
+  try {
+    const second = await catalog.drainOwnerIndexCleanup(OWNER, 10);
+    equal(second.pendingHashes, []);
+    equal(versions.has(staleOwnerKey), false);
+  } finally {
+    Date.now = realNow;
+  }
+});

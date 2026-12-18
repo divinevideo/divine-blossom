@@ -367,12 +367,38 @@ export class B2Catalog implements Catalog {
       if (matching.length === 0) {
         return !listed.isTruncated || listed.entries.some((entry) => entry.key > relKey);
       }
-      // Delete underlying versions (oldest first) before delete markers so an
-      // interrupted purge never exposes a hidden version as live again.
-      const ordered = [
-        ...matching.filter((entry) => !entry.isDeleteMarker).reverse(),
-        ...matching.filter((entry) => entry.isDeleteMarker),
-      ];
+      // Keep any covering latest delete marker intact while more versions of
+      // this key remain on subsequent pages so an interrupted purge never
+      // exposes an older hidden version as live.
+      const hasMoreForKey = listed.isTruncated &&
+        !listed.entries.some((entry) => entry.key > relKey);
+      const dataVersions = matching.filter((entry) => !entry.isDeleteMarker).reverse();
+      const deleteMarkers = matching.filter((entry) => entry.isDeleteMarker);
+      const markersToDelete = hasMoreForKey
+        ? deleteMarkers.filter((entry) => !entry.isLatest)
+        : deleteMarkers;
+      const ordered = [...dataVersions, ...markersToDelete];
+      if (ordered.length === 0) {
+        // Only a covering latest delete marker appeared on a truncated page;
+        // paginate past it to erase underlying versions on later pages first.
+        const nextPage = await this.listObjectVersions(relKey, {
+          maxKeys: 100,
+          keyMarker: listed.nextKeyMarker ?? undefined,
+          versionIdMarker: listed.nextVersionIdMarker ?? undefined,
+        });
+        const nextMatching = nextPage.entries.filter((entry) => entry.key === relKey);
+        const nextOrdered = [
+          ...nextMatching.filter((entry) => !entry.isDeleteMarker).reverse(),
+          ...nextMatching.filter((entry) => entry.isDeleteMarker && !entry.isLatest),
+        ];
+        if (nextOrdered.length === 0) return false;
+        for (const entry of nextOrdered) {
+          if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
+            return false;
+          }
+        }
+        continue;
+      }
       for (const entry of ordered) {
         if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
           return false;
@@ -654,12 +680,7 @@ export class B2Catalog implements Catalog {
     options?: CasOptions,
   ): Promise<boolean | "committed-with-lease"> {
     const normalizedHash = decoded.hash;
-    const [current, holds] = await Promise.all([
-      this.get(normalizedHash),
-      options?.requireUnquarantined ? this.getQuarantineHolds(normalizedHash) : Promise.resolve([]),
-    ]);
-
-    if (options?.requireUnquarantined && holds.length > 0) return false;
+    const current = await this.get(normalizedHash);
     if (expectedRevision === null) {
       if (current !== null) return false;
     } else {
@@ -668,6 +689,11 @@ export class B2Catalog implements Catalog {
         options?.publication && decoded.gate !== options.publication.gate &&
         current.gate !== options.publication.gate
       ) return false;
+    }
+    if (
+      options?.requireUnquarantined && (await this.getQuarantineHolds(normalizedHash)).length > 0
+    ) {
+      return false;
     }
 
     const reserving = options?.publication?.gate === decoded.gate;
@@ -733,12 +759,24 @@ export class B2Catalog implements Catalog {
     });
     // Persist retryable owner-index cleanup markers BEFORE the canonical PUT so
     // an interrupted DELETE cannot leave an account-to-hash key behind invisibly.
-    const removedOwnerKeys = [...oldOwnerKeys].filter((k) => !newOwnerKeys.has(k));
-    const cleanupKind = decoded.owners.length > 0 ? "unlink" : "delete";
+    // Mark same-owner timestamp key rotations as "stale" so only actual owner
+    // removals credit a shared unlink when drained.
+    const newOwnersSet = new Set(decoded.owners);
+    const removedOwnerEntries = (current?.owners ?? [])
+      .map((owner) => ({ owner, key: this.ownerKey(owner, current!.uploaded, normalizedHash) }))
+      .filter(({ key }) => !newOwnerKeys.has(key));
+    const removedOwnerKeys = removedOwnerEntries.map(({ key }) => key);
     await mapWithConcurrency(
-      removedOwnerKeys,
+      removedOwnerEntries,
       this.concurrency,
-      (k) => this.putBytes(this.ownerCleanupKey(k), cleanupKind, "text/plain", deadline),
+      ({ owner, key }) => {
+        const cleanupKind = newOwnersSet.has(owner)
+          ? "stale"
+          : decoded.owners.length > 0
+          ? "unlink"
+          : "delete";
+        return this.putBytes(this.ownerCleanupKey(key), cleanupKind, "text/plain", deadline);
+      },
     );
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
     // Notify callers immediately after the canonical write commits so CDN
@@ -1063,27 +1101,52 @@ export class B2Catalog implements Catalog {
   }
 
   async users(limit: number): Promise<UserSummary[]> {
-    const bounded = Math.max(1, Math.min(limit, 50));
+    // Stay strictly within Bunny Edge Scripting's 50-subrequest per-request ceiling:
+    // 1 prefix listing + at most 39 per-owner list/get fetches = <= 40 fetches total.
+    const MAX_USER_SUMMARY_FETCHES = 40;
+    const maxAccounts = Math.floor((MAX_USER_SUMMARY_FETCHES - 1) / 2);
+    const bounded = Math.max(1, Math.min(limit, maxAccounts));
     const listed = await this.listObjects("owners/", { delimiter: "/", maxKeys: bounded });
     const pubkeys = listed.commonPrefixes
       .map((p) => p.slice("owners/".length).replace(/\/$/, "").toLowerCase())
       .filter((p) => HASH.test(p));
-    // B2 summaries are a bounded sample. Owner keys alone also include
-    // hidden rows and interrupted publications. Reuse the canonical listing
-    // checks with the same visibility as the SQL admin summary.
-    // Each list already uses the full read concurrency budget.
-    const summaries = await mapWithConcurrency(pubkeys, 1, async (pubkey) => {
-      const { items } = await this.list(pubkey, this.maxListPageSize, null, {
-        includeRestricted: true,
-        includeQuarantined: true,
+    // B2 summaries are a bounded sample within the subrequest budget. Reuse
+    // canonical visibility checks matching the SQL admin summary.
+    let remainingBudget = MAX_USER_SUMMARY_FETCHES - 1;
+    const summaries: UserSummary[] = [];
+    for (let i = 0; i < pubkeys.length && remainingBudget >= 2; i++) {
+      const pubkey = pubkeys[i];
+      const remainingOwners = pubkeys.length - i;
+      const perOwnerBudget = Math.max(2, Math.floor(remainingBudget / remainingOwners));
+      const maxReads = Math.min(this.maxListPageSize, perOwnerBudget - 1);
+      const ownerPrefix = `owners/${pubkey}/`;
+      const ownerListed = await this.listObjects(ownerPrefix, { maxKeys: maxReads });
+      remainingBudget -= 1;
+      const keysToRead = ownerListed.keys.slice(0, Math.min(maxReads, remainingBudget));
+      const fetched = await mapWithConcurrency(keysToRead, this.concurrency, async (key) => {
+        const h = key.slice(key.lastIndexOf("_") + 1).toLowerCase();
+        if (!HASH.test(h)) return null;
+        remainingBudget -= 1;
+        const rec = await this.get(h);
+        if (
+          !rec || !rec.owners.includes(pubkey) ||
+          key !== this.ownerKey(pubkey, rec.uploaded, rec.hash) ||
+          rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null
+        ) {
+          return null;
+        }
+        return rec;
       });
-      return {
-        pubkey,
-        blob_count: items.length,
-        latest_uploaded: items[0]?.uploaded ?? 0,
-      };
-    });
-    return summaries.filter((row) => row.blob_count > 0);
+      const items = fetched.filter((rec): rec is BlobRecord => rec !== null);
+      if (items.length > 0) {
+        summaries.push({
+          pubkey,
+          blob_count: items.length,
+          latest_uploaded: items[0].uploaded,
+        });
+      }
+    }
+    return summaries;
   }
 
   async getQuarantineHolds(hash: string): Promise<string[]> {
@@ -1187,17 +1250,19 @@ export class B2Catalog implements Catalog {
       vanishOwner: normalizedOwner,
       deletionRevision,
     };
-    // Retried detachments share an intent ID. Neither write may outlive
-    // the lease and recreate work already completed by the next writer.
-    await this.putBytes(this.purgeKey(id), JSON.stringify(item), "application/json", deadline);
+    // Retried detachments share an intent ID. Persist the account marker FIRST
+    // (carrying the writer lease deadline) so a failed job write can never leave
+    // an undiscoverable account-linked purge job, and marker-only recovery stays
+    // fenced while the writer lease is still active.
     if (normalizedOwner) {
       await this.putBytes(
         this.vanishMarkerKey(normalizedOwner, id),
-        "",
-        "application/octet-stream",
+        JSON.stringify({ hash: normalizedHash, deadline: deadline ?? null }),
+        "application/json",
         deadline,
       );
     }
+    await this.putBytes(this.purgeKey(id), JSON.stringify(item), "application/json", deadline);
   }
 
   // Advance even when every job on this page is held or in backoff.
@@ -1238,7 +1303,13 @@ export class B2Catalog implements Catalog {
       const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
       const job = await this.getJson<PurgeItem>(this.purgeKey(id));
       if (job === null) {
-        // Recover a marker-only retry left if purge job removal succeeded earlier.
+        if (await this.hasActiveVanishMarkerLease(key)) {
+          // A writer holding this lease may still be writing the purge job.
+          // Keep the marker intact so completion stays pending until expiry.
+          return null;
+        }
+        // Recover a marker-only retry left if purge job removal succeeded earlier
+        // or if an earlier enqueue failed after persisting the account marker.
         await this.completePurge(id, normalizedOwner).catch(() => {});
         return null;
       }
@@ -1542,6 +1613,17 @@ export class B2Catalog implements Catalog {
     await this.putBytes(key, JSON.stringify({ cursor, updated_at: now }));
   }
 
+  private async hasActiveVanishMarkerLease(markerKey: string): Promise<boolean> {
+    const raw = await this.getText(markerKey);
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as { deadline?: unknown };
+      return typeof parsed.deadline === "number" && Date.now() <= parsed.deadline;
+    } catch {
+      return false;
+    }
+  }
+
   async completePurge(id: PurgeItem["id"], vanishOwner?: string | null): Promise<void> {
     const key = this.purgeKey(id);
     const { claim, deadline, exclusive } = await this.acquireClaim(
@@ -1554,6 +1636,11 @@ export class B2Catalog implements Catalog {
     try {
       const existing = await this.getJson<PurgeItem>(key);
       const owner = existing?.vanishOwner ?? (vanishOwner ? vanishOwner.toLowerCase() : null);
+      if (existing === null && owner) {
+        if (await this.hasActiveVanishMarkerLease(this.vanishMarkerKey(owner, id))) {
+          throw new Error("vanish marker writer active");
+        }
+      }
       if (owner) {
         // Persist an account-discoverable completion marker before removing
         // the vanish marker so a subsequent purge-job deletion failure cannot
