@@ -262,7 +262,7 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 conn.close()
         for bad in (shared, ["invalid"], [None]):
             with self.assertRaisesRegex(ValueError, "ownership references"):
-                transform_kv_blob(f"blob:{H1}", {"status": "active", "owners": bad})
+                transform_kv_blob(f"blob:{H1}", {"owner": OWNER, "status": "active", "owners": bad})
 
     def test_missing_or_blank_status_rejected_unless_tombstoned(self):
         for bad_meta in (
@@ -296,12 +296,22 @@ class MigrateKvToSqlTests(unittest.TestCase):
 
     def test_malformed_primary_owner_rejected_even_with_valid_co_owner(self):
         co_owner = "f" * 64
-        for bad_owner in ([OWNER], "not-a-pubkey", 123, {"pubkey": OWNER}):
-            with self.subTest(owner=bad_owner), tempfile.TemporaryDirectory() as folder:
+        bad_records: list[dict[str, object]] = [
+            {"owner": [OWNER], "status": "active", "uploaded": 123},
+            {"owner": "not-a-pubkey", "status": "active", "uploaded": 123},
+            {"owner": 123, "status": "active", "uploaded": 123},
+            {"owner": {"pubkey": OWNER}, "status": "active", "uploaded": 123},
+            {"owner": None, "status": "active", "uploaded": 123},
+            {"owner": "", "status": "active", "uploaded": 123},
+            {"owner": "   ", "status": "active", "uploaded": 123},
+            {"status": "active", "uploaded": 123},
+        ]
+        for raw_meta in bad_records:
+            with self.subTest(meta=raw_meta), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "catalog.db"
                 with self.assertRaisesRegex(ValueError, "invalid primary owner"):
                     migrate_entries(
-                        [(f"blob:{H1}", {"owner": bad_owner, "status": "active", "uploaded": 123})],
+                        [(f"blob:{H1}", raw_meta)],
                         sqlite_path=path,
                         refs_by_hash={H1: [co_owner]},
                     )

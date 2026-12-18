@@ -427,6 +427,21 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       JSON.stringify({ sha256: "8".repeat(64), size: 10, owner: [OWNER], status: "active" }),
     ],
     [`refs:${"8".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"9".repeat(64)}`,
+      JSON.stringify({ sha256: "9".repeat(64), size: 10, owner: null, status: "active" }),
+    ],
+    [`refs:${"9".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"a".repeat(64)}`,
+      JSON.stringify({ sha256: "a".repeat(64), size: 10, owner: "   ", status: "active" }),
+    ],
+    [`refs:${"a".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"b".repeat(64)}`,
+      JSON.stringify({ sha256: "b".repeat(64), size: 10, status: "active" }),
+    ],
+    [`refs:${"b".repeat(64)}`, JSON.stringify([coOwner])],
     [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
     [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
   ]);
@@ -479,6 +494,9 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     equal(await overlay.get(nullFenceHash), null);
     await rejects(() => overlay.get(missingStatusHash));
     await rejects(() => overlay.get("8".repeat(64)));
+    await rejects(() => overlay.get("9".repeat(64)));
+    await rejects(() => overlay.get("a".repeat(64)));
+    await rejects(() => overlay.get("b".repeat(64)));
     await rejects(() => overlay.getQuarantineHolds(badQuarHash));
 
     // 2. Tombstone overrides active KV blob metadata.

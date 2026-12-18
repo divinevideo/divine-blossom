@@ -1023,12 +1023,17 @@ export function parseFastlyKvBlob(
     }
     if (!owners.includes(lower)) owners.push(lower);
   };
-  if (raw.owner !== undefined && raw.owner !== null) {
-    if (typeof raw.owner !== "string") {
-      throw new Error("corrupt metadata owner");
-    }
-    if (raw.owner.trim().length > 0) {
+  const hasOwnerKey = Object.prototype.hasOwnProperty.call(raw, "owner");
+  if (hasOwnerKey || (!isTombstone && status !== "deleted")) {
+    if (typeof raw.owner === "string" && HASH.test(raw.owner.trim().toLowerCase())) {
       addOwner(raw.owner);
+    } else {
+      const emptyOnTombstone = isTombstone &&
+        (raw.owner === null || raw.owner === undefined ||
+          (typeof raw.owner === "string" && raw.owner.trim().length === 0));
+      if (!emptyOnTombstone) {
+        throw new Error("corrupt metadata owner");
+      }
     }
   }
   if (raw.owners !== undefined) {
