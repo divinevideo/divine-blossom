@@ -367,7 +367,13 @@ export class B2Catalog implements Catalog {
       if (matching.length === 0) {
         return !listed.isTruncated || listed.entries.some((entry) => entry.key > relKey);
       }
-      for (const entry of matching) {
+      // Delete underlying versions (oldest first) before delete markers so an
+      // interrupted purge never exposes a hidden version as live again.
+      const ordered = [
+        ...matching.filter((entry) => !entry.isDeleteMarker).reverse(),
+        ...matching.filter((entry) => entry.isDeleteMarker),
+      ];
+      for (const entry of ordered) {
         if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
           return false;
         }
@@ -517,6 +523,11 @@ export class B2Catalog implements Catalog {
             }
             try {
               const markerKind = await this.getText(cleanupKey);
+              if (markerKind === null) {
+                // Keep interrupted stale-key cleanup durably discoverable by
+                // account sweeps and pending counts until all versions are gone.
+                await this.putBytes(cleanupKey, "stale", "text/plain", deadline);
+              }
               if (
                 await this.purgeObjectVersions(ownerKey, deadline) &&
                 await this.purgeObjectVersions(cleanupKey, deadline)
@@ -711,12 +722,13 @@ export class B2Catalog implements Catalog {
     const publication = `${deadline}_${crypto.randomUUID()}`;
     const intent = (owner: string) => `owner_writes/${owner}/${publication}`;
     await mapWithConcurrency(added, this.concurrency, async (owner) => {
-      await this.putBytes(intent(owner), "", "application/octet-stream");
-      await this.putBytes(`owner_generation/${owner}`, publication, "text/plain");
+      await this.putBytes(intent(owner), "", "application/octet-stream", deadline);
+      await this.putBytes(`owner_generation/${owner}`, publication, "text/plain", deadline);
       await this.putBytes(
         this.ownerKey(owner, decoded.uploaded, normalizedHash),
         "",
         "application/octet-stream",
+        deadline,
       );
     });
     // Persist retryable owner-index cleanup markers BEFORE the canonical PUT so
@@ -1310,6 +1322,7 @@ export class B2Catalog implements Catalog {
       const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
       purgeIdsToFinalize.add(id);
     }
+    const liveCandidates: { hash: string; key: string }[] = [];
     for (const entry of ownersListed.entries) {
       const hash = entry.key.slice(entry.key.lastIndexOf("_") + 1).toLowerCase();
       if (!HASH.test(hash)) {
@@ -1320,7 +1333,21 @@ export class B2Catalog implements Catalog {
       // older versions in versioned B2 buckets.
       if (entry.isDeleteMarker && entry.isLatest) {
         addStale(hash, entry.key);
+      } else if (!entry.isDeleteMarker && entry.isLatest) {
+        liveCandidates.push({ hash, key: entry.key });
       }
+    }
+    if (liveCandidates.length > 0) {
+      await mapWithConcurrency(liveCandidates, this.concurrency, async ({ hash, key }) => {
+        if (staleByHash.get(hash)?.has(key)) return;
+        const rec = await this.get(hash);
+        const isCanonicalOwner = rec !== null &&
+          rec.owners.includes(normalizedOwner) &&
+          key === this.ownerKey(normalizedOwner, rec.uploaded, rec.hash);
+        if (!isCanonicalOwner) {
+          addStale(hash, key);
+        }
+      });
     }
     const pendingMalformedKeys: string[] = [];
     if (malformedToPurge.size > 0) {
