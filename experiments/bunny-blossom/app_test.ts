@@ -7316,3 +7316,114 @@ Deno.test("signed DELETE /<sha256> and DELETE /vanish reconcile CDN purge when C
     }
   }
 });
+
+Deno.test("SQL admin vanish and public owner listing enforce both column-only and body-only publication gates", async () => {
+  const ctx = await setup();
+  try {
+    const sk = generateSecretKey();
+    const pubkey = getPublicKey(sk);
+    const colOnlyHash = "a1".repeat(32);
+    const bodyOnlyHash = "b2".repeat(32);
+    const publicHash = "c3".repeat(32);
+    ctx.db.prepare(
+      "INSERT INTO blobs (hash, revision, status, held, gate, cleanup_pending, uploaded, body) VALUES (?, 1, 'pending', 0, ?, 0, ?, ?)",
+    ).run(
+      colOnlyHash,
+      "upload:col-only-gate",
+      1700000100,
+      JSON.stringify({
+        hash: colOnlyHash,
+        revision: 1,
+        size: 16,
+        type: "video/mp4",
+        uploaded: 1700000100,
+        owner: pubkey,
+        owners: [pubkey],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+    ctx.db.prepare(
+      "INSERT INTO blobs (hash, revision, status, held, gate, cleanup_pending, uploaded, body) VALUES (?, 1, 'pending', 0, NULL, 0, ?, ?)",
+    ).run(
+      bodyOnlyHash,
+      1700000200,
+      JSON.stringify({
+        hash: bodyOnlyHash,
+        revision: 1,
+        size: 16,
+        type: "video/mp4",
+        uploaded: 1700000200,
+        owner: pubkey,
+        owners: [pubkey],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "upload:body-only-gate",
+        cleanupPending: false,
+      }),
+    );
+    ctx.db.prepare(
+      "INSERT INTO blobs (hash, revision, status, held, gate, cleanup_pending, uploaded, body) VALUES (?, 1, 'active', 0, NULL, 0, ?, ?)",
+    ).run(
+      publicHash,
+      1700000300,
+      JSON.stringify({
+        hash: publicHash,
+        revision: 1,
+        size: 16,
+        type: "video/mp4",
+        uploaded: 1700000300,
+        owner: pubkey,
+        owners: [pubkey],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+    for (
+      const [h, ts] of [[colOnlyHash, 1700000100], [bodyOnlyHash, 1700000200], [
+        publicHash,
+        1700000300,
+      ]] as const
+    ) {
+      ctx.db.prepare("INSERT INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+        pubkey,
+        h,
+        ts,
+      );
+    }
+
+    // Public list must hide both column-only and body-only gated blobs.
+    const listRes = await ctx.app(new Request(`${ctx.origin}/list/${pubkey}`));
+    equal(listRes.status, 200);
+    const listed = (await listRes.json()) as Array<{ sha256: string }>;
+    equal(listed.map((item) => item.sha256), [publicHash]);
+
+    // Admin vanish must treat both column-only and body-only gated blobs as in-flight gates
+    // (pending, HTTP 202, NOT physically erased).
+    const vanishRes = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/vanish`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ctx.adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ pubkey }),
+      }),
+    );
+    equal(vanishRes.status, 202);
+    const vanishBody = await vanishRes.json();
+    equal(vanishBody.vanished, false);
+    equal(vanishBody.fully_deleted, 1);
+    equal(vanishBody.pending, 2);
+    equal(ctx.blobs.deletedPrefixes, [publicHash]);
+  } finally {
+    ctx.db.close();
+  }
+});

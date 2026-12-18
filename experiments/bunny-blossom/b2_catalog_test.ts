@@ -6105,24 +6105,19 @@ Deno.test("B2 global drain shares max budget across due jobs and finalizations a
   equal(second.attempted, 1);
   equal(objects.has(`purge_cleanup/${healthyOwner}/${"6".padStart(18, "0")}`), false);
 
-  // Pass 3 wraps back to the 5 failing markers and clears them once the failure resolves.
+  // Pass 3: even if account-specific vanish finishes failingOwner while
+  // purge_scan/purge_cleanup/cursor.json still points at failingOwner, terminal
+  // vanish clears the global cursor so no current pubkey reference survives.
   blockFailingOwner = false;
-  const third = await catalog.drainPurgeFinalizations(5);
-  equal(third.completed, 5);
-  equal(third.errors, 0);
-  equal(third.pending, 0);
-  equal(Array.from(objects.keys()).some((k) => k.startsWith("purge_cleanup/")), false);
-
-  // Mixed-queue shared max=1 budget: 1 due job + 1 residual finalization must never exceed max=1.
-  const dueHash = "9".repeat(64);
-  await catalog.enqueuePurge(dueHash, "moderation_purge", false, clock);
-  await seedMarker(`purge_cleanup/${healthyOwner}/${"7".padStart(18, "0")}`);
-  const adminToken = "synthetic-shared-budget-token";
-  const app = createApp({
+  await seedMarker(`purge_cleanup/${failingOwner}/${"1".padStart(18, "0")}`);
+  await seedMarker(`purge_cleanup/${healthyOwner}/${"6".padStart(18, "0")}`);
+  // Advance global cursor onto failingOwner again.
+  await catalog.drainPurgeFinalizations(1);
+  const vanishApp = createApp({
     origin: "https://media.invalid",
     catalog,
     writesEnabled: true,
-    secrets: { adminToken },
+    secrets: { adminToken: "synthetic-global-cursor-vanish-token" },
     now: () => clock,
     blobs: {
       read: () => Promise.resolve(new Response(null, { status: 404 })),
@@ -6131,29 +6126,108 @@ Deno.test("B2 global drain shares max budget across due jobs and finalizations a
     },
     purger: { purgeHash: () => Promise.resolve() },
   });
-  const drainOne = () =>
-    app(
+  const vanishFailing = await vanishApp(
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: "Bearer synthetic-global-cursor-vanish-token" },
+      body: JSON.stringify({ pubkey: failingOwner, reason: "gdpr" }),
+    }),
+  );
+  equal(vanishFailing.status, 200);
+  equal((await vanishFailing.json()).vanished, true);
+  // Global cursor must not retain failingOwner's pubkey after terminal 200.
+  const globalCursorBody = objects.get("purge_scan/purge_cleanup/cursor.json");
+  equal(globalCursorBody?.includes(failingOwner) ?? false, false);
+  // Clear the remaining healthy marker before mixed-queue tests.
+  await catalog.drainPurgeFinalizations(10);
+  equal(Array.from(objects.keys()).some((k) => k.startsWith("purge_cleanup/")), false);
+
+  // Mixed-queue shared max=1 budget across FRESH cold handler instances:
+  // 1 due job + 1 residual finalization must never exceed max=1 and must still
+  // give finalization a turn even when a fresh createApp handles each request.
+  const dueHash = "9".repeat(64);
+  await catalog.enqueuePurge(dueHash, "moderation_purge", false, clock);
+  await seedMarker(`purge_cleanup/${healthyOwner}/${"7".padStart(18, "0")}`);
+  const adminToken = "synthetic-shared-budget-token";
+  const purgedHashes: string[] = [];
+  const makeFreshDrainApp = () =>
+    createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken },
+      now: () => clock,
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+      },
+      purger: {
+        purgeHash: (h) => {
+          purgedHashes.push(h);
+          return Promise.resolve();
+        },
+      },
+    });
+  const drainOneCold = () =>
+    makeFreshDrainApp()(
       new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=1", {
         method: "POST",
         headers: { authorization: `Bearer ${adminToken}` },
       }),
     );
-  const r1 = await drainOne();
+  const r1 = await drainOneCold();
   equal(r1.status, 200);
   const b1 = await r1.json();
   equal(b1.result, 1);
   equal(b1.errors, 0);
 
-  // Even if another due job arrives continuously, the alternating turn gives finalization a turn
-  // while strictly honoring max=1.
+  // Even when a fresh handler runs and a new due job arrives continuously,
+  // durable cross-instance turn priority gives finalization its turn under max=1.
   const dueHash2 = "8".repeat(64);
   await catalog.enqueuePurge(dueHash2, "moderation_purge", false, clock);
-  const r2 = await drainOne();
+  const r2 = await drainOneCold();
   equal(r2.status, 200);
   const b2 = await r2.json();
   equal(b2.result, 1);
   equal(b2.errors, 0);
   equal(objects.has(`purge_cleanup/${healthyOwner}/${"7".padStart(18, "0")}`), false);
+
+  // Concurrent dispatch on max=2: pausing residual finalization must NOT delay
+  // CDN invalidation for an available due job slot.
+  await seedMarker(`purge_cleanup/${healthyOwner}/${"8".padStart(18, "0")}`);
+  let releaseFinalization!: () => void;
+  const finalizationGate = new Promise<void>((resolve) => {
+    releaseFinalization = resolve;
+  });
+  let finalizationStarted!: () => void;
+  const finalizationStartedPromise = new Promise<void>((resolve) => {
+    finalizationStarted = resolve;
+  });
+  const origDrainFin = catalog.drainPurgeFinalizations.bind(catalog);
+  catalog.drainPurgeFinalizations = async (limit, excludeIds) => {
+    finalizationStarted();
+    await finalizationGate;
+    return await origDrainFin(limit, excludeIds);
+  };
+  purgedHashes.length = 0;
+  const max2Promise = makeFreshDrainApp()(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain?max=2", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  await finalizationStartedPromise;
+  // Wait briefly for the due job's CDN purge to execute while finalization is still paused.
+  for (let i = 0; i < 20 && !purgedHashes.includes(dueHash2); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  equal(purgedHashes.includes(dueHash2), true);
+  releaseFinalization();
+  const max2Res = await max2Promise;
+  equal(max2Res.status, 200);
+  equal(await max2Res.json(), { result: 2, pending: 0, errors: 0, unknown: 0 });
+  catalog.drainPurgeFinalizations = origDrainFin;
 });
 
 Deno.test("B2 recent listing respects edge fetch budget across pending reservations and cleans withdrawn recent keys", async () => {
@@ -6326,4 +6400,41 @@ Deno.test("B2 recent listing respects edge fetch budget across pending reservati
     equal(cursor !== null, true);
   }
   equal(foundHash, published[published.length - 1]);
+
+  // 4. Noncanonical keys under recent/ must still emit resumable next_cursor values.
+  for (let i = 0; i < 60; i++) {
+    const put = await rawFetcher(
+      new Request(
+        `https://s3.us-west-004.backblazeb2.com/kv-bucket/recent/0000000000_noncanonical-${
+          String(i).padStart(3, "0")
+        }`,
+        { method: "PUT", body: "" },
+      ),
+    );
+    equal(put.status, 200);
+  }
+  // Seed 44 canonical pending keys sorting right before the noncanonical keys so the
+  // 45-fetch budget stops right at a noncanonical key.
+  cursor = null;
+  let reachedPublishedAfterNoncanonical = false;
+  for (let step = 0; step < 12; step++) {
+    fetches = 0;
+    const qs = cursor ? `?limit=1&cursor=${encodeURIComponent(cursor)}` : "?limit=1";
+    const res = await app(
+      new Request(`https://media.invalid/admin/api/recent${qs}`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+    equal(res.status, 200);
+    equal(fetches <= 45, true);
+    const body = await res.json() as { blobs: { hash: string }[]; next_cursor?: string };
+    if (body.blobs.length > 0) {
+      equal(body.blobs[0].hash, published[published.length - 1]);
+      reachedPublishedAfterNoncanonical = true;
+      break;
+    }
+    cursor = body.next_cursor ?? null;
+    equal(cursor !== null, true);
+  }
+  equal(reachedPublishedAfterNoncanonical, true);
 });

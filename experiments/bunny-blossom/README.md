@@ -140,20 +140,22 @@ parity gates:**
   `vanish_cursor_writers/` / `recent/` / `writers/` / `purge_writers/` / `purge_scan/` keys) leaves
   non-current versions in a versioned B2 KV bucket that can still link a vanished account to prior
   hashes, and `owner_generation/<owner>`, expired `owner_writes/<owner>/*` and
-  `vanish_cursor_writers/<owner>/*` intent/claim keys (when best-effort cleanup fails), and
-  `purge_scan/vanish/<owner>/cursor.json` (when concurrent acknowledgements empty the queue) can
-  remain as current account-scoped keys even on single-version storage. In addition, because
+  `vanish_cursor_writers/<owner>/*` intent/claim keys (when best-effort cleanup fails),
+  `purge_scan/vanish/<owner>/cursor.json` (when concurrent acknowledgements empty the queue), and
+  `purge_scan/purge_cleanup/cursor.json` (if a concurrent global drain checkpoints on that account)
+  can remain as current account-linked keys even on single-version storage. In addition, because
   Backblaze B2's S3 API lacks server-side conditional fencing tokens on `PutObject` (unlike
   `SqlCatalog`'s token-qualified conditional SQL `UPDATE`/`DELETE`), a `B2Catalog` HTTP `PUT` (such
   as `purge_cleanup/` or `vanish_cursor/`) delayed beyond the 120-second writer lease expiry can
   land after a competing retry takes over and returns `200 vanished: true`. Keep production
   `B2Catalog` vanish cutover blocked until storage-enforced fencing or durable reconciliation for
   uncertain writes, fenced cleanup of `owner_generation/<owner>`, expired `owner_writes/<owner>/*`
-  and `vanish_cursor_writers/<owner>/*`, and `purge_scan/vanish/<owner>/cursor.json`, plus
-  non-current `blob/` and auxiliary KV version cleanup are implemented and verified for both
-  historical and future writes (or production uses `SqlCatalog`; verified single-version KV storage
-  with reconciled historical metadata avoids non-current version history only and still requires the
-  current-key cleanup and uncertain-write fencing), preserving holds and audit obligations.
+  and `vanish_cursor_writers/<owner>/*`, `purge_scan/vanish/<owner>/cursor.json`, and
+  `purge_scan/purge_cleanup/cursor.json`, plus non-current `blob/` and auxiliary KV version cleanup
+  are implemented and verified for both historical and future writes (or production uses
+  `SqlCatalog`; verified single-version KV storage with reconciled historical metadata avoids
+  non-current version history only and still requires the current-key cleanup and uncertain-write
+  fencing), preserving holds and audit obligations.
 - **Runtime subrequest and concurrency budgets (all catalogs):** Bunny Edge Scripting enforces a
   50-total-subrequest ceiling per inbound request and queues excess above 10 concurrent fetches
   FIFO. Multi-step catalog operations (`B2Catalog` S3 calls or `SqlCatalog` queries), B2 Native
@@ -418,11 +420,11 @@ adapter before cutting over canonical `media.divine.video` DNS.
   production `POST /admin/api/vanish` cutover.
 - B2 KV catalog storage-enforced uncertain-write fencing (or durable reconciliation), fenced cleanup
   of `owner_generation/<owner>`, expired `owner_writes/<owner>/*` and
-  `vanish_cursor_writers/<owner>/*`, and `purge_scan/vanish/<owner>/cursor.json`, plus non-current
-  version cleanup for `blob/<hash>.json` and auxiliary KV keys when using `B2Catalog` (or use
-  `SqlCatalog`; verified single-version KV storage with reconciled historical metadata avoids
-  non-current version history only and still requires the current-key cleanup and uncertain-write
-  fencing).
+  `vanish_cursor_writers/<owner>/*`, `purge_scan/vanish/<owner>/cursor.json`, and
+  `purge_scan/purge_cleanup/cursor.json`, plus non-current version cleanup for `blob/<hash>.json`
+  and auxiliary KV keys when using `B2Catalog` (or use `SqlCatalog`; verified single-version KV
+  storage with reconciled historical metadata avoids non-current version history only and still
+  requires the current-key cleanup and uncertain-write fencing).
 - End-to-end subrequest, concurrency, and wall-clock budget validation for admin vanish and purge
   drain within Bunny Edge Scripting limits (50 total subrequests / 10 concurrent fetches FIFO across
   catalog, B2 Native per-version deletes, and CDN purges), or a dedicated higher-limit erasure

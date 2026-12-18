@@ -243,6 +243,8 @@ export interface Catalog {
     limit: number,
     excludeIds?: ReadonlySet<string>,
   ): Promise<{ completed: number; pending: number; errors: number; attempted: number }>;
+  /** Durable cross-instance turn selector when global drain has a single-item budget. */
+  nextDrainTurn?(): Promise<"due" | "finalizations">;
 }
 
 /** The storage service explicitly refused the write. Timeouts are not rejections. */

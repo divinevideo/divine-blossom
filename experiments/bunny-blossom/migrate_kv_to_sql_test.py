@@ -57,6 +57,39 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 )
             db.executescript(schema)
 
+    def test_vanish_preflight_flags_column_and_body_gate_disagreements(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        schema = Path(__file__).with_name("schema.sql").read_text()
+        db.executescript(schema)
+        gate = "00000000-0000-4000-8000-000000000001"
+        other_gate = "00000000-0000-4000-8000-000000000002"
+        col_only = "a" * 64
+        body_only = "b" * 64
+        mismatched = "d" * 64
+        consistent_gated = "e" * 64
+        consistent_ungated = "f" * 64
+        rows = [
+            (col_only, gate, {"gate": None, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
+            (body_only, None, {"gate": gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
+            (mismatched, gate, {"gate": other_gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
+            (consistent_gated, gate, {"gate": gate, "owner": OWNER, "owners": [OWNER], "status": "pending"}),
+            (consistent_ungated, None, {"gate": None, "owner": OWNER, "owners": [OWNER], "status": "active"}),
+        ]
+        db.executemany(
+            "INSERT INTO blobs(hash, revision, status, gate, cleanup_pending, body) VALUES (?, 1, ?, ?, 0, ?)",
+            [(h, body["status"], g, json.dumps(body)) for h, g, body in rows],
+        )
+        db.executemany(
+            "INSERT INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, 1700000000)",
+            [(OWNER, h) for h, _, _ in rows],
+        )
+        preflight = Path(__file__).with_name("preflight_vanish.sql").read_text()
+        self.assertCountEqual(
+            db.execute(preflight).fetchall(),
+            [(col_only,), (body_only,), (mismatched,)],
+        )
+
     def test_parse_unix_ts(self) -> None:
         self.assertEqual(parse_unix_ts(1700000000), 1700000000)
         self.assertEqual(parse_unix_ts("2026-11-21T06:34:42Z"), 1795242882)

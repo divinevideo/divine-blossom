@@ -1106,7 +1106,11 @@ export class B2Catalog implements Catalog {
     cursor: string | null = null,
   ): Promise<{ items: BlobRecord[]; nextCursor: string | null }> {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
-    if (cursor !== null && !/^recent\/\d{10}_[0-9a-f]{64}$/.test(cursor)) {
+    if (
+      cursor !== null &&
+      (!cursor.startsWith("recent/") || cursor.length <= "recent/".length || cursor.length > 512 ||
+        /[\r\n\0]/.test(cursor))
+    ) {
       throw new Error("invalid cursor");
     }
     // Keep total storage requests strictly within Bunny Edge Scripting's
@@ -1693,6 +1697,15 @@ export class B2Catalog implements Catalog {
     return items.filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
   }
 
+  async nextDrainTurn(): Promise<"due" | "finalizations"> {
+    const turnKey = "purge_scan/drain_turn.txt";
+    const current = (await this.getText(turnKey))?.trim();
+    const turn: "due" | "finalizations" = current === "finalizations" ? "finalizations" : "due";
+    const next = turn === "due" ? "finalizations" : "due";
+    await this.putBytes(turnKey, next, "text/plain").catch(() => {});
+    return turn;
+  }
+
   async drainPurgeFinalizations(
     limit: number,
     excludeIds?: ReadonlySet<string>,
@@ -1763,7 +1776,7 @@ export class B2Catalog implements Catalog {
     const selected = Array.from(targets.values());
     await mapWithConcurrency(
       selected,
-      Math.min(this.concurrency, 4),
+      Math.min(this.concurrency, Math.max(1, Math.min(bounded, 4))),
       async ({ owner, id }) => {
         try {
           await this.completePurge(id, owner);
@@ -2183,6 +2196,18 @@ export class B2Catalog implements Catalog {
       if (nextCursor === null && nextVersionCursor === null) {
         if (!await this.purgeObjectVersions(key, deadline)) {
           throw new Error("incomplete vanish cursor version cleanup");
+        }
+        // Also clear the global purge_cleanup scan cursor if its current keyMarker
+        // references this vanished account so terminal 200 retains no current pubkey link.
+        const globalCleanupCursorKey = "purge_scan/purge_cleanup/cursor.json";
+        const globalCursor = await this.getJson<{ keyMarker?: string }>(globalCleanupCursorKey);
+        if (
+          typeof globalCursor?.keyMarker === "string" &&
+          globalCursor.keyMarker.startsWith(`purge_cleanup/${normalizedOwner}/`)
+        ) {
+          if (!await this.purgeObjectVersions(globalCleanupCursorKey, deadline)) {
+            throw new Error("incomplete global finalization cursor cleanup");
+          }
         }
         return;
       }

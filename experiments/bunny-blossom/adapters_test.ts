@@ -710,7 +710,8 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
       }),
       true,
     );
-    // Simulate an upgraded catalog row where blobs.gate column is NULL but body JSON has a gate.
+    // Simulate an upgraded catalog row where blobs.gate column is NULL but body JSON has a gate,
+    // and its inverse where blobs.gate has a pending gate while body JSON gate is NULL.
     db.prepare(
       `INSERT INTO blobs (hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner, gate, cleanup_pending, body)
        VALUES (?, 1, 'pending', 0, 0, 10, 'image/jpeg', 1700000500, ?, NULL, 0, ?)`,
@@ -731,7 +732,62 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
         cleanupPending: false,
       }),
     );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      bodyOnlyGateHash,
+      1700000500,
+    );
+    const colOnlyGateHash = "7".repeat(64);
+    db.prepare(
+      `INSERT INTO blobs (hash, revision, status, age_restricted, held, size, mime_type, uploaded, owner, gate, cleanup_pending, body)
+       VALUES (?, 1, 'pending', 0, 0, 10, 'image/jpeg', 1700000600, ?, 'upload:col-only-gate', 0, ?)`,
+    ).run(
+      colOnlyGateHash,
+      OWNER,
+      JSON.stringify({
+        hash: colOnlyGateHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000600,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+    );
+    db.prepare("INSERT OR IGNORE INTO blob_owners (owner, hash, uploaded) VALUES (?, ?, ?)").run(
+      OWNER,
+      colOnlyGateHash,
+      1700000600,
+    );
+    // Visibility queries (recent, public/owner list, users) must hide BOTH gate representations.
     equal((await sqlCatalog.recent(1)).map((r) => r.hash), [pubHash]);
+    equal((await sqlCatalog.list(OWNER, 10)).items.map((r) => r.hash), [pubHash]);
+    equal(
+      (await sqlCatalog.list(OWNER, 10, null, { includeRestricted: true })).items.map((r) =>
+        r.hash
+      ),
+      [pubHash],
+    );
+    equal(await sqlCatalog.users(10), [{
+      pubkey: OWNER,
+      blob_count: 1,
+      latest_uploaded: 1700000200,
+    }]);
+    // Destructive/vanish reads (get + includeAllOwned list) must preserve column-only gates too.
+    equal((await sqlCatalog.get(colOnlyGateHash))?.gate, "upload:col-only-gate");
+    const allOwned = await sqlCatalog.list(OWNER, 10, null, { includeAllOwned: true });
+    equal(
+      allOwned.items.find((r) => r.hash === colOnlyGateHash)?.gate,
+      "upload:col-only-gate",
+    );
+    equal(
+      allOwned.items.find((r) => r.hash === bodyOnlyGateHash)?.gate,
+      "upload:legacy-body-gate",
+    );
   } finally {
     db.close();
   }

@@ -2919,40 +2919,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let completed = 0;
       let deferred = 0;
       let errors = 0;
-      let remainingBudget = limit;
       const failedDrainIds = new Set<string>();
-      const finalizeFirst = Boolean(config.catalog.drainPurgeFinalizations) &&
-        drainFinalizationsFirst;
-      if (config.catalog.drainPurgeFinalizations) {
-        drainFinalizationsFirst = !drainFinalizationsFirst;
-      }
-      if (finalizeFirst && config.catalog.drainPurgeFinalizations) {
-        const finalizationAllowance = Math.max(1, Math.ceil(limit / 2));
-        try {
-          const finalized = await config.catalog.drainPurgeFinalizations(finalizationAllowance);
-          completed += finalized.completed;
-          deferred += finalized.pending;
-          errors += finalized.errors;
-          remainingBudget = Math.max(0, remainingBudget - finalized.attempted);
-        } catch {
-          errors++;
-          deferred++;
-        }
-      }
-      if (remainingBudget > 0) {
-        let due: PurgeItem[];
-        try {
-          due = await config.catalog.listDuePurges(now(), remainingBudget);
-        } catch {
-          return jsonResp(503, {
-            result: completed,
-            pending: deferred,
-            errors: errors + 1,
-            unknown: 0,
-          });
-        }
-        const drained = await runPurgeBatch(due);
-        remainingBudget = Math.max(0, remainingBudget - drained.length);
+
+      const recordDrained = (
+        drained: Awaited<ReturnType<typeof runPurgeBatch>>,
+      ) => {
         for (const { item, outcome } of drained) {
           if (outcome === "completed" || outcome === "superseded") {
             completed++;
@@ -2964,19 +2935,167 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             deferred++;
           }
         }
-      }
-      if (!finalizeFirst && remainingBudget > 0 && config.catalog.drainPurgeFinalizations) {
+      };
+
+      const hasFinalizations = Boolean(config.catalog.drainPurgeFinalizations);
+      if (!hasFinalizations) {
+        let due: PurgeItem[];
         try {
-          const finalized = await config.catalog.drainPurgeFinalizations(
-            remainingBudget,
-            failedDrainIds,
-          );
+          due = await config.catalog.listDuePurges(now(), limit);
+        } catch {
+          return jsonResp(503, { result: 0, pending: 0, errors: 1, unknown: 0 });
+        }
+        recordDrained(await runPurgeBatch(due));
+        return jsonResp(200, { result: completed, pending: deferred, errors, unknown: 0 });
+      }
+
+      if (limit === 1) {
+        // Persist turn priority across cold handler instances when only one work
+        // slot is requested so neither queue can starve the other.
+        let turn: "due" | "finalizations";
+        if (config.catalog.nextDrainTurn) {
+          turn = await config.catalog.nextDrainTurn().catch(() => {
+            const fallback = drainFinalizationsFirst ? "finalizations" : "due";
+            drainFinalizationsFirst = !drainFinalizationsFirst;
+            return fallback;
+          });
+        } else {
+          turn = drainFinalizationsFirst ? "finalizations" : "due";
+          drainFinalizationsFirst = !drainFinalizationsFirst;
+        }
+        let remainingBudget = 1;
+        if (turn === "finalizations") {
+          try {
+            const finalized = await config.catalog.drainPurgeFinalizations!(1);
+            completed += finalized.completed;
+            deferred += finalized.pending;
+            errors += finalized.errors;
+            remainingBudget = Math.max(0, remainingBudget - finalized.attempted);
+          } catch {
+            errors++;
+            deferred++;
+            remainingBudget = 0;
+          }
+        }
+        if (remainingBudget > 0) {
+          let due: PurgeItem[];
+          try {
+            due = await config.catalog.listDuePurges(now(), 1);
+          } catch {
+            return jsonResp(503, {
+              result: completed,
+              pending: deferred,
+              errors: errors + 1,
+              unknown: 0,
+            });
+          }
+          const drained = await runPurgeBatch(due);
+          remainingBudget = Math.max(0, remainingBudget - drained.length);
+          recordDrained(drained);
+        }
+        if (turn === "due" && remainingBudget > 0) {
+          try {
+            const finalized = await config.catalog.drainPurgeFinalizations!(1, failedDrainIds);
+            completed += finalized.completed;
+            deferred += finalized.pending;
+            errors += finalized.errors;
+          } catch {
+            errors++;
+            deferred++;
+          }
+        }
+        return jsonResp(200, { result: completed, pending: deferred, errors, unknown: 0 });
+      }
+
+      // Reserve separate allowances up front for limit >= 2 and dispatch due jobs
+      // concurrently with residual finalizations so blocked finalization cleanup
+      // never delays prompt CDN invalidation, while keeping combined concurrency <= 4.
+      const finAllowance = limit <= 5 ? 1 : Math.min(2, Math.floor(limit / 3));
+      const dueAllowance = limit - finAllowance;
+      const dueConcurrency = Math.max(1, 4 - finAllowance);
+      let dueListFailed = false;
+      let due: PurgeItem[] = [];
+      try {
+        due = await config.catalog.listDuePurges(now(), dueAllowance);
+      } catch {
+        dueListFailed = true;
+      }
+
+      if (!dueListFailed && due.length === 0) {
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations!(limit);
           completed += finalized.completed;
           deferred += finalized.pending;
           errors += finalized.errors;
         } catch {
           errors++;
           deferred++;
+        }
+        return jsonResp(200, {
+          result: completed,
+          pending: deferred,
+          errors,
+          unknown: 0,
+        });
+      }
+
+      const dueIds = new Set(due.map((item) => String(item.id)));
+      let dueAttempted = 0;
+      let finAttempted = 0;
+
+      const dueTask = due.length > 0
+        ? (async () => {
+          const drained = await runPurgeBatch(due, undefined, undefined, dueConcurrency);
+          dueAttempted = drained.length;
+          recordDrained(drained);
+        })()
+        : Promise.resolve();
+
+      const finTask = (async () => {
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations!(finAllowance, dueIds);
+          completed += finalized.completed;
+          deferred += finalized.pending;
+          errors += finalized.errors;
+          finAttempted = finalized.attempted;
+        } catch {
+          errors++;
+          deferred++;
+          finAttempted = finAllowance;
+        }
+      })();
+
+      await Promise.all([dueTask, finTask]);
+      if (dueListFailed) {
+        return jsonResp(503, {
+          result: completed,
+          pending: deferred,
+          errors: errors + 1,
+          unknown: 0,
+        });
+      }
+
+      // If residual finalizations were empty, let due jobs use the remaining budget
+      // without exceeding `limit` total work items or re-attempting just-failed IDs.
+      const remainingBudget = Math.max(0, limit - dueAttempted - finAttempted);
+      if (remainingBudget > 0 && finAttempted === 0 && dueAttempted === dueAllowance) {
+        try {
+          const moreDue = (await config.catalog.listDuePurges(
+            now(),
+            remainingBudget + failedDrainIds.size,
+          ))
+            .filter((item) => !failedDrainIds.has(String(item.id)))
+            .slice(0, remainingBudget);
+          if (moreDue.length > 0) {
+            recordDrained(await runPurgeBatch(moreDue));
+          }
+        } catch {
+          return jsonResp(503, {
+            result: completed,
+            pending: deferred,
+            errors: errors + 1,
+            unknown: 0,
+          });
         }
       }
       return jsonResp(200, {

@@ -252,6 +252,17 @@ export interface SqlExecutor {
  * Primary SQL catalog compatible with Bunny Database, Turso/libSQL, or any libSQL-over-HTTPS primary.
  * Maintains an indexed `blob_owners` join table for O(log N) cursor-paginated listings.
  */
+function decodeSqlRow(body: unknown, colGate: unknown, expectedHash?: string): BlobRecord {
+  const rec = decodeRecord(body, expectedHash);
+  if (typeof colGate === "string" && colGate.length > 0 && !rec.gate) {
+    return { ...rec, gate: colGate };
+  }
+  return rec;
+}
+
+const SQL_UNGATED_CLAUSE =
+  "(b.gate IS NULL OR b.gate = '') AND (json_extract(b.body, '$.gate') IS NULL OR json_extract(b.body, '$.gate') = '')";
+
 export class SqlCatalog implements Catalog {
   private readonly client: SqlExecutor;
 
@@ -266,10 +277,12 @@ export class SqlCatalog implements Catalog {
 
   async get(hash: string): Promise<BlobRecord | null> {
     const result = await this.client.execute({
-      sql: "SELECT body FROM blobs WHERE hash = ?",
+      sql: "SELECT body, gate FROM blobs WHERE hash = ?",
       args: [hash.toLowerCase()],
     });
-    return result.rows.length ? decodeRecord(result.rows[0].body, hash.toLowerCase()) : null;
+    return result.rows.length
+      ? decodeSqlRow(result.rows[0].body, result.rows[0].gate, hash.toLowerCase())
+      : null;
   }
 
   async cas(
@@ -422,11 +435,11 @@ export class SqlCatalog implements Catalog {
       : options?.includeRestricted
       ? `b.status NOT IN ('deleted', 'banned')
           AND b.held = 0
-          AND b.gate IS NULL
+          AND ${SQL_UNGATED_CLAUSE}
           ${quarantineFilter}`
       : `b.status NOT IN ('deleted', 'banned', 'restricted')
           AND b.held = 0
-          AND b.gate IS NULL
+          AND ${SQL_UNGATED_CLAUSE}
           ${quarantineFilter}`;
     let sql: string;
     let args: (string | number | null)[];
@@ -439,7 +452,7 @@ export class SqlCatalog implements Catalog {
       if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !HASH.test(lastHash)) {
         throw new Error("invalid cursor");
       }
-      sql = `SELECT b.body FROM blob_owners o
+      sql = `SELECT b.body, b.gate FROM blob_owners o
         INNER JOIN blobs b ON b.hash = o.hash
         WHERE o.owner = ?
           AND ${visibilityClause}
@@ -448,7 +461,7 @@ export class SqlCatalog implements Catalog {
         LIMIT ?`;
       args = [normalizedOwner, ts, ts, lastHash, bounded + 1];
     } else {
-      sql = `SELECT b.body FROM blob_owners o
+      sql = `SELECT b.body, b.gate FROM blob_owners o
         INNER JOIN blobs b ON b.hash = o.hash
         WHERE o.owner = ?
           AND ${visibilityClause}
@@ -460,7 +473,7 @@ export class SqlCatalog implements Catalog {
     const result = await this.client.execute({ sql, args });
     const hasMore = result.rows.length > bounded;
     const sliced = hasMore ? result.rows.slice(0, bounded) : result.rows;
-    const items = sliced.map((r) => decodeRecord(r.body));
+    const items = sliced.map((r) => decodeSqlRow(r.body, r.gate));
     const last = items[items.length - 1];
     const nextCursor = hasMore && last ? `${last.uploaded}:${last.hash}` : null;
     return { items, nextCursor };
@@ -469,13 +482,12 @@ export class SqlCatalog implements Catalog {
   async recent(limit: number): Promise<BlobRecord[]> {
     const bounded = Math.max(1, Math.min(limit, 200));
     const result = await this.client.execute({
-      sql: `SELECT body FROM blobs
-        WHERE (gate IS NULL OR gate = '')
-          AND (json_extract(body, '$.gate') IS NULL OR json_extract(body, '$.gate') = '')
-        ORDER BY uploaded DESC, hash ASC LIMIT ?`,
+      sql: `SELECT b.body, b.gate FROM blobs b
+        WHERE ${SQL_UNGATED_CLAUSE}
+        ORDER BY b.uploaded DESC, b.hash ASC LIMIT ?`,
       args: [bounded],
     });
-    return result.rows.map((r) => decodeRecord(r.body));
+    return result.rows.map((r) => decodeSqlRow(r.body, r.gate));
   }
 
   async stats(): Promise<GlobalStats> {
@@ -510,7 +522,7 @@ export class SqlCatalog implements Catalog {
         INNER JOIN blobs b ON b.hash = o.hash
         WHERE b.status NOT IN ('deleted', 'banned')
           AND b.held = 0
-          AND b.gate IS NULL
+          AND ${SQL_UNGATED_CLAUSE}
         GROUP BY o.owner
         ORDER BY blob_count DESC, latest_uploaded DESC
         LIMIT ?`,
@@ -1580,6 +1592,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.drainPurgeFinalizations
       ? this.primary.drainPurgeFinalizations(limit, excludeIds)
       : Promise.resolve({ completed: 0, pending: 0, errors: 0, attempted: 0 });
+  }
+
+  nextDrainTurn(): Promise<"due" | "finalizations"> {
+    return this.primary.nextDrainTurn ? this.primary.nextDrainTurn() : Promise.resolve("due");
   }
 
   listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
