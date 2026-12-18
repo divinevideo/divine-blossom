@@ -4108,6 +4108,42 @@ fn trigger_moderation_scan(sha256: &str, pubkey: &str) {
     }
 }
 
+/// Attach an inline upload to the stored record for its bytes. The record's
+/// owner, status and moderation state stay as they are.
+fn reuse_inline_upload_record(
+    mut metadata: BlobMetadata,
+    hash: &str,
+    uploader: &str,
+    encoding_requested: bool,
+    base_url: &str,
+) -> Result<Response> {
+    if !encoding_requested && metadata.video_encoding_allowed {
+        // The restriction reads the record again. A refusal seen there stops
+        // the re-upload before anything is written or attached.
+        let (outcome, restricted) =
+            crate::metadata::restrict_video_encoding_for_upload(hash, uploader)?;
+        upload_eligibility_result(hash, uploader, outcome)?;
+        metadata = restricted;
+    }
+
+    // Add re-uploader to their list and refs (best effort)
+    let _ = add_to_user_list(uploader, hash);
+    let _ = add_to_blob_refs(hash, uploader);
+
+    // An unset transcript status already permits dispatch. Let the shared
+    // trigger record progress after dispatch instead of writing a snapshot.
+    eagerly_trigger_transcription_if_needed(
+        hash,
+        uploader,
+        &metadata.mime_type,
+        metadata.transcript_status,
+    );
+    let descriptor = metadata.to_descriptor(base_url);
+    let mut resp = json_response(StatusCode::OK, &descriptor);
+    add_cors_headers(&mut resp);
+    Ok(resp)
+}
+
 /// PUT /upload - Upload blob
 fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     // Validate auth
@@ -4185,37 +4221,18 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
     hasher.update(&body_bytes);
     let hash = hex::encode(hasher.finalize());
 
-    let _ = require_upload_eligible(&hash, &auth.pubkey)?;
+    let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
 
-    // TODO(#240): Check if blob already exists (first-uploader-wins) on this inline GCS path
-    if storage::blob_exists_in_gcs(&hash)? {
-        // Return existing blob descriptor but track this re-uploader
-        if let Some(mut metadata) = get_blob_metadata(&hash)? {
-            if !encoding_requested && metadata.video_encoding_allowed {
-                metadata = crate::metadata::restrict_video_encoding(&hash)?;
-            }
-
-            // Add re-uploader to their list and refs (best effort)
-            let _ = add_to_user_list(&auth.pubkey, &hash);
-            let _ = add_to_blob_refs(&hash, &auth.pubkey);
-
-            if is_transcribable_mime_type(&metadata.mime_type)
-                && metadata.transcript_status.is_none()
-            {
-                metadata.transcript_status = Some(TranscriptStatus::Pending);
-                let _ = put_blob_metadata(&metadata);
-            }
-            eagerly_trigger_transcription_if_needed(
-                &hash,
-                &auth.pubkey,
-                &metadata.mime_type,
-                metadata.transcript_status,
-            );
-            let descriptor = metadata.to_descriptor(&base_url);
-            let mut resp = json_response(StatusCode::OK, &descriptor);
-            add_cors_headers(&mut resp);
-            return Ok(resp);
-        }
+    // Reuse the record checked by upload eligibility to preserve ownership
+    // and moderation state even when GCS cannot confirm the object exists.
+    if let Some(metadata) = existing_metadata {
+        return reuse_inline_upload_record(
+            metadata,
+            &hash,
+            &auth.pubkey,
+            encoding_requested,
+            &base_url,
+        );
     }
 
     // Upload to GCS (with owner metadata for durability)
@@ -4267,7 +4284,19 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         transcript_generation: None,
     };
 
-    put_blob_metadata(&metadata)?;
+    // A record can appear after the eligibility check, for example from a
+    // concurrent first upload of the same bytes. Keep it rather than replace
+    // its owner and status, and treat this upload as a re-upload of it.
+    if let Some(published) = crate::metadata::create_blob_metadata(&metadata)? {
+        let published = require_published_record_eligible(&hash, &auth.pubkey, published)?;
+        return reuse_inline_upload_record(
+            published,
+            &hash,
+            &auth.pubkey,
+            encoding_requested,
+            &base_url,
+        );
+    }
 
     // Add to user's list and refs
     add_to_user_list(&auth.pubkey, &hash)?;
@@ -4845,17 +4874,60 @@ fn refuse_completion_after_vanish_drain(uploader: &str) -> Result<()> {
 /// non-owner restricted media share one refusal so the reason never leaks.
 /// Every refusal is logged so repeat re-uploads of hidden media are visible.
 fn require_upload_eligible(hash: &str, uploader: &str) -> Result<Option<BlobMetadata>> {
-    use blossom_core::upload_eligibility::{
-        existing_blob_upload_eligibility, UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE,
-    };
+    use blossom_core::upload_eligibility::existing_blob_upload_eligibility;
     let hash = hash.to_ascii_lowercase();
     let tombstoned = get_tombstone(&hash)?.is_some();
     let (metadata, quarantined) =
         crate::metadata::get_blob_metadata_uncached_with_hold_state(&hash)?;
     let outcome =
         existing_blob_upload_eligibility(metadata.as_ref(), tombstoned, quarantined, uploader);
+    upload_eligibility_result(&hash, uploader, outcome)?;
+    Ok(metadata)
+}
+
+/// Judge a record that appeared after `require_upload_eligible` by the same
+/// rules before an upload reuses it.
+fn require_published_record_eligible(
+    hash: &str,
+    uploader: &str,
+    published: BlobMetadata,
+) -> Result<BlobMetadata> {
+    use blossom_core::upload_eligibility::{existing_blob_upload_eligibility, UploadEligibility};
+    let hash = hash.to_ascii_lowercase();
+    // Tombstones, quarantine holds, and this edge's copy of the record.
+    let current = require_upload_eligible(&hash, uploader)?;
+    // Publication may have read the record at the KV origin, newer than this
+    // edge's copy, so the published record must allow the upload as well.
+    let outcome = existing_blob_upload_eligibility(Some(&published), false, false, uploader);
+    upload_eligibility_result(&hash, uploader, outcome)?;
+    if let Some(metadata) = current {
+        return Ok(metadata);
+    }
+    // This edge has no record although publication just found one: it has not
+    // arrived yet, or it changed or was erased since. Every state read now at
+    // the KV origin and this edge must allow the upload too; a fence refuses.
+    let mut freshest = None;
+    for observed in crate::metadata::observed_blob_metadata(&hash)? {
+        let outcome = match &observed {
+            Some(record) => existing_blob_upload_eligibility(Some(record), false, false, uploader),
+            None => UploadEligibility::Deleted,
+        };
+        upload_eligibility_result(&hash, uploader, outcome)?;
+        if freshest.is_none() {
+            freshest = observed;
+        }
+    }
+    Ok(freshest.unwrap_or(published))
+}
+
+fn upload_eligibility_result(
+    hash: &str,
+    uploader: &str,
+    outcome: blossom_core::upload_eligibility::UploadEligibility,
+) -> Result<()> {
+    use blossom_core::upload_eligibility::{UploadEligibility, DELETED_MESSAGE, REFUSED_MESSAGE};
     let message = match outcome {
-        UploadEligibility::Allowed => return Ok(metadata),
+        UploadEligibility::Allowed => return Ok(()),
         UploadEligibility::Refused => REFUSED_MESSAGE,
         UploadEligibility::Deleted => DELETED_MESSAGE,
     };

@@ -105,6 +105,252 @@ fn canonical_upload_routing_contract() {
         );
         return;
     }
+    if case == "inline_existing_record_gcs_missing" || case == "inline_existing_record_gcs_error" {
+        // The stored record, not what GCS reports, says these bytes are held.
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let store = crate::metadata::open_store().unwrap();
+        let key = format!("blob:{hash}");
+        let refs_key = format!("refs:{hash}");
+        let uploader = upload_request_pubkey();
+        let list_key = format!("list:{uploader}");
+        let other_owner = "b".repeat(64);
+        for (owner, status, mime_type, allowed) in [
+            (other_owner.as_str(), "banned", "image/jpeg", false),
+            (other_owner.as_str(), "deleted", "image/jpeg", false),
+            (other_owner.as_str(), "restricted", "image/jpeg", false),
+            (other_owner.as_str(), "active", "image/jpeg", true),
+            (other_owner.as_str(), "pending", "image/jpeg", true),
+            (other_owner.as_str(), "age_restricted", "image/jpeg", true),
+            (uploader.as_str(), "restricted", "image/jpeg", true),
+            // No transcoder backend is configured. Dispatch failure must
+            // leave a legacy audio record eligible for a later retry.
+            (other_owner.as_str(), "active", "audio/mpeg", true),
+        ] {
+            let value = serde_json::json!({
+                "sha256": hash, "size": 15, "type": mime_type,
+                "uploaded": "2026-01-01T00:00:00Z", "owner": owner, "status": status
+            })
+            .to_string();
+            store.insert(&key, value.as_str()).unwrap();
+            let generation = store.lookup(&key).unwrap().current_generation();
+            let mut record =
+                UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+            let request = upload_request(true).with_set_header("Content-Type", mime_type);
+            let result = handle_upload(request, &mut record);
+            let mut after = store.lookup(&key).unwrap();
+            assert_eq!(
+                after.current_generation(),
+                generation,
+                "{status} {mime_type} record owned by {owner} must not be rewritten"
+            );
+            assert_eq!(after.take_body().into_string(), value);
+            let refs = crate::metadata::get_blob_refs(&hash).unwrap();
+            let listed = crate::metadata::get_user_blobs(&uploader)
+                .unwrap()
+                .contains(&hash);
+            if allowed {
+                let mut resp = result.unwrap();
+                assert_eq!(resp.get_status(), StatusCode::OK, "{status} reupload");
+                let descriptor: blossom::BlobDescriptor =
+                    serde_json::from_str(&resp.take_body().into_string()).unwrap();
+                assert_eq!(descriptor.sha256, hash);
+                assert_eq!(descriptor.uploaded, Some(1_767_225_600));
+                assert!(refs.contains(&uploader), "{status} reupload adds a ref");
+                assert!(listed, "{status} reupload lists the blob for the uploader");
+                // The next case must observe writes from its own upload.
+                store.delete(&refs_key).unwrap();
+                store.delete(&list_key).unwrap();
+            } else {
+                let error = result.expect_err("hidden or deleted media must refuse reupload");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
+                assert!(refs.is_empty(), "{status} refusal adds no ref");
+                assert!(!listed, "{status} refusal does not list the blob");
+            }
+        }
+        return;
+    }
+    if case == "inline_new_blob" {
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let mut record =
+            UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+        let resp = handle_upload(upload_request(true), &mut record).unwrap();
+        assert_eq!(resp.get_status(), StatusCode::CREATED);
+        let stored = crate::metadata::get_blob_metadata(&hash).unwrap().unwrap();
+        assert_eq!(stored.owner, upload_request_pubkey());
+        assert_eq!(stored.status, BlobStatus::Pending);
+        return;
+    }
+    if case == "inline_new_blob_competing_record" {
+        // Another upload records the same bytes after this one's eligibility
+        // check. Its record is kept and judged as a re-upload's would be.
+        let hash = hex::encode(Sha256::digest(b"synthetic image"));
+        let key = format!("blob:{hash}");
+        let uploader = upload_request_pubkey();
+        let other_owner = "b".repeat(64);
+        for (status, allowed) in [("banned", false), ("active", true)] {
+            let value = serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            })
+            .to_string();
+            let (hook_key, hook_value) = (key.clone(), value.clone());
+            crate::metadata::on_next_blob_create_for_test(move || {
+                crate::metadata::open_store()
+                    .unwrap()
+                    .insert(&hook_key, hook_value.as_str())
+                    .unwrap();
+            });
+            let mut record =
+                UploadLogRecord::new(UploadRoute::DirectPut, "synthetic-routing".into(), 0);
+            let result = handle_upload(upload_request(true), &mut record);
+            let store = crate::metadata::open_store().unwrap();
+            let mut after = store.lookup(&key).unwrap();
+            assert_eq!(
+                after.take_body().into_string(),
+                value,
+                "competing {status} record must be kept"
+            );
+            let refs = crate::metadata::get_blob_refs(&hash).unwrap();
+            let listed = crate::metadata::get_user_blobs(&uploader)
+                .unwrap()
+                .contains(&hash);
+            if allowed {
+                let mut resp = result.unwrap();
+                assert_eq!(
+                    resp.get_status(),
+                    StatusCode::OK,
+                    "{status} competing record"
+                );
+                let descriptor: blossom::BlobDescriptor =
+                    serde_json::from_str(&resp.take_body().into_string()).unwrap();
+                assert_eq!(descriptor.uploaded, Some(1_767_225_600));
+                assert!(
+                    refs.contains(&uploader),
+                    "{status} competing record adds a ref"
+                );
+                assert!(listed, "{status} competing record lists the blob");
+            } else {
+                let error = result.expect_err("a refused competing record must refuse the upload");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
+                assert!(refs.is_empty(), "{status} refusal adds no ref");
+                assert!(!listed, "{status} refusal does not list the blob");
+                // The next row starts again from no record.
+                store.delete(&key).unwrap();
+            }
+        }
+        // When this edge cannot read the published record yet, that record's
+        // own state decides.
+        crate::metadata::open_store().unwrap().delete(&key).unwrap();
+        for (status, allowed) in [
+            ("banned", false),
+            ("deleted", false),
+            ("restricted", false),
+            ("active", true),
+        ] {
+            let published: BlobMetadata = serde_json::from_value(serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            }))
+            .unwrap();
+            let result = require_published_record_eligible(&hash, &uploader, published);
+            if allowed {
+                assert_eq!(
+                    result.unwrap().owner,
+                    other_owner,
+                    "{status} published record"
+                );
+            } else {
+                let error = result.expect_err("a refused published record must refuse the upload");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{status}");
+            }
+        }
+        let record = |status: &str| {
+            serde_json::json!({
+                "sha256": hash, "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": other_owner, "status": status
+            })
+        };
+        // Publication can read a newer record than this edge holds. A refusal
+        // in the published record wins over an older allowed copy here.
+        let store = crate::metadata::open_store().unwrap();
+        store
+            .insert(&key, record("active").to_string().as_str())
+            .unwrap();
+        let banned: BlobMetadata = serde_json::from_value(record("banned")).unwrap();
+        let error = require_published_record_eligible(&hash, &uploader, banned)
+            .expect_err("a banned published record must refuse over an active edge copy");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // An erasure fence in place of the record refuses reuse of the copy
+        // that publication read before the erasure.
+        store.insert(&key, "null").unwrap();
+        let active: BlobMetadata = serde_json::from_value(record("active")).unwrap();
+        let error = require_published_record_eligible(&hash, &uploader, active)
+            .expect_err("an erased record must refuse the upload");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // With no copy at this edge, a record banned at the KV origin since
+        // publication read it refuses as well.
+        store.delete(&key).unwrap();
+        let banned_at_origin = record("banned").to_string();
+        let origin_key = key.clone();
+        let active: BlobMetadata = serde_json::from_value(record("active")).unwrap();
+        let error = crate::kv_origin::test_origin::with_lookup(
+            Box::new(move |lookup_key| {
+                Ok(
+                    (lookup_key == origin_key).then(|| blossom_core::kv_origin::OriginEntry {
+                        body: banned_at_origin.clone().into_bytes(),
+                        generation: 1,
+                    }),
+                )
+            }),
+            || require_published_record_eligible(&hash, &uploader, active),
+        )
+        .expect_err("a record banned at the origin must refuse the upload");
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // A copy-only re-upload reads the record again to restrict video
+        // processing. A refusal seen there stops it before anything is written
+        // or attached, and an allowed record is restricted and reused.
+        let refs_key = format!("refs:{hash}");
+        let list_key = format!("list:{uploader}");
+        let encodable = |status: &str| {
+            let mut value = record(status);
+            value["video_encoding_allowed"] = serde_json::json!(true);
+            value
+        };
+        for (stored_status, allowed) in [("banned", false), ("active", true)] {
+            let stored = encodable(stored_status);
+            store.insert(&key, stored.to_string().as_str()).unwrap();
+            let _ = store.delete(&refs_key);
+            let _ = store.delete(&list_key);
+            let snapshot: BlobMetadata = serde_json::from_value(encodable("active")).unwrap();
+            let result = reuse_inline_upload_record(
+                snapshot,
+                &hash,
+                &uploader,
+                false,
+                "https://media.divine.video",
+            );
+            let after: serde_json::Value =
+                serde_json::from_str(&store.lookup(&key).unwrap().take_body().into_string())
+                    .unwrap();
+            let refs = crate::metadata::get_blob_refs(&hash).unwrap();
+            let listed = crate::metadata::get_user_blobs(&uploader)
+                .unwrap()
+                .contains(&hash);
+            if allowed {
+                assert_eq!(result.unwrap().get_status(), StatusCode::OK);
+                assert_eq!(after["video_encoding_allowed"], false, "restricted");
+                assert!(refs.contains(&uploader), "copy-only re-upload adds a ref");
+                assert!(listed, "copy-only re-upload lists the blob");
+            } else {
+                let error = result.expect_err("a record banned since the snapshot must refuse");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+                assert_eq!(after, stored, "a refused record is left unchanged");
+                assert!(refs.is_empty(), "refusal adds no ref");
+                assert!(!listed, "refusal does not list the blob");
+            }
+        }
+        return;
+    }
     if case == "dedupe" {
         let hash = hex::encode(Sha256::digest(b"synthetic image"));
         let store = crate::metadata::open_store().unwrap();

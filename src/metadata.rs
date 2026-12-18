@@ -13,6 +13,7 @@ use blossom_core::conditional_update::{
 use blossom_core::quarantine::{
     mutate_holds, QuarantineAction, QuarantineHolds, HOLD_CAPACITY_EXCEEDED, HOLD_VERSION_CONFLICT,
 };
+use blossom_core::upload_eligibility::{existing_blob_upload_eligibility, UploadEligibility};
 use fastly::cache::simple as simple_cache;
 use fastly::kv_store::{
     InsertMode, KVStore, KVStoreError, LookupResponse, PendingDeleteHandle, PendingInsertHandle,
@@ -2069,6 +2070,90 @@ pub fn put_blob_metadata(metadata: &BlobMetadata) -> Result<()> {
     put_blob_metadata_returning(metadata).map(|_| ())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_BLOB_CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Simulate another upload recording the same bytes just before the next
+/// `create_blob_metadata`.
+#[cfg(test)]
+pub(crate) fn on_next_blob_create_for_test(hook: impl FnOnce() + 'static) {
+    NEXT_BLOB_CREATE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Create the record for bytes that had none when the upload was checked.
+/// Unlike `put_blob_metadata`, a record another writer stored first is left
+/// unchanged and returned, so a concurrent first upload keeps its owner and
+/// status. Returns `None` when this call created the record.
+pub(crate) fn create_blob_metadata(metadata: &BlobMetadata) -> Result<Option<BlobMetadata>> {
+    #[cfg(test)]
+    if let Some(hook) = NEXT_BLOB_CREATE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
+    let existing = update_json_conditionally::<Option<BlobMetadata>, _, _>(
+        &key,
+        8,
+        "blob metadata",
+        |current| match current {
+            None => Ok(ConditionalJsonMutation::Write {
+                value: Some(metadata.clone()),
+                result: None,
+                time_to_live: None,
+            }),
+            Some(Some(existing)) => Ok(ConditionalJsonMutation::Complete(Some(existing))),
+            Some(None) => Err("Blob metadata has been erased".into()),
+        },
+    )?;
+    if existing.is_none() {
+        invalidate_metadata_cache(&metadata.sha256);
+    }
+    Ok(existing)
+}
+
+/// Every state of `blob:<hash>` read now at the KV origin (when configured)
+/// and at this edge, origin first: `None` for the JSON `null` erasure fence,
+/// `Some(record)` for a record. A missing key adds nothing.
+pub(crate) fn observed_blob_metadata(hash: &str) -> Result<Vec<Option<BlobMetadata>>> {
+    let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+    observed_blob_metadata_with_io(
+        || crate::kv_origin::lookup(&key),
+        || match observe_kv(KvOperation::Lookup, open_store()?.lookup(&key)) {
+            Ok(mut lookup) => Ok(Some(lookup.take_body_bytes())),
+            Err(KVStoreError::ItemNotFound) => Ok(None),
+            Err(error) => Err(BlossomError::MetadataError(format!(
+                "Failed to lookup metadata: {error}"
+            ))),
+        },
+    )
+}
+
+/// `origin` answers as `kv_origin::lookup` does; `edge` returns this edge's
+/// raw body, or `None` for a missing key. A body that is not blob metadata or
+/// a fence is an error.
+fn observed_blob_metadata_with_io(
+    origin: impl FnOnce() -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
+    edge: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<Option<BlobMetadata>>> {
+    let parse = |body: &[u8]| {
+        serde_json::from_slice::<Option<BlobMetadata>>(body).map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to parse metadata: {error}"))
+        })
+    };
+    let mut observed = Vec::new();
+    if let Some(Some(entry)) = origin()? {
+        observed.push(parse(&entry.body)?);
+    }
+    if let Some(body) = edge()? {
+        observed.push(parse(&body)?);
+    }
+    Ok(observed)
+}
+
 /// Store blob metadata and return the actual committed `BlobMetadata` after
 /// merging concurrent monotonic fields (`video_encoding_allowed`,
 /// `archive_storage`, and newer inline transcode generations).
@@ -2193,8 +2278,27 @@ fn put_blob_metadata_with_observed_transcode_io(
 
 /// Reduce processing permission without copying stale ownership or access fields.
 pub(crate) fn restrict_video_encoding(hash: &str) -> Result<BlobMetadata> {
+    Ok(restrict_video_encoding_judged(hash, |_| UploadEligibility::Allowed)?.1)
+}
+
+/// Restrict video processing for a re-upload by `uploader`, judging the record
+/// read here by the upload eligibility rules first. A refused record is left
+/// unchanged and returned with its outcome.
+pub(crate) fn restrict_video_encoding_for_upload(
+    hash: &str,
+    uploader: &str,
+) -> Result<(UploadEligibility, BlobMetadata)> {
+    restrict_video_encoding_judged(hash, |record| {
+        existing_blob_upload_eligibility(Some(record), false, false, uploader)
+    })
+}
+
+fn restrict_video_encoding_judged(
+    hash: &str,
+    judge: impl Fn(&BlobMetadata) -> UploadEligibility,
+) -> Result<(UploadEligibility, BlobMetadata)> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = update_json_conditionally::<Option<BlobMetadata>, _, _>(
+    let (outcome, mut result) = update_json_conditionally::<Option<BlobMetadata>, _, _>(
         &key,
         8,
         "video processing restriction",
@@ -2202,23 +2306,23 @@ pub(crate) fn restrict_video_encoding(hash: &str) -> Result<BlobMetadata> {
             let Some(Some(mut current)) = current else {
                 return Err("Media policy is not available".into());
             };
-            if !current.video_encoding_allowed {
-                return Ok(ConditionalJsonMutation::Complete(current));
+            let outcome = judge(&current);
+            if outcome != UploadEligibility::Allowed || !current.video_encoding_allowed {
+                return Ok(ConditionalJsonMutation::Complete((outcome, current)));
             }
             current.video_encoding_allowed = false;
             Ok(ConditionalJsonMutation::Write {
-                result: current.clone(),
+                result: (outcome, current.clone()),
                 value: Some(current),
                 time_to_live: None,
             })
         },
     )?;
     invalidate_metadata_cache(hash);
-    let mut result = result;
     if let Some(transcode) = get_transcode_state(hash)? {
         transcode.apply_to(&mut result);
     }
-    Ok(result)
+    Ok((outcome, result))
 }
 
 /// Delete blob metadata
@@ -10103,6 +10207,83 @@ mod tests {
             vanish_in_progress_key(&pubkey),
             vanish_in_progress_key(&pubkey.to_lowercase())
         );
+    }
+
+    #[test]
+    fn observed_blob_metadata_reads_records_and_fences_from_both_sources() {
+        use crate::blossom::BlobStatus;
+        use blossom_core::kv_origin::OriginEntry;
+        let record = |status: &str| {
+            serde_json::json!({
+                "sha256": "f0".repeat(32), "size": 15, "type": "image/jpeg",
+                "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64), "status": status
+            })
+            .to_string()
+        };
+        // `origin: None` is a key missing at a configured origin.
+        let observed = |origin: Option<String>, edge: Option<String>| {
+            super::observed_blob_metadata_with_io(
+                move || {
+                    Ok(Some(origin.map(|body| OriginEntry {
+                        body: body.into_bytes(),
+                        generation: 1,
+                    })))
+                },
+                move || Ok(edge.map(String::into_bytes)),
+            )
+        };
+        let statuses = |states: Vec<Option<super::BlobMetadata>>| {
+            states
+                .into_iter()
+                .map(|state| state.map(|record| record.status))
+                .collect::<Vec<_>>()
+        };
+        let both = observed(Some(record("banned")), Some(record("active"))).unwrap();
+        assert_eq!(
+            statuses(both),
+            [Some(BlobStatus::Banned), Some(BlobStatus::Active)],
+            "origin first, then this edge"
+        );
+        let origin_only = observed(Some(record("banned")), None).unwrap();
+        assert_eq!(statuses(origin_only), [Some(BlobStatus::Banned)]);
+        let fences = observed(Some("null".into()), Some("null".into())).unwrap();
+        assert_eq!(statuses(fences), [None, None], "a fence at either source");
+        let edge_fence = observed(Some(record("active")), Some("null".into())).unwrap();
+        assert_eq!(statuses(edge_fence), [Some(BlobStatus::Active), None]);
+        assert!(observed(None, None).unwrap().is_empty(), "missing at both");
+        assert!(
+            observed(Some("{".into()), None).is_err(),
+            "unreadable origin body"
+        );
+        assert!(
+            observed(None, Some("{}".into())).is_err(),
+            "edge body that is not metadata"
+        );
+        let unconfigured =
+            super::observed_blob_metadata_with_io(|| Ok(None), || Ok(Some(b"null".to_vec())));
+        assert_eq!(
+            statuses(unconfigured.unwrap()),
+            [None],
+            "edge without an origin"
+        );
+        let origin_error = super::observed_blob_metadata_with_io(
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "origin down".into(),
+                ))
+            },
+            || Ok(None),
+        );
+        assert!(origin_error.is_err(), "origin read error");
+        let edge_error = super::observed_blob_metadata_with_io(
+            || Ok(Some(None)),
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "edge down".into(),
+                ))
+            },
+        );
+        assert!(edge_error.is_err(), "edge read error");
     }
 }
 
