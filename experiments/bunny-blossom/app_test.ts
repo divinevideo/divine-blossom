@@ -4642,8 +4642,19 @@ Deno.test("withdrawing an upload preserves a legal hold and never restores unpub
 
 for (const source of ["mirror", "upload"] as const) {
   Deno.test(`a refused ${source} permits a fresh write after storage recovers`, async () => {
-    const { db, blobs, app, catalog, origin, hash, [source]: publish, vanish } =
-      await publicationFixture();
+    const {
+      db,
+      blobs,
+      app,
+      catalog,
+      origin,
+      hash,
+      bytes,
+      owner,
+      now,
+      [source]: publish,
+      vanish,
+    } = await publicationFixture();
     const store = new B2Blobs({
       region: "us-east-005",
       bucket: "synthetic-bucket",
@@ -4657,6 +4668,47 @@ for (const source of ["mirror", "upload"] as const) {
       equal((await publish()).status, 503);
       const reserved = (await catalog.get(hash))!;
       equal(reserved.gate?.startsWith("withdrawn:"), true);
+      equal(reserved.owners, [owner]);
+
+      // A different account retrying the withdrawn hash (even while storage still
+      // refuses writes) must NOT replace the recorded owner or mutate the row.
+      const otherSk = generateSecretKey();
+      const otherOwner = getPublicKey(otherSk);
+      const otherRetry = source === "upload"
+        ? await app(
+          new Request(origin + "/upload", {
+            method: "PUT",
+            body: bytes,
+            headers: {
+              authorization: blossomAuth(otherSk, "upload", now, hash),
+              "content-type": "image/jpeg",
+            },
+          }),
+        )
+        : await app(
+          new Request(origin + "/mirror", {
+            method: "PUT",
+            headers: {
+              authorization: blossomAuth(otherSk, "mirror", now),
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ url: "https://cdn.example.com/clip.jpg" }),
+          }),
+        );
+      equal(otherRetry.status, source === "mirror" ? 409 : 503);
+      const stillReserved = (await catalog.get(hash))!;
+      equal(stillReserved.revision, reserved.revision);
+      equal(stillReserved.owners, [owner]);
+      equal(
+        (await catalog.list(owner, 10, null, { includeAllOwned: true }))
+          .items.map((r) => r.hash),
+        [hash],
+      );
+      equal(
+        (await catalog.list(otherOwner, 10, null, { includeAllOwned: true })).items,
+        [],
+      );
+
       blobs.write = write;
       await catalog.addQuarantineHold(hash, "retry-hold", reserved.uploaded);
       equal((await publish()).status, 403);

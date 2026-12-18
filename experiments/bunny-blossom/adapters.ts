@@ -1024,7 +1024,7 @@ export function parseFastlyKvBlob(
     if (!owners.includes(lower)) owners.push(lower);
   };
   const hasOwnerKey = Object.prototype.hasOwnProperty.call(raw, "owner");
-  if (hasOwnerKey || (!isTombstone && status !== "deleted")) {
+  if (hasOwnerKey || !isTombstone) {
     if (typeof raw.owner === "string" && HASH.test(raw.owner.trim().toLowerCase())) {
       addOwner(raw.owner);
     } else {
@@ -1182,7 +1182,6 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
 
 function parseFastlyBlobRefs(rawText: string): string[] {
   const parsed = JSON.parse(rawText) as unknown;
-  if (parsed === null) return [];
   if (!Array.isArray(parsed)) {
     throw new Error("corrupt Fastly KV blob refs");
   }

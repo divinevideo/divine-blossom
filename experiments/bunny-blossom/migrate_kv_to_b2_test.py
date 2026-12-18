@@ -794,6 +794,7 @@ class MigrateKvToB2Test(unittest.TestCase):
             {"owner": "", "status": "active", "uploaded": 100},
             {"owner": "  ", "status": "active", "uploaded": 100},
             {"status": "active", "uploaded": 100},
+            {"status": "deleted", "uploaded": 100},
         ]
         for bad_meta in bad_records:
             with self.subTest(backup_meta=bad_meta), self.assertRaisesRegex(
@@ -827,6 +828,7 @@ class MigrateKvToB2Test(unittest.TestCase):
             {"owner": "", "status": "active", "uploaded": 100},
             {"owner": "  ", "status": "active", "uploaded": 100},
             {"status": "active", "uploaded": 100},
+            {"status": "deleted", "uploaded": 100},
         ):
             source = {
                 f"blob:{h}": bad_meta,

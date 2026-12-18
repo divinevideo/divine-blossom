@@ -442,6 +442,11 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
       JSON.stringify({ sha256: "b".repeat(64), size: 10, status: "active" }),
     ],
     [`refs:${"b".repeat(64)}`, JSON.stringify([coOwner])],
+    [
+      `blob:${"c".repeat(64)}`,
+      JSON.stringify({ sha256: "c".repeat(64), size: 10, status: "deleted" }),
+    ],
+    [`refs:${"c".repeat(64)}`, JSON.stringify([coOwner])],
     [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
     [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
   ]);
@@ -497,6 +502,7 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     await rejects(() => overlay.get("9".repeat(64)));
     await rejects(() => overlay.get("a".repeat(64)));
     await rejects(() => overlay.get("b".repeat(64)));
+    await rejects(() => overlay.get("c".repeat(64)));
     await rejects(() => overlay.getQuarantineHolds(badQuarHash));
 
     // 2. Tombstone overrides active KV blob metadata.
@@ -611,6 +617,44 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
 
     // 9. Fastly KV 5xx fails closed instead of pretending the blob does not exist.
     await rejects(() => overlay.get(brokenHash));
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on tombstones while allowing missing refs", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  const missingRefsTomb = "1".repeat(64);
+  const nullRefsTomb = "2".repeat(64);
+  const kvStore = new Map<string, string>([
+    [`tombstone:${missingRefsTomb}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`tombstone:${nullRefsTomb}`, JSON.stringify({ deleted_at: 1700000100 })],
+    [`refs:${nullRefsTomb}`, "null"],
+  ]);
+  const overlay = new FastlyKvOverlayCatalog(
+    sqlCatalog,
+    { storeId: "store12345678", apiToken: "synthetic-fastly-token", backfillOnRead: true },
+    (input) => {
+      const url = new URL(typeof input === "string" ? input : (input as Request).url);
+      const rawKey = decodeURIComponent(url.pathname.split("/keys/")[1] ?? "");
+      const val = kvStore.get(rawKey);
+      if (val === undefined) return Promise.resolve(new Response(null, { status: 404 }));
+      return Promise.resolve(new Response(val, { status: 200 }));
+    },
+  );
+  try {
+    // Missing refs: key (404) legitimately supplies [] and promotes the held tombstone.
+    const ok = await overlay.get(missingRefsTomb);
+    equal(ok?.status, "deleted");
+    equal(ok?.held, true);
+    equal(ok?.owners, []);
+    equal((await sqlCatalog.get(missingRefsTomb))?.revision, 1);
+
+    // Present refs: key containing JSON null fails closed and must NOT promote into primary.
+    await rejects(() => overlay.get(nullRefsTomb));
+    equal(await sqlCatalog.get(nullRefsTomb), null);
   } finally {
     db.close();
   }

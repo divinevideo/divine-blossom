@@ -76,7 +76,7 @@ def transform_kv_blob(
     owners: list[str] = []
     has_owner_key = "owner" in raw_meta
     raw_owner = raw_meta.get("owner")
-    if has_owner_key or (not is_tombstone and status != "deleted"):
+    if has_owner_key or not is_tombstone:
         if isinstance(raw_owner, str) and HASH_RE.fullmatch(raw_owner.strip().lower()):
             owners.append(raw_owner.strip().lower())
         elif not (

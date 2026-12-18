@@ -125,15 +125,21 @@ export async function withdrawSettledWrite(
   }, { publication });
 }
 
-// A withdrawn, never-published write may be retried with authenticated,
-// hash-verified bytes and a new revision CAS. Never dedupe it as live media.
-function canRetryWithdrawal(row: BlobRecord): boolean {
+// A withdrawn, never-published write may be retried only by its recorded owner
+// with authenticated, hash-verified bytes and a new revision CAS. Never dedupe
+// it as live media or let another account replace the recorded owner.
+function canRetryWithdrawal(row: BlobRecord, actorPubkey?: string): boolean {
   return isWithdrawn(row) && row.status === "pending" && !row.held &&
-    !row.cleanupPending && !row.ageRestricted && row.owners.length === 1;
+    !row.cleanupPending && !row.ageRestricted && row.owners.length === 1 &&
+    (actorPubkey === undefined || row.owners[0] === actorPubkey);
 }
 
-function isUploadUnavailable(row: BlobRecord | null, direct = false): boolean {
-  if (row && direct && canRetryWithdrawal(row)) return false;
+function isUploadUnavailable(
+  row: BlobRecord | null,
+  direct = false,
+  actorPubkey?: string,
+): boolean {
+  if (row && direct && canRetryWithdrawal(row, actorPubkey)) return false;
   return Boolean(row?.gate || (row?.status === "deleted" && !canReplaceOwnerDeletion(row)));
 }
 
@@ -1083,7 +1089,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     ) {
       return { existing, blocked: "forbidden" };
     }
-    return { existing, blocked: isUploadUnavailable(existing, direct) ? "unavailable" : null };
+    return {
+      existing,
+      blocked: isUploadUnavailable(existing, direct, actorPubkey) ? "unavailable" : null,
+    };
   }
 
   async function triggerModerationScan(hash: string, pubkey: string): Promise<void> {
@@ -1442,7 +1451,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     if (old?.status === "restricted" && !old.owners.includes(owner)) {
       return jsonResp(403, { error: "content blocked" });
     }
-    if (isUploadUnavailable(old, true)) {
+    if (isUploadUnavailable(old, true, owner)) {
       return uploadUnavailable("parent unavailable");
     }
 
@@ -2717,7 +2726,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       ) {
         return jsonResp(403, { error: "content blocked" });
       }
-      if (!existing || canRetryWithdrawal(existing)) {
+      if (!existing || canRetryWithdrawal(existing, owner)) {
         const mime = remote.headers.get("content-type")?.trim() || "application/octet-stream";
         return await publishStoredBlob(
           "mirror",

@@ -305,6 +305,7 @@ class MigrateKvToSqlTests(unittest.TestCase):
             {"owner": "", "status": "active", "uploaded": 123},
             {"owner": "   ", "status": "active", "uploaded": 123},
             {"status": "active", "uploaded": 123},
+            {"status": "deleted", "uploaded": 123},
         ]
         for raw_meta in bad_records:
             with self.subTest(meta=raw_meta), tempfile.TemporaryDirectory() as folder:
