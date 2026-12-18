@@ -3094,6 +3094,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
         const checkpoint = await config.catalog.getVanishCursor(pubkey);
         const prefix = `clean:${before}:`;
+        const retryPrefix = "retry:";
+        const retryingFinalPage = cursorless && (checkpoint?.startsWith(retryPrefix) ?? false);
         // Switching to an explicit continuation preserves the proof only
         // when both the cursor and ownership generation match exactly.
         const cleanPrefix = cursorless
@@ -3102,6 +3104,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const startCursor = cursorless
           ? (cleanPrefix
             ? checkpoint!.slice(prefix.length)
+            : retryingFinalPage
+            ? checkpoint!.slice(retryPrefix.length)
             : checkpoint?.startsWith("clean:")
             ? null
             : checkpoint)
@@ -3226,10 +3230,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
           scanCursor = page.nextCursor;
           if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
-            // When resuming from a saved cursor and the final page had a
-            // per-hash scan error, retain startCursor so the next retry
-            // revisits that page without rescanning an earlier held prefix.
-            if (scanCursor !== null || pageErrors === 0 || startCursor === null) {
+            if (scanCursor === null && pageErrors > 0 && startCursor !== null) {
+              // Retry a failing final page once for transient outages, then wrap
+              // back to the start so persistent errors never strand earlier blobs
+              // whose holds have since cleared.
+              await config.catalog.setVanishCursor(
+                pubkey,
+                retryingFinalPage ? null : retryPrefix + startCursor,
+                now(),
+              );
+            } else {
               const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
                 pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
                 scanErrorHashes.size === 0;
@@ -3368,7 +3378,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           skipped_held: skippedHeld,
           remaining: hasMorePages,
           next_cursor: conflicts > 0 ||
-              (scanCursor === null && scanErrorHashes.size > 0 && startCursor !== null)
+              (scanCursor === null && scanErrorHashes.size > 0 && startCursor !== null &&
+                !retryingFinalPage)
             ? startCursor
             : scanCursor,
         });
