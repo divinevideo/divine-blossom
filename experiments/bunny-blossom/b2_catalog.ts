@@ -1632,27 +1632,97 @@ export class B2Catalog implements Catalog {
     return doc && typeof doc.cursor === "string" && doc.cursor.length > 0 ? doc.cursor : null;
   }
 
-  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
-    const key = this.vanishCursorKey(owner);
-    const existing = await this.getJson<{ cursor?: string; version_cursor?: string }>(key);
-    const versionCursor = existing && typeof existing.version_cursor === "string" &&
-        existing.version_cursor.length > 0
-      ? existing.version_cursor
-      : null;
-    if (cursor === null && versionCursor === null) {
-      if (!await this.purgeObjectVersions(key)) {
-        throw new Error("incomplete vanish cursor version cleanup");
+  private async hasRemainingAccountWork(normalizedOwner: string): Promise<boolean> {
+    const [ownersVer, vanish, ownerCleanup, purgeCleanup] = await Promise.all([
+      this.listObjectVersions(`owners/${normalizedOwner}/`, { maxKeys: 1 }),
+      this.listObjects(`vanish/${normalizedOwner}/`, { maxKeys: 1 }),
+      this.listObjects(`owner_cleanup/${normalizedOwner}/`, { maxKeys: 1 }),
+      this.listObjects(`purge_cleanup/${normalizedOwner}/`, { maxKeys: 1 }),
+    ]);
+    return ownersVer.entries.length > 0 || vanish.keys.length > 0 ||
+      ownerCleanup.keys.length > 0 || purgeCleanup.keys.length > 0;
+  }
+
+  /**
+   * Serialize checkpoint updates and terminal cursor cleanup per account under
+   * an exclusive vanish_cursor_writers/<owner>/ claim so an overlapping older
+   * request cannot recreate vanish_cursor/<owner>.json after a newer request
+   * certifies terminal completion.
+   */
+  private async updateVanishCursor(
+    owner: string,
+    patch: { cursor?: string | null; versionCursor?: string | null },
+    now: number,
+  ): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    const key = this.vanishCursorKey(normalizedOwner);
+    const clearing = patch.cursor === null || patch.versionCursor === null;
+    const { claim, deadline, exclusive } = await this.acquireClaim(
+      `vanish_cursor_writers/${normalizedOwner}/`,
+    );
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      if (clearing) {
+        // Terminal completion or cursor clear must fail closed while another
+        // request holds the cursor write claim so an in-flight checkpoint PUT
+        // cannot land after HTTP 200.
+        throw new Error("vanish cursor locked");
       }
+      // Best-effort intermediate checkpoint write yields to the active writer.
       return;
     }
-    await this.putBytes(
-      key,
-      JSON.stringify({
-        ...(cursor !== null ? { cursor } : {}),
-        ...(versionCursor !== null ? { version_cursor: versionCursor } : {}),
-        updated_at: now,
-      }),
-    );
+    let retainLease = false;
+    try {
+      const existing = await this.getJson<{ cursor?: string; version_cursor?: string }>(key);
+      const nextCursor = patch.cursor !== undefined
+        ? patch.cursor
+        : (existing && typeof existing.cursor === "string" && existing.cursor.length > 0
+          ? existing.cursor
+          : null);
+      const nextVersionCursor = patch.versionCursor !== undefined
+        ? patch.versionCursor
+        : (existing && typeof existing.version_cursor === "string" &&
+            existing.version_cursor.length > 0
+          ? existing.version_cursor
+          : null);
+      if (nextCursor === null && nextVersionCursor === null) {
+        if (!await this.purgeObjectVersions(key, deadline)) {
+          throw new Error("incomplete vanish cursor version cleanup");
+        }
+        return;
+      }
+      // Never recreate a primary cursor after a competing request already
+      // cleared every owner, purge, and cleanup record for this account.
+      const isKvOverlayCursor = nextCursor !== null && nextCursor.includes("kv:");
+      if (!isKvOverlayCursor && !await this.hasRemainingAccountWork(normalizedOwner)) {
+        if (!await this.purgeObjectVersions(key, deadline)) {
+          throw new Error("incomplete vanish cursor version cleanup");
+        }
+        return;
+      }
+      // Retain the claim if the PUT has an uncertain outcome so a competing
+      // completion cannot certify 200 while a delayed PUT is still in flight.
+      retainLease = true;
+      await this.putBytes(
+        key,
+        JSON.stringify({
+          ...(nextCursor !== null ? { cursor: nextCursor } : {}),
+          ...(nextVersionCursor !== null ? { version_cursor: nextVersionCursor } : {}),
+          updated_at: now,
+        }),
+        "application/json",
+        deadline,
+      );
+      retainLease = false;
+    } finally {
+      if (!retainLease) {
+        await this.releaseWriterClaim(claim);
+      }
+    }
+  }
+
+  async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    await this.updateVanishCursor(owner, { cursor }, now);
   }
 
   async getVanishVersionCursor(owner: string): Promise<string | null> {
@@ -1665,25 +1735,7 @@ export class B2Catalog implements Catalog {
   }
 
   async setVanishVersionCursor(owner: string, cursor: string | null, now: number): Promise<void> {
-    const key = this.vanishCursorKey(owner);
-    const existing = await this.getJson<{ cursor?: string; version_cursor?: string }>(key);
-    const liveCursor = existing && typeof existing.cursor === "string" && existing.cursor.length > 0
-      ? existing.cursor
-      : null;
-    if (cursor === null && liveCursor === null) {
-      if (!await this.purgeObjectVersions(key)) {
-        throw new Error("incomplete vanish cursor version cleanup");
-      }
-      return;
-    }
-    await this.putBytes(
-      key,
-      JSON.stringify({
-        ...(liveCursor !== null ? { cursor: liveCursor } : {}),
-        ...(cursor !== null ? { version_cursor: cursor } : {}),
-        updated_at: now,
-      }),
-    );
+    await this.updateVanishCursor(owner, { versionCursor: cursor }, now);
   }
 
   private async hasActiveVanishMarkerLease(markerKey: string): Promise<boolean> {

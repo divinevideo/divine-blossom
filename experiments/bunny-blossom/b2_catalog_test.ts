@@ -3836,3 +3836,104 @@ Deno.test("B2 admin vanish persists and resumes version-cleanup cursor past ten 
     equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
   }
 });
+
+Deno.test("B2 overlapping admin vanish requests cannot recreate vanish_cursor after terminal completion", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const other = "c".repeat(64);
+  const pauseAtCursorPut = Promise.withResolvers<void>();
+  const releaseCursorPut = Promise.withResolvers<void>();
+  let interceptPause = false;
+
+  const makeCatalog = (shouldPause: boolean) =>
+    new B2Catalog({
+      region: "us-east-005",
+      bucket: "divine-blossom-kv",
+      id: "synthetic",
+      key: "synthetic",
+    }, async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (
+        shouldPause && interceptPause && req.method === "PUT" &&
+        req.url.includes(`/vanish_cursor/${OWNER}.json`)
+      ) {
+        interceptPause = false;
+        pauseAtCursorPut.resolve();
+        await releaseCursorPut.promise;
+      }
+      return await fetcher(input, init);
+    });
+
+  const catalogA = makeCatalog(true);
+  const catalogB = makeCatalog(false);
+  const adminToken = "synthetic-admin-token-1234567890";
+  const makeApp = (catalog: B2Catalog) =>
+    createApp({
+      origin: "https://media.invalid",
+      catalog,
+      writesEnabled: true,
+      secrets: { adminToken },
+      blobs: {
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+        write: () => Promise.resolve(),
+        deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+      },
+      purger: { purgeHash: () => Promise.resolve() },
+    });
+
+  const appA = makeApp(catalogA);
+  const appB = makeApp(catalogB);
+
+  // Seed 11 shared blobs owned by [OWNER, other] so Request A unlinks 10 and
+  // writes a checkpoint while Request B unlinks the 11th and attempts completion.
+  for (let i = 0; i < 11; i++) {
+    const h = `d${i.toString(16).padStart(63, "0")}`;
+    equal(
+      await catalogB.cas(h, null, {
+        ...ROW,
+        hash: h,
+        uploaded: 1800000100 - i,
+        owners: [OWNER, other],
+      }),
+      true,
+    );
+  }
+
+  const req = () =>
+    new Request("https://media.invalid/admin/api/vanish", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ pubkey: OWNER }),
+    });
+
+  // Start Request A and pause it at its vanish_cursor PUT (holding vanish_cursor_writers/).
+  interceptPause = true;
+  const pendingA = appA(req());
+  await pauseAtCursorPut.promise;
+
+  // Request B unlinks the 11th blob and attempts terminal finalization. Because
+  // Request A holds the cursor write claim, Request B must fail closed instead
+  // of returning HTTP 200 vanished: true while Request A's PUT is still in flight.
+  const resB = await appB(req());
+  equal(resB.status !== 200, true);
+  const bodyB = await resB.json();
+  equal(bodyB.vanished, false);
+
+  // Release Request A so its in-flight PUT settles and releases its claim.
+  releaseCursorPut.resolve();
+  const resA = await pendingA;
+  equal(resA.status === 200 || resA.status === 202, true);
+
+  // If Request A did not already finish with 200, one retry completes cleanly.
+  const bodyA = await resA.json();
+  if (!bodyA.vanished) {
+    const resC = await appB(req());
+    equal(resC.status, 200);
+    const bodyC = await resC.json();
+    equal([bodyC.vanished, bodyC.pending, bodyC.errors], [true, 0, 0]);
+  }
+
+  // Every vanish_cursor and owner-index version/delete-marker must be absent.
+  for (const prefix of [`owners/${OWNER}/`, `vanish_cursor/${OWNER}`]) {
+    equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+  }
+});

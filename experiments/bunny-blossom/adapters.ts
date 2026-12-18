@@ -711,6 +711,19 @@ export class SqlCatalog implements Catalog {
       });
       return;
     }
+    if (!cursor.includes("kv:")) {
+      // Do not recreate a primary cursor if a competing request has already
+      // finished vanishing every owner and purge row for this account.
+      await this.client.execute({
+        sql: `INSERT INTO vanish_cursors(owner, cursor, updated_at)
+        SELECT ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM blob_owners WHERE owner = ?)
+           OR EXISTS (SELECT 1 FROM purge_outbox WHERE vanish_owner = ?)
+        ON CONFLICT(owner) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+        args: [normalizedOwner, cursor, now, normalizedOwner, normalizedOwner],
+      });
+      return;
+    }
     await this.client.execute({
       sql: `INSERT INTO vanish_cursors(owner, cursor, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(owner) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
