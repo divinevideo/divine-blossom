@@ -5791,10 +5791,18 @@ Deno.test("purge drain invalidates a fifth queued hash on CDN while four earlier
     );
 
     // Wait for all 5 CDN purges to finish BEFORE releasing any of the 4 blocked B2 erasures.
-    const timedOut = await Promise.race([
-      allFivePurged.promise.then(() => false),
-      new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
-    ]);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let timedOut: boolean;
+    try {
+      timedOut = await Promise.race([
+        allFivePurged.promise.then(() => false),
+        new Promise<boolean>((r) => {
+          watchdog = setTimeout(() => r(true), 2000);
+        }),
+      ]);
+    } finally {
+      if (watchdog !== undefined) clearTimeout(watchdog);
+    }
     equal(timedOut, false);
     equal(purgedOrder.length, 5);
     equal(purgedOrder.includes(hashes[4]), true);

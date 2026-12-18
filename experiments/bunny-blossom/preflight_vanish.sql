@@ -1,6 +1,7 @@
 -- Offline cutover check. Require zero results before enabling admin vanish.
 -- Check gate and cleanupPending representations, independently of the secondary owner index,
--- and flag any disagreement between the SQL gate column and JSON body gate.
+-- flag any disagreement between the SQL gate column and JSON body gate, and flag orphan
+-- blob_owners rows that lack a matching canonical blobs row.
 SELECT b.hash
 FROM blobs AS b
 WHERE (
@@ -38,4 +39,9 @@ WHERE (
     )
   )
   OR (b.gate IS NOT json_extract(b.body, '$.gate'))
-);
+)
+UNION
+SELECT o.hash
+FROM blob_owners AS o
+LEFT JOIN blobs AS b ON b.hash = o.hash
+WHERE b.hash IS NULL;

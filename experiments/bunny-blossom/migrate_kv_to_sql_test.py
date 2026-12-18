@@ -106,6 +106,27 @@ class MigrateKvToSqlTests(unittest.TestCase):
             ],
         )
 
+    def test_vanish_preflight_flags_orphan_blob_owners_without_blobs(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        schema = Path(__file__).with_name("schema.sql").read_text()
+        db.executescript(schema.split("-- Repair pre-vanish")[0])
+        orphan_hash = "9" * 64
+        valid_hash = "8" * 64
+        db.execute(
+            "INSERT INTO blobs(hash, revision, status, gate, cleanup_pending, body) VALUES (?, 1, 'active', NULL, 0, ?)",
+            (valid_hash, json.dumps({"gate": None, "owner": OWNER, "owners": [OWNER], "status": "active"})),
+        )
+        db.executemany(
+            "INSERT INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, 1700000000)",
+            [(OWNER, valid_hash), (OWNER, orphan_hash)],
+        )
+        preflight = Path(__file__).with_name("preflight_vanish.sql").read_text()
+        for step in ("before", "after"):
+            with self.subTest(step=step):
+                self.assertEqual(db.execute(preflight).fetchall(), [(orphan_hash,)])
+            db.executescript(schema)
+
     def test_parse_unix_ts(self) -> None:
         self.assertEqual(parse_unix_ts(1700000000), 1700000000)
         self.assertEqual(parse_unix_ts("2026-11-21T06:34:42Z"), 1795242882)

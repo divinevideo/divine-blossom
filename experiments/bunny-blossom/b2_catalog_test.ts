@@ -6539,10 +6539,18 @@ Deno.test("B2 mixed drain immediately assigns unused finalization slots, avoids 
         headers: { authorization: "Bearer tok" },
       }),
     );
-    const timedOut = await Promise.race([
-      allFivePurged.promise.then(() => false),
-      new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
-    ]);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let timedOut: boolean;
+    try {
+      timedOut = await Promise.race([
+        allFivePurged.promise.then(() => false),
+        new Promise<boolean>((r) => {
+          watchdog = setTimeout(() => r(true), 2000);
+        }),
+      ]);
+    } finally {
+      if (watchdog !== undefined) clearTimeout(watchdog);
+    }
     equal(timedOut, false);
     equal(purged.length, 5);
     releaseB2.resolve();
