@@ -159,12 +159,12 @@ parity gates:**
 - **Legacy Fastly KV (`blossom_metadata`) account index cleanup / retirement:** Because
   `FastlyKvOverlayCatalog` keeps legacy Fastly KV read-only and mutates only the Bunny primary
   catalog, admin vanish can return HTTP `200` `vanished: true` while Fastly KV still retains
-  `user:<pubkey>`, `refs:*`, and `blob:*` metadata (whereas
+  `list:<pubkey>`, `index:users`, `refs:*`, and `blob:*` metadata (whereas
   [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md) requires account-list and
   user-index removal as part of completion). Keep production admin vanish cutover blocked while the
   legacy Fastly KV store remains retained unless verified authorized retirement or retryable
-  cleanup/reconciliation of the legacy Fastly KV account lists, owner references, and blob metadata
-  is enforced before certifying terminal completion.
+  cleanup/reconciliation of `list:<pubkey>`, `index:users`, `refs:*`, and `blob:*` metadata is
+  enforced before certifying terminal completion.
 
 Pause writes and drain any outstanding erasures with the previous runtime before upgrading. Old
 purge jobs have no account attribution. Because the previous runtime's drain skipped hyphenated
@@ -257,9 +257,9 @@ blob absent from its owner's list. Resolve skipped records and mismatches before
 `BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED=true`. Backfilling primary indexes alone cannot recover
 unlisted legacy holds. Keep legacy owner lists read-only while the overlay is in use because its
 cursors are offsets. Clear the verification flag before changing the import or fallback source.
-Because overlay mutations never delete from Fastly KV, retiring or reconciling the legacy Fastly KV
-account lists, owner references, and blob metadata remains a hard gate before relying on production
-admin vanish completion.
+Because overlay mutations never delete from Fastly KV, retiring or reconciling `list:<pubkey>`,
+`index:users`, `refs:*`, and `blob:*` in legacy Fastly KV remains a hard gate before relying on
+production admin vanish completion.
 
 For **every SQL or B2 catalog previously imported from KV**, including standalone catalogs without
 fallback, compare every owner, owner index and hold with the frozen source before enabling deletes.
@@ -381,7 +381,7 @@ adapter before cutting over canonical `media.divine.video` DNS.
   drain within Bunny Edge Scripting limits (50 total subrequests / 10 concurrent fetches FIFO across
   catalog, B2 Native per-version deletes, and CDN purges), or a dedicated higher-limit erasure
   worker.
-- Legacy Fastly KV (`blossom_metadata`) account-list, owner-reference, and blob-metadata retirement
-  or retryable cleanup before relying on production admin vanish completion while Fastly KV remains
-  retained.
+- Legacy Fastly KV (`blossom_metadata`) `list:<pubkey>`, `index:users`, `refs:*`, and `blob:*`
+  retirement or retryable cleanup before relying on production admin vanish completion while Fastly
+  KV remains retained.
 - Production durability validation of the selected SQL primary under failover and sustained load.
