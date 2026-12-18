@@ -42,6 +42,11 @@ class MemoryCatalog implements Catalog {
       return Promise.resolve(false);
     }
     this.rows.set(k, structuredClone(value));
+    if (options?.retireSubtitles) {
+      for (const [jobId, sub] of this.subs) {
+        if (sub.video_sha256 === k) this.subs.delete(jobId);
+      }
+    }
     if (options?.purge) {
       const { reason, deleteB2, createdAt } = options.purge;
       return this.enqueuePurge(k, reason, deleteB2, createdAt).then(() => true);
@@ -131,9 +136,34 @@ class MemoryCatalog implements Catalog {
     );
     return Promise.resolve(match ?? null);
   }
-  upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    this.subs.set(job.job_id, structuredClone(job));
-    return Promise.resolve();
+  upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const k = job.video_sha256.toLowerCase();
+    if (options?.expectedRevision !== undefined || options?.requireUnquarantined) {
+      const cur = this.rows.get(k);
+      if (
+        !cur || cur.gate !== null || cur.status === "deleted" || cur.status === "banned" ||
+        cur.held ||
+        (options.expectedRevision !== undefined && cur.revision !== options.expectedRevision) ||
+        (options.requireUnquarantined && (this.holds.get(k)?.size ?? 0) > 0)
+      ) {
+        return Promise.resolve(false);
+      }
+    }
+    this.subs.set(job.job_id, structuredClone({ ...job, video_sha256: k }));
+    return Promise.resolve(true);
+  }
+  deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const k = hash.toLowerCase();
+    if (this.rows.has(k) || (this.holds.get(k)?.size ?? 0) > 0) {
+      return Promise.resolve({ remaining: true });
+    }
+    for (const [jobId, sub] of this.subs) {
+      if (sub.video_sha256 === k) this.subs.delete(jobId);
+    }
+    return Promise.resolve({ remaining: false });
   }
   enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
     this.purges.push({

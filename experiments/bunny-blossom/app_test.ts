@@ -6032,3 +6032,139 @@ Deno.test("overlapping SQL drain cannot delete subtitle jobs created after a rep
     ctx.db.close();
   }
 });
+
+Deno.test("SQL subtitle creation admitted before deletion cannot write after erasure completes", async () => {
+  const ctx = await setup();
+  try {
+    const sk = generateSecretKey();
+    const bytes = new TextEncoder().encode("sql-subtitle-create-vs-erasure-race");
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+    equal(
+      (await ctx.app(
+        new Request(`${ctx.origin}/upload`, {
+          method: "PUT",
+          headers: {
+            "content-type": "video/mp4",
+            authorization: blossomAuth(sk, "upload", ctx.now, hash),
+          },
+          body: bytes,
+        }),
+      )).status,
+      201,
+    );
+
+    const pausedCreate = Promise.withResolvers<void>();
+    const resumeCreate = Promise.withResolvers<void>();
+    let pauseOnce = true;
+    const origUpsert = ctx.catalog.upsertSubtitleJob.bind(ctx.catalog);
+    ctx.catalog.upsertSubtitleJob = async (job, options) => {
+      if (pauseOnce) {
+        pauseOnce = false;
+        pausedCreate.resolve();
+        await resumeCreate.promise;
+      }
+      return await origUpsert(job, options);
+    };
+
+    const pendingSub = ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash, lang: "en" }),
+      }),
+    );
+    await pausedCreate.promise;
+
+    // Delete and drain to terminal completion while the admitted subtitle request is paused.
+    equal(
+      (await ctx.app(
+        new Request(`${ctx.origin}/${hash}`, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(sk, "delete", ctx.now, hash) },
+        }),
+      )).status,
+      202,
+    );
+    const drain = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drain.status, 200);
+    equal(await drain.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+
+    // Resuming the admitted subtitle request must fail with 404 and leave zero SQL subtitle rows.
+    resumeCreate.resolve();
+    const subRes = await pendingSub;
+    equal(subRes.status, 404);
+    equal(ctx.db.prepare("SELECT job_id FROM subtitles WHERE video_sha256 = ?").all(hash), []);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("late quarantine hold defers SQL metadata-less subtitle purge until hold release", async () => {
+  const ctx = await setup();
+  try {
+    const hash = "e".repeat(64);
+    await ctx.catalog.upsertSubtitleJob({
+      job_id: "orphaned-sub-job-1",
+      video_sha256: hash,
+      lang: "en",
+      status: "ready",
+      vtt_key: `${hash}.vtt`,
+      error: null,
+      created_at: ctx.now,
+      updated_at: ctx.now,
+    });
+    await ctx.catalog.enqueuePurge(hash, "metadata_less_erasure", true, ctx.now);
+
+    // Inject a quarantine hold right after app.ts's pre-check and before SQL deleteSubtitleJobs runs.
+    let injectHoldOnce = true;
+    const origDeleteSub = ctx.catalog.deleteSubtitleJobs.bind(ctx.catalog);
+    ctx.catalog.deleteSubtitleJobs = async (h) => {
+      if (injectHoldOnce) {
+        injectHoldOnce = false;
+        await ctx.catalog.addQuarantineHold(h, "late-hold", ctx.now);
+      }
+      return await origDeleteSub(h);
+    };
+
+    const drainHeld = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drainHeld.status, 200);
+    equal(await drainHeld.json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
+    equal(
+      (await ctx.app(new Request(`${ctx.origin}/v1/subtitles/jobs/orphaned-sub-job-1`))).status,
+      200,
+    );
+    equal(ctx.db.prepare("SELECT id FROM purge_outbox WHERE hash = ?").all(hash).length, 1);
+
+    // Release the hold and make the deferred job due again: next drain deletes the subtitle row.
+    await ctx.catalog.removeQuarantineHold(hash, "late-hold");
+    ctx.db.prepare("UPDATE purge_outbox SET next_retry_at = 0 WHERE hash = ?").run(hash);
+    const drainOk = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drainOk.status, 200);
+    equal(await drainOk.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal(
+      (await ctx.app(new Request(`${ctx.origin}/v1/subtitles/jobs/orphaned-sub-job-1`))).status,
+      404,
+    );
+  } finally {
+    ctx.db.close();
+  }
+});

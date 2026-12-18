@@ -586,8 +586,12 @@ export class SqlCatalog implements Catalog {
     };
   }
 
-  async upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    await this.client.execute({
+  async upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const normalizedHash = job.video_sha256.toLowerCase();
+    const insertStmt = {
       sql:
         `INSERT INTO subtitles(job_id, video_sha256, lang, status, vtt_key, error, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -598,7 +602,7 @@ export class SqlCatalog implements Catalog {
           updated_at = excluded.updated_at`,
       args: [
         job.job_id,
-        job.video_sha256.toLowerCase(),
+        normalizedHash,
         job.lang,
         job.status,
         job.vtt_key ?? null,
@@ -606,20 +610,76 @@ export class SqlCatalog implements Catalog {
         job.created_at,
         job.updated_at,
       ],
-    });
+    };
+    if (options?.expectedRevision === undefined && !options?.requireUnquarantined) {
+      await this.client.execute(insertStmt);
+      return true;
+    }
+    const tx = await this.client.transaction("write");
+    try {
+      const guardArgs: (string | number)[] = [normalizedHash];
+      let guardSql = `SELECT revision FROM blobs
+        WHERE hash = ?
+          AND status NOT IN ('deleted', 'banned')
+          AND held = 0
+          AND gate IS NULL`;
+      if (options.expectedRevision !== undefined) {
+        guardSql += " AND revision = ?";
+        guardArgs.push(options.expectedRevision);
+      }
+      if (options.requireUnquarantined) {
+        guardSql += " AND NOT EXISTS (SELECT 1 FROM quarantine_holds WHERE hash = ?)";
+        guardArgs.push(normalizedHash);
+      }
+      const eligible = await tx.execute({ sql: guardSql, args: guardArgs });
+      if (eligible.rows.length !== 1) {
+        await tx.rollback();
+        return false;
+      }
+      await tx.execute(insertStmt);
+      await tx.commit();
+      return true;
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
+    }
   }
 
   async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const normalizedHash = hash.toLowerCase();
     if (!HASH.test(normalizedHash)) return { remaining: false };
-    await this.client.execute({
-      sql: `DELETE FROM subtitles
-        WHERE video_sha256 = ?
-          AND NOT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)
-          AND NOT EXISTS (SELECT 1 FROM quarantine_holds WHERE hash = ?)`,
-      args: [normalizedHash, normalizedHash, normalizedHash],
-    });
-    return { remaining: false };
+    const tx = await this.client.transaction("write");
+    try {
+      const blobRow = await tx.execute({
+        sql: "SELECT 1 AS found FROM blobs WHERE hash = ? LIMIT 1",
+        args: [normalizedHash],
+      });
+      if (blobRow.rows.length > 0) {
+        await tx.rollback();
+        return { remaining: true };
+      }
+      const holdRow = await tx.execute({
+        sql: "SELECT 1 AS found FROM quarantine_holds WHERE hash = ? LIMIT 1",
+        args: [normalizedHash],
+      });
+      if (holdRow.rows.length > 0) {
+        await tx.rollback();
+        return { remaining: true };
+      }
+      await tx.execute({
+        sql: "DELETE FROM subtitles WHERE video_sha256 = ?",
+        args: [normalizedHash],
+      });
+      await tx.commit();
+      return { remaining: false };
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
+    }
   }
 
   async enqueuePurge(
@@ -1423,14 +1483,27 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.getSubtitleByHash(hash, lang);
   }
 
-  upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    return this.primary.upsertSubtitleJob(job);
+  async upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const normalizedHash = job.video_sha256.toLowerCase();
+    if (options?.requireUnquarantined && this.readQuarantineFallback) {
+      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
+      if (kvHolds.length > 0) return false;
+    }
+    return await this.primary.upsertSubtitleJob(job, options);
   }
 
-  deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+  async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const normalizedHash = hash.toLowerCase();
+    if (this.readQuarantineFallback) {
+      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
+      if (kvHolds.length > 0) return { remaining: true };
+    }
     return this.primary.deleteSubtitleJobs
-      ? this.primary.deleteSubtitleJobs(hash)
-      : Promise.resolve({ remaining: false });
+      ? await this.primary.deleteSubtitleJobs(normalizedHash)
+      : { remaining: false };
   }
 
   enqueuePurge(

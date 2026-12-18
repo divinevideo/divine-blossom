@@ -2240,7 +2240,21 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         created_at: ts,
         updated_at: ts,
       };
-      await config.catalog.upsertSubtitleJob(job);
+      const created = await config.catalog.upsertSubtitleJob(job, {
+        ...(blob.revision > 0 ? { expectedRevision: blob.revision } : {}),
+        requireUnquarantined: true,
+      });
+      if (!created) {
+        const latest = await config.catalog.get(hash);
+        const latestHolds = latest ? await config.catalog.getQuarantineHolds(hash) : [];
+        if (
+          !latest || latest.gate !== null || latest.status === "deleted" ||
+          latest.status === "banned" || latest.held || latestHolds.length > 0
+        ) {
+          return jsonResp(404, { error: "video not found" });
+        }
+        return jsonResp(409, { error: "video changed; retry subtitle request" });
+      }
       return jsonResp(202, job);
     }
     if (path.startsWith("/v1/subtitles/jobs/") && method === "GET") {

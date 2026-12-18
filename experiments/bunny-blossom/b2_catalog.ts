@@ -19,6 +19,12 @@ import type {
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
+
+class B2HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 const MAX_UPLOADED_TS = 9_999_999_999;
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_TIMEOUT_MS = 12_000;
@@ -286,7 +292,7 @@ export class B2Catalog implements Catalog {
     });
     await res.body?.cancel();
     if (!res.ok) {
-      throw new Error(`B2 KV write failed (${res.status}) for ${relKey}`);
+      throw new B2HttpError(res.status, `B2 KV write failed (${res.status}) for ${relKey}`);
     }
   }
 
@@ -363,9 +369,14 @@ export class B2Catalog implements Catalog {
    * verify absence in version history. Returns false when bounded work or the
    * writer deadline expires before absence is confirmed.
    */
-  private async purgeObjectVersions(relKey: string, deadline?: number): Promise<boolean> {
+  private async purgeObjectVersions(
+    relKey: string,
+    deadline?: number,
+    stillAllowed?: () => Promise<boolean>,
+  ): Promise<boolean> {
     for (let pass = 0; pass < 5; pass++) {
       if (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) return false;
+      if (stillAllowed && !await stillAllowed()) return false;
       const listed = await this.listObjectVersions(relKey, { maxKeys: 100 });
       const matching = listed.entries.filter((entry) => entry.key === relKey);
       if (matching.length === 0) {
@@ -397,6 +408,7 @@ export class B2Catalog implements Catalog {
         ];
         if (nextOrdered.length === 0) return false;
         for (const entry of nextOrdered) {
+          if (stillAllowed && !await stillAllowed()) return false;
           if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
             return false;
           }
@@ -404,6 +416,7 @@ export class B2Catalog implements Catalog {
         continue;
       }
       for (const entry of ordered) {
+        if (stillAllowed && !await stillAllowed()) return false;
         if (!await this.deleteObjectVersion(relKey, entry.versionId, deadline)) {
           return false;
         }
@@ -786,6 +799,11 @@ export class B2Catalog implements Catalog {
         return this.putBytes(this.ownerCleanupKey(key), cleanupKind, "text/plain", deadline);
       },
     );
+    if (
+      options?.requireUnquarantined && (await this.getQuarantineHolds(normalizedHash)).length > 0
+    ) {
+      return false;
+    }
     await this.putBytes(this.blobKey(normalizedHash), encoded, "application/json", deadline);
     // Notify callers immediately after the canonical write commits so CDN
     // invalidation can start before secondary index cleanup and claim release.
@@ -1213,33 +1231,87 @@ export class B2Catalog implements Catalog {
     return jobs[0] ?? null;
   }
 
-  async upsertSubtitleJob(job: SubtitleJob): Promise<void> {
+  async upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
     const normalizedHash = job.video_sha256.toLowerCase();
     const encoded = JSON.stringify({ ...job, video_sha256: normalizedHash });
+    const { claim, deadline, exclusive } = await this.acquireWriterClaim(normalizedHash);
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      if (options?.expectedRevision !== undefined || options?.requireUnquarantined) {
+        return false;
+      }
+      throw new Error(`catalog writer busy for subtitle job ${job.job_id}`);
+    }
+    if (options?.expectedRevision !== undefined || options?.requireUnquarantined) {
+      const current = await this.get(normalizedHash);
+      if (
+        !current || current.gate !== null || current.status === "deleted" ||
+        current.status === "banned" || current.held ||
+        (options.expectedRevision !== undefined && current.revision !== options.expectedRevision)
+      ) {
+        await this.releaseWriterClaim(claim);
+        return false;
+      }
+      if (
+        options.requireUnquarantined &&
+        (await this.getQuarantineHolds(normalizedHash)).length > 0
+      ) {
+        await this.releaseWriterClaim(claim);
+        return false;
+      }
+    }
     // Persist the hash-to-job membership entry BEFORE writing by-job or by-hash
-    // so single-version forced replacements and partial failures stay
-    // discoverable by hash during durable erasure.
-    await this.putBytes(
-      `subtitles/by-hash-jobs/${normalizedHash}/${encodeSegment(job.job_id)}`,
-      "",
-      "application/octet-stream",
-    );
-    await Promise.all([
-      this.putBytes(`subtitles/by-job/${encodeSegment(job.job_id)}.json`, encoded),
+    // under the per-hash writer claim so erasure cannot race creation and every
+    // single-version forced replacement or partial write stays discoverable.
+    try {
+      await this.putBytes(
+        `subtitles/by-hash-jobs/${normalizedHash}/${encodeSegment(job.job_id)}`,
+        "",
+        "application/octet-stream",
+        deadline,
+      );
+    } catch (err) {
+      if (err instanceof B2HttpError) await this.releaseWriterClaim(claim);
+      throw err;
+    }
+    // Settle BOTH payload PUTs before releasing the claim or reporting failure
+    // so neither sibling remains in flight across claim release.
+    const settled = await Promise.allSettled([
+      this.putBytes(
+        `subtitles/by-job/${encodeSegment(job.job_id)}.json`,
+        encoded,
+        "application/json",
+        deadline,
+      ),
       this.putBytes(
         `subtitles/by-hash/${normalizedHash}/${encodeSegment(job.lang)}.json`,
         encoded,
+        "application/json",
+        deadline,
       ),
     ]);
+    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (rejected.length > 0) {
+      if (rejected.every((r) => r.reason instanceof B2HttpError)) {
+        await this.releaseWriterClaim(claim);
+      }
+      throw rejected[0].reason;
+    }
+    await this.releaseWriterClaim(claim);
+    return true;
   }
 
   /**
    * Delete a bounded slice of subtitle index entries and referenced by-job
    * objects for `normalizedHash`. Always purges `subtitles/by-job/<id>.json`
-   * before deleting the hash-side discovery key/version so retries keep
-   * remaining job IDs discoverable and make forward progress across arbitrary
-   * history lengths. Returns `true` while more entries remain or the writer
-   * deadline is near; `false` only after verifying absence.
+   * before deleting the hash-side discovery key/version and rechecks quarantine
+   * holds before every destructive delete so a newly acknowledged hold
+   * preserves remaining versions and keeps cleanup retryable. Returns `true`
+   * while more entries remain, a hold is active, or the writer deadline is
+   * near; `false` only after verifying absence.
    */
   private async deleteSubtitleJobsStep(
     normalizedHash: string,
@@ -1247,6 +1319,10 @@ export class B2Catalog implements Catalog {
   ): Promise<boolean> {
     const MAX_WORK = 25;
     let remainingBudget = MAX_WORK;
+    const stillUnquarantined = async (): Promise<boolean> =>
+      (await this.getQuarantineHolds(normalizedHash)).length === 0;
+
+    if (!await stillUnquarantined()) return true;
 
     // 1. Drain hash-to-job membership entries from the front of the prefix.
     const byHashJobsPrefix = `subtitles/by-hash-jobs/${normalizedHash}/`;
@@ -1263,7 +1339,8 @@ export class B2Catalog implements Catalog {
       for (const jobIndexKey of jobKeys) {
         if (
           remainingBudget <= 0 ||
-          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) ||
+          !await stillUnquarantined()
         ) {
           processedAll = false;
           break;
@@ -1272,12 +1349,14 @@ export class B2Catalog implements Catalog {
         const encodedJobId = jobIndexKey.slice(byHashJobsPrefix.length);
         if (encodedJobId.length > 0 && !encodedJobId.includes("/")) {
           const byJobKey = `subtitles/by-job/${encodedJobId}.json`;
-          if (!await this.purgeObjectVersions(byJobKey, deadline)) return true;
+          if (!await this.purgeObjectVersions(byJobKey, deadline, stillUnquarantined)) return true;
         }
-        if (!await this.purgeObjectVersions(jobIndexKey, deadline)) return true;
+        if (!await this.purgeObjectVersions(jobIndexKey, deadline, stillUnquarantined)) return true;
       }
       if (!processedAll || listedJobs.isTruncated) return true;
     }
+
+    if (!await stillUnquarantined()) return true;
 
     // 2. Drain per-language by-hash entries/versions from the front of the prefix
     //    (covers legacy entries predating by-hash-jobs/ and cleans all versions).
@@ -1313,7 +1392,8 @@ export class B2Catalog implements Catalog {
       for (const entry of dataVersions) {
         if (
           remainingBudget <= 0 ||
-          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) ||
+          !await stillUnquarantined()
         ) {
           processedAll = false;
           return true;
@@ -1322,8 +1402,9 @@ export class B2Catalog implements Catalog {
         const job = await this.getJson<SubtitleJob>(byHashKey, entry.versionId);
         if (typeof job?.job_id === "string" && job.job_id.length > 0) {
           const byJobKey = `subtitles/by-job/${encodeSegment(job.job_id)}.json`;
-          if (!await this.purgeObjectVersions(byJobKey, deadline)) return true;
+          if (!await this.purgeObjectVersions(byJobKey, deadline, stillUnquarantined)) return true;
         }
+        if (!await stillUnquarantined()) return true;
         if (!await this.deleteObjectVersion(byHashKey, entry.versionId, deadline)) return true;
         deletedAny = true;
       }
@@ -1331,7 +1412,8 @@ export class B2Catalog implements Catalog {
       for (const entry of nonLatestMarkers) {
         if (
           remainingBudget <= 0 ||
-          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) ||
+          !await stillUnquarantined()
         ) {
           processedAll = false;
           return true;
@@ -1344,7 +1426,8 @@ export class B2Catalog implements Catalog {
       if (latestMarker && !hasMoreForKey) {
         if (
           remainingBudget <= 0 ||
-          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) ||
+          !await stillUnquarantined()
         ) {
           processedAll = false;
           return true;

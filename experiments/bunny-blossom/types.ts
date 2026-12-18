@@ -188,7 +188,10 @@ export interface Catalog {
   removeQuarantineHold(hash: string, holdId: string): Promise<void>;
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;
   getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null>;
-  upsertSubtitleJob(job: SubtitleJob): Promise<void>;
+  upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean>;
   deleteSubtitleJobs?(hash: string): Promise<{ remaining: boolean }>;
   enqueuePurge(
     hash: string,

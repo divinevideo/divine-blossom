@@ -4496,6 +4496,7 @@ Deno.test("B2Catalog durable last-owner erasure retires versioned subtitle index
 Deno.test("B2Catalog single-version erasure retires forced-replacement and partially-written subtitle jobs", async () => {
   const { fetcher, objects, versions } = createFakeS3Fetcher("kv-bucket", { versioned: false });
   let failByHashLang = "";
+  let failByJobId = "";
   const catalog = new B2Catalog(
     {
       bucket: "kv-bucket",
@@ -4512,6 +4513,13 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
       ) {
         failByHashLang = "";
         return new Response("injected partial by-hash write failure", { status: 500 });
+      }
+      if (
+        failByJobId && req.method === "PUT" &&
+        req.url.includes(`/subtitles/by-job/${encodeURIComponent(failByJobId)}.json`)
+      ) {
+        failByJobId = "";
+        return new Response("injected partial by-job write failure", { status: 500 });
       }
       return await fetcher(input, init);
     },
@@ -4595,13 +4603,13 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
   equal(objects.has(`subtitles/by-job/${job1.job_id}.json`), true);
   equal(objects.has(`subtitles/by-job/${job2.job_id}.json`), true);
 
-  // Partial write failure: by-hash-jobs and by-job succeed for job3, while by-hash/es.json fails.
-  const partialJobId = "partial-sub-job-0001";
+  // Partial write ordering 1: by-hash-jobs and by-job succeed for job3 while by-hash/es.json fails.
+  const partialJobId1 = "partial-sub-job-0001";
   failByHashLang = "es";
-  let threw = false;
+  let threw1 = false;
   try {
     await catalog.upsertSubtitleJob({
-      job_id: partialJobId,
+      job_id: partialJobId1,
       video_sha256: hash,
       lang: "es",
       status: "queued",
@@ -4611,14 +4619,37 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
       updated_at: clock,
     });
   } catch {
-    threw = true;
+    threw1 = true;
   }
-  equal(threw, true);
-  equal(objects.has(`subtitles/by-job/${partialJobId}.json`), true);
+  equal(threw1, true);
+  equal(objects.has(`subtitles/by-job/${partialJobId1}.json`), true);
   equal(objects.has(`subtitles/by-hash/${hash}/es.json`), false);
-  equal(objects.has(`subtitles/by-hash-jobs/${hash}/${partialJobId}`), true);
+  equal(objects.has(`subtitles/by-hash-jobs/${hash}/${partialJobId1}`), true);
 
-  // Delete and drain: job1, job2, and partially-written job3 must all be erased.
+  // Partial write ordering 2: by-hash-jobs and by-hash/fr.json succeed for job4 while by-job fails.
+  const partialJobId2 = "partial-sub-job-0002";
+  failByJobId = partialJobId2;
+  let threw2 = false;
+  try {
+    await catalog.upsertSubtitleJob({
+      job_id: partialJobId2,
+      video_sha256: hash,
+      lang: "fr",
+      status: "queued",
+      vtt_key: `${hash}.fr.vtt`,
+      error: null,
+      created_at: clock,
+      updated_at: clock,
+    });
+  } catch {
+    threw2 = true;
+  }
+  equal(threw2, true);
+  equal(objects.has(`subtitles/by-job/${partialJobId2}.json`), false);
+  equal(objects.has(`subtitles/by-hash/${hash}/fr.json`), true);
+  equal(objects.has(`subtitles/by-hash-jobs/${hash}/${partialJobId2}`), true);
+
+  // Delete and drain: job1, job2, and both partially-written jobs must all be erased.
   equal(
     (await app(
       new Request(`https://media.invalid/${hash}`, {
@@ -4641,11 +4672,15 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
     const key of [
       `subtitles/by-job/${job1.job_id}.json`,
       `subtitles/by-job/${job2.job_id}.json`,
-      `subtitles/by-job/${partialJobId}.json`,
+      `subtitles/by-job/${partialJobId1}.json`,
+      `subtitles/by-job/${partialJobId2}.json`,
       `subtitles/by-hash/${hash}/en.json`,
+      `subtitles/by-hash/${hash}/es.json`,
+      `subtitles/by-hash/${hash}/fr.json`,
       `subtitles/by-hash-jobs/${hash}/${job1.job_id}`,
       `subtitles/by-hash-jobs/${hash}/${job2.job_id}`,
-      `subtitles/by-hash-jobs/${hash}/${partialJobId}`,
+      `subtitles/by-hash-jobs/${hash}/${partialJobId1}`,
+      `subtitles/by-hash-jobs/${hash}/${partialJobId2}`,
     ]
   ) {
     equal(objects.has(key), false);
@@ -4814,4 +4849,271 @@ Deno.test("B2Catalog durable erasure drains more than 20 pages of subtitle histo
   equal(drains > 20, true);
   equal(prevRemaining, 0);
   equal((await catalog.get(hash))?.cleanupPending, false);
+});
+
+Deno.test("B2Catalog subtitle creation admitted before deletion cannot write after erasure completes", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+
+  const blobStore = new Map<string, Uint8Array<ArrayBuffer>>();
+  const adminToken = "synthetic-b2-sub-create-race-123456";
+  const clock = Math.floor(Date.now() / 1000);
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: (key) => {
+        const body = blobStore.get(key);
+        return Promise.resolve(
+          body ? new Response(body, { status: 200 }) : new Response(null, { status: 404 }),
+        );
+      },
+      write: (key, body) => {
+        blobStore.set(key, body);
+        return Promise.resolve();
+      },
+      deletePrefix: (prefix) => {
+        let deleted = 0;
+        for (const k of Array.from(blobStore.keys())) {
+          if (k.startsWith(prefix)) {
+            blobStore.delete(k);
+            deleted++;
+          }
+        }
+        return Promise.resolve({ deleted, remaining: false });
+      },
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  const signAuth = (sk: Uint8Array, verb: string, hash?: string) => {
+    const tags: string[][] = [
+      ["t", verb],
+      ["expiration", String(clock + 300)],
+    ];
+    if (hash) tags.push(["x", hash]);
+    const ev = finalizeEvent({ kind: 24242, created_at: clock, tags, content: verb }, sk);
+    return "Nostr " + btoa(JSON.stringify(ev));
+  };
+
+  const sk = generateSecretKey();
+  const bytes = new TextEncoder().encode("b2-subtitle-create-vs-erasure-race");
+  const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+  equal(
+    (await app(
+      new Request("https://media.invalid/upload", {
+        method: "PUT",
+        headers: { "content-type": "video/mp4", authorization: signAuth(sk, "upload", hash) },
+        body: bytes,
+      }),
+    )).status,
+    201,
+  );
+
+  const pausedCreate = Promise.withResolvers<void>();
+  const resumeCreate = Promise.withResolvers<void>();
+  let pauseOnce = true;
+  const origUpsert = catalog.upsertSubtitleJob.bind(catalog);
+  catalog.upsertSubtitleJob = async (job, options) => {
+    if (pauseOnce) {
+      pauseOnce = false;
+      pausedCreate.resolve();
+      await resumeCreate.promise;
+    }
+    return await origUpsert(job, options);
+  };
+
+  const pendingSub = app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: signAuth(sk, "upload", hash) },
+      body: JSON.stringify({ video_sha256: hash, lang: "en" }),
+    }),
+  );
+  await pausedCreate.promise;
+
+  // Delete and drain to completion while the admitted subtitle request is paused.
+  equal(
+    (await app(
+      new Request(`https://media.invalid/${hash}`, {
+        method: "DELETE",
+        headers: { authorization: signAuth(sk, "delete", hash) },
+      }),
+    )).status,
+    202,
+  );
+  const drain = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drain.status, 200);
+  equal(await drain.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+
+  resumeCreate.resolve();
+  const subRes = await pendingSub;
+  equal(subRes.status, 404);
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith("subtitles/")), []);
+});
+
+Deno.test("B2Catalog quarantine hold acknowledged mid-subtitle-sweep preserves remaining versions and keeps purge retryable", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  let injectHoldAfterFirstDelete = false;
+  let holdTargetHash = "";
+  let clock = Math.floor(Date.now() / 1000);
+  let catalogRef: B2Catalog | null = null;
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const res = await fetcher(input, init);
+      if (
+        injectHoldAfterFirstDelete && req.method === "DELETE" &&
+        req.url.includes("/subtitles/by-job/")
+      ) {
+        injectHoldAfterFirstDelete = false;
+        await catalogRef!.addQuarantineHold(holdTargetHash, "mid-sweep-hold", clock);
+      }
+      return res;
+    },
+  );
+  catalogRef = catalog;
+
+  const blobStore = new Map<string, Uint8Array<ArrayBuffer>>();
+  const adminToken = "synthetic-b2-mid-sweep-hold-123456";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: (key) => {
+        const body = blobStore.get(key);
+        return Promise.resolve(
+          body ? new Response(body, { status: 200 }) : new Response(null, { status: 404 }),
+        );
+      },
+      write: (key, body) => {
+        blobStore.set(key, body);
+        return Promise.resolve();
+      },
+      deletePrefix: (prefix) => {
+        let deleted = 0;
+        for (const k of Array.from(blobStore.keys())) {
+          if (k.startsWith(prefix)) {
+            blobStore.delete(k);
+            deleted++;
+          }
+        }
+        return Promise.resolve({ deleted, remaining: false });
+      },
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  const signAuth = (sk: Uint8Array, verb: string, hash?: string) => {
+    const tags: string[][] = [
+      ["t", verb],
+      ["expiration", String(clock + 300)],
+    ];
+    if (hash) tags.push(["x", hash]);
+    const ev = finalizeEvent({ kind: 24242, created_at: clock, tags, content: verb }, sk);
+    return "Nostr " + btoa(JSON.stringify(ev));
+  };
+
+  const sk = generateSecretKey();
+  const bytes = new TextEncoder().encode("b2-mid-sweep-quarantine-hold-subtitles");
+  const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  holdTargetHash = hash;
+
+  equal(
+    (await app(
+      new Request("https://media.invalid/upload", {
+        method: "PUT",
+        headers: { "content-type": "video/mp4", authorization: signAuth(sk, "upload", hash) },
+        body: bytes,
+      }),
+    )).status,
+    201,
+  );
+
+  // Create three distinct subtitle jobs so the sweep issues multiple destructive deletes.
+  const jobs: { job_id: string; lang: string }[] = [];
+  for (const lang of ["en", "es", "fr"]) {
+    const res = await app(
+      new Request("https://media.invalid/v1/subtitles/jobs", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: signAuth(sk, "upload", hash),
+        },
+        body: JSON.stringify({ video_sha256: hash, lang }),
+      }),
+    );
+    equal(res.status, 202);
+    jobs.push(await res.json());
+  }
+
+  equal(
+    (await app(
+      new Request(`https://media.invalid/${hash}`, {
+        method: "DELETE",
+        headers: { authorization: signAuth(sk, "delete", hash) },
+      }),
+    )).status,
+    202,
+  );
+
+  // Place a quarantine hold immediately after the first subtitle DELETE completes.
+  injectHoldAfterFirstDelete = true;
+  const drainHeld = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drainHeld.status, 200);
+  equal(await drainHeld.json(), { result: 0, pending: 1, errors: 0, unknown: 0 });
+  equal((await catalog.get(hash))?.cleanupPending, true);
+
+  // Remaining subtitle records must survive once the hold is acknowledged.
+  const survivingByJob = jobs.filter((j) => versions.has(`subtitles/by-job/${j.job_id}.json`));
+  const survivingByHash = ["en", "es", "fr"].filter((lang) =>
+    versions.has(`subtitles/by-hash/${hash}/${lang}.json`)
+  );
+  equal(survivingByJob.length >= 2, true);
+  equal(survivingByHash.length, 3);
+
+  // Releasing the hold lets the retry finish cleanup completely.
+  await catalog.removeQuarantineHold(hash, "mid-sweep-hold");
+  clock += 10;
+  const drainOk = await app(
+    new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(drainOk.status, 200);
+  equal(await drainOk.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+  equal((await catalog.get(hash))?.cleanupPending, false);
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith("subtitles/")), []);
 });
