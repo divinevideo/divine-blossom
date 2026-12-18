@@ -3058,6 +3058,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (row.owners.length === 1) countedDeletions.set(row.hash, row.revision + 1);
       };
       const failedHashes = new Set<string>();
+      const scanErrorHashes = new Set<string>();
       const failedIds: PurgeItem["id"][] = [];
       // If a later dependency fails, retain known work from earlier pages
       // and the queue without counting the failed attempt as deferred.
@@ -3136,15 +3137,27 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           for (const k of page.pendingMalformedKeys ?? []) pendingMalformedKeys.add(k);
           for (const h of page.completedUnlinkHashes ?? []) completedUnlinkHashes.add(h);
           anotherPage = page.nextCursor !== null;
+          let pageErrors = 0;
           for (const row of page.items) outstanding.add(row.hash);
           for (const row of page.items) {
             activeHash = row.hash;
             outstanding.delete(row.hash);
             countOwner(row);
-            if (
-              row.held || gateBlocksErasure(row) ||
-              (await config.catalog.getQuarantineHolds(row.hash)).length > 0
-            ) {
+            let holds: string[];
+            try {
+              holds = row.held || gateBlocksErasure(row)
+                ? []
+                : await config.catalog.getQuarantineHolds(row.hash);
+            } catch {
+              // Keep this hash's bytes protected and retryable, but let the
+              // scan advance so healthy blobs later in the account still erase.
+              failedHashes.add(row.hash);
+              scanErrorHashes.add(row.hash);
+              pageErrors++;
+              activeHash = undefined;
+              continue;
+            }
+            if (row.held || gateBlocksErasure(row) || holds.length > 0) {
               skippedHeld++;
               activeHash = undefined;
               continue;
@@ -3213,10 +3226,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
           scanCursor = page.nextCursor;
           if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
-            const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
-              pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0;
-            const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
-            await config.catalog.setVanishCursor(pubkey, resume, now());
+            // When resuming from a saved cursor and the final page had a
+            // per-hash scan error, retain startCursor so the next retry
+            // revisits that page without rescanning an earlier held prefix.
+            if (scanCursor !== null || pageErrors === 0 || startCursor === null) {
+              const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
+                pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
+                scanErrorHashes.size === 0;
+              const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
+              await config.catalog.setVanishCursor(pubkey, resume, now());
+            }
           }
           if (scanCursor === null || mutations >= maxMutations) {
             break;
@@ -3224,7 +3243,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         }
 
         const cleanScan = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
-          pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 && conflicts === 0;
+          pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
+          scanErrorHashes.size === 0 && conflicts === 0;
 
         // Drain once, after validating the cursor, including work left by
         // earlier requests. Count distinct blobs even after an interrupted CAS.
@@ -3280,12 +3300,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               pendingCleanupHashes.delete(h);
               completedUnlinkHashes.add(h);
             }
+            const nonFailedItems = (page?.items ?? []).filter((row) =>
+              !scanErrorHashes.has(row.hash)
+            );
             if (
-              !page || page.items.length > 0 ||
+              !page || nonFailedItems.length > 0 ||
               (page.pendingIndexCleanupHashes?.length ?? 0) > 0 ||
               (page.pendingMalformedKeys?.length ?? 0) > 0
             ) {
-              for (const row of page?.items ?? []) {
+              for (const row of nonFailedItems) {
                 countOwner(row);
                 outstanding.delete(row.hash);
               }
@@ -3295,7 +3318,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               for (const k of page?.pendingMalformedKeys ?? []) {
                 pendingMalformedKeys.add(k);
               }
-              remainingOwned = page ? page.items.length : 1;
+              remainingOwned = page ? nonFailedItems.length : 1;
               break;
             }
             if (cleanScan || page.nextCursor === null || page.nextCursor === startCursor) break;
@@ -3313,6 +3336,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         let pending = await config.catalog.countPendingVanish(pubkey, {
           observedOwned: pendingScan,
           failedIds,
+          failedHashes: scanErrorHashes,
           countedDeletions,
           countedCleanupHashes: pendingCleanupHashes,
           countedMalformedKeys: pendingMalformedKeys,
@@ -3325,7 +3349,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           await config.catalog.setVanishCursor(pubkey, null, now());
         }
         const unlinked = completedUnlinkHashes.size;
-        return jsonResp(pending > 0 ? 202 : errors > 0 ? 500 : 200, {
+        const status = pending > 0
+          ? 202
+          : errors > 0
+          ? (scanErrorHashes.size > 0 && failedIds.length === 0 ? 503 : 500)
+          : 200;
+        return jsonResp(status, {
           pubkey,
           reason,
           budget_refused: 0,
@@ -3338,7 +3367,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           erased: fullyDeleted,
           skipped_held: skippedHeld,
           remaining: hasMorePages,
-          next_cursor: conflicts > 0 ? startCursor : scanCursor,
+          next_cursor: conflicts > 0 ||
+              (scanCursor === null && scanErrorHashes.size > 0 && startCursor !== null)
+            ? startCursor
+            : scanCursor,
         });
       } catch {
         // A scan failure (for example a hold lookup outage on a later blob)
@@ -3383,6 +3415,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             observedOwned,
             failedIds,
             failedHash: activeHash,
+            failedHashes: scanErrorHashes,
             countedDeletions,
             countedCleanupHashes: pendingCleanupHashes,
             countedMalformedKeys: pendingMalformedKeys,

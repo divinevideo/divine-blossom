@@ -1500,6 +1500,7 @@ export class B2Catalog implements Catalog {
     const {
       failedIds = [],
       failedHash,
+      failedHashes,
       observedOwned = 0,
       countedDeletions,
       countedCleanupHashes,
@@ -1517,6 +1518,9 @@ export class B2Catalog implements Catalog {
     const excludedHashes = new Set<string>();
     const alreadyCountedCleanupHashes = new Set<string>();
     if (failedHash) excludedHashes.add(failedHash.toLowerCase());
+    if (failedHashes) {
+      for (const hash of failedHashes) excludedHashes.add(hash.toLowerCase());
+    }
     if (countedCleanupHashes) {
       for (const hash of countedCleanupHashes) {
         const lower = hash.toLowerCase();

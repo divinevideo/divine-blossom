@@ -4982,7 +4982,7 @@ Deno.test("a blocked B2 erasure on one tombstone does not delay CDN purge of a s
   }
 });
 
-Deno.test("a hold lookup failure on a later scanned blob does not prevent inline CDN purge of an earlier committed deletion", async () => {
+Deno.test("a fatal catalog write failure on a later scanned blob does not prevent inline CDN purge of an earlier committed deletion", async () => {
   const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
     await publicationFixture();
   try {
@@ -5008,12 +5008,12 @@ Deno.test("a hold lookup failure on a later scanned blob does not prevent inline
       );
     }
 
-    const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
+    const origCas = catalog.cas.bind(catalog);
     let failSecond = true;
-    catalog.getQuarantineHolds = (h) =>
+    catalog.cas = (h, expectedRevision, value, options) =>
       failSecond && h === h2
-        ? Promise.reject(new Error("quarantine hold lookup unavailable"))
-        : origGetHolds(h);
+        ? Promise.reject(new Error("catalog write unavailable"))
+        : origCas(h, expectedRevision, value, options);
 
     const postVanish = () =>
       app(
@@ -5024,7 +5024,7 @@ Deno.test("a hold lookup failure on a later scanned blob does not prevent inline
         }),
       );
 
-    // First attempt commits deletion of h1 then throws on h2's hold lookup.
+    // First attempt commits deletion of h1 then throws on h2's CAS.
     // CDN invalidation for h1 must still run inline while its durable job remains queued.
     const first = await postVanish();
     const firstBody = await first.json();
@@ -5041,7 +5041,7 @@ Deno.test("a hold lookup failure on a later scanned blob does not prevent inline
     equal(second.status, 202);
     equal(purger.purged, [h1, h1]);
 
-    // Once h2 hold lookups recover, retry erases both blobs and completes vanish.
+    // Once h2 writes recover, retry erases both blobs and completes vanish.
     failSecond = false;
     const done = await postVanish();
     const doneBody = await done.json();
@@ -5397,6 +5397,100 @@ Deno.test("purge drain invalidates a fifth queued hash on CDN while four earlier
     equal(res.status, 200);
     const body = await res.json();
     equal([body.result, body.pending, body.errors], [5, 0, 0]);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("admin vanish advances past a persistent per-hash hold lookup failure and erases later healthy blobs", async () => {
+  const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+    await publicationFixture();
+  try {
+    // 11 unheld blobs spanning 2 pages (10-item page bound); the first hash
+    // persistently fails getQuarantineHolds while the remaining 10 are healthy.
+    const hashes = Array.from({ length: 11 }, (_, i) => `f${i.toString(16).padStart(63, "0")}`);
+    for (let i = 0; i < hashes.length; i++) {
+      const h = hashes[i];
+      await blobs.write(h, new Uint8Array([1, 2, 3]), "image/jpeg");
+      equal(
+        await catalog.cas(h, null, {
+          hash: h,
+          revision: 1,
+          size: 3,
+          type: "image/jpeg",
+          uploaded: now + (hashes.length - i),
+          owners: [owner],
+          status: "active",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: false,
+        }),
+        true,
+      );
+    }
+
+    const failingHash = hashes[0];
+    const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
+    let failFirst = true;
+    catalog.getQuarantineHolds = (h) =>
+      failFirst && h === failingHash
+        ? Promise.reject(new Error("hold lookup unavailable for first hash"))
+        : origGetHolds(h);
+
+    const postVanish = () =>
+      app(
+        new Request(origin + "/admin/api/vanish", {
+          method: "POST",
+          headers: { authorization: "Bearer " + adminToken },
+          body: JSON.stringify({ pubkey: owner, reason: "gdpr" }),
+        }),
+      );
+
+    // First cursorless call fails on hashes[0], advances through page 1 and
+    // page 2 within the 10-mutation budget, and erases all 10 healthy blobs.
+    const first = await postVanish();
+    const firstBody = await first.json();
+    equal(first.status, 503);
+    equal(firstBody.vanished, false);
+    equal(firstBody.fully_deleted, 10);
+    equal(firstBody.pending, 0);
+    equal(firstBody.errors, 1);
+    // hashes[0] stays active and its bytes remain protected; all 10 later blobs are gone.
+    equal((await catalog.get(failingHash))?.status, "active");
+    equal(blobs.store.has(failingHash), true);
+    for (const h of hashes.slice(1)) {
+      equal((await catalog.get(h))?.cleanupPending, false);
+      equal(blobs.store.has(h), false);
+      equal(purger.purged.includes(h), true);
+    }
+
+    // Repeating while hashes[0] still fails remains retryable and never certifies vanish.
+    const second = await postVanish();
+    const secondBody = await second.json();
+    equal(second.status, 503);
+    equal([secondBody.vanished, secondBody.fully_deleted, secondBody.pending, secondBody.errors], [
+      false,
+      0,
+      0,
+      1,
+    ]);
+    equal(blobs.store.has(failingHash), true);
+
+    // Once hold lookups for hashes[0] recover, the next retry completes erasure.
+    failFirst = false;
+    const done = await postVanish();
+    const doneBody = await done.json();
+    equal(done.status, 200);
+    equal([doneBody.vanished, doneBody.fully_deleted, doneBody.pending, doneBody.errors], [
+      true,
+      1,
+      0,
+      0,
+    ]);
+    equal((await catalog.get(failingHash))?.cleanupPending, false);
+    equal(blobs.store.has(failingHash), false);
+    equal(purger.purged.includes(failingHash), true);
   } finally {
     db.close();
   }

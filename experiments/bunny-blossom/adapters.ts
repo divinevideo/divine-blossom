@@ -659,24 +659,36 @@ export class SqlCatalog implements Catalog {
   }
 
   async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
-    const { failedIds = [], failedHash = null, observedOwned } = options;
-    const exclude = failedIds.length ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})` : "";
+    const { failedIds = [], failedHash = null, failedHashes, observedOwned } = options;
+    const excludedHashes = Array.from(
+      new Set([
+        ...(failedHash ? [failedHash.toLowerCase()] : []),
+        ...(failedHashes ? Array.from(failedHashes, (h) => h.toLowerCase()) : []),
+      ]),
+    );
+    const excludeIds = failedIds.length
+      ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})`
+      : "";
+    const excludeHashSql = excludedHashes.length
+      ? `AND hash NOT IN (${excludedHashes.map(() => "?").join(",")})`
+      : "";
     // Count both sources in one snapshot, including owners added before
-    // the scan cursor. A rolled-back mutation remains indexed but counts
-    // only as an error. Legacy observations may exceed the primary count.
+    // the scan cursor. A rolled-back mutation or per-hash lookup error remains
+    // indexed but counts only as an error. Legacy observations may exceed the
+    // primary count.
     const result = await this.client.execute({
       sql: `SELECT
         (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox
-          WHERE vanish_owner = ? AND hash IS NOT ? ${exclude} LIMIT 100))
+          WHERE vanish_owner = ? ${excludeHashSql} ${excludeIds} LIMIT 100))
         + MAX(?, (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners
-          WHERE owner = ? AND hash IS NOT ? LIMIT 100))) AS cnt`,
+          WHERE owner = ? ${excludeHashSql} LIMIT 100))) AS cnt`,
       args: [
         owner.toLowerCase(),
-        failedHash,
+        ...excludedHashes,
         ...failedIds,
         observedOwned ?? 0,
         observedOwned === undefined ? null : owner.toLowerCase(),
-        failedHash,
+        ...excludedHashes,
       ],
     });
     return Number(result.rows[0].cnt);

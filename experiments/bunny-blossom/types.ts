@@ -151,6 +151,7 @@ export interface VanishCountOptions {
   observedOwned?: number;
   failedIds?: PurgeItem["id"][];
   failedHash?: string;
+  failedHashes?: ReadonlySet<string>;
   countedDeletions?: ReadonlyMap<string, number>;
   countedCleanupHashes?: ReadonlySet<string>;
   countedMalformedKeys?: ReadonlySet<string>;
