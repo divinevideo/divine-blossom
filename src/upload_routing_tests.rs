@@ -306,6 +306,49 @@ fn canonical_upload_routing_contract() {
         )
         .expect_err("a record banned at the origin must refuse the upload");
         assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        // A copy-only re-upload reads the record again to restrict video
+        // processing. A refusal seen there stops it before anything is written
+        // or attached, and an allowed record is restricted and reused.
+        let refs_key = format!("refs:{hash}");
+        let list_key = format!("list:{uploader}");
+        let encodable = |status: &str| {
+            let mut value = record(status);
+            value["video_encoding_allowed"] = serde_json::json!(true);
+            value
+        };
+        for (stored_status, allowed) in [("banned", false), ("active", true)] {
+            let stored = encodable(stored_status);
+            store.insert(&key, stored.to_string().as_str()).unwrap();
+            let _ = store.delete(&refs_key);
+            let _ = store.delete(&list_key);
+            let snapshot: BlobMetadata = serde_json::from_value(encodable("active")).unwrap();
+            let result = reuse_inline_upload_record(
+                snapshot,
+                &hash,
+                &uploader,
+                false,
+                "https://media.divine.video",
+            );
+            let after: serde_json::Value =
+                serde_json::from_str(&store.lookup(&key).unwrap().take_body().into_string())
+                    .unwrap();
+            let refs = crate::metadata::get_blob_refs(&hash).unwrap();
+            let listed = crate::metadata::get_user_blobs(&uploader)
+                .unwrap()
+                .contains(&hash);
+            if allowed {
+                assert_eq!(result.unwrap().get_status(), StatusCode::OK);
+                assert_eq!(after["video_encoding_allowed"], false, "restricted");
+                assert!(refs.contains(&uploader), "copy-only re-upload adds a ref");
+                assert!(listed, "copy-only re-upload lists the blob");
+            } else {
+                let error = result.expect_err("a record banned since the snapshot must refuse");
+                assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+                assert_eq!(after, stored, "a refused record is left unchanged");
+                assert!(refs.is_empty(), "refusal adds no ref");
+                assert!(!listed, "refusal does not list the blob");
+            }
+        }
         return;
     }
     if case == "dedupe" {

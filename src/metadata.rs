@@ -13,6 +13,7 @@ use blossom_core::conditional_update::{
 use blossom_core::quarantine::{
     mutate_holds, QuarantineAction, QuarantineHolds, HOLD_CAPACITY_EXCEEDED, HOLD_VERSION_CONFLICT,
 };
+use blossom_core::upload_eligibility::{existing_blob_upload_eligibility, UploadEligibility};
 use fastly::cache::simple as simple_cache;
 use fastly::kv_store::{
     InsertMode, KVStore, KVStoreError, LookupResponse, PendingDeleteHandle, PendingInsertHandle,
@@ -2277,8 +2278,27 @@ fn put_blob_metadata_with_observed_transcode_io(
 
 /// Reduce processing permission without copying stale ownership or access fields.
 pub(crate) fn restrict_video_encoding(hash: &str) -> Result<BlobMetadata> {
+    Ok(restrict_video_encoding_judged(hash, |_| UploadEligibility::Allowed)?.1)
+}
+
+/// Restrict video processing for a re-upload by `uploader`, judging the record
+/// read here by the upload eligibility rules first. A refused record is left
+/// unchanged and returned with its outcome.
+pub(crate) fn restrict_video_encoding_for_upload(
+    hash: &str,
+    uploader: &str,
+) -> Result<(UploadEligibility, BlobMetadata)> {
+    restrict_video_encoding_judged(hash, |record| {
+        existing_blob_upload_eligibility(Some(record), false, false, uploader)
+    })
+}
+
+fn restrict_video_encoding_judged(
+    hash: &str,
+    judge: impl Fn(&BlobMetadata) -> UploadEligibility,
+) -> Result<(UploadEligibility, BlobMetadata)> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let result = update_json_conditionally::<Option<BlobMetadata>, _, _>(
+    let (outcome, mut result) = update_json_conditionally::<Option<BlobMetadata>, _, _>(
         &key,
         8,
         "video processing restriction",
@@ -2286,23 +2306,23 @@ pub(crate) fn restrict_video_encoding(hash: &str) -> Result<BlobMetadata> {
             let Some(Some(mut current)) = current else {
                 return Err("Media policy is not available".into());
             };
-            if !current.video_encoding_allowed {
-                return Ok(ConditionalJsonMutation::Complete(current));
+            let outcome = judge(&current);
+            if outcome != UploadEligibility::Allowed || !current.video_encoding_allowed {
+                return Ok(ConditionalJsonMutation::Complete((outcome, current)));
             }
             current.video_encoding_allowed = false;
             Ok(ConditionalJsonMutation::Write {
-                result: current.clone(),
+                result: (outcome, current.clone()),
                 value: Some(current),
                 time_to_live: None,
             })
         },
     )?;
     invalidate_metadata_cache(hash);
-    let mut result = result;
     if let Some(transcode) = get_transcode_state(hash)? {
         transcode.apply_to(&mut result);
     }
-    Ok(result)
+    Ok((outcome, result))
 }
 
 /// Delete blob metadata

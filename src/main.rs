@@ -4118,7 +4118,12 @@ fn reuse_inline_upload_record(
     base_url: &str,
 ) -> Result<Response> {
     if !encoding_requested && metadata.video_encoding_allowed {
-        metadata = crate::metadata::restrict_video_encoding(hash)?;
+        // The restriction reads the record again. A refusal seen there stops
+        // the re-upload before anything is written or attached.
+        let (outcome, restricted) =
+            crate::metadata::restrict_video_encoding_for_upload(hash, uploader)?;
+        upload_eligibility_result(hash, uploader, outcome)?;
+        metadata = restricted;
     }
 
     // Add re-uploader to their list and refs (best effort)
