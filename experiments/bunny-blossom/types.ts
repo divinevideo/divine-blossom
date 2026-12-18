@@ -205,6 +205,8 @@ export interface Catalog {
   ownerGeneration?(owner: string): Promise<string | null>;
   getVanishCursor?(owner: string): Promise<string | null>;
   setVanishCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
+  getVanishVersionCursor?(owner: string): Promise<string | null>;
+  setVanishVersionCursor?(owner: string, cursor: string | null, now: number): Promise<void>;
   completePurge(id: PurgeItem["id"]): Promise<void>;
   deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
 }

@@ -1352,6 +1352,18 @@ export class FastlyKvOverlayCatalog implements Catalog {
       : Promise.resolve();
   }
 
+  getVanishVersionCursor(owner: string): Promise<string | null> {
+    return this.primary.getVanishVersionCursor
+      ? this.primary.getVanishVersionCursor(owner)
+      : Promise.resolve(null);
+  }
+
+  setVanishVersionCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    return this.primary.setVanishVersionCursor
+      ? this.primary.setVanishVersionCursor(owner, cursor, now)
+      : Promise.resolve();
+  }
+
   completePurge(id: PurgeItem["id"]): Promise<void> {
     return this.primary.completePurge(id);
   }

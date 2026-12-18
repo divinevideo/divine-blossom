@@ -1626,19 +1626,64 @@ export class B2Catalog implements Catalog {
   }
 
   async getVanishCursor(owner: string): Promise<string | null> {
-    const doc = await this.getJson<{ cursor?: string }>(this.vanishCursorKey(owner));
+    const doc = await this.getJson<{ cursor?: string; version_cursor?: string }>(
+      this.vanishCursorKey(owner),
+    );
     return doc && typeof doc.cursor === "string" && doc.cursor.length > 0 ? doc.cursor : null;
   }
 
   async setVanishCursor(owner: string, cursor: string | null, now: number): Promise<void> {
     const key = this.vanishCursorKey(owner);
-    if (cursor === null) {
+    const existing = await this.getJson<{ cursor?: string; version_cursor?: string }>(key);
+    const versionCursor = existing && typeof existing.version_cursor === "string" &&
+        existing.version_cursor.length > 0
+      ? existing.version_cursor
+      : null;
+    if (cursor === null && versionCursor === null) {
       if (!await this.purgeObjectVersions(key)) {
         throw new Error("incomplete vanish cursor version cleanup");
       }
       return;
     }
-    await this.putBytes(key, JSON.stringify({ cursor, updated_at: now }));
+    await this.putBytes(
+      key,
+      JSON.stringify({
+        ...(cursor !== null ? { cursor } : {}),
+        ...(versionCursor !== null ? { version_cursor: versionCursor } : {}),
+        updated_at: now,
+      }),
+    );
+  }
+
+  async getVanishVersionCursor(owner: string): Promise<string | null> {
+    const doc = await this.getJson<{ cursor?: string; version_cursor?: string }>(
+      this.vanishCursorKey(owner),
+    );
+    return doc && typeof doc.version_cursor === "string" && doc.version_cursor.length > 0
+      ? doc.version_cursor
+      : null;
+  }
+
+  async setVanishVersionCursor(owner: string, cursor: string | null, now: number): Promise<void> {
+    const key = this.vanishCursorKey(owner);
+    const existing = await this.getJson<{ cursor?: string; version_cursor?: string }>(key);
+    const liveCursor = existing && typeof existing.cursor === "string" && existing.cursor.length > 0
+      ? existing.cursor
+      : null;
+    if (cursor === null && liveCursor === null) {
+      if (!await this.purgeObjectVersions(key)) {
+        throw new Error("incomplete vanish cursor version cleanup");
+      }
+      return;
+    }
+    await this.putBytes(
+      key,
+      JSON.stringify({
+        ...(liveCursor !== null ? { cursor: liveCursor } : {}),
+        ...(cursor !== null ? { version_cursor: cursor } : {}),
+        updated_at: now,
+      }),
+    );
   }
 
   private async hasActiveVanishMarkerLease(markerKey: string): Promise<boolean> {

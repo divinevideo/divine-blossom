@@ -3284,7 +3284,25 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           }
         }
         if (config.catalog.drainOwnerIndexCleanup) {
-          const drained = await config.catalog.drainOwnerIndexCleanup(pubkey, maxMutations);
+          const savedVersionCursor = await config.catalog.getVanishVersionCursor?.(pubkey) ?? null;
+          let drained: Awaited<
+            ReturnType<NonNullable<typeof config.catalog.drainOwnerIndexCleanup>>
+          >;
+          try {
+            drained = await config.catalog.drainOwnerIndexCleanup(
+              pubkey,
+              maxMutations,
+              savedVersionCursor,
+            );
+          } catch (error) {
+            if (savedVersionCursor !== null && String(error).includes("invalid cursor")) {
+              await config.catalog.setVanishVersionCursor?.(pubkey, null, now());
+              drained = await config.catalog.drainOwnerIndexCleanup(pubkey, maxMutations, null);
+            } else {
+              throw error;
+            }
+          }
+          await config.catalog.setVanishVersionCursor?.(pubkey, drained.nextVersionCursor, now());
           for (const h of drained.completedUnlinkHashes) {
             pendingCleanupHashes.delete(h);
             completedUnlinkHashes.add(h);
@@ -3358,8 +3376,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         if (pending === 0 && before !== await generation()) pending = 1;
         const vanished = pending === 0 && errors === 0;
         if (vanished) {
-          // Always confirm any persisted account cursor is removed (including
-          // after replayed explicit continuations) before certifying 200.
+          // Always confirm any persisted account cursor (both live and version
+          // sweep checkpoints) is removed before certifying 200.
+          await config.catalog.setVanishVersionCursor?.(pubkey, null, now());
           await config.catalog.setVanishCursor(pubkey, null, now());
         }
         const unlinked = completedUnlinkHashes.size;

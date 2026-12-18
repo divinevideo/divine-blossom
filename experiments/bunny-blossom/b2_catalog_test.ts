@@ -3737,3 +3737,102 @@ Deno.test("B2 paused abandoned-marker recovery cannot delete a live job from a s
     Date.now = realNow;
   }
 });
+
+Deno.test("B2 admin vanish persists and resumes version-cleanup cursor past ten held live owner keys", async () => {
+  const { versions, fetcher } = createFakeS3Fetcher("divine-blossom-kv", { versioned: true });
+  const catalog = new B2Catalog({
+    region: "us-east-005",
+    bucket: "divine-blossom-kv",
+    id: "synthetic",
+    key: "synthetic",
+  }, fetcher);
+
+  const adminToken = "synthetic-admin-token-1234567890";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  // Seed 10 held live owner keys (newer timestamps -> sort first in owners/<OWNER>/).
+  const heldHashes: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const h = `a${i.toString(16).padStart(63, "0")}`;
+    heldHashes.push(h);
+    equal(
+      await catalog.cas(h, null, {
+        ...ROW,
+        hash: h,
+        uploaded: 1800000100 - i,
+        owners: [OWNER],
+        held: true,
+      }),
+      true,
+    );
+  }
+
+  // Seed an 11th unrelated, delete-marked stale owner key sorting AFTER the 10 held keys.
+  const staleHash = `b${"0".repeat(63)}`;
+  const staleKey = `owners/${OWNER}/${
+    String(9999999999 - 1700000000).padStart(10, "0")
+  }_${staleHash}`;
+  versions.set(staleKey, [
+    { versionId: "dm-stale", deleteMarker: true },
+    { versionId: "v1-stale", body: "", deleteMarker: false },
+  ]);
+
+  const postVanish = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER }),
+      }),
+    );
+
+  // Call 1 scans the first 10 owner version entries (all held live keys) and
+  // persists the version-cleanup cursor while keeping pending=11.
+  const res1 = await postVanish();
+  equal(res1.status, 202);
+  const body1 = await res1.json();
+  equal(body1.vanished, false);
+  equal(body1.pending, 11);
+  equal(typeof await catalog.getVanishVersionCursor(OWNER), "string");
+
+  // Call 2 resumes the version-cleanup cursor past the 10 held keys, removes
+  // both versions of staleKey, preserves all 10 held live keys, and clears the
+  // version cursor.
+  const res2 = await postVanish();
+  equal(res2.status, 202);
+  const body2 = await res2.json();
+  equal(body2.vanished, false);
+  equal(body2.pending, 10);
+  equal(versions.has(staleKey), false);
+  equal(await catalog.getVanishVersionCursor(OWNER), null);
+  for (const h of heldHashes) {
+    equal((await catalog.get(h))?.owners, [OWNER]);
+  }
+
+  // Release all 10 holds and finish vanish: vanish_cursor/ must also be purged.
+  for (const h of heldHashes) {
+    const row = (await catalog.get(h))!;
+    equal(
+      await catalog.cas(h, row.revision, { ...row, revision: row.revision + 1, held: false }),
+      true,
+    );
+  }
+  const res3 = await postVanish();
+  equal(res3.status, 200);
+  const body3 = await res3.json();
+  equal([body3.vanished, body3.fully_deleted, body3.pending, body3.errors], [true, 10, 0, 0]);
+  for (const prefix of [`owners/${OWNER}/`, `vanish_cursor/${OWNER}`]) {
+    equal(Array.from(versions.keys()).filter((k) => k.startsWith(prefix)), []);
+  }
+});
