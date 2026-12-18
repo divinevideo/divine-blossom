@@ -699,6 +699,10 @@ export class B2Catalog implements Catalog {
     ) {
       return false;
     }
+    if (options?.retireSubtitles) {
+      const remaining = await this.deleteSubtitleJobsStep(normalizedHash, deadline);
+      if (remaining) return false;
+    }
 
     const reserving = options?.publication?.gate === decoded.gate;
     const newRecent = this.recentKey(decoded.uploaded, normalizedHash);
@@ -1212,6 +1216,14 @@ export class B2Catalog implements Catalog {
   async upsertSubtitleJob(job: SubtitleJob): Promise<void> {
     const normalizedHash = job.video_sha256.toLowerCase();
     const encoded = JSON.stringify({ ...job, video_sha256: normalizedHash });
+    // Persist the hash-to-job membership entry BEFORE writing by-job or by-hash
+    // so single-version forced replacements and partial failures stay
+    // discoverable by hash during durable erasure.
+    await this.putBytes(
+      `subtitles/by-hash-jobs/${normalizedHash}/${encodeSegment(job.job_id)}`,
+      "",
+      "application/octet-stream",
+    );
     await Promise.all([
       this.putBytes(`subtitles/by-job/${encodeSegment(job.job_id)}.json`, encoded),
       this.putBytes(
@@ -1221,56 +1233,193 @@ export class B2Catalog implements Catalog {
     ]);
   }
 
-  async deleteSubtitleJobs(hash: string): Promise<void> {
-    const normalizedHash = hash.toLowerCase();
-    if (!HASH.test(normalizedHash)) return;
-    const prefix = `subtitles/by-hash/${normalizedHash}/`;
-    const entriesByKey = new Map<string, string[]>();
-    let keyMarker: string | undefined;
-    let versionIdMarker: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const listed = await this.listObjectVersions(prefix, {
-        maxKeys: 100,
-        keyMarker,
-        versionIdMarker,
-      });
-      for (const entry of listed.entries) {
-        if (!entry.key.startsWith(prefix)) continue;
-        let versions = entriesByKey.get(entry.key);
-        if (!versions) {
-          versions = [];
-          entriesByKey.set(entry.key, versions);
+  /**
+   * Delete a bounded slice of subtitle index entries and referenced by-job
+   * objects for `normalizedHash`. Always purges `subtitles/by-job/<id>.json`
+   * before deleting the hash-side discovery key/version so retries keep
+   * remaining job IDs discoverable and make forward progress across arbitrary
+   * history lengths. Returns `true` while more entries remain or the writer
+   * deadline is near; `false` only after verifying absence.
+   */
+  private async deleteSubtitleJobsStep(
+    normalizedHash: string,
+    deadline?: number,
+  ): Promise<boolean> {
+    const MAX_WORK = 25;
+    let remainingBudget = MAX_WORK;
+
+    // 1. Drain hash-to-job membership entries from the front of the prefix.
+    const byHashJobsPrefix = `subtitles/by-hash-jobs/${normalizedHash}/`;
+    const listedJobs = await this.listObjectVersions(byHashJobsPrefix, { maxKeys: 100 });
+    const jobKeys: string[] = [];
+    const seenJobKeys = new Set<string>();
+    for (const entry of listedJobs.entries) {
+      if (!entry.key.startsWith(byHashJobsPrefix) || seenJobKeys.has(entry.key)) continue;
+      seenJobKeys.add(entry.key);
+      jobKeys.push(entry.key);
+    }
+    if (jobKeys.length > 0) {
+      let processedAll = true;
+      for (const jobIndexKey of jobKeys) {
+        if (
+          remainingBudget <= 0 ||
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+        ) {
+          processedAll = false;
+          break;
         }
-        if (!entry.isDeleteMarker) versions.push(entry.versionId);
+        remainingBudget--;
+        const encodedJobId = jobIndexKey.slice(byHashJobsPrefix.length);
+        if (encodedJobId.length > 0 && !encodedJobId.includes("/")) {
+          const byJobKey = `subtitles/by-job/${encodedJobId}.json`;
+          if (!await this.purgeObjectVersions(byJobKey, deadline)) return true;
+        }
+        if (!await this.purgeObjectVersions(jobIndexKey, deadline)) return true;
       }
-      if (!listed.isTruncated) break;
-      if (page === 19 || !listed.nextKeyMarker) {
-        throw new Error(`incomplete subtitle version listing for ${normalizedHash}`);
-      }
-      keyMarker = listed.nextKeyMarker;
-      versionIdMarker = listed.nextVersionIdMarker ?? undefined;
+      if (!processedAll || listedJobs.isTruncated) return true;
     }
 
-    // Purge every referenced by-job key before deleting the by-hash index key
-    // so a mid-cleanup failure leaves all job IDs discoverable on retry.
-    for (const [byHashKey, versionIds] of entriesByKey) {
-      const jobIds = new Set<string>();
-      for (const versionId of versionIds) {
-        const job = await this.getJson<SubtitleJob>(byHashKey, versionId);
+    // 2. Drain per-language by-hash entries/versions from the front of the prefix
+    //    (covers legacy entries predating by-hash-jobs/ and cleans all versions).
+    const byHashPrefix = `subtitles/by-hash/${normalizedHash}/`;
+    const listedHash = await this.listObjectVersions(byHashPrefix, { maxKeys: 100 });
+    const hashEntries = listedHash.entries.filter((entry) => entry.key.startsWith(byHashPrefix));
+    if (hashEntries.length === 0) {
+      return listedHash.isTruncated;
+    }
+
+    const byKey = new Map<string, typeof hashEntries>();
+    for (const entry of hashEntries) {
+      let list = byKey.get(entry.key);
+      if (!list) {
+        list = [];
+        byKey.set(entry.key, list);
+      }
+      list.push(entry);
+    }
+
+    let deletedAny = false;
+    let processedAll = true;
+    const keys = Array.from(byKey.keys());
+    const deleteEntrySlice = async (
+      byHashKey: string,
+      entries: typeof hashEntries,
+      hasMoreForKey: boolean,
+    ): Promise<boolean> => {
+      const dataVersions = entries.filter((entry) => !entry.isDeleteMarker).reverse();
+      const nonLatestMarkers = entries.filter((entry) => entry.isDeleteMarker && !entry.isLatest);
+      const latestMarker = entries.find((entry) => entry.isDeleteMarker && entry.isLatest);
+
+      for (const entry of dataVersions) {
+        if (
+          remainingBudget <= 0 ||
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+        ) {
+          processedAll = false;
+          return true;
+        }
+        remainingBudget--;
+        const job = await this.getJson<SubtitleJob>(byHashKey, entry.versionId);
         if (typeof job?.job_id === "string" && job.job_id.length > 0) {
-          jobIds.add(job.job_id);
+          const byJobKey = `subtitles/by-job/${encodeSegment(job.job_id)}.json`;
+          if (!await this.purgeObjectVersions(byJobKey, deadline)) return true;
         }
+        if (!await this.deleteObjectVersion(byHashKey, entry.versionId, deadline)) return true;
+        deletedAny = true;
       }
-      for (const jobId of jobIds) {
-        const byJobKey = `subtitles/by-job/${encodeSegment(jobId)}.json`;
-        if (!await this.purgeObjectVersions(byJobKey)) {
-          throw new Error(`incomplete subtitle job cleanup for ${byJobKey}`);
+
+      for (const entry of nonLatestMarkers) {
+        if (
+          remainingBudget <= 0 ||
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+        ) {
+          processedAll = false;
+          return true;
         }
+        remainingBudget--;
+        if (!await this.deleteObjectVersion(byHashKey, entry.versionId, deadline)) return true;
+        deletedAny = true;
       }
-      if (!await this.purgeObjectVersions(byHashKey)) {
-        throw new Error(`incomplete subtitle hash index cleanup for ${byHashKey}`);
+
+      if (latestMarker && !hasMoreForKey) {
+        if (
+          remainingBudget <= 0 ||
+          (deadline !== undefined && Date.now() + this.timeoutMs >= deadline)
+        ) {
+          processedAll = false;
+          return true;
+        }
+        remainingBudget--;
+        if (!await this.deleteObjectVersion(byHashKey, latestMarker.versionId, deadline)) {
+          return true;
+        }
+        deletedAny = true;
+      } else if (latestMarker && hasMoreForKey) {
+        processedAll = false;
+      }
+      return false;
+    };
+
+    for (let ki = 0; ki < keys.length; ki++) {
+      const byHashKey = keys[ki];
+      const hasMoreForKey = listedHash.isTruncated && ki === keys.length - 1;
+      if (await deleteEntrySlice(byHashKey, byKey.get(byHashKey)!, hasMoreForKey)) {
+        return true;
       }
     }
+
+    // If a truncated page contained only a covering latest delete marker, advance
+    // past it so underlying versions on the next page are deleted first.
+    if (!deletedAny && listedHash.isTruncated && listedHash.nextKeyMarker) {
+      const nextPage = await this.listObjectVersions(byHashPrefix, {
+        maxKeys: 100,
+        keyMarker: listedHash.nextKeyMarker,
+        versionIdMarker: listedHash.nextVersionIdMarker ?? undefined,
+      });
+      const nextEntries = nextPage.entries.filter((entry) => entry.key.startsWith(byHashPrefix));
+      const nextByKey = new Map<string, typeof nextEntries>();
+      for (const entry of nextEntries) {
+        let list = nextByKey.get(entry.key);
+        if (!list) {
+          list = [];
+          nextByKey.set(entry.key, list);
+        }
+        list.push(entry);
+      }
+      for (const [k, list] of nextByKey) {
+        if (await deleteEntrySlice(k, list, true)) return true;
+      }
+      return true;
+    }
+
+    if (!processedAll || listedHash.isTruncated) return true;
+    if (deletedAny) {
+      const verify = await this.listObjectVersions(byHashPrefix, { maxKeys: 1 });
+      if (
+        verify.entries.some((entry) => entry.key.startsWith(byHashPrefix)) || verify.isTruncated
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return { remaining: false };
+    const { claim, deadline, exclusive } = await this.acquireWriterClaim(normalizedHash);
+    if (!exclusive) {
+      await this.releaseWriterClaim(claim);
+      return { remaining: true };
+    }
+    const current = await this.get(normalizedHash);
+    if (current !== null || (await this.getQuarantineHolds(normalizedHash)).length > 0) {
+      await this.releaseWriterClaim(claim);
+      return { remaining: true };
+    }
+    const remaining = await this.deleteSubtitleJobsStep(normalizedHash, deadline);
+    await this.releaseWriterClaim(claim);
+    return { remaining };
   }
 
   private vanishMarkerKey(owner: string, id: PurgeItem["id"]): string {

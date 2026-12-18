@@ -5908,3 +5908,127 @@ Deno.test("durable last-owner erasure retires SQL subtitle jobs before repost wh
     ctx.db.close();
   }
 });
+
+Deno.test("overlapping SQL drain cannot delete subtitle jobs created after a repost", async () => {
+  const ctx = await setup();
+  try {
+    const sk = generateSecretKey();
+    const bytes = new TextEncoder().encode("sql-overlapping-drain-repost-subtitle");
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+    const up = await ctx.app(
+      new Request(`${ctx.origin}/upload`, {
+        method: "PUT",
+        headers: {
+          "content-type": "video/mp4",
+          authorization: blossomAuth(sk, "upload", ctx.now, hash),
+        },
+        body: bytes,
+      }),
+    );
+    equal(up.status, 201);
+
+    const oldSubRes = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash, lang: "en" }),
+      }),
+    );
+    equal(oldSubRes.status, 202);
+    const oldJob = await oldSubRes.json();
+    await ctx.catalog.upsertSubtitleJob({
+      ...oldJob,
+      status: "ready",
+      updated_at: oldJob.updated_at + 1,
+    });
+
+    const del = await ctx.app(
+      new Request(`${ctx.origin}/${hash}`, {
+        method: "DELETE",
+        headers: { authorization: blossomAuth(sk, "delete", ctx.now, hash) },
+      }),
+    );
+    equal(del.status, 202);
+
+    // Pause Drain A right before its cleanup CAS (after deletePrefix + CDN purge).
+    const pausedA = Promise.withResolvers<void>();
+    const resumeA = Promise.withResolvers<void>();
+    let pauseOnce = true;
+    const origCas = ctx.catalog.cas.bind(ctx.catalog);
+    ctx.catalog.cas = async (h, expected, value, options) => {
+      if (pauseOnce && options?.retireSubtitles) {
+        pauseOnce = false;
+        pausedA.resolve();
+        await resumeA.promise;
+      }
+      return await origCas(h, expected, value, options);
+    };
+
+    const drainA = ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    await pausedA.promise;
+
+    // Competing Drain B finishes cleanup, retiring oldJob and clearing cleanupPending.
+    const drainB = await ctx.app(
+      new Request(`${ctx.origin}/admin/api/b2-cdn-purge/drain`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ctx.adminToken}` },
+      }),
+    );
+    equal(drainB.status, 200);
+    equal(await drainB.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+    equal((await ctx.app(new Request(`${ctx.origin}/v1/subtitles/by-hash/${hash}`))).status, 404);
+
+    // Repost the same bytes and create a fresh subtitle job before stale Drain A resumes.
+    const repost = await ctx.app(
+      new Request(`${ctx.origin}/upload`, {
+        method: "PUT",
+        headers: {
+          "content-type": "video/mp4",
+          authorization: blossomAuth(sk, "upload", ctx.now, hash),
+        },
+        body: bytes,
+      }),
+    );
+    equal(repost.status, 201);
+
+    const newSubRes = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: blossomAuth(sk, "media", ctx.now),
+        },
+        body: JSON.stringify({ video_sha256: hash, lang: "en" }),
+      }),
+    );
+    equal(newSubRes.status, 202);
+    const repostJob = await newSubRes.json();
+    equal(repostJob.job_id !== oldJob.job_id, true);
+
+    // Resuming stale Drain A must fail its guarded CAS and leave repostJob untouched.
+    resumeA.resolve();
+    const resA = await drainA;
+    equal(resA.status, 200);
+    equal((await resA.json()).result, 0);
+
+    const byHashAfter = await ctx.app(new Request(`${ctx.origin}/v1/subtitles/by-hash/${hash}`));
+    equal(byHashAfter.status, 200);
+    equal((await byHashAfter.json()).job_id, repostJob.job_id);
+    const byJobAfter = await ctx.app(
+      new Request(`${ctx.origin}/v1/subtitles/jobs/${repostJob.job_id}`),
+    );
+    equal(byJobAfter.status, 200);
+    equal((await byJobAfter.json()).job_id, repostJob.job_id);
+  } finally {
+    ctx.db.close();
+  }
+});

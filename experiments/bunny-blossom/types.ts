@@ -144,6 +144,8 @@ export interface CasOptions {
   onCommitted?: () => void;
   /** Invoked when a committed CAS had to defer secondary owner-index cleanup. */
   onOwnerIndexDeferred?: () => void;
+  /** Retire subtitle jobs for this hash atomically with cleanup completion. */
+  retireSubtitles?: boolean;
 }
 
 export interface VanishCountOptions {
@@ -187,7 +189,7 @@ export interface Catalog {
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;
   getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null>;
   upsertSubtitleJob(job: SubtitleJob): Promise<void>;
-  deleteSubtitleJobs?(hash: string): Promise<void>;
+  deleteSubtitleJobs?(hash: string): Promise<{ remaining: boolean }>;
   enqueuePurge(
     hash: string,
     reason: string,

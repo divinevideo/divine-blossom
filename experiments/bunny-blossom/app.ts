@@ -684,25 +684,13 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const allowB2Delete = needsErasure;
       return await withFast(async () => {
         if (allowB2Delete) {
-          const latest = await config.catalog.get(item.hash);
-          const expectedRev = currentRow?.revision ?? null;
-          if ((latest?.revision ?? null) !== expectedRev) {
-            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
-            return "deferred";
-          }
-          const holds = await config.catalog.getQuarantineHolds(item.hash);
-          if (holds.length > 0) {
-            await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
-            return "deferred";
-          }
-          await config.catalog.deleteSubtitleJobs?.(item.hash);
           if (currentRow) {
             if (
               !await config.catalog.cas(item.hash, currentRow.revision, {
                 ...currentRow,
                 revision: currentRow.revision + 1,
                 cleanupPending: false,
-              }, { requireUnquarantined: true })
+              }, { requireUnquarantined: true, retireSubtitles: true })
             ) {
               await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
               return "deferred";
@@ -713,6 +701,22 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             // cleanupPending=false and cannot claim the same physical deletion
             // again.
             completedHashes?.add(item.hash);
+          } else {
+            const latest = await config.catalog.get(item.hash);
+            if (latest !== null) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
+            const holds = await config.catalog.getQuarantineHolds(item.hash);
+            if (holds.length > 0) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 60);
+              return "deferred";
+            }
+            const subRes = await config.catalog.deleteSubtitleJobs?.(item.hash);
+            if (subRes?.remaining) {
+              await config.catalog.deferPurge(item.id, item.attempts + 1, now() + 5);
+              return "deferred";
+            }
           }
         }
         await config.catalog.completePurge(item.id);

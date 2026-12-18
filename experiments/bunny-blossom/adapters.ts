@@ -365,6 +365,12 @@ export class SqlCatalog implements Catalog {
           args: [owner, normalizedHash, decoded.uploaded],
         });
       }
+      if (options?.retireSubtitles) {
+        await exec.execute({
+          sql: "DELETE FROM subtitles WHERE video_sha256 = ?",
+          args: [normalizedHash],
+        });
+      }
       if (options?.purge) {
         const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
         await exec.execute(
@@ -603,13 +609,17 @@ export class SqlCatalog implements Catalog {
     });
   }
 
-  async deleteSubtitleJobs(hash: string): Promise<void> {
+  async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const normalizedHash = hash.toLowerCase();
-    if (!HASH.test(normalizedHash)) return;
+    if (!HASH.test(normalizedHash)) return { remaining: false };
     await this.client.execute({
-      sql: `DELETE FROM subtitles WHERE video_sha256 = ?`,
-      args: [normalizedHash],
+      sql: `DELETE FROM subtitles
+        WHERE video_sha256 = ?
+          AND NOT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)
+          AND NOT EXISTS (SELECT 1 FROM quarantine_holds WHERE hash = ?)`,
+      args: [normalizedHash, normalizedHash, normalizedHash],
     });
+    return { remaining: false };
   }
 
   async enqueuePurge(
@@ -1417,10 +1427,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.upsertSubtitleJob(job);
   }
 
-  deleteSubtitleJobs(hash: string): Promise<void> {
+  deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     return this.primary.deleteSubtitleJobs
       ? this.primary.deleteSubtitleJobs(hash)
-      : Promise.resolve();
+      : Promise.resolve({ remaining: false });
   }
 
   enqueuePurge(

@@ -239,7 +239,10 @@ all four cases. Keep writers paused and admin vanish disabled until all applicab
   migration, and reconcile and remove historical copies under authorization. Repeat the full
   inventory and require zero out-of-scope versions before cutover.
 - For erasures drained by the previous runtime, verify CDN invalidation completed or cached copies
-  have expired before cutover.
+  have expired before cutover, and reconcile any pre-existing orphaned subtitle records (`subtitles`
+  rows for already-deleted blobs in SQL, or `subtitles/by-job/*` objects in `B2Catalog` lacking a
+  `subtitles/by-hash-jobs/<hash>/<job_id>` or `subtitles/by-hash/<hash>/<lang>.json` entry from
+  historical single-version forced replacements or partial subtitle writes).
 
 For each reported hash (ownerless gated row, detached `cleanupPending` row, unindexed media prefix,
 or detached tombstone with residual stored versions), confirm all writers have stopped, including
