@@ -644,6 +644,84 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     "--dry-run",
                 ])
 
+        # Write mode MUST reject --allow-truncated for both SQLite and remote SQL targets so
+        # independently paginated refs:/tombstone:/quarantine: listings cannot omit co-owners.
+        coowner = "d" * 64
+        shared_store = {
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER},
+            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER},
+            f"refs:{'0' * 64}": [],
+            f"refs:{H1}": [OWNER, coowner],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "shared.db"
+            for target_args in (
+                ["--sqlite-path", str(db_path)],
+                ["--sql-url", "https://db.example.invalid"],
+            ):
+                with self.subTest(write_target=target_args[0]), mock.patch.dict(
+                    "os.environ", {"FASTLY_API_TOKEN": "synthetic"}
+                ), mock.patch.object(
+                    migrate_kv_to_sql.urllib.request, "urlopen", side_effect=make_urlopen(shared_store)
+                ), self.assertRaisesRegex(ValueError, "--allow-truncated is only supported with --dry-run"):
+                    migrate_kv_to_sql.main([
+                        "--kv-store-id", "store",
+                        "--page-size", "1",
+                        "--max-pages", "1",
+                        "--allow-truncated",
+                        *target_args,
+                    ])
+            self.assertFalse(db_path.exists())
+
+            # Full import writes both owners for H1, and a second import still preserves runtime unlinks.
+            with mock.patch.dict("os.environ", {"FASTLY_API_TOKEN": "synthetic"}), mock.patch.object(
+                migrate_kv_to_sql.urllib.request, "urlopen", side_effect=make_urlopen(shared_store)
+            ):
+                rc = migrate_kv_to_sql.main([
+                    "--kv-store-id", "store",
+                    "--page-size", "1",
+                    "--sqlite-path", str(db_path),
+                ])
+                self.assertEqual(rc, 0)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                owners_idx = sorted(
+                    r[0] for r in conn.execute("SELECT owner FROM blob_owners WHERE hash = ?", (H1,))
+                )
+                body_owners = sorted(
+                    json.loads(conn.execute("SELECT body FROM blobs WHERE hash = ?", (H1,)).fetchone()[0])["owners"]
+                )
+                self.assertEqual(owners_idx, sorted([OWNER, coowner]))
+                self.assertEqual(body_owners, sorted([OWNER, coowner]))
+
+                # Simulate a runtime unlink of OWNER and confirm re-running full import does not re-attach OWNER.
+                conn.execute("DELETE FROM blob_owners WHERE hash = ? AND owner = ?", (H1, OWNER))
+                conn.execute(
+                    "UPDATE blobs SET revision = 2, owner = ?, body = json_set(body, '$.owners', json(?)) WHERE hash = ?",
+                    (coowner, json.dumps([coowner]), H1),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with mock.patch.dict("os.environ", {"FASTLY_API_TOKEN": "synthetic"}), mock.patch.object(
+                migrate_kv_to_sql.urllib.request, "urlopen", side_effect=make_urlopen(shared_store)
+            ):
+                rc = migrate_kv_to_sql.main([
+                    "--kv-store-id", "store",
+                    "--page-size", "1",
+                    "--sqlite-path", str(db_path),
+                ])
+                self.assertEqual(rc, 0)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                owners_after = [
+                    r[0] for r in conn.execute("SELECT owner FROM blob_owners WHERE hash = ?", (H1,))
+                ]
+                self.assertEqual(owners_after, [coowner])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

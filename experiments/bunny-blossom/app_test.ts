@@ -6386,7 +6386,7 @@ Deno.test("signed DELETE /vanish keeps unsettled upload reservations retryable a
       );
       await pausedWrite.promise;
 
-      // Validate malformed revisit and trailing-field cursors are rejected with 400.
+      // Validate malformed revisit and trailing-field cursors are rejected with 400 on both vanish and admin user list.
       for (const bad of ["r:", "r:r:1:a", `1:${gatedHash}:extra`, `r:1:${gatedHash}:extra`]) {
         const badRes = await ctx.app(
           new Request(`${ctx.origin}/vanish?cursor=${encodeURIComponent(bad)}`, {
@@ -6396,6 +6396,15 @@ Deno.test("signed DELETE /vanish keeps unsettled upload reservations retryable a
         );
         equal(badRes.status, 400);
       }
+      const badAdminList = await ctx.app(
+        new Request(
+          `${ctx.origin}/admin/api/user/${owner}?cursor=${
+            encodeURIComponent(`1:${gatedHash}:extra`)
+          }`,
+          { headers: { authorization: `Bearer ${ctx.adminToken}` } },
+        ),
+      );
+      equal(badAdminList.status, 400);
 
       const callVanish = async (cursor: string | null) => {
         const qs = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;

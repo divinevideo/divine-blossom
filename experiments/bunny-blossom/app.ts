@@ -3631,10 +3631,18 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const pubkey = path.slice("/admin/api/user/".length).toLowerCase();
       if (!HASH.test(pubkey)) return jsonResp(400, { error: "Invalid pubkey" });
       const cursor = url.searchParams.get("cursor");
-      const page = await config.catalog.list(pubkey, 100, cursor, {
-        includeRestricted: true,
-        includeQuarantined: true,
-      });
+      let page;
+      try {
+        page = await config.catalog.list(pubkey, 100, cursor, {
+          includeRestricted: true,
+          includeQuarantined: true,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === "invalid cursor") {
+          return jsonResp(400, { error: "invalid cursor" });
+        }
+        throw err;
+      }
       return jsonResp(200, { pubkey, blobs: page.items, next_cursor: page.nextCursor });
     }
 

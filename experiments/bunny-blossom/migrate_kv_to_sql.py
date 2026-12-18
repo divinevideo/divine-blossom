@@ -712,13 +712,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-backup", type=Path, help="Local JSON map of KV key -> JSON object")
     parser.add_argument("--kv-store-id", help="Fastly KV store ID (reads FASTLY_API_TOKEN from env)")
     parser.add_argument("--max-pages", type=int, default=0, help="Max Fastly KV list pages (0 = full scan)")
-    parser.add_argument("--allow-truncated", action="store_true", help="Allow stopping early when --max-pages is reached")
+    parser.add_argument(
+        "--allow-truncated",
+        action="store_true",
+        help="Allow stopping early when --max-pages is reached (requires --dry-run)",
+    )
     parser.add_argument("--page-size", type=int, default=100, help="Fastly KV keys per page")
     parser.add_argument("--quarantine-only", action="store_true", help="Migrate only quarantine:v1:* holds (skip blob:* scan)")
     parser.add_argument("--sqlite-path", type=Path, help="Target local SQLite database path")
     parser.add_argument("--sql-url", help="Target libSQL/Bunny DB HTTPS/libsql URL")
     parser.add_argument("--dry-run", action="store_true", help="Transform and validate without writing")
     args = parser.parse_args(argv)
+
+    if args.allow_truncated and not args.dry_run:
+        raise ValueError(
+            "--allow-truncated is only supported with --dry-run; "
+            "writing a truncated sample can omit co-owners, tombstones, or quarantine holds"
+        )
 
     entries: list[tuple[str, dict[str, Any]]] = []
     tombstones: set[str] = set()
