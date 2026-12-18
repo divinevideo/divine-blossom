@@ -3607,23 +3607,52 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // must not delay CDN invalidation for deletions already committed.
         await settleInlineCdnPurges();
         if (!purgeBatchStarted && config.purger) {
-          const toPurge = new Set<string>();
+          const toPurge = new Map<string, PurgeItem[]>();
           try {
             const queued = await config.catalog.listPendingVanishPurges?.(pubkey, 10) ?? [];
-            await Promise.allSettled(queued.map(async (item) => {
-              if (inlineCdnPurges.has(item.hash) || toPurge.has(item.hash)) return;
-              const currentRow = await config.catalog.get(item.hash, { backfill: false });
+            const rowByHash = new Map<string, BlobRecord | null>();
+            await Promise.allSettled(
+              Array.from(new Set(queued.map((item) => item.hash)), async (hash) => {
+                if (inlineCdnPurges.has(hash)) return;
+                rowByHash.set(hash, await config.catalog.get(hash, { backfill: false }));
+              }),
+            );
+            for (const item of queued) {
+              if (inlineCdnPurges.has(item.hash)) continue;
+              const currentRow = rowByHash.get(item.hash);
               if (currentRow && currentRow.status === "deleted" && !currentRow.owners.length) {
-                toPurge.add(item.hash);
+                if (
+                  item.deletionRevision !== undefined &&
+                  currentRow.revision >= item.deletionRevision &&
+                  currentRow.deletionRevision !== item.deletionRevision
+                ) {
+                  continue;
+                }
+                const items = toPurge.get(item.hash) ?? [];
+                items.push(item);
+                toPurge.set(item.hash, items);
               }
-            }));
+            }
           } catch {
             // Newly committed deletions already started inline above.
           }
           if (toPurge.size > 0) {
-            await Promise.allSettled(
-              Array.from(toPurge, (hash) => config.purger!.purgeHash(hash)),
+            const entries = Array.from(toPurge.entries());
+            const settled = await Promise.allSettled(
+              entries.map(([hash]) => Promise.resolve().then(() => config.purger!.purgeHash(hash))),
             );
+            for (let i = 0; i < entries.length; i++) {
+              if (settled[i].status !== "rejected") continue;
+              const [hash, items] = entries[i];
+              failedHashes.add(hash);
+              outstanding.delete(hash);
+              for (const item of items) {
+                failedIds.push(item.id);
+                if (item.deletionRevision !== undefined) {
+                  inlineCdnFailedRevisions.set(hash, item.deletionRevision);
+                }
+              }
+            }
           }
         }
         // Ownership and the outbox are independently readable. A scan

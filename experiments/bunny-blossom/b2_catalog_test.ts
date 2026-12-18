@@ -5685,3 +5685,124 @@ Deno.test("B2 admin vanish accounts for failed off-page inline CDN purges withou
   equal(countVanishMarkers(), 10);
   equal(await catalog.countPendingVanish(OWNER), 10);
 });
+
+Deno.test("B2 admin vanish accounts for failed pre-drain fallback CDN purges, retains jobs, and completes on retry", async () => {
+  const { fetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const clock = 1_700_000_000;
+  const h1 = "1".repeat(64);
+  const h2 = "2".repeat(64);
+  const blobs = new Map<string, Uint8Array>();
+
+  for (const [idx, h] of [h1, h2].entries()) {
+    blobs.set(h, new Uint8Array([1, 2, 3]));
+    equal(
+      await catalog.cas(
+        h,
+        null,
+        {
+          hash: h,
+          revision: 1,
+          size: 3,
+          type: "image/jpeg",
+          uploaded: clock + idx,
+          owners: [],
+          status: "deleted",
+          ageRestricted: false,
+          held: false,
+          gate: null,
+          cleanupPending: true,
+          deletedAt: clock,
+        },
+        {
+          purge: {
+            reason: "admin_vanish",
+            deleteB2: true,
+            createdAt: clock + idx,
+            vanishOwner: OWNER,
+          },
+        },
+      ),
+      true,
+    );
+  }
+
+  const origSetCursor = catalog.setVanishCursor.bind(catalog);
+  let failCursor = true;
+  catalog.setVanishCursor = (pk, cursor, ts, lease) =>
+    failCursor
+      ? Promise.reject(new Error("b2 cursor write unavailable"))
+      : origSetCursor(pk, cursor, ts, lease);
+
+  let failCdn = true;
+  const purged: string[] = [];
+  const adminToken = "synthetic-b2-fallback-cdn-token";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: (prefix) => {
+        blobs.delete(prefix);
+        return Promise.resolve({ deleted: 1, remaining: false });
+      },
+    },
+    purger: {
+      purgeHash: (h) => {
+        if (failCdn) return Promise.reject(new Error("cdn unavailable"));
+        purged.push(h);
+        return Promise.resolve();
+      },
+    },
+  });
+
+  const postVanish = () =>
+    app(
+      new Request("https://media.invalid/admin/api/vanish", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ pubkey: OWNER, reason: "gdpr" }),
+      }),
+    );
+
+  // Cursor persistence fails before drain and both fallback CDN purges reject ->
+  // 503, vanished: false, errors: 3, pending: 0, both durable B2 jobs retained.
+  const failed = await postVanish();
+  const failedBody = await failed.json();
+  equal(failed.status, 503);
+  equal(
+    [failedBody.vanished, failedBody.fully_deleted, failedBody.pending, failedBody.errors],
+    [false, 0, 0, 3],
+  );
+  const countVanishMarkers = () =>
+    Array.from(objects.keys()).filter((k) => k.startsWith(`vanish/${OWNER}/`)).length;
+  equal(countVanishMarkers(), 2);
+  equal(await catalog.countPendingVanish(OWNER), 2);
+
+  // Once cursor writes and CDN recover, retry erases both blobs and completes vanish.
+  failCursor = false;
+  failCdn = false;
+  const done = await postVanish();
+  const doneBody = await done.json();
+  equal(done.status, 200);
+  equal(
+    [doneBody.vanished, doneBody.fully_deleted, doneBody.pending, doneBody.errors],
+    [true, 2, 0, 0],
+  );
+  equal(countVanishMarkers(), 0);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+  equal(blobs.size, 0);
+  equal(purged.sort(), [h1, h2]);
+});

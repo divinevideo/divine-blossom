@@ -3531,6 +3531,7 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
         cleanupPending: false,
       });
     }
+    const origPurgeHash = ctx.purger.purgeHash.bind(ctx.purger);
     ctx.purger.purgeHash = () => Promise.reject(new Error("unavailable"));
     const mixed = await post();
     const result = await mixed.json();
@@ -3539,12 +3540,24 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
     equal(result.errors, 1);
     equal(result.skipped_held, 1);
     equal(await ctx.catalog.countPendingVanish(owner), 1);
-    // The independent SQL count still sees the held owner and queued job
-    // when the listing fails.
+    // When listing fails while CDN purge is also failing, the fallback CDN
+    // attempt fails too: the queued job counts toward errors (while staying
+    // durable) and the held owner stays pending.
     ctx.catalog.list = () => Promise.reject(new Error("unavailable"));
+    const retryFailedCdn = await post();
+    const retryFailedCdnBody = await retryFailedCdn.json();
+    equal(retryFailedCdn.status, 202);
+    equal(retryFailedCdnBody.pending, 1);
+    equal(retryFailedCdnBody.errors, 2);
+    equal(await ctx.catalog.countPendingVanish(owner), 1);
+    // Once CDN purge succeeds, the independent SQL count still sees both the
+    // held owner and the deferred queued job when the listing fails.
+    ctx.purger.purgeHash = origPurgeHash;
     const retry = await post();
+    const retryBody = await retry.json();
     equal(retry.status, 202);
-    equal((await retry.json()).pending, 2);
+    equal(retryBody.pending, 2);
+    equal(retryBody.errors, 1);
     ctx.catalog.countPendingVanish = () => Promise.reject(new Error("unavailable"));
     const failed = await post();
     const failure = await failed.json();
@@ -5041,7 +5054,37 @@ Deno.test("a fatal catalog write failure on a later scanned blob does not preven
     equal(second.status, 202);
     equal(purger.purged, [h1, h2, h1, h2]);
 
-    // Once cursor writes recover, retry erases both blobs and completes vanish.
+    // Third attempt throws on cursor persistence AND both fallback CDN purges reject:
+    // the cursor outage plus two rejected fallback purges yield 503, errors: 3, pending: 0,
+    // while both durable purge jobs remain queued for retry.
+    const origPurge = purger.purgeHash.bind(purger);
+    let failFallbackCdn = true;
+    purger.purgeHash = (hash: string) =>
+      failFallbackCdn ? Promise.reject(new Error("cdn unavailable")) : origPurge(hash);
+    const third = await postVanish();
+    const thirdBody = await third.json();
+    equal(third.status, 503);
+    equal(
+      [thirdBody.vanished, thirdBody.fully_deleted, thirdBody.pending, thirdBody.errors],
+      [false, 0, 0, 3],
+    );
+    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 2);
+
+    // Partial fallback CDN failure (only h1 rejects, h2 succeeds) reports 202, errors: 2, pending: 1.
+    purger.purgeHash = (hash: string) =>
+      hash === h1 ? Promise.reject(new Error("cdn unavailable")) : origPurge(hash);
+    const partial = await postVanish();
+    const partialBody = await partial.json();
+    equal(partial.status, 202);
+    equal(
+      [partialBody.vanished, partialBody.fully_deleted, partialBody.pending, partialBody.errors],
+      [false, 0, 1, 2],
+    );
+    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 2);
+
+    // Once cursor writes and CDN recover, retry erases both blobs and completes vanish.
+    failFallbackCdn = false;
+    purger.purgeHash = origPurge;
     failCursor = false;
     const done = await postVanish();
     const doneBody = await done.json();
