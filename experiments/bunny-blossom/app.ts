@@ -510,6 +510,29 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
   }
 
+  async function reconcileCommittedDeleteCdn(
+    hash: string,
+    expectedRevision: number,
+    inlineCdnPurges: Map<string, Promise<void>>,
+  ): Promise<void> {
+    if (!config.purger || inlineCdnPurges.has(hash)) return;
+    try {
+      const latest = await config.catalog.get(hash);
+      if (
+        latest &&
+        latest.revision === expectedRevision &&
+        latest.status === "deleted" &&
+        latest.owners.length === 0
+      ) {
+        const p = Promise.resolve().then(() => config.purger!.purgeHash(hash));
+        p.catch(() => {});
+        inlineCdnPurges.set(hash, p);
+      }
+    } catch {
+      // Catalog read also unavailable; retry/drain will invalidate.
+    }
+  }
+
   // After an isolated failure a client cursor alone cannot tell us
   // whether an earlier page still contains an owner. Look for one other
   // entry. A partial or unavailable listing leaves verification pending.
@@ -2406,25 +2429,38 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           ? true
           : undefined,
       };
-      let inlineCdnPurge: Promise<void> | undefined;
-      if (
-        !await config.catalog.cas(row.hash, row.revision, next, {
+      const inlineCdnPurges = new Map<string, Promise<void>>();
+      let applied: boolean;
+      try {
+        applied = await config.catalog.cas(row.hash, row.revision, next, {
           requireUnquarantined: true,
           onCommitted: last && config.purger
             ? () => {
-              inlineCdnPurge = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
-              inlineCdnPurge.catch(() => {});
+              if (!inlineCdnPurges.has(row.hash)) {
+                const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                p.catch(() => {});
+                inlineCdnPurges.set(row.hash, p);
+              }
             }
             : undefined,
           purge: last
             ? { reason: "owner_delete", deleteB2: true, createdAt: now(), vanishOwner: owner }
             : undefined,
-        })
-      ) {
+        });
+      } catch (err) {
+        if (last) {
+          await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+        }
+        if (inlineCdnPurges.size > 0) {
+          await Promise.allSettled(inlineCdnPurges.values());
+        }
+        throw err;
+      }
+      if (!applied) {
         return jsonResp(409, { error: "concurrent parent change" });
       }
-      if (inlineCdnPurge) {
-        await inlineCdnPurge.catch(() => {});
+      if (inlineCdnPurges.size > 0) {
+        await Promise.allSettled(inlineCdnPurges.values());
       }
       return jsonResp(202, { status: last ? "cleanup_pending" : "reference_removed" });
     }
@@ -2511,8 +2547,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           deletedAt: last ? now() : row.deletedAt,
           ownerDeleted: undefined,
         };
-        if (
-          await config.catalog.cas(row.hash, row.revision, next, {
+        let applied: boolean;
+        try {
+          applied = await config.catalog.cas(row.hash, row.revision, next, {
             requireUnquarantined: true,
             onCommitted: last && config.purger
               ? () => {
@@ -2529,8 +2566,17 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             purge: last
               ? { reason: "user_vanish", deleteB2: true, createdAt: now(), vanishOwner: owner }
               : undefined,
-          })
-        ) {
+          });
+        } catch (err) {
+          if (last) {
+            await reconcileCommittedDeleteCdn(row.hash, next.revision, inlineCdnPurges);
+          }
+          if (inlineCdnPurges.size > 0) {
+            await Promise.allSettled(inlineCdnPurges.values());
+          }
+          throw err;
+        }
+        if (applied) {
           if (last) {
             erased++;
             if (ownerIndexDeferred) pendingCleanupHashes.add(row.hash);
@@ -3324,26 +3370,8 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               scanErrorHashes.add(row.hash);
               pageErrors++;
               attempts++;
-              if (last && config.purger && !inlineCdnPurges.has(row.hash)) {
-                // If the catalog commit landed before its acknowledgment failed,
-                // onCommitted never ran and the queue filter skips this hash.
-                // Reconcile canonical state and invalidate the CDN promptly
-                // without crediting fully_deleted or retiring the durable job.
-                try {
-                  const latest = await config.catalog.get(row.hash);
-                  if (
-                    latest &&
-                    latest.revision === row.revision + 1 &&
-                    latest.status === "deleted" &&
-                    latest.owners.length === 0
-                  ) {
-                    const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
-                    p.catch(() => {});
-                    inlineCdnPurges.set(row.hash, p);
-                  }
-                } catch {
-                  // Catalog read also unavailable; retry/drain will invalidate.
-                }
+              if (last) {
+                await reconcileCommittedDeleteCdn(row.hash, row.revision + 1, inlineCdnPurges);
               }
               activeHash = undefined;
               continue;
@@ -3364,11 +3392,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             } else {
               outstanding.add(row.hash);
               conflicts++;
+              attempts++;
             }
             activeHash = undefined;
-          }
-          if (conflicts > 0) {
-            break;
           }
           scanCursor = page.nextCursor;
           if (cursorless || cleanPrefix || retryingFinalPage || checkpoint === explicitCursor) {
@@ -3386,7 +3412,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             } else {
               const clean = (startCursor === null || cleanPrefix) && skippedHeld === 0 &&
                 pendingCleanupHashes.size === 0 && pendingMalformedKeys.size === 0 &&
-                scanErrorHashes.size === 0;
+                scanErrorHashes.size === 0 && conflicts === 0;
               const resume = scanCursor && clean ? prefix + scanCursor : scanCursor;
               await config.catalog.setVanishCursor(pubkey, resume, now(), vanishLease);
             }
@@ -3552,7 +3578,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
           erased: fullyDeleted,
           skipped_held: skippedHeld,
           remaining: hasMorePages,
-          next_cursor: conflicts > 0 || scheduledFinalPageRetry ? startCursor : scanCursor,
+          next_cursor: scheduledFinalPageRetry ? startCursor : scanCursor,
         });
       } catch {
         // A scan failure (for example a hold lookup outage on a later blob)

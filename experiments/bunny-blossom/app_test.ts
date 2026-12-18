@@ -6626,9 +6626,9 @@ Deno.test("admin vanish continues past a rejected CAS to erase healthy blobs and
     }
   }
 
-  // 3. Failed CAS attempts count against the 10-entry vanish budget: 20 rows with first 10 failing
-  //    must attempt only 10 in request 1, persist cursor, and let request 2 erase the next 10.
-  {
+  // 3. Both rejected CAS and CAS conflicts (false) count against the 10-entry vanish budget,
+  //    persist the continuation cursor so request 2 erases rows 11-20, and revisit rows 1-10 once cleared.
+  for (const mode of ["reject", "conflict"] as const) {
     const { db, app, origin, adminToken, catalog, blobs, owner, now } = await publicationFixture();
     try {
       const hashes = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(64, "c"));
@@ -6653,11 +6653,16 @@ Deno.test("admin vanish continues past a rejected CAS to erase healthy blobs and
       }
 
       const failingSet = new Set(hashes.slice(0, 10));
+      let blockFirstTen = true;
       let scanCasAttempts = 0;
       const origCas = catalog.cas.bind(catalog);
       catalog.cas = (h, expectedRevision, value, options) => {
         if (!options?.retireSubtitles) scanCasAttempts++;
-        if (failingSet.has(h)) return Promise.reject(new Error("page-1 write failure"));
+        if (blockFirstTen && failingSet.has(h)) {
+          return mode === "reject"
+            ? Promise.reject(new Error("page-1 write failure"))
+            : Promise.resolve(false);
+        }
         return origCas(h, expectedRevision, value, options);
       };
 
@@ -6674,7 +6679,11 @@ Deno.test("admin vanish continues past a rejected CAS to erase healthy blobs and
       const body1 = await req1.json();
       equal(req1.status, 202);
       equal(scanCasAttempts, 10);
-      equal([body1.vanished, body1.errors, body1.fully_deleted], [false, 10, 0]);
+      equal(
+        [body1.vanished, body1.errors, body1.fully_deleted],
+        [false, mode === "reject" ? 10 : 0, 0],
+      );
+      if (mode === "conflict") equal(body1.pending, 20);
       equal(body1.next_cursor !== null, true);
 
       // Second identical cursorless request resumes at page 2 and erases all 10 healthy blobs.
@@ -6684,11 +6693,76 @@ Deno.test("admin vanish continues past a rejected CAS to erase healthy blobs and
       equal(req2.status, 202);
       equal(scanCasAttempts, 10);
       equal([body2.vanished, body2.errors, body2.fully_deleted], [false, 0, 10]);
+      equal(body2.pending, 10);
       for (const healthy of hashes.slice(10)) {
         equal((await catalog.get(healthy))?.cleanupPending, false);
       }
+
+      // Clear page-1 conflicts/errors: cursorless retry revisits rows 1-10 and completes vanish.
+      blockFirstTen = false;
+      const req3 = await post();
+      const body3 = await req3.json();
+      equal(req3.status, 200);
+      equal([body3.vanished, body3.fully_deleted, body3.pending, body3.errors], [true, 10, 0, 0]);
     } finally {
       db.close();
+    }
+  }
+});
+
+Deno.test("signed DELETE /<sha256> and DELETE /vanish reconcile CDN purge when CAS commits before losing ack", async () => {
+  for (const route of ["delete", "vanish"] as const) {
+    const ctx = await setup();
+    try {
+      const sk = generateSecretKey();
+      const bytes = new TextEncoder().encode(`signed-lost-ack-${route}`);
+      const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+      equal(
+        (await ctx.app(
+          new Request(`${ctx.origin}/upload`, {
+            method: "PUT",
+            headers: {
+              "content-type": "video/mp4",
+              authorization: blossomAuth(sk, "upload", ctx.now, hash),
+            },
+            body: bytes,
+          }),
+        )).status,
+        201,
+      );
+
+      let throwBeforeCallback = true;
+      const origCas = ctx.catalog.cas.bind(ctx.catalog);
+      ctx.catalog.cas = async (h, expectedRevision, value, options) => {
+        if (throwBeforeCallback && h === hash) {
+          throwBeforeCallback = false;
+          // Commit without invoking onCommitted, simulating a lost ack after commit.
+          await origCas(h, expectedRevision, value, { ...options, onCommitted: undefined });
+          throw new Error("ambiguous signed delete ack failure");
+        }
+        return await origCas(h, expectedRevision, value, options);
+      };
+
+      const res = await ctx.app(
+        route === "delete"
+          ? new Request(`${ctx.origin}/${hash}`, {
+            method: "DELETE",
+            headers: { authorization: blossomAuth(sk, "delete", ctx.now, hash) },
+          })
+          : new Request(`${ctx.origin}/vanish`, {
+            method: "DELETE",
+            headers: { authorization: blossomAuth(sk, "vanish", ctx.now) },
+          }),
+      );
+      equal(res.status, 503);
+      // Inline CDN invalidation must still have fired while cleanupPending & purge job stay durable.
+      equal(ctx.purger.purged, [hash]);
+      equal((await ctx.catalog.get(hash))?.status, "deleted");
+      equal((await ctx.catalog.get(hash))?.cleanupPending, true);
+      equal(ctx.db.prepare("SELECT id FROM purge_outbox WHERE hash = ?").all(hash).length, 1);
+    } finally {
+      ctx.db.close();
     }
   }
 });
