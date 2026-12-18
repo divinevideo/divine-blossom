@@ -3230,10 +3230,10 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         // resume cursor so retries never stall on empty or held prefix pages.
         const maxSteps = cursorless ? 10 : 1;
         const maxMutations = 10;
-        let mutations = 0;
+        let attempts = 0;
         let steps = 0;
         while (steps < maxSteps) {
-          const pageLimit = maxMutations - mutations;
+          const pageLimit = maxMutations - attempts;
           const page = await listForVanish(pubkey, scanCursor, pageLimit);
           if (!page) {
             if (cursorless && scanCursor !== null) {
@@ -3266,6 +3266,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               failedHashes.add(row.hash);
               scanErrorHashes.add(row.hash);
               pageErrors++;
+              attempts++;
               activeHash = undefined;
               continue;
             }
@@ -3322,12 +3323,34 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               failedHashes.add(row.hash);
               scanErrorHashes.add(row.hash);
               pageErrors++;
+              attempts++;
+              if (last && config.purger && !inlineCdnPurges.has(row.hash)) {
+                // If the catalog commit landed before its acknowledgment failed,
+                // onCommitted never ran and the queue filter skips this hash.
+                // Reconcile canonical state and invalidate the CDN promptly
+                // without crediting fully_deleted or retiring the durable job.
+                try {
+                  const latest = await config.catalog.get(row.hash);
+                  if (
+                    latest &&
+                    latest.revision === row.revision + 1 &&
+                    latest.status === "deleted" &&
+                    latest.owners.length === 0
+                  ) {
+                    const p = Promise.resolve().then(() => config.purger!.purgeHash(row.hash));
+                    p.catch(() => {});
+                    inlineCdnPurges.set(row.hash, p);
+                  }
+                } catch {
+                  // Catalog read also unavailable; retry/drain will invalidate.
+                }
+              }
               activeHash = undefined;
               continue;
             }
             if (casApplied) {
               countedDeletions.delete(row.hash);
-              mutations++;
+              attempts++;
               if (last) {
                 outstanding.add(row.hash);
                 if (config.purger && !inlineCdnPurges.has(row.hash)) {
@@ -3368,7 +3391,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               await config.catalog.setVanishCursor(pubkey, resume, now(), vanishLease);
             }
           }
-          if (scanCursor === null || mutations >= maxMutations) {
+          if (scanCursor === null || attempts >= maxMutations) {
             break;
           }
         }
