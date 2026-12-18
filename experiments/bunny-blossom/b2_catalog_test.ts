@@ -5742,7 +5742,7 @@ Deno.test("B2 admin vanish accounts for failed pre-drain fallback CDN purges, re
       ? Promise.reject(new Error("b2 cursor write unavailable"))
       : origSetCursor(pk, cursor, ts, lease);
 
-  let failCdn = true;
+  let failCdn: (h: string) => boolean = () => true;
   const purged: string[] = [];
   const adminToken = "synthetic-b2-fallback-cdn-token";
   const app = createApp({
@@ -5761,7 +5761,7 @@ Deno.test("B2 admin vanish accounts for failed pre-drain fallback CDN purges, re
     },
     purger: {
       purgeHash: (h) => {
-        if (failCdn) return Promise.reject(new Error("cdn unavailable"));
+        if (failCdn(h)) return Promise.reject(new Error("cdn unavailable"));
         purged.push(h);
         return Promise.resolve();
       },
@@ -5791,9 +5791,27 @@ Deno.test("B2 admin vanish accounts for failed pre-drain fallback CDN purges, re
   equal(countVanishMarkers(), 2);
   equal(await catalog.countPendingVanish(OWNER), 2);
 
+  // Combined outage: cursor write fails, h1 CDN rejects, h2 CDN succeeds, and
+  // countPendingVanish also fails -> h2's verified pending erasure still yields
+  // 202, pending: 1, errors: 2 while both B2 jobs remain durable.
+  const origCount = catalog.countPendingVanish.bind(catalog);
+  catalog.countPendingVanish = () => Promise.reject(new Error("count unavailable"));
+  failCdn = (h) => h === h1;
+  const combined = await postVanish();
+  const combinedBody = await combined.json();
+  equal(combined.status, 202);
+  equal(
+    [combinedBody.vanished, combinedBody.fully_deleted, combinedBody.pending, combinedBody.errors],
+    [false, 0, 1, 2],
+  );
+  equal(countVanishMarkers(), 2);
+  catalog.countPendingVanish = origCount;
+  equal(await catalog.countPendingVanish(OWNER), 2);
+
   // Once cursor writes and CDN recover, retry erases both blobs and completes vanish.
+  purged.length = 0;
   failCursor = false;
-  failCdn = false;
+  failCdn = () => false;
   const done = await postVanish();
   const doneBody = await done.json();
   equal(done.status, 200);

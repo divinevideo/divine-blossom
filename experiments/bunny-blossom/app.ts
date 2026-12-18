@@ -3642,8 +3642,11 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
               entries.map(([hash]) => Promise.resolve().then(() => config.purger!.purgeHash(hash))),
             );
             for (let i = 0; i < entries.length; i++) {
-              if (settled[i].status !== "rejected") continue;
               const [hash, items] = entries[i];
+              if (settled[i].status !== "rejected") {
+                outstanding.add(hash);
+                continue;
+              }
               failedHashes.add(hash);
               outstanding.delete(hash);
               for (const item of items) {

@@ -3559,6 +3559,16 @@ Deno.test("admin vanish distinguishes deferred holds, attempted failures and una
     equal(retryBody.pending, 2);
     equal(retryBody.errors, 1);
     ctx.catalog.countPendingVanish = () => Promise.reject(new Error("unavailable"));
+    // Even if countPendingVanish also fails, the fallback purge read still
+    // verified the live detached job whose CDN purge succeeded -> 202 pending: 1.
+    const partialOutage = await post();
+    const partialOutageBody = await partialOutage.json();
+    equal(partialOutage.status, 202);
+    equal(partialOutageBody.pending, 1);
+    equal(partialOutageBody.errors, 1);
+    equal(partialOutageBody.vanished, false);
+    // When queue listing is also unavailable, no pending work is observable -> 503.
+    ctx.catalog.listPendingVanishPurges = () => Promise.reject(new Error("unavailable"));
     const failed = await post();
     const failure = await failed.json();
     equal(failed.status, 503);
@@ -5081,6 +5091,26 @@ Deno.test("a fatal catalog write failure on a later scanned blob does not preven
       [false, 0, 1, 2],
     );
     equal((await catalog.listPendingVanishPurges(owner, 10)).length, 2);
+
+    // Combined outage: cursor write fails, h1 CDN rejects, h2 CDN succeeds, and
+    // countPendingVanish also fails -> h2's verified pending erasure still yields
+    // 202, pending: 1, errors: 2 (never 503, pending: 0).
+    const origCount = catalog.countPendingVanish.bind(catalog);
+    catalog.countPendingVanish = () => Promise.reject(new Error("count unavailable"));
+    const combinedOutage = await postVanish();
+    const combinedBody = await combinedOutage.json();
+    equal(combinedOutage.status, 202);
+    equal(
+      [
+        combinedBody.vanished,
+        combinedBody.fully_deleted,
+        combinedBody.pending,
+        combinedBody.errors,
+      ],
+      [false, 0, 1, 2],
+    );
+    equal((await catalog.listPendingVanishPurges(owner, 10)).length, 2);
+    catalog.countPendingVanish = origCount;
 
     // Once cursor writes and CDN recover, retry erases both blobs and completes vanish.
     failFallbackCdn = false;
