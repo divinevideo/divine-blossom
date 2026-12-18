@@ -1262,9 +1262,12 @@ export class B2Catalog implements Catalog {
         return false;
       }
     }
-    // Persist the hash-to-job membership entry BEFORE writing by-job or by-hash
-    // under the per-hash writer claim so erasure cannot race creation and every
-    // single-version forced replacement or partial write stays discoverable.
+    // Persist sequentially under the per-hash writer claim:
+    // 1. by-hash-jobs membership FIRST (so erasure always discovers partial writes)
+    // 2. by-job canonical record SECOND (before publishing any by-hash lookup)
+    // 3. by-hash language lookup LAST (only after by-job is confirmed)
+    // Release the claim early only on definite rejections; retain it on any
+    // ambiguous failure (5xx, timeout, or transport error).
     try {
       await this.putBytes(
         `subtitles/by-hash-jobs/${normalizedHash}/${encodeSegment(job.job_id)}`,
@@ -1272,33 +1275,21 @@ export class B2Catalog implements Catalog {
         "application/octet-stream",
         deadline,
       );
-    } catch (err) {
-      if (err instanceof StorageWriteRejected) await this.releaseWriterClaim(claim);
-      throw err;
-    }
-    // Settle BOTH payload PUTs before releasing the claim or reporting failure
-    // so neither sibling remains in flight across claim release. Retain the
-    // writer claim on any ambiguous failure (5xx, timeout, or transport error).
-    const settled = await Promise.allSettled([
-      this.putBytes(
+      await this.putBytes(
         `subtitles/by-job/${encodeSegment(job.job_id)}.json`,
         encoded,
         "application/json",
         deadline,
-      ),
-      this.putBytes(
+      );
+      await this.putBytes(
         `subtitles/by-hash/${normalizedHash}/${encodeSegment(job.lang)}.json`,
         encoded,
         "application/json",
         deadline,
-      ),
-    ]);
-    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-    if (rejected.length > 0) {
-      if (rejected.every((r) => r.reason instanceof StorageWriteRejected)) {
-        await this.releaseWriterClaim(claim);
-      }
-      throw rejected[0].reason;
+      );
+    } catch (err) {
+      if (err instanceof StorageWriteRejected) await this.releaseWriterClaim(claim);
+      throw err;
     }
     await this.releaseWriterClaim(claim);
     return true;
@@ -1451,8 +1442,10 @@ export class B2Catalog implements Catalog {
       }
     }
 
-    // If a truncated page contained only a covering latest delete marker, advance
-    // past it so underlying versions on the next page are deleted first.
+    // If a truncated page contained only a covering latest delete marker, check
+    // the continuation page: if the same key continues, delete its underlying
+    // versions first while keeping the marker; if a different key follows (or
+    // no further entries exist), the marker's history is exhausted so retire it.
     if (!deletedAny && listedHash.isTruncated && listedHash.nextKeyMarker) {
       const nextPage = await this.listObjectVersions(byHashPrefix, {
         maxKeys: 100,
@@ -1460,6 +1453,23 @@ export class B2Catalog implements Catalog {
         versionIdMarker: listedHash.nextVersionIdMarker ?? undefined,
       });
       const nextEntries = nextPage.entries.filter((entry) => entry.key.startsWith(byHashPrefix));
+      const lastKey = keys[keys.length - 1];
+      const lastKeyContinues = nextEntries.some((entry) => entry.key === lastKey);
+      if (!lastKeyContinues) {
+        const marker = byKey.get(lastKey)?.find((entry) => entry.isDeleteMarker && entry.isLatest);
+        if (marker) {
+          if (
+            remainingBudget <= 0 ||
+            (deadline !== undefined && Date.now() + this.timeoutMs >= deadline) ||
+            !await stillUnquarantined()
+          ) {
+            return true;
+          }
+          remainingBudget--;
+          if (!await this.deleteObjectVersion(lastKey, marker.versionId, deadline)) return true;
+          deletedAny = true;
+        }
+      }
       const nextByKey = new Map<string, typeof nextEntries>();
       for (const entry of nextEntries) {
         let list = nextByKey.get(entry.key);
@@ -1469,8 +1479,11 @@ export class B2Catalog implements Catalog {
         }
         list.push(entry);
       }
-      for (const [k, list] of nextByKey) {
-        if (await deleteEntrySlice(k, list, true)) return true;
+      const nextKeys = Array.from(nextByKey.keys());
+      for (let ni = 0; ni < nextKeys.length; ni++) {
+        const k = nextKeys[ni];
+        const hasMoreForNextKey = nextPage.isTruncated && ni === nextKeys.length - 1;
+        if (await deleteEntrySlice(k, nextByKey.get(k)!, hasMoreForNextKey)) return true;
       }
       return true;
     }

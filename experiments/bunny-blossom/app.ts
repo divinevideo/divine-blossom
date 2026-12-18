@@ -2250,7 +2250,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }
       const existing = await config.catalog.getSubtitleByHash(hash, lang);
       if (existing && !body.force && existing.status !== "failed") {
-        return jsonResp(200, existing);
+        // Confirm the canonical by-job record exists before reusing; recover
+        // any pre-existing partial by-hash entry whose by-job record is absent.
+        const existingById = await config.catalog.getSubtitleJob(existing.job_id);
+        if (existingById) {
+          return jsonResp(200, existingById);
+        }
       }
       const ts = now();
       const job: SubtitleJob = {

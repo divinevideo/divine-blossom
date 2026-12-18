@@ -4626,7 +4626,7 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
   equal(objects.has(`subtitles/by-hash/${hash}/es.json`), false);
   equal(objects.has(`subtitles/by-hash-jobs/${hash}/${partialJobId1}`), true);
 
-  // Partial write ordering 2: by-hash-jobs and by-hash/fr.json succeed for job4 while by-job fails.
+  // Partial write ordering 2: by-hash-jobs succeeds while by-job is rejected -> by-hash is NEVER published.
   const partialJobId2 = "partial-sub-job-0002";
   failByJobId = partialJobId2;
   let threw2 = false;
@@ -4646,10 +4646,55 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
   }
   equal(threw2, true);
   equal(objects.has(`subtitles/by-job/${partialJobId2}.json`), false);
-  equal(objects.has(`subtitles/by-hash/${hash}/fr.json`), true);
+  equal(objects.has(`subtitles/by-hash/${hash}/fr.json`), false);
   equal(objects.has(`subtitles/by-hash-jobs/${hash}/${partialJobId2}`), true);
 
-  // Delete and drain: job1, job2, and both partially-written jobs must all be erased.
+  // Ordinary POST retry for fr creates a valid retrievable job (never 200 with a 404 ID).
+  const frRetry = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: signAuth(sk, "upload", hash) },
+      body: JSON.stringify({ video_sha256: hash, lang: "fr" }),
+    }),
+  );
+  equal(frRetry.status, 202);
+  const frJob = await frRetry.json();
+  equal(
+    (await app(new Request(`https://media.invalid/v1/subtitles/jobs/${frJob.job_id}`))).status,
+    200,
+  );
+
+  // Pre-existing dangling by-hash record (missing by-job) is also recovered on ordinary POST retry.
+  const danglingId = "dangling-de-job-0001";
+  objects.set(
+    `subtitles/by-hash/${hash}/de.json`,
+    JSON.stringify({
+      job_id: danglingId,
+      video_sha256: hash,
+      lang: "de",
+      status: "queued",
+      vtt_key: `${hash}.de.vtt`,
+      error: null,
+      created_at: clock,
+      updated_at: clock,
+    }),
+  );
+  const deRecover = await app(
+    new Request("https://media.invalid/v1/subtitles/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: signAuth(sk, "upload", hash) },
+      body: JSON.stringify({ video_sha256: hash, lang: "de" }),
+    }),
+  );
+  equal(deRecover.status, 202);
+  const deJob = await deRecover.json();
+  equal(deJob.job_id !== danglingId, true);
+  equal(
+    (await app(new Request(`https://media.invalid/v1/subtitles/jobs/${deJob.job_id}`))).status,
+    200,
+  );
+
+  // Delete and drain: job1, job2, frJob, deJob, and both partially-written jobs must all be erased.
   equal(
     (await app(
       new Request(`https://media.invalid/${hash}`, {
@@ -4672,13 +4717,18 @@ Deno.test("B2Catalog single-version erasure retires forced-replacement and parti
     const key of [
       `subtitles/by-job/${job1.job_id}.json`,
       `subtitles/by-job/${job2.job_id}.json`,
+      `subtitles/by-job/${frJob.job_id}.json`,
+      `subtitles/by-job/${deJob.job_id}.json`,
       `subtitles/by-job/${partialJobId1}.json`,
       `subtitles/by-job/${partialJobId2}.json`,
       `subtitles/by-hash/${hash}/en.json`,
       `subtitles/by-hash/${hash}/es.json`,
       `subtitles/by-hash/${hash}/fr.json`,
+      `subtitles/by-hash/${hash}/de.json`,
       `subtitles/by-hash-jobs/${hash}/${job1.job_id}`,
       `subtitles/by-hash-jobs/${hash}/${job2.job_id}`,
+      `subtitles/by-hash-jobs/${hash}/${frJob.job_id}`,
+      `subtitles/by-hash-jobs/${hash}/${deJob.job_id}`,
       `subtitles/by-hash-jobs/${hash}/${partialJobId1}`,
       `subtitles/by-hash-jobs/${hash}/${partialJobId2}`,
     ]
@@ -5119,7 +5169,7 @@ Deno.test("B2Catalog quarantine hold acknowledged mid-subtitle-sweep preserves r
 });
 
 Deno.test("B2Catalog retains writer claim on ambiguous 504 during subtitle creation until lease expiry", async () => {
-  for (const failStage of ["membership", "by-job"] as const) {
+  for (const failStage of ["membership", "by-job", "by-hash"] as const) {
     const { fetcher, objects, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
     let inject504 = false;
     let clock = Math.floor(Date.now() / 1000);
@@ -5135,7 +5185,9 @@ Deno.test("B2Catalog retains writer claim on ambiguous 504 during subtitle creat
         if (inject504 && req.method === "PUT") {
           const match = failStage === "membership"
             ? req.url.includes("/subtitles/by-hash-jobs/")
-            : req.url.includes("/subtitles/by-job/");
+            : failStage === "by-job"
+            ? req.url.includes("/subtitles/by-job/")
+            : req.url.includes("/subtitles/by-hash/");
           if (match) {
             inject504 = false;
             return new Response("Gateway Timeout", { status: 504 });
@@ -5208,8 +5260,10 @@ Deno.test("B2Catalog retains writer claim on ambiguous 504 during subtitle creat
     const activeClaims = Array.from(objects.keys()).filter((k) => k.startsWith(`writers/${hash}/`));
     equal(activeClaims.length, 1);
     if (failStage === "by-job") {
-      // Promise.allSettled must have settled the sibling by-hash write before throwing.
-      equal(objects.has(`subtitles/by-hash/${hash}/en.json`), true);
+      // by-hash MUST NOT be written when by-job did not confirm.
+      equal(objects.has(`subtitles/by-hash/${hash}/en.json`), false);
+    } else if (failStage === "by-hash") {
+      equal(objects.has(`subtitles/by-job/ambiguous-by-hash.json`), true);
     }
 
     // While the claim is active, a competing delete cannot mutate the blob.
@@ -5250,4 +5304,135 @@ Deno.test("B2Catalog retains writer claim on ambiguous 504 during subtitle creat
       Date.now = realNow;
     }
   }
+});
+
+Deno.test("B2Catalog subtitle cleanup retires adjacent delete markers on 1-entry pages while preserving covering markers over older versions", async () => {
+  const { fetcher, versions } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const deletedOrder: string[] = [];
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url);
+      if (
+        req.method === "GET" && url.searchParams.has("versions") &&
+        (url.searchParams.get("prefix") ?? "").startsWith("subtitles/by-hash/")
+      ) {
+        // Force 1-entry pages to exercise cross-page delete-marker boundaries.
+        url.searchParams.set("max-keys", "1");
+        return await fetcher(new Request(url.toString(), { method: "GET" }));
+      }
+      if (req.method === "DELETE" && url.pathname.includes("/subtitles/by-hash/")) {
+        const key = url.pathname.slice("/kv-bucket/".length);
+        deletedOrder.push(`${key}@${url.searchParams.get("versionId")}`);
+      }
+      return await fetcher(input, init);
+    },
+  );
+
+  let clock = Math.floor(Date.now() / 1000);
+  const adminToken = "synthetic-1entry-marker-admin-123456";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 1, remaining: false }),
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  const sk = generateSecretKey();
+  const bytes = new TextEncoder().encode("b2-1entry-delete-markers-subtitles");
+  const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  const signAuth = (verb: string, h?: string) => {
+    const tags: string[][] = [
+      ["t", verb],
+      ["expiration", String(clock + 300)],
+    ];
+    if (h) tags.push(["x", h]);
+    const ev = finalizeEvent({ kind: 24242, created_at: clock, tags, content: verb }, sk);
+    return "Nostr " + btoa(JSON.stringify(ev));
+  };
+
+  equal(
+    (await app(
+      new Request("https://media.invalid/upload", {
+        method: "PUT",
+        headers: { "content-type": "video/mp4", authorization: signAuth("upload", hash) },
+        body: bytes,
+      }),
+    )).status,
+    201,
+  );
+
+  // Seed standalone delete markers for de & fr plus a covering delete marker over an older version for en.
+  const enJob = {
+    job_id: "hidden-en-job-1",
+    video_sha256: hash,
+    lang: "en",
+    status: "ready",
+    vtt_key: `${hash}.vtt`,
+    error: null,
+    created_at: clock,
+    updated_at: clock,
+  };
+  versions.set(`subtitles/by-hash/${hash}/de.json`, [
+    { versionId: "dm-de", deleteMarker: true },
+  ]);
+  versions.set(`subtitles/by-hash/${hash}/en.json`, [
+    { versionId: "dm-en", deleteMarker: true },
+    { versionId: "v1-en", body: JSON.stringify(enJob), deleteMarker: false },
+  ]);
+  versions.set(`subtitles/by-hash/${hash}/fr.json`, [
+    { versionId: "dm-fr", deleteMarker: true },
+  ]);
+  versions.set(`subtitles/by-job/${enJob.job_id}.json`, [
+    { versionId: "vb-en", body: JSON.stringify(enJob), deleteMarker: false },
+  ]);
+
+  equal(
+    (await app(
+      new Request(`https://media.invalid/${hash}`, {
+        method: "DELETE",
+        headers: { authorization: signAuth("delete", hash) },
+      }),
+    )).status,
+    202,
+  );
+
+  let finished = false;
+  for (let i = 0; i < 10; i++) {
+    const res = await app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+    equal(res.status, 200);
+    const body = await res.json();
+    equal(body.errors, 0);
+    if (body.result === 1 && body.pending === 0) {
+      finished = true;
+      break;
+    }
+    clock += 10;
+  }
+
+  equal(finished, true);
+  equal((await catalog.get(hash))?.cleanupPending, false);
+  equal(Array.from(versions.keys()).filter((k) => k.startsWith("subtitles/")), []);
+  // Older data version of en.json MUST be deleted before its covering delete marker.
+  const v1Idx = deletedOrder.indexOf(`subtitles/by-hash/${hash}/en.json@v1-en`);
+  const dmIdx = deletedOrder.indexOf(`subtitles/by-hash/${hash}/en.json@dm-en`);
+  equal(v1Idx >= 0 && dmIdx > v1Idx, true);
 });
