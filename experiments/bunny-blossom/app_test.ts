@@ -5497,86 +5497,110 @@ Deno.test("admin vanish advances past a persistent per-hash hold lookup failure 
 });
 
 Deno.test("a persistent final-page hold lookup error wraps around so earlier unheld blobs still erase", async () => {
-  const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
-    await publicationFixture();
-  try {
-    // 100 held blobs on pages 1-10 + 1 final-page blob whose hold lookup
-    // persistently fails. When an earlier blob's hold is later cleared,
-    // cursorless retries must wrap back to page 1 and erase it.
-    const last = "f".repeat(64);
-    const firstHash = "0".repeat(64);
-    for (let i = 0; i <= 100; i++) {
-      const h = i === 100 ? last : i.toString(16).padStart(64, "0");
-      await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+  for (const mode of ["cursorless", "explicit"] as const) {
+    const { db, app, origin, adminToken, catalog, blobs, purger, owner, now } =
+      await publicationFixture();
+    try {
+      // 100 held blobs on pages 1-10 + 1 final-page blob whose hold lookup
+      // persistently fails. When an earlier blob's hold is later cleared,
+      // both cursorless retries and callers following next_cursor must wrap
+      // back to page 1 and erase the released blob while protecting last.
+      const last = "f".repeat(64);
+      const firstHash = "0".repeat(64);
+      for (let i = 0; i <= 100; i++) {
+        const h = i === 100 ? last : i.toString(16).padStart(64, "0");
+        await blobs.write(h, new Uint8Array([1]), "image/jpeg");
+        equal(
+          await catalog.cas(h, null, {
+            hash: h,
+            revision: 1,
+            size: 1,
+            type: "image/jpeg",
+            uploaded: now - i,
+            owners: [owner],
+            status: "active",
+            ageRestricted: false,
+            held: i < 100,
+            gate: null,
+            cleanupPending: false,
+          }),
+          true,
+        );
+      }
+
+      const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
+      catalog.getQuarantineHolds = (h) =>
+        h === last ? Promise.reject(new Error("persistent lookup failure")) : origGetHolds(h);
+
+      let cursor: string | null = null;
+      const postVanish = async () => {
+        const q = mode === "explicit" && cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+        const res = await app(
+          new Request(origin + "/admin/api/vanish" + q, {
+            method: "POST",
+            headers: { authorization: "Bearer " + adminToken },
+            body: JSON.stringify({ pubkey: owner }),
+          }),
+        );
+        const body = await res.json();
+        if (mode === "explicit") {
+          cursor = typeof body.next_cursor === "string" ? body.next_cursor : null;
+        }
+        return { status: res.status, body };
+      };
+
+      // Advance past all 100 held blobs to reach the final page (1 call cursorless,
+      // 10 single-page calls in explicit-cursor mode).
+      let reachedFinal = false;
+      for (let step = 0; step < 12; step++) {
+        const r = await postVanish();
+        equal(r.status, 202);
+        if (r.body.errors === 1) {
+          reachedFinal = true;
+          break;
+        }
+      }
+      equal(reachedFinal, true);
+      if (mode === "explicit") {
+        // First final-page error keeps the raw final-page cursor (without retry:).
+        const savedCursor = cursor as string | null;
+        equal(typeof savedCursor === "string" && !savedCursor.startsWith("retry:"), true);
+      }
+
+      // Release the hold on the very first blob (on page 1).
+      const firstRow = (await catalog.get(firstHash))!;
       equal(
-        await catalog.cas(h, null, {
-          hash: h,
-          revision: 1,
-          size: 1,
-          type: "image/jpeg",
-          uploaded: now - i,
-          owners: [owner],
-          status: "active",
-          ageRestricted: false,
-          held: i < 100,
-          gate: null,
-          cleanupPending: false,
+        await catalog.cas(firstHash, firstRow.revision, {
+          ...firstRow,
+          revision: firstRow.revision + 1,
+          held: false,
         }),
         true,
       );
+
+      // Next call retries the final page once, sees the persistent error again,
+      // clears the retry checkpoint, and returns next_cursor: null so the
+      // following call wraps back to page 1.
+      const retryFinal = await postVanish();
+      equal(retryFinal.status, 202);
+      equal(retryFinal.body.errors, 1);
+      equal(retryFinal.body.next_cursor, null);
+      if (mode === "explicit") {
+        equal(cursor, null);
+      }
+
+      // Following call wraps back to page 1 and erases the now-unheld firstHash!
+      const wrapped = await postVanish();
+      equal(wrapped.status, 202);
+      equal(wrapped.body.fully_deleted, 1);
+      equal((await catalog.get(firstHash))?.cleanupPending, false);
+      equal(blobs.store.has(firstHash), false);
+      equal(purger.purged.includes(firstHash), true);
+      // The persistently failing final-page blob stays protected.
+      equal((await catalog.get(last))?.status, "active");
+      equal(blobs.store.has(last), true);
+    } finally {
+      db.close();
     }
-
-    const origGetHolds = catalog.getQuarantineHolds.bind(catalog);
-    catalog.getQuarantineHolds = (h) =>
-      h === last ? Promise.reject(new Error("persistent lookup failure")) : origGetHolds(h);
-
-    const postVanish = () =>
-      app(
-        new Request(origin + "/admin/api/vanish", {
-          method: "POST",
-          headers: { authorization: "Bearer " + adminToken },
-          body: JSON.stringify({ pubkey: owner }),
-        }),
-      );
-
-    // Call 1 skips 100 held blobs and saves cursor pointing to page 11 (last).
-    const r1 = await postVanish();
-    equal(r1.status, 202);
-    equal((await r1.json()).skipped_held, 100);
-
-    // Call 2 hits persistent failure on page 11; marks retry cursor once.
-    const r2 = await postVanish();
-    equal(r2.status, 202);
-    equal((await r2.json()).errors, 1);
-
-    // Release the hold on the very first blob (on page 1).
-    const firstRow = (await catalog.get(firstHash))!;
-    equal(
-      await catalog.cas(firstHash, firstRow.revision, {
-        ...firstRow,
-        revision: firstRow.revision + 1,
-        held: false,
-      }),
-      true,
-    );
-
-    // Call 3 retries page 11, sees persistent failure again, and wraps cursor back to null.
-    const r3 = await postVanish();
-    equal(r3.status, 202);
-    equal((await r3.json()).errors, 1);
-
-    // Call 4 wraps back to page 1 and erases the now-unheld firstHash!
-    const r4 = await postVanish();
-    equal(r4.status, 202);
-    const b4 = await r4.json();
-    equal(b4.fully_deleted, 1);
-    equal((await catalog.get(firstHash))?.cleanupPending, false);
-    equal(blobs.store.has(firstHash), false);
-    equal(purger.purged.includes(firstHash), true);
-    // The persistently failing final-page blob stays protected.
-    equal((await catalog.get(last))?.status, "active");
-    equal(blobs.store.has(last), true);
-  } finally {
-    db.close();
   }
 });

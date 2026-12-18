@@ -3095,7 +3095,9 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
         const checkpoint = await config.catalog.getVanishCursor(pubkey);
         const prefix = `clean:${before}:`;
         const retryPrefix = "retry:";
-        const retryingFinalPage = cursorless && (checkpoint?.startsWith(retryPrefix) ?? false);
+        const retryingFinalPage = cursorless
+          ? (checkpoint?.startsWith(retryPrefix) ?? false)
+          : checkpoint === retryPrefix + explicitCursor;
         // Switching to an explicit continuation preserves the proof only
         // when both the cursor and ownership generation match exactly.
         const cleanPrefix = cursorless
@@ -3229,7 +3231,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
             break;
           }
           scanCursor = page.nextCursor;
-          if (cursorless || cleanPrefix || checkpoint === explicitCursor) {
+          if (cursorless || cleanPrefix || retryingFinalPage || checkpoint === explicitCursor) {
             if (scanCursor === null && pageErrors > 0 && startCursor !== null) {
               // Retry a failing final page once for transient outages, then wrap
               // back to the start so persistent errors never strand earlier blobs
