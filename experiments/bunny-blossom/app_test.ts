@@ -6766,6 +6766,73 @@ Deno.test("signed DELETE /<sha256> and DELETE /vanish reconcile CDN purge when C
     }
   }
 
+  // Signed DELETE /<sha256> must still reconcile inline CDN invalidation when a
+  // moderation update revokes repost permission (advancing revision while keeping
+  // deletionRevision) between the committed tombstone and the lost acknowledgement.
+  {
+    const ctx = await setup();
+    try {
+      const sk = generateSecretKey();
+      const bytes = new TextEncoder().encode("signed-lost-ack-moderation-interleave");
+      const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+      equal(
+        (await ctx.app(
+          new Request(`${ctx.origin}/upload`, {
+            method: "PUT",
+            headers: {
+              "content-type": "video/mp4",
+              authorization: blossomAuth(sk, "upload", ctx.now, hash),
+            },
+            body: bytes,
+          }),
+        )).status,
+        201,
+      );
+
+      let interleaveOnce = true;
+      const origCas = ctx.catalog.cas.bind(ctx.catalog);
+      ctx.catalog.cas = async (h, expectedRevision, value, options) => {
+        if (interleaveOnce && h === hash && options?.purge?.reason === "owner_delete") {
+          interleaveOnce = false;
+          // Commit without invoking onCommitted, then apply a moderation update
+          // that revokes ownerDeleted and advances revision before the delete ack fails.
+          await origCas(h, expectedRevision, value, { ...options, onCommitted: undefined });
+          const modRes = await ctx.app(
+            new Request(`${ctx.origin}/admin/api/moderate`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${ctx.adminToken}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ sha256: hash, action: "BAN", reason: "policy" }),
+            }),
+          );
+          equal(modRes.status, 200);
+          throw new Error("ambiguous delete ack after moderation update");
+        }
+        return await origCas(h, expectedRevision, value, options);
+      };
+
+      const res = await ctx.app(
+        new Request(`${ctx.origin}/${hash}`, {
+          method: "DELETE",
+          headers: { authorization: blossomAuth(sk, "delete", ctx.now, hash) },
+        }),
+      );
+      equal(res.status, 503);
+      const after = await ctx.catalog.get(hash);
+      equal(after?.status, "deleted");
+      equal(after?.ownerDeleted, undefined);
+      equal(after?.revision !== after?.deletionRevision, true);
+      equal(after?.cleanupPending, true);
+      equal(ctx.purger.purged, [hash]);
+      equal(ctx.db.prepare("SELECT id FROM purge_outbox WHERE hash = ?").all(hash).length, 1);
+    } finally {
+      ctx.db.close();
+    }
+  }
+
   // Signed DELETE /vanish must also settle an earlier committed row's inline CDN purge
   // when a subsequent row's quarantine-hold lookup throws before returning 503.
   {

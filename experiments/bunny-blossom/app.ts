@@ -520,7 +520,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       const latest = await config.catalog.get(hash);
       if (
         latest &&
-        latest.revision === expectedRevision &&
+        (latest.deletionRevision ?? latest.revision) === expectedRevision &&
         latest.status === "deleted" &&
         latest.owners.length === 0
       ) {

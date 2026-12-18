@@ -1224,11 +1224,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const local = await this.primary.get(normalizedHash);
     if (local !== null) return local;
 
-    const [blobRes, tombstoneRes, refsRes] = await Promise.all([
-      this.fetchKvKey(`blob:${normalizedHash}`),
-      this.fetchKvKey(`tombstone:${normalizedHash}`),
-      this.fetchKvKey(`refs:${normalizedHash}`),
-    ]);
+    // Read legacy keys sequentially so bounded purge workers never exceed
+    // one concurrent fetch per worker on primary-catalog misses.
+    const blobRes = await this.fetchKvKey(`blob:${normalizedHash}`);
+    const tombstoneRes = await this.fetchKvKey(`tombstone:${normalizedHash}`);
+    const refsRes = await this.fetchKvKey(`refs:${normalizedHash}`);
     let legacy: BlobRecord | null = null;
     if (tombstoneRes.found) {
       let raw: Record<string, unknown> = {};
