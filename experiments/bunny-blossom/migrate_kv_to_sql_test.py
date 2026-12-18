@@ -262,7 +262,37 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 conn.close()
         for bad in (shared, ["invalid"], [None]):
             with self.assertRaisesRegex(ValueError, "ownership references"):
-                transform_kv_blob(f"blob:{H1}", {"owners": bad})
+                transform_kv_blob(f"blob:{H1}", {"status": "active", "owners": bad})
+
+    def test_missing_or_blank_status_rejected_unless_tombstoned(self):
+        for bad_meta in (
+            {"owner": OWNER, "uploaded": 123},
+            {"owner": OWNER, "uploaded": 123, "status": None},
+            {"owner": OWNER, "uploaded": 123, "status": ""},
+            {"owner": OWNER, "uploaded": 123, "status": "   "},
+            {"owner": OWNER, "uploaded": 123, "status": 123},
+        ):
+            with self.subTest(meta=bad_meta), self.assertRaisesRegex(
+                ValueError, "missing blob status"
+            ):
+                transform_kv_blob(f"blob:{H1}", bad_meta)
+        # Authoritative tombstone still overrides missing status and preserves owners.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.db"
+            migrate_entries(
+                [(f"blob:{H1}", {"owner": OWNER, "uploaded": 123})],
+                sqlite_path=path,
+                tombstones={H1},
+            )
+            conn = sqlite3.connect(path)
+            try:
+                status, held, body = conn.execute(
+                    "SELECT status, held, body FROM blobs WHERE hash = ?", (H1,)
+                ).fetchone()
+                self.assertEqual((status, held), ("deleted", 1))
+                self.assertEqual(json.loads(body)["owners"], [OWNER])
+            finally:
+                conn.close()
 
     def test_reconcile_older_sql_import_missing_tombstone_owners_without_reattaching(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -610,8 +640,8 @@ class MigrateKvToSqlTests(unittest.TestCase):
             return fake_urlopen
 
         valid_store = {
-            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER},
-            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER},
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER, "status": "active"},
+            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER, "status": "active"},
             f"refs:{H2}": [OWNER],
         }
         with mock.patch.dict("os.environ", {"FASTLY_API_TOKEN": "synthetic"}), mock.patch.object(
@@ -648,8 +678,8 @@ class MigrateKvToSqlTests(unittest.TestCase):
         # independently paginated refs:/tombstone:/quarantine: listings cannot omit co-owners.
         coowner = "d" * 64
         shared_store = {
-            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER},
-            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER},
+            f"blob:{H1}": {"sha256": H1, "size": 10, "type": "video/mp4", "uploaded": 100, "owner": OWNER, "status": "active"},
+            f"blob:{H2}": {"sha256": H2, "size": 20, "type": "video/mp4", "uploaded": 101, "owner": OWNER, "status": "active"},
             f"refs:{'0' * 64}": [],
             f"refs:{H1}": [OWNER, coowner],
         }

@@ -66,10 +66,12 @@ def transform_kv_blob(
     if not HASH_RE.fullmatch(hash_val):
         return None
 
-    raw_status = str(raw_meta.get("status", "pending")).strip().lower()
-    status = STATUS_MAP.get(raw_status)
+    raw_status_val = raw_meta.get("status")
+    has_raw_status = isinstance(raw_status_val, str) and bool(raw_status_val.strip())
+    status = STATUS_MAP.get(raw_status_val.strip().lower()) if has_raw_status else None
     if not status and not is_tombstone:
-        raise ValueError(f"unrecognized blob status for {hash_val}, reconcile before import")
+        kind = "unrecognized" if has_raw_status else "missing"
+        raise ValueError(f"{kind} blob status for {hash_val}, reconcile before import")
 
     owners: list[str] = []
     primary_owner = str(raw_meta.get("owner", "")).strip().lower()
@@ -93,7 +95,7 @@ def transform_kv_blob(
         "uploaded": uploaded,
         "owners": owners,
         "status": "deleted" if is_tombstone else status,
-        "ageRestricted": status == "age_restricted",
+        "ageRestricted": (not is_tombstone) and status == "age_restricted",
         "held": bool(is_tombstone),
         "gate": None,
         "cleanupPending": False,

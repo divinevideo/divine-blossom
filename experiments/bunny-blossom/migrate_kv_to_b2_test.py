@@ -202,6 +202,30 @@ class MigrateKvToB2Test(unittest.TestCase):
         for owner in (primary, other):
             self.assertIn(f"owners/{owner}/{rev_timestamp(456)}_{h_stale}", objects)
 
+        # Authoritative tombstone also overrides a missing status while non-tombstoned
+        # blobs with missing/blank status are rejected.
+        h_missing = "3" * 64
+        for bad_meta in (
+            {"owner": primary, "uploaded": 456},
+            {"owner": primary, "uploaded": 456, "status": None},
+            {"owner": primary, "uploaded": 456, "status": "   "},
+        ):
+            with self.subTest(meta=bad_meta), self.assertRaisesRegex(
+                ValueError, "missing blob status"
+            ):
+                self.import_backup({f"blob:{h_missing}": bad_meta})
+        tomb_objects = self.import_backup(
+            {
+                f"blob:{h_missing}": {"owner": primary, "uploaded": 456},
+                f"refs:{h_missing}": [other],
+                f"tombstone:{h_missing}": {"deleted_at": 500},
+            }
+        )
+        tomb_row = json.loads(tomb_objects[f"blob/{h_missing}.json"])
+        self.assertEqual(tomb_row["status"], "deleted")
+        self.assertTrue(tomb_row["held"])
+        self.assertEqual(tomb_row["owners"], [primary, other])
+
         # Direct migrate_to_b2 also preserves tombstone-only hashes and their refs owners.
         store = FakeB2Store("synthetic-bucket")
         client = B2S3Client(
@@ -221,7 +245,7 @@ class MigrateKvToB2Test(unittest.TestCase):
 
     def test_embedded_owner_survives_ordinary_and_tombstoned_b2_imports(self):
         h1, h2, primary, shared, ref = (c * 64 for c in "12abc")
-        raw = {"owner": primary, "owners": [primary, shared.upper()], "uploaded": 42}
+        raw = {"owner": primary, "owners": [primary, shared.upper()], "uploaded": 42, "status": "active"}
         objects = self.import_backup({
             f"blob:{h1}": raw, f"blob:{h2}": raw, f"tombstone:{h2}": {}, f"refs:{h2}": [ref],
         })
