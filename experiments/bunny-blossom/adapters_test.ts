@@ -655,6 +655,43 @@ Deno.test("FastlyKvOverlayCatalog copy-on-read rejects present JSON null refs on
     // Present refs: key containing JSON null fails closed and must NOT promote into primary.
     await rejects(() => overlay.get(nullRefsTomb));
     equal(await sqlCatalog.get(nullRefsTomb), null);
+
+    // SqlCatalog.recent(1) skips gated reservations and returns the published blob.
+    const pubHash = "3".repeat(64);
+    const gateHash = "4".repeat(64);
+    equal(
+      await sqlCatalog.cas(pubHash, null, {
+        hash: pubHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000200,
+        owners: [OWNER],
+        status: "active",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: false,
+      }),
+      true,
+    );
+    equal(
+      await sqlCatalog.cas(gateHash, null, {
+        hash: gateHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: 1700000300,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: "withdrawn:upload:1",
+        cleanupPending: false,
+      }),
+      true,
+    );
+    equal((await sqlCatalog.recent(1)).map((r) => r.hash), [pubHash]);
   } finally {
     db.close();
   }

@@ -1098,14 +1098,34 @@ export class B2Catalog implements Catalog {
   async recent(limit: number): Promise<BlobRecord[]> {
     const bounded = Math.max(1, Math.min(limit, this.maxListPageSize));
     const prefix = "recent/";
-    const listed = await this.listObjects(prefix, { maxKeys: bounded });
-    const records = await mapWithConcurrency(listed.keys, this.concurrency, async (key) => {
-      const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
-      if (!hash) return null;
-      const row = await this.get(hash);
-      return row && !row.gate && this.recentKey(row.uploaded, hash) === key ? row : null;
-    });
-    return records.filter((r): r is BlobRecord => r !== null);
+    const results: BlobRecord[] = [];
+    let startAfter: string | undefined;
+    // Scan past gated, withdrawn, or stale recent/ entries so unpublished
+    // reservations never hide published media.
+    for (let page = 0; page < 10 && results.length < bounded; page++) {
+      const listed = await this.listObjects(prefix, {
+        maxKeys: Math.min(100, Math.max(bounded * 2, 20)),
+        startAfter,
+      });
+      if (!listed.keys.length) break;
+      const records = await mapWithConcurrency(listed.keys, this.concurrency, async (key) => {
+        const hash = /^recent\/\d{10}_([0-9a-f]{64})$/.exec(key)?.[1];
+        if (!hash) return null;
+        const row = await this.get(hash);
+        return row && !row.gate && this.recentKey(row.uploaded, hash) === key ? row : null;
+      });
+      for (const rec of records) {
+        if (rec) {
+          results.push(rec);
+          if (results.length >= bounded) break;
+        }
+      }
+      if (!listed.isTruncated) break;
+      const last = listed.keys.at(-1);
+      if (!last || (startAfter && last <= startAfter)) break;
+      startAfter = last;
+    }
+    return results;
   }
 
   async stats(): Promise<GlobalStats> {
@@ -1623,6 +1643,56 @@ export class B2Catalog implements Catalog {
       (key) => this.getJson<PurgeItem>(key),
     );
     return items.filter((p): p is PurgeItem => p !== null && p.nextRetryAt <= now);
+  }
+
+  async drainPurgeFinalizations(
+    limit: number,
+    excludeIds?: ReadonlySet<string>,
+  ): Promise<{ completed: number; pending: number; errors: number }> {
+    const bounded = Math.max(1, Math.min(limit, 25));
+    const prefix = "purge_cleanup/";
+    const listed = await this.listObjectVersions(prefix, { maxKeys: Math.min(100, bounded * 4) });
+    if (listed.entries.length === 0) {
+      return { completed: 0, pending: 0, errors: 0 };
+    }
+    const targets = new Map<string, { owner: string; id: PurgeItem["id"] }>();
+    let malformed = 0;
+    let overflow = false;
+    for (const entry of listed.entries) {
+      if (targets.has(entry.key)) continue;
+      const rest = entry.key.slice(prefix.length);
+      const slash = rest.indexOf("/");
+      if (slash <= 0 || slash === rest.length - 1) {
+        malformed++;
+        continue;
+      }
+      const owner = rest.slice(0, slash).toLowerCase();
+      const suffix = rest.slice(slash + 1);
+      const id = /^\d+$/.test(suffix) ? Number(suffix) : suffix;
+      if (excludeIds?.has(String(id))) continue;
+      if (targets.size >= bounded) {
+        overflow = true;
+        break;
+      }
+      targets.set(entry.key, { owner, id });
+    }
+    let completed = 0;
+    let errors = malformed;
+    let pending = malformed + (listed.isTruncated || overflow ? 1 : 0);
+    await mapWithConcurrency(
+      Array.from(targets.values()),
+      Math.min(this.concurrency, 4),
+      async ({ owner, id }) => {
+        try {
+          await this.completePurge(id, owner);
+          completed++;
+        } catch {
+          errors++;
+          pending++;
+        }
+      },
+    );
+    return { completed, pending, errors };
   }
 
   async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {

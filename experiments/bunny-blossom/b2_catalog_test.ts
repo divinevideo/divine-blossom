@@ -5824,3 +5824,226 @@ Deno.test("B2 admin vanish accounts for failed pre-drain fallback CDN purges, re
   equal(blobs.size, 0);
   equal(purged.sort(), [h1, h2]);
 });
+
+Deno.test("B2 global purge drain discovers and finalizes residual purge_cleanup markers left after job deletion", async () => {
+  const { fetcher: rawFetcher, objects } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  let failCleanupDelete = true;
+  const fetcher: typeof fetch = (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+    if (
+      failCleanupDelete &&
+      req.method === "DELETE" &&
+      url.pathname.includes("/purge_cleanup/")
+    ) {
+      return Promise.resolve(new Response("transient delete failure", { status: 503 }));
+    }
+    return rawFetcher(input, init);
+  };
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const clock = 1_700_000_000;
+  const h = "7".repeat(64);
+  const blobs = new Map<string, Uint8Array>([[h, new Uint8Array([1, 2, 3])]]);
+
+  equal(
+    await catalog.cas(
+      h,
+      null,
+      {
+        hash: h,
+        revision: 1,
+        size: 3,
+        type: "image/jpeg",
+        uploaded: clock,
+        owners: [],
+        status: "deleted",
+        ageRestricted: false,
+        held: false,
+        gate: null,
+        cleanupPending: true,
+        deletedAt: clock,
+      },
+      {
+        purge: {
+          reason: "owner_delete",
+          deleteB2: true,
+          createdAt: clock,
+          vanishOwner: OWNER,
+        },
+      },
+    ),
+    true,
+  );
+
+  const adminToken = "synthetic-global-drain-finalization-token";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: (prefix) => {
+        blobs.delete(prefix);
+        return Promise.resolve({ deleted: 1, remaining: false });
+      },
+    },
+    purger: { purgeHash: () => Promise.resolve() },
+  });
+
+  const drain = () =>
+    app(
+      new Request("https://media.invalid/admin/api/b2-cdn-purge/drain", {
+        method: "POST",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    );
+
+  // First drain erases B2 bytes, deletes vanish/ and purge/, then fails deleting purge_cleanup/.
+  const first = await drain();
+  equal(first.status, 200);
+  equal(await first.json(), { result: 0, pending: 1, errors: 1, unknown: 0 });
+  equal(blobs.size, 0);
+  equal(Array.from(objects.keys()).some((k) => k.startsWith("purge/")), false);
+  equal(Array.from(objects.keys()).some((k) => k.startsWith("vanish/")), false);
+  equal(Array.from(objects.keys()).some((k) => k.startsWith(`purge_cleanup/${OWNER}/`)), true);
+  equal(await catalog.countPendingVanish(OWNER), 1);
+
+  // Second global drain (after transient failure clears) discovers and removes purge_cleanup/.
+  failCleanupDelete = false;
+  const second = await drain();
+  equal(second.status, 200);
+  equal(await second.json(), { result: 1, pending: 0, errors: 0, unknown: 0 });
+  equal(Array.from(objects.keys()).some((k) => k.startsWith(`purge_cleanup/${OWNER}/`)), false);
+  equal(await catalog.countPendingVanish(OWNER), 0);
+});
+
+Deno.test("B2 recent listing skips newer pending and withdrawn reservations to return older published media", async () => {
+  const { fetcher } = createFakeS3Fetcher("kv-bucket", { versioned: true });
+  const catalog = new B2Catalog(
+    {
+      bucket: "kv-bucket",
+      region: "us-west-004",
+      id: "synthetic",
+      key: "synthetic",
+    },
+    fetcher,
+  );
+  const clock = 1_700_000_000;
+  const publishedHash = "1".repeat(64);
+  const reservedHash = "2".repeat(64);
+
+  // 1. Publish an older blob.
+  equal(
+    await catalog.cas(publishedHash, null, {
+      hash: publishedHash,
+      revision: 1,
+      size: 10,
+      type: "image/jpeg",
+      uploaded: clock,
+      owners: [OWNER],
+      status: "active",
+      ageRestricted: false,
+      held: false,
+      gate: null,
+      cleanupPending: false,
+    }),
+    true,
+  );
+
+  // 2. Reserve a newer upload (seeds recent/ while gated).
+  const gate = "upload:00000000-0000-4000-8000-000000000099";
+  const publication = { gate };
+  equal(
+    await catalog.cas(
+      reservedHash,
+      null,
+      {
+        hash: reservedHash,
+        revision: 1,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: clock + 10,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate,
+        cleanupPending: false,
+      },
+      { publication },
+    ),
+    true,
+  );
+
+  const adminToken = "synthetic-recent-token";
+  const app = createApp({
+    origin: "https://media.invalid",
+    catalog,
+    writesEnabled: true,
+    secrets: { adminToken },
+    now: () => clock + 10,
+    blobs: {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+      write: () => Promise.resolve(),
+      deletePrefix: () => Promise.resolve({ deleted: 0, remaining: false }),
+    },
+  });
+
+  // Pending reservation must not hide the older published blob from recent(1) or /admin/api/recent?limit=1.
+  equal((await catalog.recent(1)).map((r) => r.hash), [publishedHash]);
+  const pendingResp = await app(
+    new Request("https://media.invalid/admin/api/recent?limit=1", {
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(pendingResp.status, 200);
+  equal(
+    ((await pendingResp.json()) as { blobs: { hash: string }[] }).blobs.map((b) => b.hash),
+    [publishedHash],
+  );
+
+  // Withdraw the reservation; recent(1) and /admin/api/recent?limit=1 must still return the published blob.
+  equal(
+    await catalog.cas(
+      reservedHash,
+      1,
+      {
+        hash: reservedHash,
+        revision: 2,
+        size: 10,
+        type: "image/jpeg",
+        uploaded: clock + 10,
+        owners: [OWNER],
+        status: "pending",
+        ageRestricted: false,
+        held: false,
+        gate: `withdrawn:${gate}`,
+        cleanupPending: false,
+      },
+      { publication },
+    ),
+    true,
+  );
+  equal((await catalog.recent(1)).map((r) => r.hash), [publishedHash]);
+  const withdrawnResp = await app(
+    new Request("https://media.invalid/admin/api/recent?limit=1", {
+      headers: { authorization: `Bearer ${adminToken}` },
+    }),
+  );
+  equal(withdrawnResp.status, 200);
+  equal(
+    ((await withdrawnResp.json()) as { blobs: { hash: string }[] }).blobs.map((b) => b.hash),
+    [publishedHash],
+  );
+});

@@ -234,6 +234,11 @@ export interface Catalog {
   ): Promise<void>;
   completePurge(id: PurgeItem["id"]): Promise<void>;
   deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
+  /** Discover and retry residual purge finalization markers left after partial completion. */
+  drainPurgeFinalizations?(
+    limit: number,
+    excludeIds?: ReadonlySet<string>,
+  ): Promise<{ completed: number; pending: number; errors: number }>;
 }
 
 /** The storage service explicitly refused the write. Timeouts are not rejections. */

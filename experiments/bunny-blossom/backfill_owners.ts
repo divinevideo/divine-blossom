@@ -12,7 +12,7 @@ const catalog = new B2Catalog({
   region: Deno.env.get("BLOSSOM_KV_B2_REGION")?.trim() ||
     Deno.env.get("BLOSSOM_B2_REGION")?.trim() ||
     "us-east-005",
-  prefix: Deno.env.get("BLOSSOM_KV_B2_PREFIX") ?? "",
+  prefix: Deno.env.get("BLOSSOM_KV_B2_PREFIX")?.trim() ?? "",
   id: required("BLOSSOM_KV_B2_KEY_ID"),
   key: required("BLOSSOM_KV_B2_KEY"),
 });

@@ -2924,13 +2924,26 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       let completed = 0;
       let deferred = 0;
       let errors = 0;
-      for (const { outcome } of await runPurgeBatch(due)) {
+      const failedDrainIds = new Set<string>();
+      for (const { item, outcome } of await runPurgeBatch(due)) {
         if (outcome === "completed" || outcome === "superseded") {
           completed++;
         } else if (outcome === "error") {
           errors++;
           deferred++;
+          failedDrainIds.add(String(item.id));
         } else {
+          deferred++;
+        }
+      }
+      if (config.catalog.drainPurgeFinalizations) {
+        try {
+          const finalized = await config.catalog.drainPurgeFinalizations(limit, failedDrainIds);
+          completed += finalized.completed;
+          deferred += finalized.pending;
+          errors += finalized.errors;
+        } catch {
+          errors++;
           deferred++;
         }
       }
