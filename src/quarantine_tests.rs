@@ -1196,6 +1196,49 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         return;
     }
 
+    if mode == "vanish-b2-replica-list-reorder-failure" {
+        // The physical wave erases the first blob, whose final purge is still
+        // unacknowledged, so the list update has nothing to remove. Losing it
+        // must leave the account pending without an error. The same loss in a
+        // call that ran no physical wave is still an error.
+        let owner = "f".repeat(64);
+        let (erased, untouched) = (hash(), "e".repeat(64));
+        for blob in [&erased, &untouched] {
+            crate::metadata::add_to_user_list(&owner, blob).unwrap();
+        }
+        // An open phase keeps kv_origin_read_token unspent, so the wave fits.
+        b2_cdn_phase::begin_erase(&erased).unwrap();
+        let vanish = |label: &str, fail_list_update: bool| {
+            let mut execution = None;
+            crate::delete_policy::fail_vanish_list_update_for_test(fail_list_update);
+            crate::request_bindings::metered_scoped(label, || {
+                execution = Some(crate::execute_vanish(&owner));
+            });
+            crate::delete_policy::fail_vanish_list_update_for_test(false);
+            execution.unwrap()
+        };
+        let list = || crate::metadata::get_user_blobs(&owner).unwrap();
+
+        let physical = vanish("vanish-list-failure-physical", true);
+        assert!(b2_cdn_phase::physical_absent(&erased).unwrap());
+        assert_eq!(physical.errors, 0);
+        assert_eq!(physical.pending, 2);
+        assert_eq!(physical.list_reorder_deferred, 1);
+        assert!(!physical.vanished());
+        assert_eq!(list(), vec![erased.clone(), untouched.clone()]);
+
+        let no_wave = vanish("vanish-list-failure-no-wave", true);
+        assert_eq!(no_wave.errors, 1);
+        assert_eq!(no_wave.error_stages.list_update, 1);
+        assert_eq!(no_wave.list_reorder_deferred, 0);
+
+        let recovered = vanish("vanish-list-recovered", false);
+        assert_eq!(recovered.errors, 0);
+        assert_eq!(recovered.pending, 2);
+        assert_eq!(list(), vec![untouched, erased]);
+        return;
+    }
+
     if mode == "vanish-b2-replica-cold-pop-rollback" {
         let hash = hash();
         let metadata = serde_json::from_value(serde_json::json!({

@@ -247,6 +247,19 @@ impl VanishWaveOps for DefaultVanishWaveOps {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_VANISH_LIST_UPDATE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Make every vanish account-list update on this thread fail until reset. The
+/// local KV store never returns a stale generation, so fixtures inject the loss.
+#[cfg(test)]
+pub(crate) fn fail_vanish_list_update_for_test(fail: bool) {
+    FAIL_VANISH_LIST_UPDATE_FOR_TEST.with(|flag| flag.set(fail));
+}
+
 pub(crate) struct DefaultVanishSharedKeyOps<'a> {
     pubkey: &'a str,
 }
@@ -284,6 +297,12 @@ impl VanishSharedKeyOps for DefaultVanishSharedKeyOps<'_> {
         removals: &[String],
         retry_hashes: &[String],
     ) -> Result<bool> {
+        #[cfg(test)]
+        if FAIL_VANISH_LIST_UPDATE_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(crate::error::BlossomError::MetadataError(
+                "list for vanish update changed too many times".into(),
+            ));
+        }
         update_user_list_for_vanish(pubkey, removals, retry_hashes)
     }
 }

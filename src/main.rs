@@ -5722,6 +5722,10 @@ struct VanishExecution {
     /// pending: retrying with the same credentials cannot make progress.
     budget_refused: u32,
     error_stages: VanishErrorStages,
+    /// Failed list updates after a physical wave that had nothing to remove,
+    /// only retries to move behind untouched entries. Not an error: the work
+    /// is still `pending`.
+    list_reorder_deferred: u32,
     finalized: bool,
 }
 
@@ -6007,6 +6011,56 @@ fn reconcile_vanish_list_completion(
     shared_updates_complete
 }
 
+/// Apply the account-list result to the call's counters. Returns whether the
+/// account list is finalized.
+fn settle_vanish_list_update(
+    execution: &mut VanishExecution,
+    list_update: Result<bool>,
+    completed_outcomes: Vec<VanishBlobOutcome>,
+    completed_malformed: u32,
+    physical_wave_ran: bool,
+    expected_account_complete: bool,
+) -> bool {
+    match list_update {
+        Ok(shared_updates_complete) => {
+            for outcome in completed_outcomes {
+                increment_vanish_outcome(execution, outcome);
+            }
+            execution.malformed_hash_exceptions += completed_malformed;
+            reconcile_vanish_list_completion(
+                execution,
+                expected_account_complete,
+                shared_updates_complete,
+            )
+        }
+        // After a physical wave that completed nothing, the update only moves
+        // retries behind untouched entries. The wave can use every secret slot
+        // the request has, which leaves none for the KV origin read that
+        // recovers this write from a stale edge read. The erasure itself is
+        // recorded elsewhere and the entries stay listed, so report pending
+        // work. A call that ran no wave can make that read, so its failure
+        // stays an error.
+        Err(_)
+            if physical_wave_ran
+                && completed_outcomes.is_empty()
+                && completed_malformed == 0
+                && execution.pending > 0 =>
+        {
+            execution.list_reorder_deferred = execution.list_reorder_deferred.saturating_add(1);
+            false
+        }
+        Err(_) => {
+            let count =
+                vanish_shared_update_error_count(completed_outcomes.len(), completed_malformed);
+            execution.errors += count;
+            execution
+                .error_stages
+                .record(VanishErrorStage::ListUpdate, count);
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct VanishTimingCounters {
     selected: usize,
@@ -6019,6 +6073,7 @@ struct VanishTimingCounters {
     pending: u32,
     budget_refused: u32,
     error_stages: VanishErrorStages,
+    list_reorder_deferred: u32,
     prepare_ms: u128,
     kv_finalize_ms: u128,
     total_ms: u128,
@@ -6045,6 +6100,7 @@ fn vanish_timing_record(
         "phase_record_errors": counters.error_stages.phase_record,
         "final_intent_errors": counters.error_stages.final_intent,
         "list_update_errors": counters.error_stages.list_update,
+        "list_reorder_deferred": counters.list_reorder_deferred,
         "other_errors": counters.error_stages.other,
         "prepare_ms": counters.prepare_ms.min(u128::from(u64::MAX)) as u64,
         "cloud_run_cleanup_ms": storage_timings.cloud_run_cleanup_ms,
@@ -6115,6 +6171,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     let mut offset = 0usize;
     let mut deferred_pending = 0u32;
     let mut b2_waves_started = 0usize;
+    let mut physical_wave_ran = false;
     // Hashes whose final purge is not yet acknowledged. They must remain
     // pending even when their bytes are already absent, because a warm outer
     // CDN entry can still serve them until the bounded drain purges.
@@ -6270,6 +6327,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
             }
         };
+        physical_wave_ran |= !physical_hashes.is_empty();
         storage_attempts = storage_attempts.saturating_add(u32::from(!erase_hashes.is_empty()));
         add_vanish_storage_timings(&mut storage_timings, &storage_result.timings);
         purge_deferred_to_final |= storage_result.purge_deferred;
@@ -6462,38 +6520,27 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     // list so the next vanish rediscovers them as metadata-less erasure.
     // stats:global decrements for those blobs are lost: metadata is already
     // gone, so retry cannot subtract them. index:recent still keys on hash.
-    let shared_updates_complete = match apply_vanish_shared_updates_with_ops(
+    let list_update = apply_vanish_shared_updates_with_ops(
         &shared_updates,
         pubkey,
         &retry_hashes,
         expected_account_complete,
         &DefaultVanishSharedKeyOps::new(pubkey),
-    ) {
-        Ok(shared_updates_complete) => {
-            for outcome in completed_outcomes {
-                increment_vanish_outcome(&mut execution, outcome);
-            }
-            execution.malformed_hash_exceptions += completed_malformed;
-            reconcile_vanish_list_completion(
-                &mut execution,
-                expected_account_complete,
-                shared_updates_complete,
-            )
-        }
-        Err(error) => {
-            eprintln!(
-                "[VANISH] pubkey={} failed shared KV update: {}",
-                pubkey, error
-            );
-            let count =
-                vanish_shared_update_error_count(completed_outcomes.len(), completed_malformed);
-            execution.errors += count;
-            execution
-                .error_stages
-                .record(VanishErrorStage::ListUpdate, count);
-            false
-        }
-    };
+    );
+    if let Err(error) = &list_update {
+        eprintln!(
+            "[VANISH] pubkey={} failed shared KV update: {}",
+            pubkey, error
+        );
+    }
+    let shared_updates_complete = settle_vanish_list_update(
+        &mut execution,
+        list_update,
+        completed_outcomes,
+        completed_malformed,
+        physical_wave_ran,
+        expected_account_complete,
+    );
     kv_finalize_ms = kv_finalize_ms.saturating_add(shared_started.elapsed().as_millis());
 
     if shared_updates_complete {
@@ -6551,6 +6598,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             pending: execution.pending,
             budget_refused: execution.budget_refused,
             error_stages: execution.error_stages,
+            list_reorder_deferred: execution.list_reorder_deferred,
             prepare_ms,
             kv_finalize_ms,
             total_ms: started.elapsed().as_millis(),
@@ -6807,6 +6855,7 @@ fn run_vanish_request_with_ops(
             pending: 1,
             budget_refused: 0,
             error_stages: VanishErrorStages::default(),
+            list_reorder_deferred: 0,
             finalized: false,
         });
     }
@@ -8762,7 +8811,7 @@ mod tests {
         ignored_generation_response, is_alias_only_audio_blob, local_derivative_cleanup_result,
         next_vanish_wave_range, parse_transcode_status_webhook_payload,
         parse_transcript_status_webhook_payload, parse_upload_service_response,
-        reconcile_vanish_list_completion, run_vanish_request_with_ops,
+        reconcile_vanish_list_completion, run_vanish_request_with_ops, settle_vanish_list_update,
         should_delete_derived_audio_blob, should_eagerly_trigger_transcription,
         should_probe_delivery, should_record_upload_service_transcode_failure,
         should_record_upload_service_transcript_failure,
@@ -9328,6 +9377,101 @@ mod tests {
     fn vanish_shared_update_failure_always_records_an_error() {
         assert_eq!(vanish_shared_update_error_count(0, 0), 1);
         assert_eq!(vanish_shared_update_error_count(10, 0), 10);
+    }
+
+    fn failed_list_update() -> crate::error::Result<bool> {
+        Err(BlossomError::MetadataError(
+            "list for vanish update changed too many times".into(),
+        ))
+    }
+
+    #[test]
+    fn failed_vanish_list_reorder_stays_pending_without_an_error() {
+        // One blob was physically erased and waits for its final purge, so the
+        // list update had nothing to remove.
+        let mut execution = VanishExecution {
+            pending: 3,
+            ..VanishExecution::default()
+        };
+
+        assert!(!settle_vanish_list_update(
+            &mut execution,
+            failed_list_update(),
+            Vec::new(),
+            0,
+            true,
+            false,
+        ));
+
+        assert_eq!(execution.errors, 0);
+        assert_eq!(execution.error_stages, VanishErrorStages::default());
+        assert_eq!(execution.pending, 3);
+        assert_eq!(execution.list_reorder_deferred, 1);
+        assert!(!execution.vanished());
+        assert_eq!(
+            vanish_response_status(execution.errors, execution.pending, execution.budget_refused),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[test]
+    fn failed_vanish_list_reorder_keeps_errors_from_other_stages() {
+        let mut execution = VanishExecution {
+            pending: 1,
+            ..VanishExecution::default()
+        };
+        execution.add_error(VanishErrorStage::StorageFailed);
+
+        settle_vanish_list_update(
+            &mut execution,
+            failed_list_update(),
+            Vec::new(),
+            0,
+            true,
+            false,
+        );
+
+        assert_eq!(execution.errors, 1);
+        assert_eq!(execution.error_stages.storage_failed, 1);
+        assert_eq!(execution.error_stages.list_update, 0);
+    }
+
+    #[test]
+    fn failed_vanish_list_removal_or_completion_is_still_an_error() {
+        // (completed, malformed, pending, refused, physical wave ran, complete)
+        for (completed, malformed, pending, budget_refused, physical, complete, errors) in [
+            (2, 0, 5, 0, true, false, 2),
+            (0, 1, 5, 0, true, false, 1),
+            (0, 0, 0, 0, true, true, 1),
+            (0, 0, 0, 0, true, false, 1),
+            // No physical wave ran, so the origin read was still affordable.
+            (0, 0, 5, 0, false, false, 1),
+            (0, 0, 5, 1, false, false, 1),
+        ] {
+            let mut execution = VanishExecution {
+                pending,
+                budget_refused,
+                ..VanishExecution::default()
+            };
+            let outcomes = (0..completed)
+                .map(|_| crate::delete_policy::VanishBlobOutcome::FullyDeleted)
+                .collect();
+
+            assert!(!settle_vanish_list_update(
+                &mut execution,
+                failed_list_update(),
+                outcomes,
+                malformed,
+                physical,
+                complete,
+            ));
+
+            assert_eq!(execution.errors, errors);
+            assert_eq!(execution.error_stages.list_update, errors);
+            assert_eq!(execution.list_reorder_deferred, 0);
+            assert_eq!(execution.fully_deleted, 0);
+            assert!(!execution.vanished());
+        }
     }
 
     #[test]
@@ -10604,6 +10748,7 @@ mod tests {
                 list_update: 5,
                 other: 6,
             },
+            list_reorder_deferred: 7,
             prepare_ms: 12,
             kv_finalize_ms: 34,
             total_ms: 56,
@@ -10642,6 +10787,7 @@ mod tests {
         assert_eq!(record["phase_record_errors"], 3);
         assert_eq!(record["final_intent_errors"], 4);
         assert_eq!(record["list_update_errors"], 5);
+        assert_eq!(record["list_reorder_deferred"], 7);
         assert_eq!(record["other_errors"], 6);
     }
 
