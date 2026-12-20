@@ -5722,8 +5722,9 @@ struct VanishExecution {
     /// pending: retrying with the same credentials cannot make progress.
     budget_refused: u32,
     error_stages: VanishErrorStages,
-    /// Failed list updates that had nothing to remove, only retries to move
-    /// behind untouched entries. Not an error: the work is still `pending`.
+    /// Failed list updates after a physical wave that had nothing to remove,
+    /// only retries to move behind untouched entries. Not an error: the work
+    /// is still `pending`.
     list_reorder_deferred: u32,
     finalized: bool,
 }
@@ -6017,6 +6018,7 @@ fn settle_vanish_list_update(
     list_update: Result<bool>,
     completed_outcomes: Vec<VanishBlobOutcome>,
     completed_malformed: u32,
+    physical_wave_ran: bool,
     expected_account_complete: bool,
 ) -> bool {
     match list_update {
@@ -6031,14 +6033,16 @@ fn settle_vanish_list_update(
                 shared_updates_complete,
             )
         }
-        // With nothing completed, the update only moves retries behind untouched
-        // entries. Each call writes this list once already, to fence it, so the
-        // second write can keep losing to a stale edge read. After a physical
-        // B2 erase no secret slot is left for the KV origin read that would
-        // recover it. The next call can retry the move, so counting this as an
-        // error would only stop callers that are making progress.
+        // After a physical wave that completed nothing, the update only moves
+        // retries behind untouched entries. The wave can use every secret slot
+        // the request has, which leaves none for the KV origin read that
+        // recovers this write from a stale edge read. The erasure itself is
+        // recorded elsewhere and the entries stay listed, so report pending
+        // work. A call that ran no wave can make that read, so its failure
+        // stays an error.
         Err(_)
-            if completed_outcomes.is_empty()
+            if physical_wave_ran
+                && completed_outcomes.is_empty()
                 && completed_malformed == 0
                 && execution.pending > 0 =>
         {
@@ -6167,6 +6171,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     let mut offset = 0usize;
     let mut deferred_pending = 0u32;
     let mut b2_waves_started = 0usize;
+    let mut physical_wave_ran = false;
     // Hashes whose final purge is not yet acknowledged. They must remain
     // pending even when their bytes are already absent, because a warm outer
     // CDN entry can still serve them until the bounded drain purges.
@@ -6322,6 +6327,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
             }
         };
+        physical_wave_ran |= !physical_hashes.is_empty();
         storage_attempts = storage_attempts.saturating_add(u32::from(!erase_hashes.is_empty()));
         add_vanish_storage_timings(&mut storage_timings, &storage_result.timings);
         purge_deferred_to_final |= storage_result.purge_deferred;
@@ -6532,6 +6538,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         list_update,
         completed_outcomes,
         completed_malformed,
+        physical_wave_ran,
         expected_account_complete,
     );
     kv_finalize_ms = kv_finalize_ms.saturating_add(shared_started.elapsed().as_millis());
@@ -9392,6 +9399,7 @@ mod tests {
             failed_list_update(),
             Vec::new(),
             0,
+            true,
             false,
         ));
 
@@ -9414,7 +9422,14 @@ mod tests {
         };
         execution.add_error(VanishErrorStage::StorageFailed);
 
-        settle_vanish_list_update(&mut execution, failed_list_update(), Vec::new(), 0, false);
+        settle_vanish_list_update(
+            &mut execution,
+            failed_list_update(),
+            Vec::new(),
+            0,
+            true,
+            false,
+        );
 
         assert_eq!(execution.errors, 1);
         assert_eq!(execution.error_stages.storage_failed, 1);
@@ -9423,15 +9438,19 @@ mod tests {
 
     #[test]
     fn failed_vanish_list_removal_or_completion_is_still_an_error() {
-        // (completed blobs, malformed entries, pending, account complete)
-        for (completed, malformed, pending, complete, errors) in [
-            (2, 0, 5, false, 2),
-            (0, 1, 5, false, 1),
-            (0, 0, 0, true, 1),
-            (0, 0, 0, false, 1),
+        // (completed, malformed, pending, refused, physical wave ran, complete)
+        for (completed, malformed, pending, budget_refused, physical, complete, errors) in [
+            (2, 0, 5, 0, true, false, 2),
+            (0, 1, 5, 0, true, false, 1),
+            (0, 0, 0, 0, true, true, 1),
+            (0, 0, 0, 0, true, false, 1),
+            // No physical wave ran, so the origin read was still affordable.
+            (0, 0, 5, 0, false, false, 1),
+            (0, 0, 5, 1, false, false, 1),
         ] {
             let mut execution = VanishExecution {
                 pending,
+                budget_refused,
                 ..VanishExecution::default()
             };
             let outcomes = (0..completed)
@@ -9443,6 +9462,7 @@ mod tests {
                 failed_list_update(),
                 outcomes,
                 malformed,
+                physical,
                 complete,
             ));
 
