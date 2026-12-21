@@ -152,14 +152,14 @@ pub(crate) fn handle_repair_mp4_type(mut req: Request) -> Result<Response> {
     let hash = repair.sha256.to_ascii_lowercase();
     let changed = crate::metadata::repair_mp4_type(&hash, repair.size)?;
     // Retry the purge even when an earlier request already changed the record.
-    crate::storage::purge_policy_cache(&hash)?;
+    crate::storage::purge_blob_delivery_headers(&hash)?;
     let mut response = json_response(
         StatusCode::OK,
         &serde_json::json!({
             "sha256": hash,
             "type": "video/mp4",
             "changed": changed,
-            "cache_invalidation": "requested"
+            "cache_invalidation": "acknowledged"
         }),
     )?;
     crate::add_no_cache_headers(&mut response);

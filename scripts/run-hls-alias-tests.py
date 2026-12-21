@@ -18,6 +18,12 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.headers.get("Fastly-Key") == "synthetic-purge-token":
+            self.server.mime_purges.append((self.path, self.headers.get("Surrogate-Key")))
+            self.send_response(503 if len(self.server.mime_purges) == 1 else 204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/backfill-fmp4":
             self.server.backfills += 1
             self.send_response(202)
@@ -91,6 +97,7 @@ def main(use_hetzner=False):
         origin.fallback_admissions = 0
         origin.backfills = 0
         origin.use_hetzner = use_hetzner
+        origin.mime_purges = []
         thread = threading.Thread(target=origin.serve_forever, daemon=True)
         thread.start()
         try:
@@ -114,6 +121,8 @@ name = "hls-alias-test"
 language = "rust"
 [local_server.backends.gcs_storage]
 url = "http://127.0.0.1:{origin.server_port}"
+[local_server.backends.fastly_api]
+url = "http://127.0.0.1:{origin.server_port}"
 [local_server.backends.{admission_backend}]
 url = "http://127.0.0.1:{origin.server_port}"
 {legacy_backend}
@@ -124,7 +133,7 @@ format = "json"
 file = "{settings}"
 format = "json"
 [local_server.secret_stores]
-blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_key",data="synthetic"}},{{key="transcode_admission_secret",data="synthetic-admission-token"}},{{key="fixture_a",data="a"}},{{key="fixture_b",data="b"}}]
+blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="fastly_api_token",data="synthetic-purge-token"}},{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_key",data="synthetic"}},{{key="transcode_admission_secret",data="synthetic-admission-token"}},{{key="fixture_a",data="a"}},{{key="fixture_b",data="b"}}]
 ''')
                 env = os.environ.copy()
                 env["CARGO_TARGET_WASM32_WASIP1_RUNNER"] = shlex.join([
@@ -168,6 +177,9 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                 # and that the refill replaced the seeded unreadable variant entry.
                 for read in provenance:
                     assert origin.reads.count(read) == 1, origin.reads
+                for service in ("ML7R82HKfmTaqTpHExIDVN", "pOvEEWykEbpnylqst1KTrR"):
+                    assert origin.mime_purges.count((f"/service/{service}/purge", "1" * 64)) == 4, origin.mime_purges
+                assert len(origin.mime_purges) == 8, origin.mime_purges
                 assert origin.admissions == 2, origin.admissions
                 assert origin.fallback_admissions == int(use_hetzner), origin.fallback_admissions
                 print("PASS HLS alias resolves canonical playlists/segments and ranged MP4 while preserving access and cache policy")

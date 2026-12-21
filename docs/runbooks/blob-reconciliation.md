@@ -117,10 +117,12 @@ Blossom cannot use the original as a fallback for a missing MP4 rendition.
    should report `Content-Type: video/mp4`; the ranged request should
    return HTTP 206 for a valid byte range. The original URL and hash are reused.
 
-The repair changes only the blob's stored media type and requests cache
-invalidation. Delivery responses with the generic type are served with
-`no-store` so a stale metadata read cannot refill a CDN cache. Verify from a
-fresh client because existing clients can retain a previously cached response. If a CDN still serves the generic type, allow
-at least the five-minute metadata cache TTL to pass, then repeat the same
-request and verify both responses again. Repeating the request retries the
-targeted purge even when the metadata is already correct.
+The repair changes only the blob's stored media type and checks that the
+configured CDNs acknowledge targeted eviction. A purge error can follow a
+successful metadata update. Repeat the same request if that happens.
+Delivery responses with the generic type use `no-store` so a stale metadata
+read cannot refill a CDN cache. Verify from a fresh client because existing
+clients can retain a previously cached response. If a CDN still serves the
+generic type, allow the five-minute metadata cache TTL to pass, then repeat
+the same request and verify both responses again. Repeating the request
+retries the targeted purge even when the metadata is already correct.

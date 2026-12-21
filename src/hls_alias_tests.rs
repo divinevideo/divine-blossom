@@ -50,13 +50,12 @@ fn hls_alias_mp4_type_repair_restores_original_and_quality_fallback() {
             let mut request = Request::post("https://media.example.test/admin/api/repair-mp4-type");
             request.set_header("Authorization", "Bearer synthetic-admin-token");
             request.set_body(serde_json::json!({"sha256": hash, "size": 14}).to_string());
-            let mut reply = response(request);
-            let status = reply.get_status();
-            let body = reply.take_body_str();
-            assert_eq!(status, StatusCode::OK, "{body}");
-            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            response(request)
         };
-        assert_eq!(repair()["changed"], true);
+        // The test origin fails one CDN purge. Metadata and its cache are
+        // already updated, but repair must not report completion until a retry.
+        let failed_purge = repair();
+        assert!(failed_purge.get_status().is_server_error());
         let head = response(Request::head(&original));
         assert_eq!(head.get_status(), StatusCode::OK);
         assert_eq!(head.get_header_str("Content-Type"), Some("video/mp4"));
@@ -71,7 +70,13 @@ fn hls_alias_mp4_type_repair_restores_original_and_quality_fallback() {
         assert_eq!(fallback.get_status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(fallback.get_header_str("Content-Type"), Some("video/mp4"));
         assert_eq!(fallback.take_body_bytes(), b"orig");
-        assert_eq!(repair()["changed"], false);
+        let mut retried = repair();
+        let status = retried.get_status();
+        let body = retried.take_body_str();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["changed"], false);
+        assert_eq!(body["cache_invalidation"], "acknowledged");
     });
 }
 
