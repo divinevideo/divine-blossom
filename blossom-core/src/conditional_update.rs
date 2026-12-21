@@ -63,9 +63,30 @@ impl CasConflictTracker {
 pub fn update_json_conditionally_with_io<T, R, F, L, W>(
     max_attempts: usize,
     operation: &str,
+    mutate: F,
+    lookup: L,
+    write: W,
+) -> Result<R, String>
+where
+    T: DeserializeOwned + Serialize,
+    F: FnMut(Option<T>) -> Result<ConditionalJsonMutation<T, R>, String>,
+    L: FnMut() -> Result<Option<(String, u64)>, String>,
+    W: FnMut(String, Option<u64>, Option<Duration>) -> Result<bool, String>,
+{
+    update_json_conditionally_or_redirect(max_attempts, operation, mutate, lookup, write, |_| {
+        Err(exhausted(operation))
+    })
+}
+
+/// Only an existing key stuck on one rejected generation can redirect. The caller
+/// must confirm it at origin and use a separate conditional write, never replace it.
+pub fn update_json_conditionally_or_redirect<T, R, F, L, W>(
+    max_attempts: usize,
+    operation: &str,
     mut mutate: F,
     mut lookup: L,
     mut write: W,
+    redirect: impl FnOnce(u64) -> Result<R, String>,
 ) -> Result<R, String>
 where
     T: DeserializeOwned + Serialize,
@@ -81,6 +102,10 @@ where
         &mut write,
     )? {
         Attempts::Done(result) => Ok(result),
+        Attempts::Exhausted {
+            lost_generation: Some(generation),
+            stale_only: true,
+        } if max_attempts > 1 => redirect(generation),
         Attempts::Exhausted { .. } => Err(exhausted(operation)),
     }
 }

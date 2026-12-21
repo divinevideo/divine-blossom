@@ -143,12 +143,42 @@ fn removed_owner_key(hash: &str, owner: &str) -> String {
         hex::encode(Sha256::digest(format!("{hash}:{owner}")))
     )
 }
+/// Evidence that a previous operation retired this owner's archive authority.
+/// This never authorizes access to the blob itself.
+pub(crate) fn unlink_pending(hash: &str, owner: &str) -> Result<bool> {
+    match metadata::open_store()?.lookup(&removed_owner_key(hash, owner)) {
+        Ok(mut entry) => Ok(entry.take_body().into_string() == "unlink_pending"),
+        Err(KVStoreError::ItemNotFound) => Ok(false),
+        Err(_) => Err(unavailable()),
+    }
+}
+
 pub(crate) fn unlink_owner(hash: &str, owner: &str) -> Result<()> {
+    finish_unlink(hash, owner)?;
+    retire_owner_record(hash, owner)
+}
+
+// Every value of this permanent marker denies archive writes. Only the pending
+// state permits another signed unlink, including after the last list entry is gone.
+pub(crate) fn begin_unlink(hash: &str, owner: &str) -> Result<()> {
     let store = metadata::open_store()?;
-    // A non-identifying permanent fence also blocks delayed registrations after vanish clears.
-    store
-        .insert(&removed_owner_key(hash, owner), "true")
-        .map_err(|_| unavailable())?;
+    write_unlink_marker("unlink_pending", |value| store.insert(&removed_owner_key(hash, owner), value))?;
+    retire_owner_record(hash, owner)
+}
+
+pub(crate) fn finish_unlink(hash: &str, owner: &str) -> Result<()> {
+    let store = metadata::open_store()?;
+    write_unlink_marker("true", |value| store.insert(&removed_owner_key(hash, owner), value))
+}
+
+fn write_unlink_marker(
+    value: &'static str,
+    mut insert: impl FnMut(&'static str) -> std::result::Result<(), KVStoreError>,
+) -> Result<()> {
+    metadata::retry_throttled_write(|| insert(value)).map_err(|_| unavailable())
+}
+
+fn retire_owner_record(hash: &str, owner: &str) -> Result<()> {
     metadata::update_json_conditionally(&key(hash), 5, "archive owner removal", |current| {
         let mut record: Record = current.unwrap_or_default();
         record.receipts.remove(owner);
@@ -173,22 +203,46 @@ fn removed_account_key(owner: &str) -> String {
 
 /// Retire archive authority before the eraser enumerates the creator's list.
 /// The same-key generation advance rejects additions prepared before this fence.
+#[cfg(test)]
 pub(crate) fn fence_account(owner: &str) -> Result<()> {
-    metadata::open_store()?
-        .insert(&removed_account_key(owner), "true")
-        .map_err(|_| unavailable())?;
-    metadata::update_json_conditionally(
-        &format!("list:{}", owner.to_lowercase()),
-        5,
-        "archive account fence",
-        |current: Option<Vec<String>>| {
-            Ok(Mutation::Write {
-                value: current.unwrap_or_default(),
-                result: (),
-                time_to_live: None,
-            })
-        },
-    )
+    fence_vanish_lists(owner, None, false, metadata::fence_user_lists)
+}
+
+/// Called under the account vanish lock. When advancing both generations
+/// needed an origin read, remember that fact on the permanent removal marker.
+/// The next physical pass needs all five credential slots. A freshly created
+/// vanish marker, a different operation, or an incomplete fence always refences.
+pub(crate) fn fence_vanish_lists(
+    owner: &str,
+    operation: Option<&str>,
+    continuing: bool,
+    advance: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let store = metadata::open_store()?;
+    let key = removed_account_key(owner);
+    let checkpoint = operation.filter(|id| !id.is_empty()).map(|id| {
+        format!("lists-fenced:v1:{}", hex::encode(Sha256::digest(id)))
+    });
+    if let (true, Some(expected)) = (continuing, &checkpoint) {
+        match store.lookup(&key) {
+            Ok(mut entry) => {
+                if entry.take_body().into_string() == *expected {
+                    return Ok(());
+                }
+            }
+            Err(KVStoreError::ItemNotFound) => {}
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    metadata::retry_throttled_write(|| store.insert(&key, "true")).map_err(|_| unavailable())?;
+    advance(owner)?;
+    if let Some(checkpoint) = checkpoint {
+        if crate::request_bindings::secret_cached("kv_origin_read_token") {
+            metadata::retry_throttled_write(|| store.insert(&key, checkpoint.clone()))
+                .map_err(|_| unavailable())?;
+        }
+    }
+    Ok(())
 }
 
 fn owner_policy_keys(hash: &str, owner: &str) -> [String; 3] {
@@ -213,8 +267,38 @@ pub(crate) fn owner_allowed(hash: &str, owner: &str) -> Result<()> {
 }
 
 fn owner_allowed_at_origin(hash: &str, owner: &str) -> Result<()> {
-    for key in owner_policy_keys(hash, owner) {
+    owners_allowed_at_origin(std::iter::once(hash), owner, &mut BatchDenials::default())
+}
+
+/// Request-local negative evidence takes precedence over edge hits,
+/// confirmed sibling memberships, and cached receipts for the whole batch.
+#[derive(Default)]
+pub(crate) struct BatchDenials {
+    accounts: BTreeSet<String>,
+    hashes: BTreeSet<(String, String)>,
+}
+
+impl BatchDenials {
+    fn denies(&self, item: &Item) -> bool {
+        self.accounts.contains(&item.owner)
+            || self.hashes.contains(&(item.owner.clone(), item.sha256.clone()))
+    }
+}
+
+pub(crate) fn owners_allowed_at_origin<'a>(
+    hashes: impl Iterator<Item = &'a str>,
+    owner: &str,
+    denials: &mut BatchDenials,
+) -> Result<()> {
+    for key in [removed_account_key(owner), format!("vanish_in_progress:v1:{owner}")] {
         if crate::kv_origin::required_lookup(&key)?.is_some() {
+            denials.accounts.insert(owner.into());
+            return Err(denied());
+        }
+    }
+    for hash in hashes {
+        if crate::kv_origin::required_lookup(&removed_owner_key(hash, owner))?.is_some() {
+            denials.hashes.insert((owner.into(), hash.into()));
             return Err(denied());
         }
     }
@@ -253,6 +337,7 @@ fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
 }
 enum PrebatchOwnerOutcome {
     Registered(BTreeSet<String>),
+    RecheckOrigin,
     Failed {
         diagnostic: Option<archive_diagnostics::Diagnostic>,
     },
@@ -262,11 +347,12 @@ type PrebatchOwnerList = BTreeMap<String, PrebatchOwnerOutcome>;
 
 #[cfg(test)]
 fn admit(i: &Item) -> Result<serde_json::Value> {
-    admit_with_prebatch(i, false, None)
+    admit_with_prebatch(i, false, None, &mut BatchDenials::default())
 }
 
+#[cfg(test)]
 fn admit_for(i: &Item, copy: bool) -> Result<serde_json::Value> {
-    admit_with_prebatch(i, copy, None)
+    admit_with_prebatch(i, copy, None, &mut BatchDenials::default())
 }
 
 fn replay_receipt(i: &Item, record: &Record, receipt: &Registration) -> Result<serde_json::Value> {
@@ -312,7 +398,11 @@ fn admit_with_prebatch(
     i: &Item,
     copy: bool,
     prebatch: Option<&PrebatchOwnerList>,
+    denials: &mut BatchDenials,
 ) -> Result<serde_json::Value> {
+    if denials.denies(i) {
+        return with_stage(Stage::OwnerList, || Err(denied()));
+    }
     with_stage(Stage::Policy, || policy(i))?;
     let record = with_stage(Stage::ArchiveRead, || read(&i.sha256))?;
     if let Some(receipt) = record.receipts.get(&i.owner).filter(|_| !copy) {
@@ -322,7 +412,8 @@ fn admit_with_prebatch(
         return Err(denied());
     }
     // Register ownership before bytes are admitted so vanish can discover the in-flight hash.
-    match prebatch.and_then(|map| map.get(&i.owner)) {
+    let outcome = prebatch.and_then(|map| map.get(&i.owner));
+    match outcome {
         Some(PrebatchOwnerOutcome::Registered(hashes)) if hashes.contains(&i.sha256) => {}
         Some(PrebatchOwnerOutcome::Failed { diagnostic }) => {
             archive_diagnostics::restore(*diagnostic);
@@ -330,7 +421,13 @@ fn admit_with_prebatch(
         }
         _ => {
             with_stage(Stage::OwnerList, || {
-                metadata::add_archive_user_hashes(&i.owner, std::slice::from_ref(&i.sha256))
+                // A primary hit on retry must not erase the batch's origin denial.
+                if matches!(outcome, Some(PrebatchOwnerOutcome::RecheckOrigin)) {
+                    owners_allowed_at_origin(std::iter::once(i.sha256.as_str()), &i.owner, denials)?;
+                }
+                metadata::add_archive_user_hashes_observing(
+                    &i.owner, std::slice::from_ref(&i.sha256), &[], denials,
+                ).map(|_| ())
             })?;
         }
     }
@@ -392,14 +489,18 @@ fn register(i: &Item) -> Result<serde_json::Value> {
 }
 #[cfg(test)]
 fn register_original(i: &Item, provider: StorageProvider) -> Result<serde_json::Value> {
-    register_original_with_batch(i, provider, None, None)
+    register_original_with_batch(i, provider, None, None, &mut BatchDenials::default())
 }
 fn register_original_with_batch(
     i: &Item,
     provider: StorageProvider,
     batch_owner_hashes: Option<&BTreeMap<String, Vec<String>>>,
     confirmed_owner_hashes: Option<&mut BTreeMap<String, BTreeSet<String>>>,
+    denials: &mut BatchDenials,
 ) -> Result<serde_json::Value> {
+    if denials.denies(i) {
+        return Err(denied());
+    }
     policy(i)?;
     let (version, receipt_bucket) = match provider {
         StorageProvider::B2 => (1, None),
@@ -471,6 +572,31 @@ fn register_original_with_batch(
         "sha256":i.sha256,"size":i.size,"type":i.content_type,"uploaded":crate::current_timestamp(),
         "owner":i.owner,"status":"pending","transcode_status":"pending","transcript_status":"pending",
     })).map_err(|_|invalid())?;
+    let owner_list_confirmed = confirmed_owner_hashes
+        .as_deref()
+        .and_then(|map| map.get(&i.owner))
+        .is_some_and(|hashes| hashes.contains(&i.sha256));
+    if !owner_list_confirmed {
+        // Verify admission before mutating the list. A redirect may reveal
+        // an origin-only removal, so settle that check before storing any
+        // owner metadata. Check the gate again inside every blob CAS below.
+        parent_gate::archive_check(&i.sha256, &i.attempt, generation)?;
+        let observe = batch_owner_hashes
+            .and_then(|map| map.get(&i.owner))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let present = metadata::add_archive_user_hashes_observing(
+            &i.owner,
+            std::slice::from_ref(&i.sha256),
+            observe,
+            denials,
+        )?;
+        if let Some(confirmed) = confirmed_owner_hashes {
+            let entry = confirmed.entry(i.owner.clone()).or_default();
+            entry.insert(i.sha256.clone());
+            entry.extend(present);
+        }
+    }
     metadata::update_json_conditionally(
         &format!("blob:{}", i.sha256),
         5,
@@ -506,26 +632,6 @@ fn register_original_with_batch(
             })
         },
     )??;
-    let owner_list_confirmed = confirmed_owner_hashes
-        .as_deref()
-        .and_then(|map| map.get(&i.owner))
-        .is_some_and(|hashes| hashes.contains(&i.sha256));
-    if !owner_list_confirmed {
-        let observe = batch_owner_hashes
-            .and_then(|map| map.get(&i.owner))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let present = metadata::add_archive_user_hashes_observing(
-            &i.owner,
-            std::slice::from_ref(&i.sha256),
-            observe,
-        )?;
-        if let Some(confirmed) = confirmed_owner_hashes {
-            let entry = confirmed.entry(i.owner.clone()).or_default();
-            entry.insert(i.sha256.clone());
-            entry.extend(present);
-        }
-    }
     metadata::add_archive_blob_ref(&i.sha256, &i.owner)?;
     policy(i)?;
     let receipt = Registration {
@@ -787,6 +893,7 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
         crate::kv_origin::ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS,
     );
     let mut prebatch_owner_list = PrebatchOwnerList::new();
+    let mut denials = BatchDenials::default();
     if op == "admit"
         && crate::storage::get_config("archive_import_enabled").is_ok_and(|v| v == "true")
     {
@@ -806,7 +913,8 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
         for (owner, hashes) in owners {
             let (result, diagnostic) = archive_diagnostics::item(|| {
                 with_stage(Stage::OwnerList, || {
-                    metadata::add_archive_user_hashes(&owner, &hashes)
+                    metadata::add_archive_user_hashes_observing(&owner, &hashes, &[], &mut denials)
+                        .map(|_| ())
                 })
             });
             match result {
@@ -816,17 +924,16 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                         PrebatchOwnerOutcome::Registered(hashes.into_iter().collect()),
                     );
                 }
-                Err(error) => {
-                    // Short-circuit owner-wide KV/CAS/parse failures so the item loop does not
-                    // repeat 5x CAS retries per item. If a multi-hash batch hit a concurrent
-                    // per-hash policy denial, fall back to per-item checks so sibling hashes
-                    // for the same owner are not poisoned.
-                    if hashes.len() == 1 || !error.message().contains("Archive policy denied") {
-                        prebatch_owner_list.insert(
-                            owner,
-                            PrebatchOwnerOutcome::Failed { diagnostic },
-                        );
+                Err(BlossomError::Forbidden(_)) => {
+                    // A multi-item refusal may apply to just one hash. Retry
+                    // individually rather than poisoning its siblings.
+                    if let [hash] = hashes.as_slice() {
+                        denials.hashes.insert((owner.clone(), hash.clone()));
                     }
+                    prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::RecheckOrigin);
+                }
+                Err(_) => {
+                    prebatch_owner_list.insert(owner, PrebatchOwnerOutcome::Failed { diagnostic });
                 }
             }
         }
@@ -854,9 +961,10 @@ pub(crate) fn handle(mut req: Request, op: &str) -> Response {
                 }
             }
             match op {
-            "admit"=>admit_with_prebatch(i,false,Some(&prebatch_owner_list)),"admit-copy"=>admit_for(i,true),
-            "register"=>register_original_with_batch(i,StorageProvider::B2,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
-            "register-gcs"=>register_original_with_batch(i, StorageProvider::Gcs,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes)),
+            "admit"=>admit_with_prebatch(i,false,Some(&prebatch_owner_list),&mut denials),
+            "admit-copy"=>admit_with_prebatch(i,true,None,&mut denials),
+            "register"=>register_original_with_batch(i,StorageProvider::B2,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes),&mut denials),
+            "register-gcs"=>register_original_with_batch(i, StorageProvider::Gcs,register_owner_hashes.as_ref(),Some(&mut confirmed_register_owner_hashes),&mut denials),
             "check"=>{policy(i)?;parent_gate::archive_check(&i.sha256,&i.attempt,i.generation.as_deref().ok_or_else(invalid)?)?;Ok(serde_json::json!({"checked":true}))},
             "settle"=>{
                 retire_attempt(i)?;
@@ -930,6 +1038,54 @@ mod tests {
             bucket: None,
         }
     }
+    #[test]
+    #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
+    fn archive_vanish_resumes_fenced_operation_with_b2_budget() {
+        use crate::storage::{vanish_physical_secret_budget_for, VanishPhysicalSecretBudget};
+        let owner = "f".repeat(64);
+        let hash = "e".repeat(64);
+        metadata::add_to_user_list(&owner, &hash).unwrap();
+        let origin_fence = |owner: &str| {
+            let _ = crate::request_bindings::secret("kv_origin_read_token");
+            metadata::fence_user_lists(owner)
+        };
+        {
+            let _request = crate::request_bindings::begin();
+            fence_vanish_lists(&owner, Some("one"), false, origin_fence).unwrap();
+            assert_eq!(vanish_physical_secret_budget_for(false, true),
+                VanishPhysicalSecretBudget::DeferForKvOriginRetry);
+        }
+        {
+            let _request = crate::request_bindings::begin();
+            fence_vanish_lists(&owner, Some("one"), true, origin_fence).unwrap();
+            assert_eq!(metadata::get_vanish_blobs(&owner).unwrap(), [hash]);
+            assert_eq!(vanish_physical_secret_budget_for(false, true),
+                VanishPhysicalSecretBudget::Ready);
+        }
+        let _request = crate::request_bindings::begin();
+        for (operation, continuing) in [("two", true), ("two", true), ("one", false)] {
+            assert!(fence_vanish_lists(&owner, Some(operation), continuing, |_| Err(unavailable())).is_err());
+        }
+        assert!(owner_allowed(&"e".repeat(64), &owner).is_err());
+    }
+
+    #[test]
+    fn archive_unlink_finalization_retries_throttle_only() {
+        let mut attempts = 0;
+        write_unlink_marker("true", |value| {
+            assert_eq!(value, "true");
+            attempts += 1;
+            if attempts == 1 { Err(KVStoreError::TooManyRequests) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        let mut attempts = 0;
+        assert!(write_unlink_marker("true", |_| {
+            attempts += 1;
+            Err(KVStoreError::ItemPreconditionFailed)
+        }).is_err());
+        assert_eq!(attempts, 1);
+    }
+
     #[test]
     fn archive_input_rejects_unbounded_or_malformed_identities() {
         let mut i = sample("a", "b", "c");
@@ -2218,6 +2374,85 @@ mod tests {
             serde_json::json!({"stage": "policy"})
         );
         assert_eq!(iso_json["items"][1]["ok"], true);
+
+        // An origin-only denial must survive the string-based CAS layer
+        // and the single-item prebatch cache without denying sibling hashes.
+        let blocked = make_item(32, 13, 32);
+        let sibling = make_item(33, 13, 33);
+        let marker = removed_owner_key(&blocked.sha256, &blocked.owner);
+        store.insert(&format!("list:{}", blocked.owner), "[]").unwrap();
+        for (items, offline) in [
+            (vec![blocked.clone()], true),
+            (vec![blocked.clone()], false),
+            (vec![blocked.clone(), sibling.clone()], false),
+            (vec![make_item(34, 13, 34), make_item(35, 13, 35),
+                  make_item(36, 13, 36), blocked.clone()], false),
+        ] {
+            if items.len() > 1 {
+                // The blocked hash alone can complete at the edge without
+                // a conditional write. Its sibling still needs a redirect.
+                store.insert(&format!("list:{}", blocked.owner),
+                    serde_json::to_string(&[&blocked.sha256]).unwrap()).unwrap();
+            }
+            let marker = marker.clone();
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(true));
+            let response = with_lookup(Box::new(move |key| {
+                if key != marker {
+                    return fixture_origin(key);
+                }
+                if offline {
+                    return Err(unavailable());
+                }
+                Ok(Some(OriginEntry { generation: 1, body: b"true".to_vec() }))
+            }), || call_items(&items, "admit"));
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(false));
+            let reply: serde_json::Value =
+                serde_json::from_str(&response.into_body().into_string()).unwrap();
+            let blocked_idx = items.iter().position(|i| i.sha256 == blocked.sha256).unwrap();
+            assert_eq!(reply["items"][blocked_idx]["error"], if offline { "retry" } else { "policy_denied" });
+            if items.len() == 2 {
+                assert_eq!(reply["items"][1]["ok"], true);
+            }
+            assert!(!parent_gate::archive_owned(&blocked.sha256, &blocked.attempt).unwrap());
+        }
+
+        // An account-wide refusal must also block cached receipt replay
+        // and a sibling whose registration could complete on the primary list.
+        let removed = make_item(70, 0, 70);
+        let removed_account = removed_account_key(&removed.owner);
+        let mut registrations = vec![removed.clone(), make_item(71, 0, 71)];
+        for reg in &mut registrations {
+            let admitted = admit(reg).unwrap();
+            reg.generation = Some(admitted["generation"].as_str().unwrap().into());
+            reg.bucket = Some("b2".into());
+            reg.file_id = Some("fixture-version".into());
+        }
+        store.insert(&format!("list:{}", removed.owner),
+            serde_json::to_string(&[&registrations[1].sha256, &admit_batch[0].sha256]).unwrap()).unwrap();
+        for (operation, batch) in [
+            ("admit", vec![removed.clone(), admit_batch[0].clone()]),
+            ("register", registrations.clone()),
+        ] {
+            let marker = removed_account.clone();
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(true));
+            let response = with_lookup(Box::new(move |key| {
+                if key == marker {
+                    return Ok(Some(OriginEntry { generation: 1, body: b"true".to_vec() }));
+                }
+                fixture_origin(key)
+            }), || call_items(&batch, operation));
+            metadata::REJECT_PRIMARY_LIST_CAS.with(|flag| flag.set(false));
+            let reply: serde_json::Value =
+                serde_json::from_str(&response.into_body().into_string()).unwrap();
+            for idx in 0..2 {
+                assert_eq!(reply["items"][idx]["error"], "policy_denied");
+            }
+        }
+        for item in &registrations {
+            assert!(metadata::get_blob_metadata_uncached(&item.sha256).unwrap().is_none());
+            assert!(metadata::get_blob_refs(&item.sha256).unwrap().is_empty());
+            assert!(read(&item.sha256).unwrap().receipts.is_empty());
+        }
 
         // 5. Exhausting the scoped origin budget after a real KV CAS conflict fails fast
         //    instead of falling through to stale edge reads and falsely noting `cas_stale_read`.
