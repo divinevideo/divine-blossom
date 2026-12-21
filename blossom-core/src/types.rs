@@ -1,6 +1,7 @@
 // ABOUTME: Blossom protocol types and constants
 // ABOUTME: Implements BUD-01 and BUD-02 data structures
 
+use crate::storage_origin::StorageProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -37,7 +38,7 @@ pub struct BlobDescriptor {
 /// Blob metadata stored in KV store
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlobMetadata {
-    /// Private canonical B2 receipt for a trusted archive original.
+    /// Private storage receipt for a trusted archive original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_storage: Option<ArchiveStorage>,
     /// Only new authenticated uploads may opt into video encoding. Legacy
@@ -122,8 +123,21 @@ pub struct BlobMetadata {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveStorage {
+    #[serde(
+        default = "legacy_archive_provider",
+        skip_serializing_if = "is_legacy_archive"
+    )]
+    pub provider: StorageProvider,
     pub bucket: String,
     pub file_id: String,
+}
+
+fn legacy_archive_provider() -> StorageProvider {
+    StorageProvider::B2
+}
+
+fn is_legacy_archive(provider: &StorageProvider) -> bool {
+    *provider == StorageProvider::B2
 }
 
 /// Moderation status for blobs
@@ -955,12 +969,27 @@ mod tests {
     }
 
     #[test]
+    fn archive_storage_keeps_legacy_b2_and_tagged_gcs_distinct() {
+        let legacy = serde_json::json!({"bucket":"archive", "file_id":"7"});
+        let gcs = serde_json::json!({"provider":"gcs", "bucket":"archive", "file_id":"7"});
+        for value in [legacy, gcs] {
+            let storage: ArchiveStorage = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(storage).unwrap(), value);
+        }
+        assert!(serde_json::from_value::<ArchiveStorage>(serde_json::json!({
+            "provider":"unknown", "bucket":"archive", "file_id":"7"
+        }))
+        .is_err());
+    }
+
+    #[test]
     fn trusted_archive_always_overrides_video_encoding_permission() {
         let mut meta = test_metadata("video/mp4");
         assert!(!meta.allows_video_encoding());
         meta.video_encoding_allowed = true;
         assert!(meta.allows_video_encoding());
         meta.archive_storage = Some(ArchiveStorage {
+            provider: StorageProvider::B2,
             bucket: "synthetic-archive".into(),
             file_id: "synthetic-version".into(),
         });

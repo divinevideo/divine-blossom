@@ -32,9 +32,24 @@ fn accepts_only_the_audited_source_and_rendition_geometry() {
         invalid[key] = value;
         assert!(validate_layout(&json!({"streams":[invalid]}), Geometry::Source).is_err());
     }
+    let aac = json!({"codec_type":"audio","codec_name":"aac"});
+    assert!(validate_layout(&json!({"streams":[source, aac]}), Geometry::Source).is_ok());
+    // Originals with audio at stream 0 and square video at stream 1 are valid.
+    let audio_first = json!({"streams":[aac, source]});
+    assert!(validate_layout(&audio_first, Geometry::Source).is_ok());
+    assert_eq!(video_duration(&audio_first).unwrap(), 1.0);
+    assert_eq!(video_stream(&audio_first).unwrap()["width"], 480);
+    // Renditions must keep canonical video-first stream order.
+    let legacy_720 = video(1280, 720);
+    assert!(validate_layout(&json!({"streams":[aac, legacy_720]}), Geometry::Legacy(720)).is_err());
     assert!(validate_layout(&json!({"streams":[source,source]}), Geometry::Source).is_err());
     assert!(validate_layout(
         &json!({"streams":[source,{"codec_type":"audio","codec_name":"opus"}]}),
+        Geometry::Source
+    )
+    .is_err());
+    assert!(validate_layout(
+        &json!({"streams":[{"codec_type":"audio","codec_name":"opus"}, source]}),
         Geometry::Source
     )
     .is_err());
@@ -154,6 +169,33 @@ async fn repairs_both_playback_formats_and_preserves_their_timelines() {
                 .any(|s| s == "1:1"));
         }
     }
+
+    // Re-test with an audio-first original (stream 0 = AAC, stream 1 = H.264).
+    ffmpeg(&[
+        "-i",
+        "original",
+        "-map",
+        "0:a:0",
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-f",
+        "mp4",
+        "original_audio_first",
+    ]);
+    fs::rename(
+        input.path().join("original_audio_first"),
+        input.path().join("original"),
+    )
+    .unwrap();
+    let output_audio_first = tempfile::tempdir().unwrap();
+    assert_eq!(
+        prepare(input.path(), output_audio_first.path())
+            .await
+            .unwrap(),
+        240
+    );
 }
 
 #[test]

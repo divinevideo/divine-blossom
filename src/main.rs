@@ -60,11 +60,11 @@ use crate::metadata::{
     delete_blob_metadata, delete_blob_refs, delete_subtitle_data, finish_vanish_blob_lookup,
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
-    get_subtitle_job_by_hash, get_tombstone, get_user_blobs, get_vanish_audit_state,
-    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_in_progress,
+    get_subtitle_job_by_hash, get_tombstone, get_vanish_blobs, get_vanish_audit_state,
+    list_blobs_with_metadata, mark_vanish_audit_authorized_delivered, mark_vanish_for_operation,
     open_store, put_audio_mapping, put_auth_event, put_blob_metadata, put_subtitle_job,
-    refresh_vanish_audit_state, remove_from_audio_source_refs, remove_from_blob_refs,
-    remove_from_user_index, remove_from_user_list, set_subtitle_job_id_for_hash,
+    refresh_vanish_audit_state, remove_from_audio_source_refs,
+    remove_from_user_index, set_subtitle_job_id_for_hash,
     start_vanish_blob_lookup, update_blob_status, update_stats_on_add, StatusUpdateOutcome,
     TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
@@ -436,6 +436,7 @@ fn route_request(req: Request) -> Result<Response> {
             admin::handle_admin_blob_detail(req, hash)
         }
         (Method::POST, "/admin/api/moderate") => admin::handle_admin_moderate_action(req),
+        (Method::POST, "/admin/api/repair-mp4-type") => admin::handle_repair_mp4_type(req),
         (_, "/admin/api/b2-cdn-purge/drain") => {
             b2_cdn_purge::handle_drain(req, storage::invalidate_b2_cdn)
         }
@@ -926,9 +927,8 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
     resp.set_header("Accept-Ranges", "bytes");
 
     // Add Blossom headers and ensure correct Content-Type from metadata
-    // IMPORTANT: Don't overwrite Content-Length for 206 Partial Content responses
-    // as the backend sets it to the partial content size
-    let is_partial = resp.get_status() == StatusCode::PARTIAL_CONTENT;
+    // Preserve the validated length on partial and unsatisfiable ranges.
+    let full = resp.get_status() == StatusCode::OK;
 
     if let Some(ref meta) = metadata {
         // Set Content-Type from stored metadata (more reliable than origin server)
@@ -936,8 +936,7 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
         resp.set_header("X-Sha256", &meta.sha256);
         resp.set_header("X-Content-Length", meta.size.to_string());
 
-        // Only set Content-Length for full responses (200), not partial (206)
-        if !is_partial {
+        if full {
             resp.set_header("Content-Length", meta.size.to_string());
         }
     } else {
@@ -947,7 +946,7 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
             resp.set_header("Content-Type", mime_type);
         }
         // Try to get Content-Length from GCS response (extract first to avoid borrow issues)
-        if !is_partial {
+        if full {
             let content_length: Option<String> = resp
                 .get_header_str("content-length")
                 .map(|s| s.to_string())
@@ -970,6 +969,8 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
         if let Some(ref meta) = metadata {
             resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
         }
+    } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        add_private_cache_headers(&mut resp, &hash);
     } else {
         add_blob_response_cache_headers(&mut resp, &hash, metadata.as_ref().map(|m| m.status));
     }
@@ -2948,19 +2949,20 @@ fn serve_original_as_quality_variant(
         .or_else(|| resp.get_header_str("x-amz-meta-source-sha256"))
         .map(|s| s.to_string());
 
-    let is_partial = resp.get_status() == StatusCode::PARTIAL_CONTENT;
     resp.set_header("Content-Type", &meta.mime_type);
     resp.set_header("X-Sha256", &meta.sha256);
     resp.set_header("X-Content-Length", meta.size.to_string());
     resp.set_header("X-Blossom-Fallback", "original");
-    if !is_partial && meta.size > 0 {
+    if resp.get_status() == StatusCode::OK && meta.size > 0 {
         resp.set_header("Content-Length", meta.size.to_string());
     }
     resp.set_header("Accept-Ranges", "bytes");
     if is_admin {
         resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
         add_private_cache_headers(&mut resp, hash);
-    } else if status_requires_private_response(meta.status) {
+    } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
+        || status_requires_private_response(meta.status)
+    {
         add_private_cache_headers(&mut resp, hash);
     } else {
         add_derivative_cache_headers(&mut resp, hash);
@@ -3837,10 +3839,10 @@ fn complete_transcode_admission_metadata(
     mark_result: Result<()>,
 ) -> Result<()> {
     if let Err(error) = mark_result {
-        // Only a queue-acknowledged admission makes CAS retry exhaustion advisory.
-        // `mark_transcode_admitted` already emits `divine.blossom.transcode_cas_failure.v1`
-        // when conditional writes fail.
-        if !durably_admitted || !crate::metadata::is_transcode_admission_cas_conflict(&error) {
+        // Only a queue-acknowledged admission makes CAS retry exhaustion or spent
+        // origin-read secret budget advisory. `mark_transcode_admitted` already
+        // emits `divine.blossom.transcode_cas_failure.v1` when conditional writes fail.
+        if !durably_admitted || !crate::metadata::is_transcode_admission_advisory_skip(&error) {
             return Err(error);
         }
     }
@@ -4579,6 +4581,9 @@ fn publish_upload_service_upload_with_policy(
 
     // Reuse the authoritative metadata read from the eligibility check.
     if let Some(mut metadata) = existing_metadata {
+        let _origin_cap = crate::kv_origin::scope_request_cap(
+            crate::kv_origin::DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS,
+        );
         if !encoding_requested && metadata.video_encoding_allowed {
             metadata = crate::metadata::restrict_video_encoding(&hash)?;
         }
@@ -4606,6 +4611,9 @@ fn publish_upload_service_upload_with_policy(
         if dim.is_some() && metadata.dim.is_none() {
             metadata.dim = dim.clone();
         }
+        let observed_transcode_status = metadata.transcode_status;
+        let observed_transcode_generation = metadata.transcode_generation;
+        let mut transcode_overlay_sync: Option<crate::metadata::UploadTranscodeSync> = None;
         if should_record_upload_service_transcode_failure(
             metadata.transcode_status,
             transcode_error_code.as_deref(),
@@ -4621,6 +4629,12 @@ fn publish_upload_service_upload_with_policy(
             // webhook) stays terminal — a reupload of the same bytes is not
             // evidence that the media became transcodable.
             metadata.transcode_terminal = metadata.transcode_terminal || transcode_terminal;
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::RecordFailure {
+                error_code: error_code.clone(),
+                error_message: transcode_error_message.clone(),
+                last_attempt_at: derivative_failure_recorded_at.clone(),
+                terminal: transcode_terminal,
+            });
         } else if metadata.allows_video_encoding() && should_reset_transcode_failure_on_clean_upload(
             &metadata.mime_type,
             metadata.transcode_status,
@@ -4634,6 +4648,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcode_retry_after = None;
             metadata.transcode_attempt_count = 0;
             metadata.transcode_terminal = false;
+            transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
@@ -4662,7 +4677,17 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
         }
-        put_blob_metadata(&metadata)?;
+        if let Some(sync) = transcode_overlay_sync {
+            crate::metadata::sync_upload_transcode_state(
+                &hash,
+                observed_transcode_status,
+                observed_transcode_generation,
+                sync,
+                &mut metadata,
+            )?;
+        } else {
+            put_blob_metadata(&metadata)?;
+        }
         eagerly_trigger_transcription_if_needed(
             &hash,
             &auth.pubkey,
@@ -5490,15 +5515,14 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     let metadata =
         get_blob_metadata(&hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     let meta_json = serde_json::to_string(&metadata).ok();
-    let refs = get_blob_refs(&hash).unwrap_or_default();
-
-    let is_owner = metadata.owner.to_lowercase() == auth.pubkey.to_lowercase();
-    let is_ref = refs
-        .iter()
-        .any(|r| r.to_lowercase() == auth.pubkey.to_lowercase());
-
-    if !is_owner && !is_ref {
-        return Err(BlossomError::Forbidden("You don't own this blob".into()));
+    let is_owner = metadata.owner.eq_ignore_ascii_case(&auth.pubkey);
+    if !is_owner {
+        let is_ref = get_blob_refs(&hash)?
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&auth.pubkey));
+        if !is_ref && !crate::metadata::can_retry_unlink(&hash, &auth.pubkey)? {
+            return Err(BlossomError::Forbidden("You don't own this blob".into()));
+        }
     }
 
     // Store provenance: signed delete auth event
@@ -5520,8 +5544,7 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
             eprintln!("[DELETE] Soft-deleted {} by owner {}", hash, auth.pubkey);
         }
         DeletePlan::UnlinkOnly => {
-            let _ = remove_from_user_list(&auth.pubkey, &hash);
-            let _ = remove_from_blob_refs(&hash, &auth.pubkey);
+            crate::metadata::unlink_user_blob(&hash, &auth.pubkey)?;
             eprintln!("[DELETE] Unlinked ref {} from blob {}", auth.pubkey, hash);
         }
     }
@@ -5698,6 +5721,10 @@ struct VanishExecution {
     /// pending: retrying with the same credentials cannot make progress.
     budget_refused: u32,
     error_stages: VanishErrorStages,
+    /// Failed list updates after a physical wave that had nothing to remove,
+    /// only retries to move behind untouched entries. Not an error: the work
+    /// is still `pending`.
+    list_reorder_deferred: u32,
     finalized: bool,
 }
 
@@ -5983,6 +6010,56 @@ fn reconcile_vanish_list_completion(
     shared_updates_complete
 }
 
+/// Apply the account-list result to the call's counters. Returns whether the
+/// account list is finalized.
+fn settle_vanish_list_update(
+    execution: &mut VanishExecution,
+    list_update: Result<bool>,
+    completed_outcomes: Vec<VanishBlobOutcome>,
+    completed_malformed: u32,
+    physical_wave_ran: bool,
+    expected_account_complete: bool,
+) -> bool {
+    match list_update {
+        Ok(shared_updates_complete) => {
+            for outcome in completed_outcomes {
+                increment_vanish_outcome(execution, outcome);
+            }
+            execution.malformed_hash_exceptions += completed_malformed;
+            reconcile_vanish_list_completion(
+                execution,
+                expected_account_complete,
+                shared_updates_complete,
+            )
+        }
+        // After a physical wave that completed nothing, the update only moves
+        // retries behind untouched entries. The wave can use every secret slot
+        // the request has, which leaves none for the KV origin read that
+        // recovers this write from a stale edge read. The erasure itself is
+        // recorded elsewhere and the entries stay listed, so report pending
+        // work. A call that ran no wave can make that read, so its failure
+        // stays an error.
+        Err(_)
+            if physical_wave_ran
+                && completed_outcomes.is_empty()
+                && completed_malformed == 0
+                && execution.pending > 0 =>
+        {
+            execution.list_reorder_deferred = execution.list_reorder_deferred.saturating_add(1);
+            false
+        }
+        Err(_) => {
+            let count =
+                vanish_shared_update_error_count(completed_outcomes.len(), completed_malformed);
+            execution.errors += count;
+            execution
+                .error_stages
+                .record(VanishErrorStage::ListUpdate, count);
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct VanishTimingCounters {
     selected: usize,
@@ -5995,6 +6072,7 @@ struct VanishTimingCounters {
     pending: u32,
     budget_refused: u32,
     error_stages: VanishErrorStages,
+    list_reorder_deferred: u32,
     prepare_ms: u128,
     kv_finalize_ms: u128,
     total_ms: u128,
@@ -6021,6 +6099,7 @@ fn vanish_timing_record(
         "phase_record_errors": counters.error_stages.phase_record,
         "final_intent_errors": counters.error_stages.final_intent,
         "list_update_errors": counters.error_stages.list_update,
+        "list_reorder_deferred": counters.list_reorder_deferred,
         "other_errors": counters.error_stages.other,
         "prepare_ms": counters.prepare_ms.min(u128::from(u64::MAX)) as u64,
         "cloud_run_cleanup_ms": storage_timings.cloud_run_cleanup_ms,
@@ -6044,7 +6123,7 @@ fn vanish_timing_record(
 fn execute_vanish(pubkey: &str) -> VanishExecution {
     let started = Instant::now();
     let mut execution = VanishExecution::default();
-    let hashes = match get_user_blobs(pubkey) {
+    let hashes = match get_vanish_blobs(pubkey) {
         Ok(hashes) => hashes,
         Err(error) => {
             eprintln!(
@@ -6091,6 +6170,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     let mut offset = 0usize;
     let mut deferred_pending = 0u32;
     let mut b2_waves_started = 0usize;
+    let mut physical_wave_ran = false;
     // Hashes whose final purge is not yet acknowledged. They must remain
     // pending even when their bytes are already absent, because a warm outer
     // CDN entry can still serve them until the bounded drain purges.
@@ -6246,6 +6326,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
             }
         };
+        physical_wave_ran |= !physical_hashes.is_empty();
         storage_attempts = storage_attempts.saturating_add(u32::from(!erase_hashes.is_empty()));
         add_vanish_storage_timings(&mut storage_timings, &storage_result.timings);
         purge_deferred_to_final |= storage_result.purge_deferred;
@@ -6438,38 +6519,27 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     // list so the next vanish rediscovers them as metadata-less erasure.
     // stats:global decrements for those blobs are lost: metadata is already
     // gone, so retry cannot subtract them. index:recent still keys on hash.
-    let shared_updates_complete = match apply_vanish_shared_updates_with_ops(
+    let list_update = apply_vanish_shared_updates_with_ops(
         &shared_updates,
         pubkey,
         &retry_hashes,
         expected_account_complete,
         &DefaultVanishSharedKeyOps::new(pubkey),
-    ) {
-        Ok(shared_updates_complete) => {
-            for outcome in completed_outcomes {
-                increment_vanish_outcome(&mut execution, outcome);
-            }
-            execution.malformed_hash_exceptions += completed_malformed;
-            reconcile_vanish_list_completion(
-                &mut execution,
-                expected_account_complete,
-                shared_updates_complete,
-            )
-        }
-        Err(error) => {
-            eprintln!(
-                "[VANISH] pubkey={} failed shared KV update: {}",
-                pubkey, error
-            );
-            let count =
-                vanish_shared_update_error_count(completed_outcomes.len(), completed_malformed);
-            execution.errors += count;
-            execution
-                .error_stages
-                .record(VanishErrorStage::ListUpdate, count);
-            false
-        }
-    };
+    );
+    if let Err(error) = &list_update {
+        eprintln!(
+            "[VANISH] pubkey={} failed shared KV update: {}",
+            pubkey, error
+        );
+    }
+    let shared_updates_complete = settle_vanish_list_update(
+        &mut execution,
+        list_update,
+        completed_outcomes,
+        completed_malformed,
+        physical_wave_ran,
+        expected_account_complete,
+    );
     kv_finalize_ms = kv_finalize_ms.saturating_add(shared_started.elapsed().as_millis());
 
     if shared_updates_complete {
@@ -6527,6 +6597,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             pending: execution.pending,
             budget_refused: execution.budget_refused,
             error_stages: execution.error_stages,
+            list_reorder_deferred: execution.list_reorder_deferred,
             prepare_ms,
             kv_finalize_ms,
             total_ms: started.elapsed().as_millis(),
@@ -6704,7 +6775,7 @@ fn complete_open_vanish_audits(
 }
 
 trait VanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()>;
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()>;
     fn execute(&self, pubkey: &str) -> VanishExecution;
     fn complete_audits(
         &self,
@@ -6725,8 +6796,8 @@ trait VanishRequestOps {
 struct DefaultVanishRequestOps;
 
 impl VanishRequestOps for DefaultVanishRequestOps {
-    fn mark_in_progress(&self, pubkey: &str) -> Result<()> {
-        mark_vanish_in_progress(pubkey)
+    fn mark_in_progress(&self, pubkey: &str, operation_id: &str) -> Result<()> {
+        mark_vanish_for_operation(pubkey, Some(operation_id))
     }
 
     fn execute(&self, pubkey: &str) -> VanishExecution {
@@ -6783,6 +6854,7 @@ fn run_vanish_request_with_ops(
             pending: 1,
             budget_refused: 0,
             error_stages: VanishErrorStages::default(),
+            list_reorder_deferred: 0,
             finalized: false,
         });
     }
@@ -6804,7 +6876,7 @@ fn run_locked_vanish_request(
     audit_state: &mut VanishAuditState,
     ops: &impl VanishRequestOps,
 ) -> Result<VanishExecution> {
-    ops.mark_in_progress(pubkey)?;
+    ops.mark_in_progress(pubkey, &audit_state.operation_id)?;
     let mut execution = ops.execute(pubkey);
     if execution.vanished() {
         if let Err(error) = ops.complete_audits(pubkey, initiator, audit_state) {
@@ -8177,14 +8249,21 @@ fn add_derivative_cache_headers(resp: &mut Response, hash: &str) {
     apply_cache_headers(resp, &mutable_derivative_cache_headers(hash));
 }
 
-/// Apply the moderation-status cache policy to a blob response. `None` (no
-/// metadata) fails closed to the private policy so no caller can silently hand
-/// out an immutable public copy for content whose status is unknown.
+/// Apply the delivery cache policy to a blob response. Generic MIME can be
+/// corrected after publish, so a stale KV read must never refill an immutable
+/// delivery entry with the generic header.
 fn add_blob_response_cache_headers(resp: &mut Response, hash: &str, status: Option<BlobStatus>) {
-    let policy = status
-        .map(blob_cache_policy)
-        .unwrap_or(BlobCachePolicy::PrivateNoStore);
+    let policy = match (status, has_generic_blob_mime(resp)) {
+        (Some(status), false) => blob_cache_policy(status),
+        _ => BlobCachePolicy::PrivateNoStore,
+    };
     apply_cache_headers(resp, &cache_headers_for_policy(policy, hash));
+}
+
+fn has_generic_blob_mime(response: &Response) -> bool {
+    response
+        .get_header_str("Content-Type")
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
 }
 
 /// Cache headers for authenticated or admin-only content that must not be
@@ -8738,7 +8817,7 @@ mod tests {
         ignored_generation_response, is_alias_only_audio_blob, local_derivative_cleanup_result,
         next_vanish_wave_range, parse_transcode_status_webhook_payload,
         parse_transcript_status_webhook_payload, parse_upload_service_response,
-        reconcile_vanish_list_completion, run_vanish_request_with_ops,
+        reconcile_vanish_list_completion, run_vanish_request_with_ops, settle_vanish_list_update,
         should_delete_derived_audio_blob, should_eagerly_trigger_transcription,
         should_probe_delivery, should_record_upload_service_transcode_failure,
         should_record_upload_service_transcript_failure,
@@ -8769,6 +8848,16 @@ mod tests {
 
     // divine-upload-server#52: the upload server can require Blossom's
     // service token on /thumbnail/<hash>.
+    #[test]
+    fn generic_blob_mime_is_not_cached_by_delivery() {
+        let mut response = Response::from_status(StatusCode::PARTIAL_CONTENT);
+        response.set_header("Content-Type", "application/octet-stream");
+        add_blob_response_cache_headers(&mut response, "abc123", Some(BlobStatus::Active));
+        assert_eq!(response.get_header_str("Cache-Control"), Some("private, no-store"));
+        assert_eq!(response.get_header_str("Surrogate-Control"), Some("no-store"));
+        assert_eq!(response.get_header_str("Surrogate-Key"), Some("abc123"));
+    }
+
     #[test]
     fn upload_thumbnail_request_sends_no_service_token_without_one() {
         let req = super::upload_thumbnail_request(&"a".repeat(64), None, None);
@@ -8964,7 +9053,7 @@ mod tests {
     }
 
     impl VanishRequestOps for TestVanishRequestOps {
-        fn mark_in_progress(&self, _pubkey: &str) -> BlossomResult<()> {
+        fn mark_in_progress(&self, _pubkey: &str, _operation_id: &str) -> BlossomResult<()> {
             self.calls.borrow_mut().push("mark");
             if self.mark_fails {
                 Err(BlossomError::MetadataError("mark failed".into()))
@@ -9304,6 +9393,101 @@ mod tests {
     fn vanish_shared_update_failure_always_records_an_error() {
         assert_eq!(vanish_shared_update_error_count(0, 0), 1);
         assert_eq!(vanish_shared_update_error_count(10, 0), 10);
+    }
+
+    fn failed_list_update() -> crate::error::Result<bool> {
+        Err(BlossomError::MetadataError(
+            "list for vanish update changed too many times".into(),
+        ))
+    }
+
+    #[test]
+    fn failed_vanish_list_reorder_stays_pending_without_an_error() {
+        // One blob was physically erased and waits for its final purge, so the
+        // list update had nothing to remove.
+        let mut execution = VanishExecution {
+            pending: 3,
+            ..VanishExecution::default()
+        };
+
+        assert!(!settle_vanish_list_update(
+            &mut execution,
+            failed_list_update(),
+            Vec::new(),
+            0,
+            true,
+            false,
+        ));
+
+        assert_eq!(execution.errors, 0);
+        assert_eq!(execution.error_stages, VanishErrorStages::default());
+        assert_eq!(execution.pending, 3);
+        assert_eq!(execution.list_reorder_deferred, 1);
+        assert!(!execution.vanished());
+        assert_eq!(
+            vanish_response_status(execution.errors, execution.pending, execution.budget_refused),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[test]
+    fn failed_vanish_list_reorder_keeps_errors_from_other_stages() {
+        let mut execution = VanishExecution {
+            pending: 1,
+            ..VanishExecution::default()
+        };
+        execution.add_error(VanishErrorStage::StorageFailed);
+
+        settle_vanish_list_update(
+            &mut execution,
+            failed_list_update(),
+            Vec::new(),
+            0,
+            true,
+            false,
+        );
+
+        assert_eq!(execution.errors, 1);
+        assert_eq!(execution.error_stages.storage_failed, 1);
+        assert_eq!(execution.error_stages.list_update, 0);
+    }
+
+    #[test]
+    fn failed_vanish_list_removal_or_completion_is_still_an_error() {
+        // (completed, malformed, pending, refused, physical wave ran, complete)
+        for (completed, malformed, pending, budget_refused, physical, complete, errors) in [
+            (2, 0, 5, 0, true, false, 2),
+            (0, 1, 5, 0, true, false, 1),
+            (0, 0, 0, 0, true, true, 1),
+            (0, 0, 0, 0, true, false, 1),
+            // No physical wave ran, so the origin read was still affordable.
+            (0, 0, 5, 0, false, false, 1),
+            (0, 0, 5, 1, false, false, 1),
+        ] {
+            let mut execution = VanishExecution {
+                pending,
+                budget_refused,
+                ..VanishExecution::default()
+            };
+            let outcomes = (0..completed)
+                .map(|_| crate::delete_policy::VanishBlobOutcome::FullyDeleted)
+                .collect();
+
+            assert!(!settle_vanish_list_update(
+                &mut execution,
+                failed_list_update(),
+                outcomes,
+                malformed,
+                physical,
+                complete,
+            ));
+
+            assert_eq!(execution.errors, errors);
+            assert_eq!(execution.error_stages.list_update, errors);
+            assert_eq!(execution.list_reorder_deferred, 0);
+            assert_eq!(execution.fully_deleted, 0);
+            assert!(!execution.vanished());
+        }
     }
 
     #[test]
@@ -10258,6 +10442,32 @@ mod tests {
         );
         assert!(matches!(simple_cache::get(legacy_key), Ok(None)));
 
+        let budget_durable_key = "hls-admitted:test:budget-durable".to_string();
+        assert!(complete_transcode_admission_metadata(
+            budget_durable_key.clone(),
+            true,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .is_ok());
+        assert!(matches!(simple_cache::get(budget_durable_key), Ok(Some(_))));
+
+        let budget_legacy_key = "hls-admitted:test:budget-legacy".to_string();
+        let budget_legacy_err = complete_transcode_admission_metadata(
+            budget_legacy_key.clone(),
+            false,
+            Err(BlossomError::MetadataError(
+                crate::metadata::TRANSCODE_ADMISSION_ORIGIN_BUDGET_ERROR.into(),
+            )),
+        )
+        .expect_err("legacy async dispatch must not mask exhausted origin secret budget");
+        assert_eq!(
+            error_response(&budget_legacy_err).get_status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(simple_cache::get(budget_legacy_key), Ok(None)));
+
         let io_key = "hls-admitted:test:io-err".to_string();
         let io_err = complete_transcode_admission_metadata(
             io_key.clone(),
@@ -10554,6 +10764,7 @@ mod tests {
                 list_update: 5,
                 other: 6,
             },
+            list_reorder_deferred: 7,
             prepare_ms: 12,
             kv_finalize_ms: 34,
             total_ms: 56,
@@ -10592,6 +10803,7 @@ mod tests {
         assert_eq!(record["phase_record_errors"], 3);
         assert_eq!(record["final_intent_errors"], 4);
         assert_eq!(record["list_update_errors"], 5);
+        assert_eq!(record["list_reorder_deferred"], 7);
         assert_eq!(record["other_errors"], 6);
     }
 

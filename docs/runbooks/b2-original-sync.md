@@ -344,6 +344,45 @@ documents the `generation` response header and `if-generation-match` delete head
 
 ## Demand intake and missing-version repair
 
+### Archive originals
+
+Before enabling [GCS archive registration](../contracts/archive-import-v1.md#gcs-backed-originals),
+verify every reader and writer preserves the tagged receipt. Upgrade or stop
+older inventory and upload-notification workers. Both can independently
+discover the same hash in the canonical GCS bucket. This worker skips those
+copies until a durable demand item is due. Check any object-finalization
+handlers separately for processing and moderation side effects.
+
+1. Verify B2 delivery and all-version erasure refer to the same private
+   bucket. Keep `b2_replica_enabled=true` and check shared-gate compatibility
+   across all erasers and writers before using `--released-parent-gates`.
+   Without it a worker treats the released archive gate as locked.
+2. Verify the consumer actually runs `--demand-intake --released-parent-gates`.
+   Add `--demand-only` for a dedicated consumer. Enable
+   `b2_demand_mirror_enabled=true` for eligible anonymous playback hints.
+3. Use an approved canary hash. Verify registration and HEAD produce no
+   demand and no B2 copy, even after notification and discovery. A cold GET
+   or Range with missing readiness must serve the registered GCS generation
+   and coalesce a hint. The worker must verify that generation and the
+   copied B2 version, publish readiness and release the gate. Confirm later
+   playback requests that exact B2 version. Verify quarantine and erasure
+   still prevent replay and clear both storage locations as applicable.
+4. To pause, stop new GCS admissions at the importer and drain in-flight
+   writes before disabling `archive_import_gcs_enabled`. Keep the upgraded
+   reader, GCS object, credentials and erasure path. Disabling new demand
+   hints leaves existing queued work intact.
+
+Tagged originals use this policy independently of global media origin flags.
+An absent readiness record or a missing pinned version can trigger demand.
+Canonical playback falls back to GCS without requesting a copy on stale
+readiness, an incorrect B2 version response or an outage. The CDN and demand
+canary reject an incorrect B2 version. A mismatched GCS generation fails closed.
+The direct canary and CDN also check the registered source bucket and
+generation. A B2-only canary returns unavailable for stale readiness.
+GCS demand-cache entries include the registered generation in their identity.
+For tagged originals only anonymous GETs can queue a copy. HEAD, cookies,
+authorization headers and disabled demand intake at the edge suppress hints.
+
 ### Canonical B2-first serving
 
 The main media origin can use the existing `media_read_primary=b2` and
@@ -429,9 +468,35 @@ admission until a fresh per-hash check clears them; the separate five-minute
 retry deadline does not erase probe progress. History alternates resumable and
 checked-order candidates independently of wall-clock cadence, preserving ordinary
 work opportunities even on an hourly timer. This scheduling cache never grants
-copy permission or expires/removes a remote gate. An older overcommitted spool recovers by discarding only the current
+copy permission or expires/removes a remote gate. By default an overcommitted spool
+recovers by discarding only the current
 worker's incomplete local download before PUT, freeing space for another partial
 to finish. Durable jobs, remote objects and gates remain intact.
+
+### Isolated demand staging
+
+For a single-pass demand-only job, set `--demand-scratch-dir` to a separate
+writable, pod-local volume with room for one maximum-sized original. Complete
+downloads can upload in place. For a partial download the worker copies
+the prefix into a private temporary directory on the separate volume and
+fetches only the missing tail. New downloads also use that volume so a
+full spool of locked files cannot block unrelated requests.
+Reserve at least three times the maximum object size in the transfer budget. Each new download needs room in that budget
+for the read, upload and verification. The job processes one object at a time.
+
+The temporary source copy is removed on return or error. Discard the scratch
+volume with the pod after a crash. After interruption, retry from the
+durable prefix, if any. Keep the state volume, queue and attempt journal
+across runs. An uncertain PUT
+still leaves its gate closed and requires the recovery procedure above.
+
+In this mode a locked request is due for another gate check after one hour.
+Other retries still wait five minutes. `locked` records the current pass,
+`demand_gate_waiting` counts queued requests with a recorded gate observation
+(including those between checks), and `demand_scratch_staged` counts staging
+attempts. Check `copies_completed`, `ready` and queue depth for actual progress.
+Removing the flag restores durable-only staging. Existing retry deadlines stand.
+
 Intake/listing failures are reported without abandoning
 already committed work. Aggregate output includes demand intake/errors/saturation,
 pending queues and oldest ages, reconciliation age, copy results, spool bytes

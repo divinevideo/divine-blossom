@@ -4,7 +4,88 @@ use crate::error::{BlossomError, Result};
 use blossom_core::kv_origin::{interpret, key_path, OriginEntry};
 use fastly::backend::{Backend, BackendCreationError};
 use fastly::Request;
+use std::cell::Cell;
 use std::time::Duration;
+
+/// Maximum KV origin HTTP lookups allowed within a scoped duplicate-upload
+/// execution so independent CAS retry loops never exhaust Fastly's
+/// 32-backend-request ceiling (leaving headroom for up to 4 non-KV backend
+/// requests such as upload proxy and eager transcription). Unscoped callers
+/// such as `parent_gate` retain Fastly's native request ceiling.
+pub(crate) const DUPLICATE_UPLOAD_MAX_ORIGIN_REQUESTS: usize = 28;
+
+/// Maximum KV origin HTTP lookups allowed within one archive-control batch
+/// invocation. Keeps KV-only archive control batches (`admit`, `register`,
+/// `settle`, and `settle-copy`) below Fastly's 32-backend-request ceiling while
+/// preserving `settle-copy`'s 30-request worst-case budget. (`process-*` routes
+/// issue one downstream service request per item and do not use KV origin lookups.)
+pub(crate) const ARCHIVE_IMPORT_MAX_ORIGIN_REQUESTS: usize = 30;
+
+thread_local! {
+    static ORIGIN_REQUEST_COUNT: Cell<usize> = const { Cell::new(0) };
+    static SCOPED_REQUEST_CAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static BUDGET_EXHAUSTION_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of KV origin HTTP requests issued in this Compute execution so far.
+pub(crate) fn request_count() -> usize {
+    ORIGIN_REQUEST_COUNT.with(Cell::get)
+}
+
+/// Number of KV origin lookups refused because the active scoped request cap
+/// reached zero during this Compute execution.
+pub(crate) fn budget_exhaustion_count() -> usize {
+    BUDGET_EXHAUSTION_COUNT.with(Cell::get)
+}
+
+pub(crate) fn reset_request_count() {
+    ORIGIN_REQUEST_COUNT.with(|count| count.set(0));
+    SCOPED_REQUEST_CAP.with(|cap| cap.set(None));
+    BUDGET_EXHAUSTION_COUNT.with(|count| count.set(0));
+}
+
+pub(crate) struct OriginRequestCapGuard {
+    previous: Option<(usize, usize)>,
+}
+
+impl Drop for OriginRequestCapGuard {
+    fn drop(&mut self) {
+        SCOPED_REQUEST_CAP.with(|cap| cap.set(self.previous));
+    }
+}
+
+/// Cap KV origin HTTP lookups for the lifetime of the returned guard.
+/// Nested scopes keep the tighter remaining bound so an inner guard can never
+/// widen an outer cap.
+pub(crate) fn scope_request_cap(limit: usize) -> OriginRequestCapGuard {
+    let now = request_count();
+    let previous = SCOPED_REQUEST_CAP.with(|cap| {
+        let prev = cap.get();
+        let effective_limit = match prev {
+            Some((prev_start, prev_limit)) => {
+                let prev_remaining = prev_limit.saturating_sub(now.saturating_sub(prev_start));
+                limit.min(prev_remaining)
+            }
+            None => limit,
+        };
+        cap.set(Some((now, effective_limit)));
+        prev
+    });
+    OriginRequestCapGuard { previous }
+}
+
+/// Remaining KV origin HTTP requests permitted by the active scoped cap, or
+/// `None` when no scoped cap is active.
+pub(crate) fn remaining_scoped_request_budget() -> Option<usize> {
+    SCOPED_REQUEST_CAP.with(|cap| {
+        cap.get()
+            .map(|(start, limit)| limit.saturating_sub(request_count().saturating_sub(start)))
+    })
+}
+
+fn note_origin_request() {
+    ORIGIN_REQUEST_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
 
 const HOST: &str = "api.fastly.com";
 const BACKEND_NAME: &str = "kv-origin-api";
@@ -57,16 +138,60 @@ fn backend() -> Result<Backend> {
     }
 }
 
+/// Whether a metadata KV store id is configured for KV origin reads.
+pub(crate) fn is_configured() -> bool {
+    crate::storage::optional_config(STORE_ID_CONFIG)
+        .ok()
+        .flatten()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 /// Whether origin reads are configured for this service.
 pub(crate) fn enabled() -> bool {
     matches!(settings(), Ok(Some(_)))
 }
 
+/// Whether the current request can perform a KV origin read without exceeding the
+/// Fastly secret-store budget (returns `true` when KV origin is not configured,
+/// since no secret read is required).
+pub(crate) fn can_read_origin() -> bool {
+    can_read_origin_for_store(is_configured())
+}
+
+/// Whether KV origin reads are BOTH fully configured (non-empty store id AND
+/// non-empty read token) and within the current request's Fastly secret-store budget.
+pub(crate) fn origin_readable() -> bool {
+    enabled()
+}
+
+pub(crate) fn can_read_origin_for_store(store_configured: bool) -> bool {
+    !store_configured || crate::request_bindings::can_read_secret(TOKEN_SECRET)
+}
+
+#[cfg(test)]
+pub(crate) fn origin_readable_for_config(store_configured: bool, token_present: bool) -> bool {
+    store_configured && token_present && crate::request_bindings::can_read_secret(TOKEN_SECRET)
+}
+
+/// Error message returned when the active scoped KV origin request cap reaches zero.
+const BUDGET_EXHAUSTED_ERROR: &str = "KV origin backend request budget exhausted";
+
+/// Whether `error` was produced because this invocation's scoped KV origin request
+/// budget reached zero (distinguishing budget exhaustion from transport failures).
+pub(crate) fn is_budget_exhausted_error(error: &BlossomError) -> bool {
+    matches!(error, BlossomError::MetadataError(msg) if msg == BUDGET_EXHAUSTED_ERROR)
+}
+
 /// Read `key` from the KV origin. `Ok(None)` means origin reads are not configured;
 /// `Ok(Some(None))` means the key does not exist at the origin.
 pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
+    if remaining_scoped_request_budget() == Some(0) {
+        BUDGET_EXHAUSTION_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        return Err(BlossomError::MetadataError(BUDGET_EXHAUSTED_ERROR.into()));
+    }
     #[cfg(test)]
     if let Some(result) = test_origin::lookup(key) {
+        note_origin_request();
         return result.map(Some);
     }
     let Some(settings) = settings()? else {
@@ -75,6 +200,7 @@ pub(crate) fn lookup(key: &str) -> Result<Option<Option<OriginEntry>>> {
     let mut request = Request::get(format!("https://{HOST}{}", key_path(&settings.store_id, key)))
         .with_header("Fastly-Key", settings.token);
     request.set_pass(true);
+    note_origin_request();
     let mut response = request.send(backend()?)
         .map_err(|_| BlossomError::MetadataError("KV origin read failed".into()))?;
     let status = response.get_status().as_u16();

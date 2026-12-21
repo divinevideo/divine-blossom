@@ -593,6 +593,7 @@ class ProbeTests(unittest.TestCase):
             Mock(status_code=404),
             Mock(status_code=404),
             Mock(status_code=404),
+            Mock(status_code=404),
         ]
 
         self.assertEqual(
@@ -745,6 +746,8 @@ class ProbeTests(unittest.TestCase):
                     Mock(status_code=404),
                     Mock(status_code=404),
                     Mock(status_code=404),
+                    Mock(status_code=404),
+                    Mock(status_code=404),
                 ]
             )
         session.get.side_effect = responses
@@ -788,6 +791,8 @@ class ProbeTests(unittest.TestCase):
             Mock(status_code=404),
             Mock(status_code=200, json=Mock(return_value=[blob_hash])),
         ]
+        responses = list(session.get.side_effect)
+        session.get.side_effect = responses
         repaired = []
 
         result = MODULE.scan(
@@ -808,6 +813,15 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result["repairs"], {"excluded_vanish_retry": 1})
         self.assertIn(
             MODULE.requests.utils.quote(f"list:{owner}", safe=""),
+            session.get.call_args_list[-1].args[0],
+        )
+        session.get.side_effect = responses[:-1] + [Mock(status_code=404), responses[-1]]
+        self.assertEqual(
+            MODULE.probe_vanish_retry_marker(session, "store", blob_hash),
+            MODULE.VanishRetryMarker.OUTSTANDING,
+        )
+        self.assertIn(
+            MODULE.requests.utils.quote(f"archive-list:v1:{owner}", safe=""),
             session.get.call_args_list[-1].args[0],
         )
 

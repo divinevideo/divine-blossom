@@ -80,7 +80,7 @@ impl FinalPolicy {
         }
         response.remove_header("X-Divine-B2-CDN-Admission");
         crate::canary::no_store(response);
-        if self.route == Route::Delivery {
+        if self.route == Route::Delivery && !crate::has_generic_blob_mime(response) {
             if let Some(hash) = self.hash {
                 let ordinary = b2_cdn::admit(
                     response.get_status().as_u16(),
@@ -150,6 +150,25 @@ impl FinalPolicy {
 #[cfg(test)]
 mod tests {
     use fastly::{http::StatusCode, Request};
+    #[test]
+    fn generic_blob_mime_is_not_admitted_to_b2_delivery_cache() {
+        let hash = "a".repeat(64);
+        let policy = super::FinalPolicy {
+            route: blossom_core::b2_cdn::Route::Delivery,
+            hash: Some(hash.clone()),
+            head: false,
+        };
+        let mut response = fastly::Response::from_status(StatusCode::OK).with_body("data");
+        response.set_header("X-Divine-Source", "b2");
+        response.set_header("X-Sha256", hash);
+        response.set_header("Content-Length", "4");
+        response.set_header("X-Content-Length", "4");
+        response.set_header("Content-Type", "application/octet-stream");
+        policy.apply(&mut response);
+        assert_eq!(response.get_header_str("Surrogate-Control"), Some("no-store"));
+        assert!(!response.contains_header("X-Divine-B2-CDN-Admission"));
+    }
+
     #[test]
     fn oversize_original_remains_successful_but_is_not_outer_cacheable() {
         let hash = "a".repeat(64);
@@ -267,6 +286,17 @@ mod tests {
         let mut response = crate::handle_main(req).unwrap();
         let status = config.get("test_status").unwrap().parse::<u16>().unwrap();
         assert_eq!(response.get_status().as_u16(), status);
+        if let Some(expected) = config.get("test_hint") {
+            let key = format!("b2-demand:v1:{}", "a".repeat(64));
+            let hint = crate::metadata::open_store().unwrap().lookup(&key);
+            if expected == "true" {
+                let body = hint.unwrap().take_body().into_string();
+                let hint: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(hint["reason"], "missing_readiness");
+            } else {
+                assert!(matches!(hint, Err(fastly::kv_store::KVStoreError::ItemNotFound)));
+            }
+        }
         assert_eq!(
             response.get_header_str("Cache-Control"),
             Some("private, no-store")

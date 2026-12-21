@@ -99,3 +99,30 @@ Public probes stream and close the response without retaining the body, but the 
 - Exit `3`: repair was skipped, excluded an in-progress account erasure, partially failed, or did not complete. Some earlier candidates may already have been soft-deleted.
 
 On exit `3`, retain the private file and inspect the aggregate `repairs` counters. `excluded_vanish_retry` means an affected account has in-progress erasure state or the hash remains discoverable through an affected account blob list; the hash must not be repaired here. Retry account erasure when its marker is present. Ordinary uploaded blobs also remain in account lists, so list-based exclusion is expected and requires out-of-band evidence plus a future coordinated repair mechanism rather than repeated repair attempts. Because the dedicated marker has no TTL, a permanently failing erasure intentionally remains excluded rather than allowing reconciliation to discard its retry state. A request whose only failure is marker cleanup safely repeats the already-idempotent completion path and retries that cleanup; do not delete an in-progress marker manually. `failed_vanish_retry_probe` means the safety check found changed or inconsistent metadata, malformed or inconsistent marker state, or could not read current metadata, reverse-reference, marker, or account-list state. Correct any service or authorization failure, then start again with a new read-only count-confirmation run. If current metadata remains non-active, investigate that lifecycle state separately; repeating reconciliation cannot make the candidate eligible. Repeating the repair command without a fresh first run is not recovery. Soft deletion is idempotent only through the admin API's current contract; verify the live aggregate result rather than assuming a retry completed previous work.
+
+## Correcting The Content Type Of A Verified MP4
+
+An original stored as `application/octet-stream` is served with that type even when
+its bytes are MP4. Apple playback can reject the original `.bin` URL, and
+Blossom cannot use the original as a fallback for a missing MP4 rendition.
+
+1. Verify the complete original against the candidate SHA-256 and byte count.
+   Use `ffprobe` to confirm the file is an MP4 container with a video stream.
+   The generic header and a renamed URL are insufficient evidence.
+2. Send `POST /admin/api/repair-mp4-type` to the trusted Blossom admin origin
+   with the admin bearer and a JSON body containing the verified `sha256` and
+   `size` in bytes. Use the approved credential manager and keep the target
+   and credentials out of logs.
+3. Verify the normal delivery URL with both a HEAD and a ranged GET. Each
+   should report `Content-Type: video/mp4`; the ranged request should
+   return HTTP 206 for a valid byte range. The original URL and hash are reused.
+
+The repair changes only the blob's stored media type and checks that the
+configured CDNs acknowledge targeted eviction. A purge error can follow a
+successful metadata update. Repeat the same request if that happens.
+Delivery responses with the generic type use `no-store` so a stale metadata
+read cannot refill a CDN cache. Verify from a fresh client because existing
+clients can retain a previously cached response. If a CDN still serves the
+generic type, allow the five-minute metadata cache TTL to pass, then repeat
+the same request and verify both responses again. Repeating the request
+retries the targeted purge even when the metadata is already correct.

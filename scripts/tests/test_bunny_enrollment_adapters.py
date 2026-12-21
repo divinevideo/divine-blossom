@@ -87,6 +87,53 @@ class AdapterTests(unittest.TestCase):
         self.assertIn('cursor=expired-cursor', http.calls[0][0][0])
         self.assertNotIn('cursor=', http.calls[1][0][0])
 
+    def test_catalog_metadata_overlays_transcode_state_with_generation_precedence(self):
+        class KeyedHTTP:
+            def __init__(self, responses):
+                self.responses = responses
+                self.calls = []
+            def request(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                for suffix, value in self.responses.items():
+                    if url.endswith(suffix):
+                        return value
+                return None
+
+        base = {
+            'sha256': PARENT, 'status': 'active', 'type': 'video/mp4', 'size': 100,
+            'transcode_status': 'pending', 'transcode_generation': 10,
+        }
+        overlay = {
+            'transcode_status': 'complete', 'transcode_generation': 20,
+            'transcode_attempt_count': 0, 'transcode_last_attempt_at': '2026-12-14T15:00:00Z',
+            'size': 250, 'dim': '720x720',
+        }
+        catalog = FastlyCatalog('fixture-store', 'fixture-token', http=KeyedHTTP({
+            'blob%3A' + PARENT: base,
+            'transcode%3Av1%3A' + PARENT: overlay,
+        }))
+        merged = catalog.metadata(PARENT)
+        self.assertEqual(merged['transcode_status'], 'complete')
+        self.assertEqual(merged['transcode_generation'], 20)
+        self.assertEqual(merged['size'], 250)
+        self.assertEqual(merged['dim'], '720x720')
+
+        # Newer inline generation (e.g. rolling deploy) beats an older overlay.
+        newer_base = dict(base, transcode_status='complete', transcode_generation=30)
+        catalog_newer = FastlyCatalog('fixture-store', 'fixture-token', http=KeyedHTTP({
+            'blob%3A' + PARENT: newer_base,
+            'transcode%3Av1%3A' + PARENT: overlay,
+        }))
+        kept = catalog_newer.metadata(PARENT)
+        self.assertEqual(kept['transcode_generation'], 30)
+        self.assertEqual(kept['size'], 100)
+
+        # Erased base (None / null) returns None without looking up the overlay.
+        erased_http = KeyedHTTP({'blob%3A' + PARENT: None})
+        catalog_erased = FastlyCatalog('fixture-store', 'fixture-token', http=erased_http)
+        self.assertIsNone(catalog_erased.metadata(PARENT))
+        self.assertEqual(len(erased_http.calls), 1)
+
     def test_admin_uses_only_canonical_https_and_turns_unknown_server_result_uncertain(self):
         http = HTTP({'result': 'ready'})
         api = BunnyAdmin('fixture-token', http=http)

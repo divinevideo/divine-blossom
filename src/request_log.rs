@@ -261,6 +261,35 @@ pub(crate) fn emit_transcode_cas_failure(
     eprintln!("[TRANSCODE_CAS_DIAGNOSTIC] {line}");
 }
 
+/// Failure-only counts for archive control-plane KV CAS loops: deliberately
+/// accepts no key, owner, hash, generation, payload, or provider error text.
+pub(crate) fn emit_archive_cas_failure(
+    route: &str,
+    pattern: Option<blossom_core::conditional_update::CasRetryPattern>,
+    conflicts: u32,
+    origin_reads: u32,
+    origin_errors: u32,
+    origin_unconfigured: u32,
+    budget_exhausted: bool,
+) {
+    let record = archive_cas_failure_record(
+        route,
+        pattern,
+        conflicts,
+        origin_reads,
+        origin_errors,
+        origin_unconfigured,
+        budget_exhausted,
+    );
+    let Ok(line) = serde_json::to_string(&record) else {
+        return;
+    };
+    if let Ok(mut endpoint) = Endpoint::try_from_name(ENDPOINT_NAME) {
+        let _ = endpoint.write_all(line.as_bytes());
+    }
+    eprintln!("[ARCHIVE_CAS_DIAGNOSTIC] {line}");
+}
+
 /// Counts each run of the stale-generation fallback (issue #427). Like the CAS failure
 /// record it accepts no key, generation, or payload.
 ///
@@ -326,6 +355,32 @@ fn transcode_cas_failure_record(
     })
 }
 
+fn archive_cas_failure_record(
+    route: &str,
+    pattern: Option<blossom_core::conditional_update::CasRetryPattern>,
+    conflicts: u32,
+    origin_reads: u32,
+    origin_errors: u32,
+    origin_unconfigured: u32,
+    budget_exhausted: bool,
+) -> serde_json::Value {
+    use blossom_core::conditional_update::CasRetryPattern;
+    serde_json::json!({
+        "schema": "divine.blossom.archive_cas_failure.v1",
+        "route": route,
+        "read_pattern": match pattern {
+            Some(CasRetryPattern::StaleRead) => "unchanged_generation",
+            Some(CasRetryPattern::Contended) => "changed_generation",
+            None => "unobserved",
+        },
+        "conflicts": conflicts,
+        "origin_reads": origin_reads,
+        "origin_errors": origin_errors,
+        "origin_unconfigured": origin_unconfigured,
+        "budget_exhausted": budget_exhausted,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +428,56 @@ mod tests {
         let admission = transcode_cas_failure_record("transcode_admission", None, 1, 0, 0, 1);
         assert_eq!(admission["read_pattern"], "unobserved");
         assert_eq!(admission["route"], "transcode_admission");
+    }
+
+    #[test]
+    fn archive_cas_diagnostic_records_static_counts_and_budget_exhaustion() {
+        use blossom_core::conditional_update::CasRetryPattern;
+        let exhausted = archive_cas_failure_record(
+            "archive_owner_list",
+            None,
+            1,
+            0,
+            1,
+            0,
+            true,
+        );
+        assert_eq!(
+            exhausted,
+            serde_json::json!({
+                "schema": "divine.blossom.archive_cas_failure.v1",
+                "route": "archive_owner_list",
+                "read_pattern": "unobserved",
+                "conflicts": 1,
+                "origin_reads": 0,
+                "origin_errors": 1,
+                "origin_unconfigured": 0,
+                "budget_exhausted": true,
+            })
+        );
+        let stale = archive_cas_failure_record(
+            "archive_owner_list",
+            Some(CasRetryPattern::StaleRead),
+            5,
+            4,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(stale["read_pattern"], "unchanged_generation");
+        assert_eq!(stale["budget_exhausted"], false);
+        assert_eq!(
+            archive_cas_failure_record(
+                "archive_owner_list",
+                Some(CasRetryPattern::Contended),
+                3,
+                2,
+                0,
+                0,
+                false,
+            )["read_pattern"],
+            "changed_generation"
+        );
     }
 
     #[test]

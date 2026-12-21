@@ -449,7 +449,8 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
     ],
     [`refs:${"c".repeat(64)}`, JSON.stringify([coOwner])],
     [`quarantine:v1:${badQuarHash}`, JSON.stringify({ version: 2, holds: {} })],
-    [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash, ...bulkHashes])],
+    [`list:${OWNER}`, JSON.stringify([kvHash, tombHash, quarHash, nullFenceHash])],
+    [`archive-list:v1:${OWNER}`, JSON.stringify([kvHash, ...bulkHashes])],
   ]);
   for (const [i, bh] of bulkHashes.entries()) {
     kvStore.set(

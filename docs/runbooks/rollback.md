@@ -266,7 +266,10 @@ and drain in-flight runs so CI cannot overwrite the rollback:
    versions before continuing).
 
 3. Restore Compute first so new Compute metadata stops before any non-stripping
-   outer VCL is restored:
+   outer VCL is restored. If `transcode_overlay_writes_enabled=true` has been
+   used in production, keep an overlay-read-aware Compute version active (or
+   set `transcode_overlay_writes_enabled=false` on that version) so overlay-only
+   transcode completions remain visible to descriptor generation:
 
    ```bash
    envchain fastly-global fastly service version activate \

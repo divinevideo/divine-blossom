@@ -9,6 +9,7 @@ docs/runbooks/b2-original-sync.md.
 import argparse
 import base64
 from collections import Counter
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import http.client
@@ -16,10 +17,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -449,10 +452,13 @@ class State:
             "SELECT hash FROM demand_queue WHERE available_at<=? ORDER BY available_at,hash LIMIT ?",
             (int(time.time()) if now is None else now, limit))]
 
-    def defer_demand(self, key, now=None):
+    def defer_demand(self, key, now=None, *, locked=False):
+        # A closed gate needs operator reconciliation. Keep it queued, but
+        # spend fewer of the minute job's limited slots rechecking it.
+        delay = 3600 if locked else 300
         with self.db:
             self.db.execute("UPDATE demand_queue SET available_at=? WHERE hash=?",
-                            ((int(time.time()) if now is None else now) + 300, key))
+                            ((int(time.time()) if now is None else now) + delay, key))
 
     def finish_demand(self, key):
         with self.db:
@@ -510,8 +516,10 @@ class State:
 
 
 class Worker:
-    def __init__(self, source, destination, kv, state, *, max_object_bytes, chunk_bytes, max_spool_bytes):
+    def __init__(self, source, destination, kv, state, *, max_object_bytes, chunk_bytes, max_spool_bytes,
+                 demand_scratch_dir=None):
         self.source, self.destination, self.kv, self.state = source, destination, kv, state
+        self.demand_scratch_dir = demand_scratch_dir
         self.max_object_bytes = max_object_bytes
         self.chunk_bytes, self.max_spool_bytes = chunk_bytes, max_spool_bytes
         self.metrics = Counter()
@@ -580,6 +588,10 @@ class Worker:
                 self.release_copy(key, attempt)
 
     def process(self, key, budget, reconcile=False):
+        with ExitStack() as staging:
+            return self._process(key, budget, reconcile, staging)
+
+    def _process(self, key, budget, reconcile, staging):
         if not HEX.fullmatch(key):
             return "ignored"
         generation, size, ready = self.state.row(key)
@@ -600,10 +612,30 @@ class Worker:
             if not invalidated:
                 return "changed"
             return self.observe("policy_read", demand_policy, self.kv, key) if reconcile else "blocked"
+        archive = meta.get("archive_storage")
+        # An unfinished local download would reserve the only partial-file
+        # slot indefinitely after this key becomes ineligible. Keep the queue,
+        # remote readiness and append-only attempt evidence intact.
+        def discard_partial(result):
+            self.state.spool(key).unlink(missing_ok=True)
+            return result
+
+        if archive is not None and not isinstance(archive, dict):
+            return discard_partial("changed")
+        # Archive originals share the canonical upload bucket. A finalize
+        # notification or inventory scan alone must never promote one to B2.
+        # The same_inputs check under the copy gate rechecks this exact receipt.
+        if archive and "provider" in archive:
+            if archive["provider"] != "gcs" or archive.get("bucket") != self.source.bucket:
+                return discard_partial("changed")
+            if not reconcile:
+                return discard_partial("ignored")
         info = self.observe("source_head", self.source.head, key)
         same_inputs = lambda: self.observe("policy_read", approved_metadata, self.kv, key) == meta and self.observe("source_head", self.source.head, key) == info
         if info is None:
             return "missing" if self.invalidate(key, observed=observed, allowed=same_inputs) else "changed"
+        if archive and archive.get("provider") == "gcs" and archive.get("file_id") != info["generation"]:
+            return discard_partial("changed")
         if info["size"] <= 0 or info["size"] > self.max_object_bytes:
             return "oversized" if self.invalidate(key, observed=observed, allowed=same_inputs) else "changed"
         if type(meta.get("size")) is not int or meta["size"] != info["size"]:
@@ -646,8 +678,26 @@ class Worker:
         if offset > size:
             path.unlink()
             offset = 0
-        parts = list(self.state.directory.glob("*.part"))
-        spool_bytes = sum(part.stat().st_size for part in parts)
+        if reconcile and self.demand_scratch_dir is not None:
+            # The durable spool can be full of uncertain attempts. Keep any
+            # valid prefix there until success and fetch only the missing tail.
+            # A complete file can be verified and uploaded in place.
+            if offset < size:
+                if budget.remaining < 3 * size - offset:
+                    return "pending"
+                scratch = staging.enter_context(tempfile.TemporaryDirectory(dir=self.demand_scratch_dir))
+                temporary = Path(scratch) / "original"
+                if offset:
+                    shutil.copyfile(path, temporary)
+                path = temporary
+                self.metrics["demand_scratch_staged"] += 1
+            # This job has a dedicated one-object workspace. Other durable
+            # downloads consume no space in it and are never removed for room.
+            parts = []
+            spool_bytes = offset
+        else:
+            parts = list(self.state.directory.glob("*.part"))
+            spool_bytes = sum(part.stat().st_size for part in parts)
         others = [part for part in parts if part != path]
         if offset == 0:
             if self.max_spool_bytes - spool_bytes < size:
@@ -905,7 +955,8 @@ class Worker:
                     if result in ("ready", "missing", "oversized", "ignored", "terminal"):
                         self.state.finish_demand(key)
                     else:
-                        self.state.defer_demand(key)
+                        self.state.defer_demand(key, locked=(demand_only and self.demand_scratch_dir is not None
+                                                             and result == "locked"))
                 self.state.checked(key)
         for lane, table, age_column in [("demand", "demand_queue", "created_at"),
                                          ("notification", "upload_queue", "created_at")]:
@@ -916,6 +967,9 @@ class Worker:
         report["history_known"] = count
         oldest = self.state.db.execute("SELECT MIN(CASE WHEN checked_at>0 THEN checked_at ELSE first_seen END) FROM object_age").fetchone()[0]
         report["history_oldest_seconds"] = max(0, now - oldest) if oldest is not None else 0
+        if demand_only:
+            report["demand_gate_waiting"] = self.state.db.execute(
+                "SELECT COUNT(*) FROM demand_queue JOIN gate_backoff USING(hash)").fetchone()[0]
         report["spool_bytes"] = sum(p.stat().st_size for p in self.state.directory.glob("*.part"))
         report["transfer_bytes_reserved"] = budget.used
         report.update(self.metrics)
@@ -1377,6 +1431,8 @@ def main(argv=None):
     parser.add_argument("--notification-subscription", help="Dedicated GCS OBJECT_FINALIZE subscription; disabled by default")
     parser.add_argument("--demand-intake", action="store_true", help="Intake bounded demand hints; disabled by default. Committed demand is processed even when intake is off.")
     parser.add_argument("--demand-only", action="store_true", help="Process demand only, without source listing or history; requires --demand-intake and excludes upload notifications")
+    parser.add_argument("--demand-scratch-dir", type=Path,
+                        help="Separate per-job volume for one fresh demand download, requires --demand-only")
     parser.add_argument("--released-parent-gates", action="store_true", help="Use reviewed shared-gate CAS protocol; disabled until all consumers/writers are compatible and legacy releases drained")
     parser.add_argument("--max-pending-demand", type=int, default=10000)
     parser.add_argument("--discovery-limit", type=int, help="Source names discovered per pass (1..1000); defaults to max-objects")
@@ -1404,6 +1460,14 @@ def main(argv=None):
         parser.error("demand scheduling needs one object slot per configured lane")
     if args.demand_only and (not args.demand_intake or args.notification_subscription):
         parser.error("demand-only requires --demand-intake and excludes upload notifications")
+    if args.demand_scratch_dir is not None:
+        if not args.demand_only or args.max_bytes < 3 * args.max_object_bytes:
+            parser.error("demand scratch requires demand-only and a complete read, upload and verification budget")
+        scratch = args.demand_scratch_dir.resolve()
+        state_root = args.state_dir.resolve()
+        if (not scratch.is_dir() or scratch.is_relative_to(state_root)
+                or state_root.is_relative_to(scratch)):
+            parser.error("demand scratch requires a separate existing directory")
     os.umask(0o077)
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (args.state_dir / "worker.lock").open("a") as lock:
@@ -1427,7 +1491,7 @@ def main(argv=None):
                         B2Destination(args.destination_bucket, client),
                         FastlyKV(args.kv_store_id, os.environ["FASTLY_API_TOKEN"], released_parent_gates=args.released_parent_gates), state,
                         max_object_bytes=args.max_object_bytes, chunk_bytes=args.chunk_bytes,
-                        max_spool_bytes=args.max_spool_bytes)
+                        max_spool_bytes=args.max_spool_bytes, demand_scratch_dir=args.demand_scratch_dir)
             notifications = None
             if args.notification_subscription:
                 bound = state.setting("notification_subscription")
