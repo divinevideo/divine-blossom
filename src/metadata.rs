@@ -2048,6 +2048,72 @@ pub fn invalidate_metadata_cache(hash: &str) {
     let _ = simple_cache::purge(cache_key);
 }
 
+/// Correct the MIME of a previously verified MP4 without replacing any other
+/// field or recreating metadata that has since been erased.
+pub(crate) fn repair_mp4_type(hash: &str, verified_size: u64) -> Result<bool> {
+    let key = format!("{BLOB_PREFIX}{hash}");
+    let operation = "MP4 MIME repair";
+    let changed = with_json_store_io(
+        &key,
+        operation,
+        JsonRead::OriginPreferred,
+        None,
+        None,
+        |lookup, write, _| {
+            update_json_conditionally_with_io(
+                5,
+                operation,
+                |current| Ok(mp4_type_repair(current, hash, verified_size)),
+                lookup,
+                write,
+            )
+        },
+    )??;
+    simple_cache::purge_with_opts(
+        format!("meta:{hash}"),
+        simple_cache::PurgeOptions::global_scope(),
+    )
+    .map_err(|error| BlossomError::MetadataError(format!("Failed to purge blob metadata: {error}")))?;
+    Ok(changed)
+}
+
+fn mp4_type_repair(
+    current: Option<serde_json::Value>,
+    hash: &str,
+    verified_size: u64,
+) -> ConditionalJsonMutation<serde_json::Value, Result<bool>> {
+    use ConditionalJsonMutation::{Complete, Write};
+
+    let Some(mut blob) = current.filter(serde_json::Value::is_object) else {
+        return Complete(Err(BlossomError::NotFound("Blob not found".into())));
+    };
+    if !matches!(
+        blob["status"].as_str(),
+        Some("active" | "pending" | "restricted" | "age_restricted")
+    ) {
+        return Complete(Err(BlossomError::NotFound("Blob not found".into())));
+    }
+    if blob["sha256"].as_str() != Some(hash) || blob["size"].as_u64() != Some(verified_size) {
+        return Complete(Err(BlossomError::Conflict(
+            "Verified hash or size does not match stored blob metadata".into(),
+        )));
+    }
+    match blob["type"].as_str() {
+        Some("video/mp4") => Complete(Ok(false)),
+        Some("application/octet-stream") => {
+            blob["type"] = serde_json::json!("video/mp4");
+            Write {
+                value: blob,
+                result: Ok(true),
+                time_to_live: None,
+            }
+        }
+        _ => Complete(Err(BlossomError::Conflict(
+            "Only application/octet-stream can be corrected to video/mp4".into(),
+        ))),
+    }
+}
+
 /// Preserve existing inline transcode lifecycle state (at the same or newer
 /// generation, including callback-updated size and dimensions) when an ordinary
 /// full-record `blob:<hash>` write without an intentional transcode mutation
@@ -2142,6 +2208,13 @@ fn put_blob_metadata_with_observed_transcode_io(
                     // A delayed webhook or duplicate upload cannot upgrade legacy
                     // media or erase an archive restriction recorded after its read.
                     next.video_encoding_allowed &= existing.video_encoding_allowed;
+                    // A writer holding the old generic descriptor must not
+                    // undo a verified MP4 correction.
+                    if next.mime_type == "application/octet-stream"
+                        && existing.mime_type == "video/mp4"
+                    {
+                        next.mime_type = existing.mime_type.clone();
+                    }
                     if existing.archive_storage.is_some() {
                         next.archive_storage = existing.archive_storage.clone();
                     }
@@ -5535,6 +5608,82 @@ mod tests {
         vanish_in_progress_key, StatusUpdateOutcome, VanishAuditState,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn mp4_type_repair_preserves_every_other_field() {
+        use blossom_core::conditional_update::ConditionalJsonMutation::{Complete, Write};
+
+        let hash = "a".repeat(64);
+        let original = serde_json::json!({
+            "sha256": hash,
+            "size": 1234,
+            "type": "application/octet-stream",
+            "status": "age_restricted",
+            "video_encoding_allowed": false,
+            "transcode_error_code": "archive_remux_incompatible",
+            "other_metadata": {"keep": true}
+        });
+        let Write { value, result, .. } =
+            super::mp4_type_repair(Some(original.clone()), &hash, 1234)
+        else {
+            panic!("expected a write for a verified MP4 mislabeled as generic");
+        };
+        assert!(result.unwrap());
+        let mut expected = original;
+        expected["type"] = serde_json::json!("video/mp4");
+        assert_eq!(value, expected);
+        assert!(matches!(
+            super::mp4_type_repair(Some(value), &hash, 1234),
+            Complete(Ok(false))
+        ));
+    }
+
+    #[test]
+    fn mp4_type_repair_rejects_wrong_size_other_formats_and_erased_blobs() {
+        use blossom_core::conditional_update::ConditionalJsonMutation::Complete;
+        use crate::error::BlossomError;
+
+        let hash = "b".repeat(64);
+        let mut blob = serde_json::json!({
+            "sha256": hash,
+            "size": 987,
+            "type": "application/octet-stream",
+            "status": "active"
+        });
+        assert!(matches!(
+            super::mp4_type_repair(Some(blob.clone()), &hash, 988),
+            Complete(Err(BlossomError::Conflict(_)))
+        ));
+        blob["type"] = serde_json::json!("audio/mp4");
+        assert!(matches!(
+            super::mp4_type_repair(Some(blob), &hash, 987),
+            Complete(Err(BlossomError::Conflict(_)))
+        ));
+        assert!(matches!(
+            super::mp4_type_repair(Some(serde_json::Value::Null), &hash, 987),
+            Complete(Err(BlossomError::NotFound(_)))
+        ));
+    }
+
+    #[test]
+    fn mp4_type_repair_survives_stale_full_metadata_writes() {
+        let mut stale = status_fixture();
+        stale.mime_type = "application/octet-stream".into();
+        let mut repaired = stale.clone();
+        repaired.mime_type = "video/mp4".into();
+        let updated = super::put_blob_metadata_with_io(
+            &stale,
+            &mut || Ok(Some((serde_json::to_string(&repaired).unwrap(), 5))),
+            &mut |json, generation, _| {
+                assert_eq!(generation, Some(5));
+                let written: crate::blossom::BlobMetadata = serde_json::from_str(&json).unwrap();
+                assert_eq!(written.mime_type, "video/mp4");
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.mime_type, "video/mp4");
+    }
 
     fn fallback_io<'a, 'b>(
         confirm: &'b mut super::JsonConfirm<'a>,

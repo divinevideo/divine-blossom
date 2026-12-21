@@ -15,6 +15,66 @@ fn metadata(hash: &str, status: &str, transcode: &str) {
 }
 
 #[test]
+#[ignore = "requires local synthetic metadata and media origin"]
+fn hls_alias_mp4_type_repair_restores_original_and_quality_fallback() {
+    crate::storage::with_uncached_storage_for_test(|| {
+        let hash = "1".repeat(64);
+        let blob: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": hash, "size": 14, "type": "application/octet-stream",
+            "uploaded": "2026-01-01T00:00:00Z", "owner": "b".repeat(64),
+            "status": "active", "transcode_status": "failed"
+        }))
+        .unwrap();
+        put_blob_metadata(&blob).unwrap();
+
+        let original = format!("https://media.example.test/{hash}.bin");
+        let range = |url: &str| {
+            let mut request = Request::get(url);
+            request.set_header("Range", "bytes=0-3");
+            response(request)
+        };
+        assert_eq!(
+            response(Request::head(&original)).get_header_str("Content-Type"),
+            Some("application/octet-stream")
+        );
+        let mut before = range(&original);
+        assert_eq!(before.get_status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            before.get_header_str("Content-Type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(before.take_body_bytes(), b"orig");
+
+        let repair = || {
+            let mut request = Request::post("https://media.example.test/admin/api/repair-mp4-type");
+            request.set_header("Authorization", "Bearer synthetic-admin-token");
+            request.set_body(serde_json::json!({"sha256": hash, "size": 14}).to_string());
+            let mut reply = response(request);
+            let status = reply.get_status();
+            let body = reply.take_body_str();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        assert_eq!(repair()["changed"], true);
+        let head = response(Request::head(&original));
+        assert_eq!(head.get_status(), StatusCode::OK);
+        assert_eq!(head.get_header_str("Content-Type"), Some("video/mp4"));
+        let mut after = range(&original);
+        assert_eq!(after.get_status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(after.get_header_str("Content-Type"), Some("video/mp4"));
+        assert_eq!(after.get_header_str("Content-Range"), Some("bytes 0-3/14"));
+        assert_eq!(after.take_body_bytes(), b"orig");
+
+        let variant = format!("https://media.example.test/{hash}/720p.mp4");
+        let mut fallback = range(&variant);
+        assert_eq!(fallback.get_status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(fallback.get_header_str("Content-Type"), Some("video/mp4"));
+        assert_eq!(fallback.take_body_bytes(), b"orig");
+        assert_eq!(repair()["changed"], false);
+    });
+}
+
+#[test]
 #[ignore = "requires local synthetic metadata and HLS origin"]
 fn hls_alias_relative_playlist_http_contract() {
     let hash = "a".repeat(64);

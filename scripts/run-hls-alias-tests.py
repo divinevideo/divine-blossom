@@ -59,6 +59,7 @@ class Origin(BaseHTTPRequestHandler):
             prefix + "segment_0.ts": b"segment-bytes",
             prefix + "stream_480p.mp4": b"segment-bytes",
             f"/hls-test/{'9' * 64}": b"original-video",
+            f"/hls-test/{'1' * 64}": b"original-video",
             f"/hls-test/{'7' * 64}": b"original-video",
             f"/hls-test/{'6' * 64}/hls/stream_480p.ts": b"segment-bytes",
             PROVENANCE_PREFIX + "master.m3u8": master,
@@ -132,7 +133,7 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     "cargo", "test", "--locked", "--target", "wasm32-wasip1", "--bin", "fastly-blossom",
                     "hls_alias_", "--", "--ignored", "--nocapture"],
                     cwd=repo, env=env, capture_output=True, text=True, timeout=900)
-                if result.returncode or "test result: ok. 5 passed; 0 failed; 0 ignored;" not in result.stdout:
+                if result.returncode or "test result: ok. 6 passed; 0 failed; 0 ignored;" not in result.stdout:
                     raise RuntimeError(result.stdout + result.stderr)
                 prefix = f"/hls-test/{'a' * 64}/hls/"
                 provenance = [(PROVENANCE_PREFIX + "master.m3u8", None),
@@ -144,6 +145,8 @@ blossom_secrets = [{{key="admin_token",data="synthetic-admin-token"}},{{key="gcs
                     (prefix + "stream_480p.mp4", "bytes=0-3"),
                     (f"/hls-test/{'c' * 64}/hls/master.m3u8", None),
                     (f"/hls-test/{'f' * 64}/hls/master.m3u8", None),
+                    (f"/hls-test/{'1' * 64}", "bytes=0-3"),
+                    (f"/hls-test/{'1' * 64}/hls/stream_720p.mp4", "bytes=0-3"),
                     (f"/hls-test/{'9' * 64}/hls/stream_480p.mp4", None),
                     (f"/hls-test/{'9' * 64}/hls/stream_480p.mp4", "bytes=0-3"),
                     (f"/hls-test/{'9' * 64}", None),
