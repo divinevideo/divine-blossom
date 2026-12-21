@@ -436,6 +436,7 @@ fn route_request(req: Request) -> Result<Response> {
             admin::handle_admin_blob_detail(req, hash)
         }
         (Method::POST, "/admin/api/moderate") => admin::handle_admin_moderate_action(req),
+        (Method::POST, "/admin/api/repair-mp4-type") => admin::handle_repair_mp4_type(req),
         (_, "/admin/api/b2-cdn-purge/drain") => {
             b2_cdn_purge::handle_drain(req, storage::invalidate_b2_cdn)
         }
@@ -8250,14 +8251,21 @@ fn add_derivative_cache_headers(resp: &mut Response, hash: &str) {
     apply_cache_headers(resp, &mutable_derivative_cache_headers(hash));
 }
 
-/// Apply the moderation-status cache policy to a blob response. `None` (no
-/// metadata) fails closed to the private policy so no caller can silently hand
-/// out an immutable public copy for content whose status is unknown.
+/// Apply the delivery cache policy to a blob response. Generic MIME can be
+/// corrected after publish, so a stale KV read must never refill an immutable
+/// delivery entry with the generic header.
 fn add_blob_response_cache_headers(resp: &mut Response, hash: &str, status: Option<BlobStatus>) {
-    let policy = status
-        .map(blob_cache_policy)
-        .unwrap_or(BlobCachePolicy::PrivateNoStore);
+    let policy = match (status, has_generic_blob_mime(resp)) {
+        (Some(status), false) => blob_cache_policy(status),
+        _ => BlobCachePolicy::PrivateNoStore,
+    };
     apply_cache_headers(resp, &cache_headers_for_policy(policy, hash));
+}
+
+fn has_generic_blob_mime(response: &Response) -> bool {
+    response
+        .get_header_str("Content-Type")
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
 }
 
 /// Cache headers for authenticated or admin-only content that must not be
@@ -8842,6 +8850,16 @@ mod tests {
 
     // divine-upload-server#52: the upload server can require Blossom's
     // service token on /thumbnail/<hash>.
+    #[test]
+    fn generic_blob_mime_is_not_cached_by_delivery() {
+        let mut response = Response::from_status(StatusCode::PARTIAL_CONTENT);
+        response.set_header("Content-Type", "application/octet-stream");
+        add_blob_response_cache_headers(&mut response, "abc123", Some(BlobStatus::Active));
+        assert_eq!(response.get_header_str("Cache-Control"), Some("private, no-store"));
+        assert_eq!(response.get_header_str("Surrogate-Control"), Some("no-store"));
+        assert_eq!(response.get_header_str("Surrogate-Key"), Some("abc123"));
+    }
+
     #[test]
     fn upload_thumbnail_request_sends_no_service_token_without_one() {
         let req = super::upload_thumbnail_request(&"a".repeat(64), None, None);

@@ -18,6 +18,7 @@ use fastly::http::{header, Method, StatusCode};
 use fastly::kv_store::KVStore;
 use fastly::{Request, Response};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 /// KV store name for sessions
 const SESSION_KV_STORE: &str = "blossom_metadata";
@@ -118,6 +119,53 @@ pub fn validate_bearer_token_against_secret_keys(provided: &str, keys: &[&str]) 
     Err(BlossomError::Forbidden("Invalid bearer token".into()))
 }
 
+/// Correct the descriptor of an original an operator has verified as MP4.
+pub(crate) fn handle_repair_mp4_type(mut req: Request) -> Result<Response> {
+    let token = extract_bearer_token(&req)
+        .ok_or_else(|| BlossomError::AuthRequired("Admin authentication required".into()))?;
+    validate_bearer_token_against_secret_keys(&token, &["admin_token"])?;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Repair {
+        sha256: String,
+        size: u64,
+    }
+
+    let mut body = Vec::new();
+    req.take_body()
+        .take(513)
+        .read_to_end(&mut body)
+        .map_err(|_| BlossomError::BadRequest("Invalid repair request".into()))?;
+    if body.len() > 512 {
+        return Err(BlossomError::BadRequest(
+            "Repair request exceeds 512 bytes".into(),
+        ));
+    }
+    let repair: Repair = serde_json::from_slice(&body)
+        .map_err(|_| BlossomError::BadRequest("Expected sha256 and size".into()))?;
+    validate_sha256_format(&repair.sha256)?;
+    if repair.size == 0 {
+        return Err(BlossomError::BadRequest("Size must be positive".into()));
+    }
+
+    let hash = repair.sha256.to_ascii_lowercase();
+    let changed = crate::metadata::repair_mp4_type(&hash, repair.size)?;
+    // Retry the purge even when an earlier request already changed the record.
+    crate::storage::purge_blob_delivery_headers(&hash)?;
+    let mut response = json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "sha256": hash,
+            "type": "video/mp4",
+            "changed": changed,
+            "cache_invalidation": "acknowledged"
+        }),
+    )?;
+    crate::add_no_cache_headers(&mut response);
+    Ok(response)
+}
+
 /// Extract session token from Cookie header
 fn get_session_cookie(req: &Request) -> Option<String> {
     req.get_header(header::COOKIE)
@@ -140,6 +188,15 @@ mod tests {
     use fastly::http::header;
     use fastly::http::StatusCode;
     use fastly::{Request, Response};
+
+    #[test]
+    fn mp4_type_repair_requires_admin_bearer() {
+        let request = Request::post("https://media.divine.video/admin/api/repair-mp4-type");
+        assert!(matches!(
+            crate::handle_request(request),
+            Err(crate::error::BlossomError::AuthRequired(_))
+        ));
+    }
 
     #[test]
     fn extracts_admin_session_cookie_from_cookie_header() {

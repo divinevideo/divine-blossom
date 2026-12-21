@@ -3782,6 +3782,30 @@ fn wait_b2_cdn_purge_interval() -> Result<()> {
     Ok(())
 }
 
+/// Purge the cached headers for an original. A MIME correction does not revoke
+/// delivery eligibility, so this path leaves existing delivery copies in place.
+pub(crate) fn purge_blob_delivery_headers(hash: &str) -> Result<()> {
+    let hashes = [hash.to_owned()];
+    let fastly = (|| {
+        let include_b2_hosts = crate::b2_cdn_purge::fastly_configured()?;
+        let token = get_secret("fastly_api_token")?;
+        invalidate_fastly_cdn(&hashes, include_b2_hosts, token.trim(), None)
+    })();
+    let bunny_delivery = (|| {
+        if bunny_delivery_configured()? {
+            invalidate_bunny_delivery(&hashes, &bunny_delivery_purge_targets()?)?;
+        }
+        Ok(())
+    })();
+    let bunny_pilot = (|| {
+        if bunny_pilot_configured()? && bunny_pilot_enrolled(hash)? {
+            purge_bunny_pilot_hosts(&hashes, &bunny_pilot_hosts()?)?;
+        }
+        Ok(())
+    })();
+    fastly.and(bunny_delivery).and(bunny_pilot)
+}
+
 /// Retain legacy best-effort behavior until production CDN mode is enabled.
 pub(crate) fn purge_policy_cache(hash: &str) -> Result<()> {
     if b2_cdn_invalidation_enabled() { invalidate_b2_cdn(&[hash.to_string()]) }
