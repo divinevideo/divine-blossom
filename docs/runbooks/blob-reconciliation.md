@@ -118,8 +118,9 @@ Blossom cannot use the original as a fallback for a missing MP4 rendition.
    return HTTP 206 for a valid byte range. The original URL and hash are reused.
 
 The repair changes only the blob's stored media type and requests cache
-invalidation. Verify from a fresh client because existing clients can retain
-a previously cached response. If a CDN still serves the generic type, allow
+invalidation. Delivery responses with the generic type are served with
+`no-store` so a stale metadata read cannot refill a CDN cache. Verify from a
+fresh client because existing clients can retain a previously cached response. If a CDN still serves the generic type, allow
 at least the five-minute metadata cache TTL to pass, then repeat the same
 request and verify both responses again. Repeating the request retries the
 targeted purge even when the metadata is already correct.

@@ -43,6 +43,7 @@ fn hls_alias_mp4_type_repair_restores_original_and_quality_fallback() {
             before.get_header_str("Content-Type"),
             Some("application/octet-stream")
         );
+        assert_eq!(before.get_header_str("Surrogate-Control"), Some("no-store"));
         assert_eq!(before.take_body_bytes(), b"orig");
 
         let repair = || {
