@@ -21,6 +21,15 @@ from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parent.parent
 SECRET = "synthetic-camera-proof"
+# The app's proof headers, by their name in the log.
+PROOF_HEADERS = {
+    "c2pa": "X-ProofMode-C2PA",
+    "signature": "X-ProofMode-Signature",
+    "public_key": "X-ProofMode-PublicKey",
+    "attestation": "X-ProofMode-Attestation",
+    "manifest": "X-ProofMode-Manifest",
+}
+PROOF_VALUE = "synthetic-proof-value"
 
 # BIP-340 signing with a synthetic key, enough for Nostr upload authorization.
 P = 2**256 - 2**32 - 977
@@ -144,15 +153,17 @@ class Upload:
     """One upload of its own bytes, so no upload meets another one's record."""
 
     ROUTES = {
-        "proxied direct upload": ("video/mp4", "direct_put"),
-        "inline direct upload": ("application/octet-stream", "direct_put"),
-        "resumable completion": ("video/quicktime", "resumable_complete"),
-        "mirror": ("video/quicktime", "mirror"),
+        "proxied direct upload": ("video/mp4", "direct_put", set(PROOF_HEADERS)),
+        "inline direct upload": ("application/octet-stream", "direct_put", {"attestation"}),
+        "resumable completion": (
+            "video/quicktime", "resumable_complete", {"c2pa", "signature", "public_key"},
+        ),
+        "mirror": ("video/quicktime", "mirror", set()),
     }
 
     def __init__(self, route, transcoder=202, fails=False):
         self.route, self.transcoder, self.fails = route, transcoder, fails
-        self.declared_type, self.logged_route = self.ROUTES[route]
+        self.declared_type, self.logged_route, self.proof = self.ROUTES[route]
         name = f"{route}/{transcoder}/{fails}".ljust(64).encode()
         self.media = b"\x00\x00\x00\x18ftypmp42" + name
         self.hash = hashlib.sha256(self.media).hexdigest()
@@ -174,6 +185,7 @@ class Upload:
         request = Request(base + path, method=method, data=body, headers={
             "Host": "media.divine.video", "Content-Type": content_type,
             "Authorization": authorization(),
+            **{PROOF_HEADERS[name]: PROOF_VALUE for name in self.proof},
         })
         try:
             with urlopen(request, timeout=15) as response:
@@ -321,10 +333,15 @@ def main():
             assert request == {
                 "hash": upload.hash, "declared_type": upload.declared_type,
                 "upload_route": upload.logged_route,
+                "claimed_unverified_proof_headers": {
+                    name: name in upload.proof for name in PROOF_HEADERS
+                },
             }, (case, request)
             headers = {key.lower(): value for key, value in headers.items()}
             assert headers["x-divine-camera-proof-secret"] == SECRET, case
-            assert PUBKEY not in json.dumps([headers, request]), "names the uploader"
+            sent = json.dumps([headers, request])
+            assert PUBKEY not in sent, "names the uploader"
+            assert PROOF_VALUE not in sent, "passes on a proof header's value"
         print("PASS camera proof leaves every upload answer untouched", flush=True)
         services.shutdown()
 

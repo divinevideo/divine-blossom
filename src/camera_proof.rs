@@ -6,7 +6,7 @@
 //! it can be sent again for any hash. See `docs/runbooks/camera-proof-log.md`.
 
 use crate::request_bindings;
-use fastly::http::{HeaderValue, StatusCode};
+use fastly::http::{HeaderValue, Method, StatusCode};
 use fastly::{Request, Response};
 use std::cell::RefCell;
 
@@ -16,6 +16,19 @@ const SECRET_KEY: &str = "camera_proof_secret";
 const SECRET_HEADER: &str = "x-divine-camera-proof-secret";
 /// The second attempt covers a transcoder instance that was still starting.
 const ATTEMPTS: usize = 2;
+
+/// The proof headers the app can send with an upload, by their name in the log.
+const PROOF_HEADERS: [(&str, &str); 5] = [
+    ("c2pa", "x-proofmode-c2pa"),
+    ("signature", "x-proofmode-signature"),
+    ("public_key", "x-proofmode-publickey"),
+    ("attestation", "x-proofmode-attestation"),
+    ("manifest", "x-proofmode-manifest"),
+];
+
+/// Which of `PROOF_HEADERS` a request carried. Yes or no only: the values can
+/// identify a device or a person, and nobody has verified them.
+pub(crate) type ClaimedProof = [bool; PROOF_HEADERS.len()];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -38,6 +51,7 @@ struct StoredUpload {
     hash: String,
     declared_type: String,
     route: Route,
+    claimed_proof: Option<ClaimedProof>,
     secret_readable: bool,
 }
 
@@ -53,15 +67,24 @@ pub(crate) fn note(hash: &str, declared_type: &str, route: Route) {
         hash: hash.to_owned(),
         declared_type: declared_type.to_owned(),
         route,
+        claimed_proof: None,
         secret_readable: false,
     }));
 }
 
+/// Look at the proof headers before a handler consumes the request. `None` for
+/// methods that cannot upload.
+pub(crate) fn claimed_proof(request: &Request) -> Option<ClaimedProof> {
+    matches!(*request.get_method(), Method::PUT | Method::POST)
+        .then(|| PROOF_HEADERS.map(|(_, header)| request.contains_header(header)))
+}
+
 /// Keep the noted upload only if its request succeeded. Runs before the client
 /// is answered, so it only looks at what the request already knows.
-pub(crate) fn settle(response: &Response) {
+pub(crate) fn settle(response: &Response, claimed_proof: Option<ClaimedProof>) {
     let stored = STORED.take().filter(|_| response.get_status().is_success());
     STORED.set(stored.map(|upload| StoredUpload {
+        claimed_proof,
         // Compute limits the secrets one request may read.
         secret_readable: request_bindings::can_read_secret(SECRET_KEY),
         ..upload
@@ -110,6 +133,13 @@ pub(crate) fn finish() {
 /// Carries no uploader identity, so none can reach the log.
 fn request(upload: &StoredUpload, secret: &HeaderValue) -> Request {
     let host = crate::CLOUD_RUN_TRANSCODER_HOST;
+    let claimed_proof = upload.claimed_proof.map(|claimed| {
+        PROOF_HEADERS
+            .iter()
+            .zip(claimed)
+            .map(|((name, _), present)| (name.to_string(), present.into()))
+            .collect::<serde_json::Map<_, _>>()
+    });
     Request::post(format!("https://{host}/camera-proof"))
         .with_header("Host", host)
         .with_header("Content-Type", "application/json")
@@ -119,6 +149,7 @@ fn request(upload: &StoredUpload, secret: &HeaderValue) -> Request {
                 "hash": upload.hash,
                 "declared_type": upload.declared_type,
                 "upload_route": upload.route.as_str(),
+                "claimed_unverified_proof_headers": claimed_proof,
             })
             .to_string(),
         )

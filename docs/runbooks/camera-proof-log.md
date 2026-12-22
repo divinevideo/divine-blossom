@@ -72,6 +72,7 @@ file does contain a manifest. Otherwise the check did not happen, and it is
 | `declared_type` | Type the client declared |
 | `container` | Container found in the bytes, or `null` |
 | `upload_route` | See above |
+| `claimed_unverified_proof_headers` | Which of the app's proof headers came with the upload, see below |
 | `duration_ms` | Time from accepting the job to the result |
 
 The line holds no pubkey, IP address, location or email address. Do not add
@@ -85,6 +86,23 @@ Count distinct hashes, not lines, because a repeated upload is checked again:
 ```bash
 gcloud logging read 'resource.labels.service_name="divine-transcoder" AND jsonPayload.event="camera_proof_check"' --project rich-compiler-479518-d2 --freshness=1d --limit=100000 --format=json | jq 'map(.jsonPayload) | unique_by(.sha256) | group_by([.outcome, .reason]) | map({outcome: .[0].outcome, reason: .[0].reason, videos: length})'
 ```
+
+### Claimed proof headers
+
+The app can send `X-ProofMode-C2PA`, `-Signature`, `-PublicKey`,
+`-Attestation` and `-Manifest` with an upload.
+`claimed_unverified_proof_headers` says for each of them whether it was there:
+`c2pa`, `signature`, `public_key`, `attestation` and `manifest`, each `true` or
+`false`. It is `null` for a check that was repeated by hand.
+
+- **Claimed, not verified.** Any client can send any header. The server does
+  not look at the contents, and the field never affects the outcome.
+- **A missing header proves nothing.** The app leaves out headers that do not
+  fit its size limit, which hits large Android attestations and the manifest
+  first. On iOS the attestation is created when the post is published, after
+  the upload, so it cannot be here.
+- **The values are never logged or passed on.** They can identify a device or a
+  person. Keep it that way.
 
 ## Switch it on
 

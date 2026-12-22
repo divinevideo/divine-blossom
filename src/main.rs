@@ -150,6 +150,7 @@ fn handle_main(mut req: Request) -> std::result::Result<Response, Error> {
     let path = req.get_path().to_string();
     let b2_cdn_policy = b2_cdn::FinalPolicy::for_request(&req);
     let is_canary = canary::route(&req) != blossom_core::canary::CanaryRoute::Canonical;
+    let claimed_proof = camera_proof::claimed_proof(&req);
     let result = handle_request(req);
     let (mut response, error) = match result {
         Ok(response) => (response, None),
@@ -186,7 +187,7 @@ fn handle_main(mut req: Request) -> std::result::Result<Response, Error> {
     if let Some(delivery) = delivery {
         delivery.finish(&mut response, started.elapsed());
     }
-    camera_proof::settle(&response);
+    camera_proof::settle(&response, claimed_proof);
     Ok(response)
 }
 

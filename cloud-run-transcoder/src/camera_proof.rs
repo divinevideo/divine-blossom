@@ -143,6 +143,20 @@ struct CheckRequest {
     declared_type: Option<String>,
     #[serde(default)]
     upload_route: Option<UploadRoute>,
+    #[serde(default)]
+    claimed_unverified_proof_headers: Option<ClaimedProofHeaders>,
+}
+
+/// Which of the app's proof headers came with the upload. Anyone can send them
+/// and nobody has verified them, so they never affect the outcome. The type
+/// admits yes or no only: a value could identify a device or a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct ClaimedProofHeaders {
+    c2pa: Option<bool>,
+    signature: Option<bool>,
+    public_key: Option<bool>,
+    attestation: Option<bool>,
+    manifest: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -229,6 +243,7 @@ struct LogLine<'a> {
     /// Container found in the bytes, whatever type was declared.
     container: Option<&'static str>,
     upload_route: Option<UploadRoute>,
+    claimed_unverified_proof_headers: Option<ClaimedProofHeaders>,
     duration_ms: u64,
 }
 
@@ -250,6 +265,7 @@ fn log_line(request: &CheckRequest, finding: &Finding, started: Instant) -> Stri
             .map(|value| value.chars().take(MAX_DECLARED_TYPE_CHARS).collect()),
         container: finding.container.map(Container::name),
         upload_route: request.upload_route,
+        claimed_unverified_proof_headers: request.claimed_unverified_proof_headers,
         duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
     };
     serde_json::to_string(&line).expect("a camera-proof line always serializes")

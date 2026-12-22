@@ -94,6 +94,7 @@ impl Lab {
             hash,
             declared_type: Some(declared.to_string()),
             upload_route: Some(UploadRoute::DirectPut),
+            claimed_unverified_proof_headers: None,
         }
     }
 
@@ -483,6 +484,11 @@ async fn the_log_line_names_the_file_and_nothing_about_the_uploader() {
     let plan = report("Valid", CAPTURE, &["signingCredential.untrusted"]);
     let mut request = lab.store(video(&plan), "application/octet-stream").await;
     request.upload_route = Some(UploadRoute::ResumableComplete);
+    let claimed = json!({
+        "c2pa": true, "signature": true, "public_key": true,
+        "attestation": false, "manifest": false,
+    });
+    request.claimed_unverified_proof_headers = serde_json::from_value(claimed.clone()).unwrap();
     let hash = request.hash.clone();
     let (status, line) = lab.log(request).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -503,6 +509,7 @@ async fn the_log_line_names_the_file_and_nothing_about_the_uploader() {
             "declared_type": "application/octet-stream",
             "container": "mp4",
             "upload_route": "resumable_complete",
+            "claimed_unverified_proof_headers": claimed,
             "duration_ms": null,
         })
     );
@@ -632,6 +639,39 @@ fn a_request_from_another_version_is_still_understood() {
     assert_eq!(request.upload_route, Some(UploadRoute::Unknown));
     let request: CheckRequest = serde_json::from_value(json!({"hash": "a"})).unwrap();
     assert_eq!(request.upload_route, None);
+    assert_eq!(request.claimed_unverified_proof_headers, None);
+}
+
+#[test]
+fn a_proof_header_is_yes_no_or_unknown_and_never_a_value() {
+    let request = |headers: Value| {
+        serde_json::from_value::<CheckRequest>(
+            json!({"hash": "a", "claimed_unverified_proof_headers": headers}),
+        )
+    };
+    let headers = request(json!({"attestation": true}))
+        .unwrap()
+        .claimed_unverified_proof_headers
+        .unwrap();
+    assert_eq!(headers.attestation, Some(true));
+    assert_eq!(headers.signature, None, "not reported is not a no");
+    assert!(request(json!({"attestation": "synthetic value"})).is_err());
+}
+
+#[tokio::test]
+async fn claimed_proof_headers_do_not_change_the_outcome() {
+    let lab = Arc::new(Lab::new().await);
+    let mut request = lab
+        .store(video(&refusal("No claim found")), "video/mp4")
+        .await;
+    let without = lab.check(&request).await.unwrap();
+    request.claimed_unverified_proof_headers = serde_json::from_value(json!({
+        "c2pa": true, "signature": true, "public_key": true,
+        "attestation": true, "manifest": true,
+    }))
+    .unwrap();
+    assert_eq!(without.outcome, Outcome::NoCredentials);
+    assert_eq!(lab.check(&request).await.unwrap(), without);
 }
 
 /// Runs the real c2patool on clips signed with throwaway certificates.
