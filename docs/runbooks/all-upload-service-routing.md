@@ -76,5 +76,10 @@ without GCS credentials configured. It preserves upstream failure, rejects
 invalid config/auth before dispatch and checks default/disabled routing and
 missing-store failure. The cases also cover retry guidance, pre-storage
 tombstone/policy failures, bounded body-size validation, returned-hash mismatch
-and deduplication without rewriting the metadata generation. These tests do
+and deduplication without rewriting the metadata generation. With routing off,
+inline uploads reuse the existing record without probing or rewriting the
+original object. If transcription dispatch is unavailable, re-uploading legacy
+audio leaves its record intact and eligible for retry. New inline blobs are
+written once. A record that appears after the eligibility check, such as a
+concurrent first upload's, is kept and judged by the same rules. These tests do
 not establish live storage, processing, capacity or native playback parity.
