@@ -127,6 +127,73 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 self.assertEqual(db.execute(preflight).fetchall(), [(orphan_hash,)])
             db.executescript(schema)
 
+    def test_vanish_preflight_flags_stale_blob_owners_not_in_canonical_owners(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        schema = Path(__file__).with_name("schema.sql").read_text()
+        db.executescript(schema.split("-- Repair pre-vanish")[0])
+        owner_a = "a" * 64
+        owner_b = "b" * 64
+        held_hash = "1" * 64
+        singular_stale_hash = "2" * 64
+        singular_valid_hash = "3" * 64
+        detached_hash = "4" * 64
+        db.executemany(
+            "INSERT INTO blobs(hash, revision, status, held, gate, cleanup_pending, body) VALUES (?, 1, ?, ?, NULL, 0, ?)",
+            [
+                (
+                    held_hash,
+                    "active",
+                    1,
+                    json.dumps({"gate": None, "held": True, "owner": owner_b, "owners": [owner_b], "status": "active"}),
+                ),
+                (
+                    singular_stale_hash,
+                    "active",
+                    0,
+                    json.dumps({"gate": None, "owner": owner_b, "status": "active"}),
+                ),
+                (
+                    singular_valid_hash,
+                    "active",
+                    0,
+                    json.dumps({"gate": None, "owner": owner_b, "status": "active"}),
+                ),
+                (
+                    detached_hash,
+                    "deleted",
+                    0,
+                    json.dumps({"gate": None, "owner": owner_a, "owners": [], "status": "deleted"}),
+                ),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, 1700000000)",
+            [
+                (owner_a, held_hash),
+                (owner_a, singular_stale_hash),
+                (owner_b, singular_valid_hash),
+                (owner_a, detached_hash),
+            ],
+        )
+        preflight = Path(__file__).with_name("preflight_vanish.sql").read_text()
+        expected = [(held_hash,), (singular_stale_hash,), (detached_hash,)]
+        for step in ("before", "after"):
+            with self.subTest(step=step):
+                self.assertEqual(db.execute(preflight).fetchall(), expected)
+                self.assertEqual(
+                    db.execute("SELECT held FROM blobs WHERE hash = ?", (held_hash,)).fetchone(),
+                    (1,),
+                )
+            db.executescript(schema)
+        self.assertEqual(
+            db.execute(
+                "SELECT owner FROM blob_owners WHERE hash = ? ORDER BY owner",
+                (held_hash,),
+            ).fetchall(),
+            [(owner_a,), (owner_b,)],
+        )
+
     def test_parse_unix_ts(self) -> None:
         self.assertEqual(parse_unix_ts(1700000000), 1700000000)
         self.assertEqual(parse_unix_ts("2026-11-21T06:34:42Z"), 1795242882)

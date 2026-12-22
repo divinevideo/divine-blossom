@@ -167,20 +167,22 @@ parity gates:**
 - **Legacy Fastly KV (`blossom_metadata`) account index, provenance, and archive receipt cleanup /
   retirement:** Because `FastlyKvOverlayCatalog` keeps legacy Fastly KV read-only and mutates only
   the Bunny primary catalog, admin vanish can return HTTP `200` `vanished: true` while Fastly KV
-  still retains `list:<pubkey>`, `index:users`, `index:recent`, `refs:*`, `blob:*`, signed
-  upload/delete provenance (`auth:<hash>:upload`, `auth:<hash>:delete`), subtitle job records
-  (`subtitle_hash:<hash>`, `subtitle_job:<job_id>`), and `archive:v1:<hash>` metadata (whereas
-  [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md) requires account-list and
-  user-index removal, Fastly's vanish path deletes `auth:<hash>:upload`, `auth:<hash>:delete`,
-  `subtitle_hash:<hash>`, and `subtitle_job:<job_id>` on sole-owner erasure, and
+  still retains `list:<pubkey>`, `archive-list:v1:<pubkey>`, `index:users`, `index:recent`,
+  `refs:*`, `blob:*`, signed upload/delete provenance (`auth:<hash>:upload`, `auth:<hash>:delete`),
+  subtitle job records (`subtitle_hash:<hash>`, `subtitle_job:<job_id>`), and `archive:v1:<hash>`
+  metadata (whereas [docs/api/vanish-contract.md](../../docs/api/vanish-contract.md) requires
+  account-list and user-index removal, Fastly's vanish path deletes `list:<pubkey>`,
+  `archive-list:v1:<pubkey>`, `auth:<hash>:upload`, `auth:<hash>:delete`, `subtitle_hash:<hash>`,
+  and `subtitle_job:<job_id>` on sole-owner erasure, and
   [docs/contracts/archive-import-v1.md](../../docs/contracts/archive-import-v1.md) requires removing
   owner archive receipts/provenance/settlement bindings). Keep production admin vanish cutover
   blocked while the legacy Fastly KV store remains retained unless verified authorized retirement or
-  retryable cleanup/reconciliation of `list:<pubkey>`, `index:users`, `index:recent`, `refs:*`,
-  `blob:*`, `auth:<hash>:upload`, `auth:<hash>:delete`, `subtitle_hash:<hash>`,
-  `subtitle_job:<job_id>`, and `archive:v1:<hash>` metadata is enforced before certifying terminal
-  completion — including a synthetic sole-owner cutover check verifying their absence (especially
-  `auth:<hash>:upload` and `auth:<hash>:delete`).
+  retryable cleanup/reconciliation of `list:<pubkey>`, `archive-list:v1:<pubkey>`, `index:users`,
+  `index:recent`, `refs:*`, `blob:*`, `auth:<hash>:upload`, `auth:<hash>:delete`,
+  `subtitle_hash:<hash>`, `subtitle_job:<job_id>`, and `archive:v1:<hash>` metadata is enforced
+  before certifying terminal completion — including a synthetic sole-owner cutover check verifying
+  their absence (including `archive-list:v1:<pubkey>` with an archive-only entry,
+  `auth:<hash>:upload`, and `auth:<hash>:delete`).
 - **Archive import receipts and permanent re-registration fences:** On Bunny, unlinking a shared
   blob does not yet remove owner-linked archive receipts, provenance, or settlement bindings or
   enforce permanent owner/hash and account-erasure archive fences
@@ -298,9 +300,9 @@ blob absent from its owner's list. Resolve skipped records and mismatches before
 unlisted legacy holds. Keep legacy owner lists read-only while the overlay is in use because its
 cursors are offsets. Clear the verification flag before changing the import or fallback source.
 Because overlay mutations never delete from Fastly KV, retiring or reconciling `list:<pubkey>`,
-`index:users`, `refs:*`, `blob:*`, and `archive:v1:<hash>` in legacy Fastly KV (and retiring archive
-writers or enforcing permanent archive re-registration fences) remains a hard gate before relying on
-production admin vanish completion.
+`archive-list:v1:<pubkey>`, `index:users`, `refs:*`, `blob:*`, and `archive:v1:<hash>` in legacy
+Fastly KV (and retiring archive writers or enforcing permanent archive re-registration fences)
+remains a hard gate before relying on production admin vanish completion.
 
 For **every SQL or B2 catalog previously imported from KV**, including standalone catalogs without
 fallback, compare every owner, owner index and hold with the frozen source before enabling deletes.
@@ -429,10 +431,11 @@ adapter before cutting over canonical `media.divine.video` DNS.
   drain within Bunny Edge Scripting limits (50 total subrequests / 10 concurrent fetches FIFO across
   catalog, B2 Native per-version deletes, and CDN purges), or a dedicated higher-limit erasure
   worker.
-- Legacy Fastly KV (`blossom_metadata`) `list:<pubkey>`, `index:users`, `refs:*`, `blob:*`, and
-  `archive:v1:<hash>` retirement or retryable cleanup, plus retiring `/internal/archive/v1/*`
-  writers or enforcing permanent owner/hash and account-erasure archive fences (including a shared
-  archived blob cutover test confirming co-owner survival and delayed registration rejection).
+- Legacy Fastly KV (`blossom_metadata`) `list:<pubkey>`, `archive-list:v1:<pubkey>`, `index:users`,
+  `refs:*`, `blob:*`, and `archive:v1:<hash>` retirement or retryable cleanup, plus retiring
+  `/internal/archive/v1/*` writers or enforcing permanent owner/hash and account-erasure archive
+  fences (including a shared archived blob cutover test confirming co-owner survival and delayed
+  registration rejection).
 - Draining and fencing queued/in-flight asynchronous derivative writers (transcode, thumbnail,
   subtitle/ASR, sound analysis, and translation workers) against late B2 publication (or durable
   reconciliation before terminal completion) across both `SqlCatalog` and `B2Catalog`, verified with

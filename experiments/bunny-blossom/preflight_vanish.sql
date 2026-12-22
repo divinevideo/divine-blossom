@@ -1,7 +1,7 @@
 -- Offline cutover check. Require zero results before enabling admin vanish.
 -- Check gate and cleanupPending representations, independently of the secondary owner index,
--- flag any disagreement between the SQL gate column and JSON body gate, and flag orphan
--- blob_owners rows that lack a matching canonical blobs row.
+-- flag any disagreement between the SQL gate column and JSON body gate, and flag orphan or
+-- stale blob_owners rows that lack a matching canonical blobs row or canonical owner membership.
 SELECT b.hash
 FROM blobs AS b
 WHERE (
@@ -44,4 +44,19 @@ UNION
 SELECT o.hash
 FROM blob_owners AS o
 LEFT JOIN blobs AS b ON b.hash = o.hash
-WHERE b.hash IS NULL;
+WHERE b.hash IS NULL
+  OR CASE WHEN json_type(b.body, '$.owners') = 'array' THEN
+    NOT EXISTS (
+      SELECT 1
+      FROM json_each(b.body, '$.owners') AS co
+      WHERE co.type = 'text'
+        AND length(co.value) = 64
+        AND lower(co.value) NOT GLOB '*[^0-9a-f]*'
+        AND lower(co.value) = o.owner
+    )
+  ELSE
+    json_type(b.body, '$.owner') IS NOT 'text'
+    OR length(json_extract(b.body, '$.owner')) != 64
+    OR lower(json_extract(b.body, '$.owner')) GLOB '*[^0-9a-f]*'
+    OR lower(json_extract(b.body, '$.owner')) != o.owner
+  END;
