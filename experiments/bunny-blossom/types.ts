@@ -64,6 +64,8 @@ export interface BlobRecord {
   deleteReason?: string;
   deletedAt?: number;
   ownerDeleted?: boolean;
+  /** Revision that detached the last owner, preserved through holds and moderation. */
+  deletionRevision?: number;
 }
 
 export interface BlobDescriptor {
@@ -90,16 +92,23 @@ export interface SubtitleJob {
 }
 
 export interface PurgeItem {
-  id: number;
+  id: number | string;
   hash: string;
   reason: string;
   deleteB2: boolean;
   attempts: number;
   nextRetryAt: number;
   createdAt: number;
+  vanishOwner?: string | null;
+  /** B2 publishes the job before this revision. SQL publishes atomically. */
+  deletionRevision?: number;
 }
 
 export interface ListPage {
+  malformedHashExceptions?: number;
+  pendingIndexCleanupHashes?: string[];
+  pendingMalformedKeys?: string[];
+  completedUnlinkHashes?: string[];
   items: BlobRecord[];
   nextCursor: string | null;
 }
@@ -122,15 +131,44 @@ export interface ListOptions {
   includeRestricted?: boolean;
   /** Include quarantined rows for admin and vanish, never for public or owner listings. */
   includeQuarantined?: boolean;
+  /** Include every owned row (banned, held, gated, legal-hold soft-deleted) for vanish accounting. */
+  includeAllOwned?: boolean;
 }
 
 export interface CasOptions {
+  /** Request-local token shared only by the reservation and publication CAS. */
+  publication?: { gate: string };
   requireUnquarantined?: boolean;
-  purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt">;
+  purge?: Pick<PurgeItem, "reason" | "deleteB2" | "createdAt" | "vanishOwner">;
+  /** Invoked immediately after canonical metadata commits, before secondary index cleanup. */
+  onCommitted?: () => void;
+  /** Invoked when a committed CAS had to defer secondary owner-index cleanup. */
+  onOwnerIndexDeferred?: () => void;
+  /** Retire subtitle jobs for this hash atomically with cleanup completion. */
+  retireSubtitles?: boolean;
+}
+
+export interface VanishCountOptions {
+  /** When provided, include ownership and preserve this observed lower bound. */
+  observedOwned?: number;
+  failedIds?: PurgeItem["id"][];
+  failedHash?: string;
+  failedHashes?: ReadonlySet<string>;
+  failedDeletions?: ReadonlyMap<string, number>;
+  countedDeletions?: ReadonlyMap<string, number>;
+  countedCleanupHashes?: ReadonlySet<string>;
+  countedMalformedKeys?: ReadonlySet<string>;
+}
+
+export interface VanishLease {
+  token: string;
+  expiresAt: number;
+  retain?: boolean;
 }
 
 export interface Catalog {
-  get(hash: string): Promise<BlobRecord | null>;
+  readonly vanishImportVerified?: boolean;
+  get(hash: string, options?: { backfill?: boolean }): Promise<BlobRecord | null>;
   cas(
     hash: string,
     expectedRevision: number | null,
@@ -144,6 +182,10 @@ export interface Catalog {
     options?: ListOptions,
   ): Promise<ListPage>;
   recent(limit: number): Promise<BlobRecord[]>;
+  recentPage?(
+    limit: number,
+    cursor?: string | null,
+  ): Promise<{ items: BlobRecord[]; nextCursor: string | null }>;
   stats(): Promise<GlobalStats>;
   users(limit: number): Promise<UserSummary[]>;
   getQuarantineHolds(hash: string): Promise<string[]>;
@@ -151,14 +193,69 @@ export interface Catalog {
   removeQuarantineHold(hash: string, holdId: string): Promise<void>;
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;
   getSubtitleByHash(hash: string, lang?: string): Promise<SubtitleJob | null>;
-  upsertSubtitleJob(job: SubtitleJob): Promise<void>;
-  enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void>;
+  upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean>;
+  deleteSubtitleJobs?(hash: string): Promise<{ remaining: boolean }>;
+  enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void>;
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]>;
-  completePurge(id: number): Promise<void>;
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void>;
+  listPendingVanishPurges?(owner: string, limit: number): Promise<PurgeItem[]>;
+  drainOwnerIndexCleanup?(
+    owner: string,
+    limit: number,
+    versionCursor?: string | null,
+  ): Promise<{
+    completedUnlinkHashes: string[];
+    pendingHashes: string[];
+    pendingMalformedKeys: string[];
+    nextVersionCursor: string | null;
+  }>;
+  countPendingVanish?(owner: string, options?: VanishCountOptions): Promise<number>;
+  /** Object indexes can contain empty pages before a newly added owner key. */
+  ownerGeneration?(owner: string): Promise<string | null>;
+  acquireVanishLease?(owner: string, now: number): Promise<VanishLease | null>;
+  releaseVanishLease?(owner: string, lease: VanishLease, clearRow: boolean): Promise<void>;
+  getVanishCursor?(owner: string): Promise<string | null>;
+  setVanishCursor?(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void>;
+  getVanishVersionCursor?(owner: string): Promise<string | null>;
+  setVanishVersionCursor?(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void>;
+  completePurge(id: PurgeItem["id"]): Promise<void>;
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void>;
+  /** Discover and retry residual purge finalization markers left after partial completion. */
+  drainPurgeFinalizations?(
+    limit: number,
+    excludeIds?: ReadonlySet<string>,
+    maxConcurrency?: number,
+  ): Promise<{ completed: number; pending: number; errors: number; attempted: number }>;
+  /** Durable cross-instance turn selector when global drain has a single-item budget. */
+  nextDrainTurn?(): Promise<"due" | "finalizations">;
+  /** Checkpoint the due-purge scan after the last attempted job when overflow is deferred. */
+  checkpointDuePurgeScan?(afterId: PurgeItem["id"]): Promise<void>;
 }
 
+/** The storage service explicitly refused the write. Timeouts are not rejections. */
+export class StorageWriteRejected extends Error {}
+
 export interface Blobs {
+  /** A configured media store is outside deletePrefix's erasure scope. */
+  readonly hasUncoveredStorage?: boolean;
   read(key: string, request: Request, options?: { expectedSize?: number }): Promise<Response>;
   write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void>;
   deletePrefix?(

@@ -60,7 +60,39 @@ CREATE TABLE IF NOT EXISTS purge_outbox (
   delete_b2 INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  vanish_owner TEXT,
+  deletion_revision INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_purge_outbox_due ON purge_outbox(next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_purge_outbox_vanish_due ON purge_outbox(vanish_owner, next_retry_at, id) WHERE vanish_owner IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS vanish_cursors (
+  owner TEXT PRIMARY KEY CHECK(length(owner) = 64),
+  cursor TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Repair pre-vanish and preview catalogs once, even if both outbox columns
+-- already exist. Later imports must respect runtime owner removals.
+BEGIN;
+CREATE TABLE IF NOT EXISTS catalog_migrations (name TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
+SELECT lower(o.value), b.hash, b.uploaded
+FROM blobs AS b, json_each(b.body, '$.owners') AS o
+WHERE NOT EXISTS (SELECT 1 FROM catalog_migrations WHERE name = 'vanish_owner_backfill_v1')
+  AND json_type(b.body, '$.owners') = 'array'
+  AND o.type = 'text'
+  AND length(o.value) = 64
+  AND lower(o.value) NOT GLOB '*[^0-9a-f]*';
+INSERT OR IGNORE INTO blob_owners(owner, hash, uploaded)
+SELECT lower(json_extract(b.body, '$.owner')), b.hash, b.uploaded
+FROM blobs AS b
+WHERE NOT EXISTS (SELECT 1 FROM catalog_migrations WHERE name = 'vanish_owner_backfill_v1')
+  AND (json_type(b.body, '$.owners') IS NULL OR json_type(b.body, '$.owners') != 'array')
+  AND json_type(b.body, '$.owner') = 'text'
+  AND length(json_extract(b.body, '$.owner')) = 64
+  AND lower(json_extract(b.body, '$.owner')) NOT GLOB '*[^0-9a-f]*';
+INSERT OR IGNORE INTO catalog_migrations(name) VALUES ('vanish_owner_backfill_v1');
+COMMIT;

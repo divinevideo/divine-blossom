@@ -14,8 +14,11 @@ import {
   type ListPage,
   normalizeStatus,
   type PurgeItem,
+  StorageWriteRejected,
   type SubtitleJob,
   type UserSummary,
+  type VanishCountOptions,
+  type VanishLease,
 } from "./types.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
@@ -87,6 +90,14 @@ export function normalizeCachedMediaRange(
   return range;
 }
 
+export function encodeRecord(hash: string, row: BlobRecord, options?: CasOptions): string {
+  return JSON.stringify({
+    ...row,
+    hash,
+    deletionRevision: options?.purge?.vanishOwner ? row.revision : row.deletionRevision,
+  });
+}
+
 export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
   if (typeof raw !== "string") throw new Error("corrupt metadata row");
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -105,7 +116,7 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
     : "application/octet-stream";
   const rawOwners = Array.isArray(parsed.owners)
     ? parsed.owners
-    : typeof parsed.owner === "string" && HASH.test(parsed.owner)
+    : typeof parsed.owner === "string" && HASH.test(parsed.owner.toLowerCase())
     ? [parsed.owner]
     : [];
   const owners: string[] = [];
@@ -188,15 +199,34 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
       : undefined,
     deleteReason: typeof parsed.deleteReason === "string" ? parsed.deleteReason : undefined,
     deletedAt: typeof parsed.deletedAt === "number" ? parsed.deletedAt : undefined,
+    deletionRevision: typeof parsed.deletionRevision === "number"
+      ? parsed.deletionRevision
+      : undefined,
     ownerDeleted: parsed.ownerDeleted === true ? true : undefined,
   };
 }
 
-function purgeInsert(hash: string, reason: string, deleteB2: boolean, now: number) {
+function purgeInsert(
+  hash: string,
+  reason: string,
+  deleteB2: boolean,
+  now: number,
+  vanishOwner?: string | null,
+  deletionRevision?: number,
+) {
   return {
-    sql: `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at)
-      VALUES (?, ?, ?, 0, ?, ?)`,
-    args: [hash.toLowerCase(), reason, deleteB2 ? 1 : 0, now, now],
+    sql:
+      `INSERT INTO purge_outbox(hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision)
+      VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
+    args: [
+      hash.toLowerCase(),
+      reason,
+      deleteB2 ? 1 : 0,
+      now,
+      now,
+      vanishOwner ? vanishOwner.toLowerCase() : null,
+      vanishOwner ? deletionRevision ?? null : null,
+    ],
   };
 }
 
@@ -215,13 +245,29 @@ export interface SqlExecutor {
     sql: string;
     args: (string | number | null)[];
   }): Promise<{ rows: Record<string, unknown>[] }>;
-  transaction?(mode: "write" | "read"): Promise<SqlTransaction>;
+  transaction(mode: "write" | "read"): Promise<SqlTransaction>;
 }
 
 /**
  * Primary SQL catalog compatible with Bunny Database, Turso/libSQL, or any libSQL-over-HTTPS primary.
  * Maintains an indexed `blob_owners` join table for O(log N) cursor-paginated listings.
  */
+function decodeSqlRow(body: unknown, colGate: unknown, expectedHash?: string): BlobRecord {
+  const rec = decodeRecord(body, expectedHash);
+  if (colGate !== null && colGate !== undefined) {
+    if (typeof colGate !== "string" || colGate.length === 0) {
+      throw new Error("corrupt gate");
+    }
+    if (!rec.gate) {
+      return { ...rec, gate: colGate };
+    }
+  }
+  return rec;
+}
+
+const SQL_UNGATED_CLAUSE =
+  "b.gate IS NULL AND (json_type(b.body, '$.gate') IS NULL OR json_type(b.body, '$.gate') = 'null')";
+
 export class SqlCatalog implements Catalog {
   private readonly client: SqlExecutor;
 
@@ -236,10 +282,12 @@ export class SqlCatalog implements Catalog {
 
   async get(hash: string): Promise<BlobRecord | null> {
     const result = await this.client.execute({
-      sql: "SELECT body FROM blobs WHERE hash = ?",
+      sql: "SELECT body, gate FROM blobs WHERE hash = ?",
       args: [hash.toLowerCase()],
     });
-    return result.rows.length ? decodeRecord(result.rows[0].body, hash.toLowerCase()) : null;
+    return result.rows.length
+      ? decodeSqlRow(result.rows[0].body, result.rows[0].gate, hash.toLowerCase())
+      : null;
   }
 
   async cas(
@@ -249,7 +297,7 @@ export class SqlCatalog implements Catalog {
     options?: CasOptions,
   ): Promise<boolean> {
     const normalizedHash = hash.toLowerCase();
-    const encoded = JSON.stringify({ ...row, hash: normalizedHash });
+    const encoded = encodeRecord(normalizedHash, row, options);
     const decoded = decodeRecord(encoded, normalizedHash);
     if (decoded.revision !== (expected ?? 0) + 1) throw new Error("invalid revision");
 
@@ -323,44 +371,57 @@ export class SqlCatalog implements Catalog {
       if (result.rows.length !== 1) return false;
 
       // Synchronize indexed owner join table inside the same write transaction.
+      // Retain every active owner reference (including banned, held, gated, and
+      // legal-hold soft-deleted rows) so vanish accounting never misses owned media.
       await exec.execute({
         sql: "DELETE FROM blob_owners WHERE hash = ?",
         args: [normalizedHash],
       });
-      if (decoded.status !== "deleted" && !decoded.held && decoded.gate === null) {
-        for (const owner of decoded.owners) {
-          await exec.execute({
-            sql: `INSERT OR REPLACE INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, ?)`,
-            args: [owner, normalizedHash, decoded.uploaded],
-          });
-        }
+      for (const owner of decoded.owners) {
+        await exec.execute({
+          sql: `INSERT OR REPLACE INTO blob_owners(owner, hash, uploaded) VALUES (?, ?, ?)`,
+          args: [owner, normalizedHash, decoded.uploaded],
+        });
+      }
+      if (options?.retireSubtitles) {
+        await exec.execute({
+          sql: "DELETE FROM subtitles WHERE video_sha256 = ?",
+          args: [normalizedHash],
+        });
       }
       if (options?.purge) {
-        const { reason, deleteB2, createdAt } = options.purge;
-        await exec.execute(purgeInsert(normalizedHash, reason, deleteB2, createdAt));
+        const { reason, deleteB2, createdAt, vanishOwner } = options.purge;
+        await exec.execute(
+          purgeInsert(
+            normalizedHash,
+            reason,
+            deleteB2,
+            createdAt,
+            vanishOwner,
+            decoded.deletionRevision,
+          ),
+        );
       }
       return true;
     };
 
-    if (typeof this.client.transaction === "function") {
-      const tx = await this.client.transaction("write");
-      try {
-        const applied = await runWithExecutor(tx);
-        if (applied) {
-          await tx.commit();
-        } else {
-          await tx.rollback();
-        }
-        return applied;
-      } catch (err) {
-        await tx.rollback().catch(() => {});
-        throw err;
-      } finally {
-        tx.close?.();
+    // Never publish the row without its owner index and any erasure job.
+    const tx = await this.client.transaction("write");
+    try {
+      const applied = await runWithExecutor(tx);
+      if (applied) {
+        await tx.commit();
+        options?.onCommitted?.();
+      } else {
+        await tx.rollback();
       }
+      return applied;
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
     }
-
-    return await runWithExecutor(this.client);
   }
 
   async list(
@@ -374,25 +435,29 @@ export class SqlCatalog implements Catalog {
     const quarantineFilter = options?.includeQuarantined
       ? ""
       : "AND NOT EXISTS (SELECT 1 FROM quarantine_holds q WHERE q.hash = b.hash)";
-    const visibilityClause = options?.includeRestricted
+    const visibilityClause = options?.includeAllOwned
+      ? "1 = 1"
+      : options?.includeRestricted
       ? `b.status NOT IN ('deleted', 'banned')
           AND b.held = 0
-          AND b.gate IS NULL
+          AND ${SQL_UNGATED_CLAUSE}
           ${quarantineFilter}`
       : `b.status NOT IN ('deleted', 'banned', 'restricted')
           AND b.held = 0
-          AND b.gate IS NULL
+          AND ${SQL_UNGATED_CLAUSE}
           ${quarantineFilter}`;
     let sql: string;
     let args: (string | number | null)[];
 
     if (cursor) {
-      const [tsStr, lastHash] = cursor.split(":");
+      const parts = cursor.split(":");
+      if (parts.length !== 2) throw new Error("invalid cursor");
+      const [tsStr, lastHash] = parts;
       const ts = Number(tsStr);
-      if (!Number.isInteger(ts) || !lastHash || !HASH.test(lastHash)) {
+      if (!/^\d+$/.test(tsStr) || !Number.isSafeInteger(ts) || !HASH.test(lastHash)) {
         throw new Error("invalid cursor");
       }
-      sql = `SELECT b.body FROM blob_owners o
+      sql = `SELECT b.body, b.gate FROM blob_owners o
         INNER JOIN blobs b ON b.hash = o.hash
         WHERE o.owner = ?
           AND ${visibilityClause}
@@ -401,7 +466,7 @@ export class SqlCatalog implements Catalog {
         LIMIT ?`;
       args = [normalizedOwner, ts, ts, lastHash, bounded + 1];
     } else {
-      sql = `SELECT b.body FROM blob_owners o
+      sql = `SELECT b.body, b.gate FROM blob_owners o
         INNER JOIN blobs b ON b.hash = o.hash
         WHERE o.owner = ?
           AND ${visibilityClause}
@@ -413,7 +478,7 @@ export class SqlCatalog implements Catalog {
     const result = await this.client.execute({ sql, args });
     const hasMore = result.rows.length > bounded;
     const sliced = hasMore ? result.rows.slice(0, bounded) : result.rows;
-    const items = sliced.map((r) => decodeRecord(r.body));
+    const items = sliced.map((r) => decodeSqlRow(r.body, r.gate));
     const last = items[items.length - 1];
     const nextCursor = hasMore && last ? `${last.uploaded}:${last.hash}` : null;
     return { items, nextCursor };
@@ -422,10 +487,12 @@ export class SqlCatalog implements Catalog {
   async recent(limit: number): Promise<BlobRecord[]> {
     const bounded = Math.max(1, Math.min(limit, 200));
     const result = await this.client.execute({
-      sql: "SELECT body FROM blobs ORDER BY uploaded DESC, hash ASC LIMIT ?",
+      sql: `SELECT b.body, b.gate FROM blobs b
+        WHERE ${SQL_UNGATED_CLAUSE}
+        ORDER BY b.uploaded DESC, b.hash ASC LIMIT ?`,
       args: [bounded],
     });
-    return result.rows.map((r) => decodeRecord(r.body));
+    return result.rows.map((r) => decodeSqlRow(r.body, r.gate));
   }
 
   async stats(): Promise<GlobalStats> {
@@ -455,9 +522,13 @@ export class SqlCatalog implements Catalog {
   async users(limit: number): Promise<UserSummary[]> {
     const bounded = Math.max(1, Math.min(limit, 200));
     const result = await this.client.execute({
-      sql: `SELECT owner AS pubkey, COUNT(*) AS blob_count, MAX(uploaded) AS latest_uploaded
-        FROM blob_owners
-        GROUP BY owner
+      sql: `SELECT o.owner AS pubkey, COUNT(*) AS blob_count, MAX(o.uploaded) AS latest_uploaded
+        FROM blob_owners o
+        INNER JOIN blobs b ON b.hash = o.hash
+        WHERE b.status NOT IN ('deleted', 'banned')
+          AND b.held = 0
+          AND ${SQL_UNGATED_CLAUSE}
+        GROUP BY o.owner
         ORDER BY blob_count DESC, latest_uploaded DESC
         LIMIT ?`,
       args: [bounded],
@@ -537,8 +608,12 @@ export class SqlCatalog implements Catalog {
     };
   }
 
-  async upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    await this.client.execute({
+  async upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const normalizedHash = job.video_sha256.toLowerCase();
+    const insertStmt = {
       sql:
         `INSERT INTO subtitles(job_id, video_sha256, lang, status, vtt_key, error, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -549,7 +624,7 @@ export class SqlCatalog implements Catalog {
           updated_at = excluded.updated_at`,
       args: [
         job.job_id,
-        job.video_sha256.toLowerCase(),
+        normalizedHash,
         job.lang,
         job.status,
         job.vtt_key ?? null,
@@ -557,18 +632,94 @@ export class SqlCatalog implements Catalog {
         job.created_at,
         job.updated_at,
       ],
-    });
+    };
+    if (options?.expectedRevision === undefined && !options?.requireUnquarantined) {
+      await this.client.execute(insertStmt);
+      return true;
+    }
+    const tx = await this.client.transaction("write");
+    try {
+      const guardArgs: (string | number)[] = [normalizedHash];
+      let guardSql = `SELECT revision FROM blobs
+        WHERE hash = ?
+          AND status NOT IN ('deleted', 'banned')
+          AND held = 0
+          AND gate IS NULL`;
+      if (options.expectedRevision !== undefined) {
+        guardSql += " AND revision = ?";
+        guardArgs.push(options.expectedRevision);
+      }
+      if (options.requireUnquarantined) {
+        guardSql += " AND NOT EXISTS (SELECT 1 FROM quarantine_holds WHERE hash = ?)";
+        guardArgs.push(normalizedHash);
+      }
+      const eligible = await tx.execute({ sql: guardSql, args: guardArgs });
+      if (eligible.rows.length !== 1) {
+        await tx.rollback();
+        return false;
+      }
+      await tx.execute(insertStmt);
+      await tx.commit();
+      return true;
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
+    }
   }
 
-  async enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
-    await this.client.execute(purgeInsert(hash, reason, deleteB2, now));
+  async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const normalizedHash = hash.toLowerCase();
+    if (!HASH.test(normalizedHash)) return { remaining: false };
+    const tx = await this.client.transaction("write");
+    try {
+      const blobRow = await tx.execute({
+        sql: "SELECT 1 AS found FROM blobs WHERE hash = ? LIMIT 1",
+        args: [normalizedHash],
+      });
+      if (blobRow.rows.length > 0) {
+        await tx.rollback();
+        return { remaining: true };
+      }
+      const holdRow = await tx.execute({
+        sql: "SELECT 1 AS found FROM quarantine_holds WHERE hash = ? LIMIT 1",
+        args: [normalizedHash],
+      });
+      if (holdRow.rows.length > 0) {
+        await tx.rollback();
+        return { remaining: true };
+      }
+      await tx.execute({
+        sql: "DELETE FROM subtitles WHERE video_sha256 = ?",
+        args: [normalizedHash],
+      });
+      await tx.commit();
+      return { remaining: false };
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close?.();
+    }
+  }
+
+  async enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void> {
+    await this.client.execute(purgeInsert(hash, reason, deleteB2, now, vanishOwner));
   }
 
   async listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     const bounded = Math.max(1, Math.min(limit, 50));
     const result = await this.client.execute({
-      sql: `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at
-        FROM purge_outbox WHERE next_retry_at <= ? ORDER BY id ASC LIMIT ?`,
+      sql:
+        `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision
+        FROM purge_outbox WHERE next_retry_at <= ? ORDER BY next_retry_at, id LIMIT ?`,
       args: [now, bounded],
     });
     return result.rows.map((r) => ({
@@ -579,17 +730,241 @@ export class SqlCatalog implements Catalog {
       attempts: Number(r.attempts),
       nextRetryAt: Number(r.next_retry_at),
       createdAt: Number(r.created_at),
+      deletionRevision: r.deletion_revision == null ? undefined : Number(r.deletion_revision),
+      vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
+        ? null
+        : String(r.vanish_owner),
     }));
   }
 
-  async completePurge(id: number): Promise<void> {
+  async listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const result = await this.client.execute({
+      sql:
+        `SELECT id, hash, reason, delete_b2, attempts, next_retry_at, created_at, vanish_owner, deletion_revision
+        FROM purge_outbox WHERE vanish_owner = ? ORDER BY next_retry_at, id LIMIT ?`,
+      args: [owner.toLowerCase(), bounded],
+    });
+    return result.rows.map((r) => ({
+      id: Number(r.id),
+      hash: String(r.hash),
+      reason: String(r.reason),
+      deleteB2: Boolean(r.delete_b2),
+      attempts: Number(r.attempts),
+      nextRetryAt: Number(r.next_retry_at),
+      createdAt: Number(r.created_at),
+      deletionRevision: r.deletion_revision == null ? undefined : Number(r.deletion_revision),
+      vanishOwner: r.vanish_owner === null || r.vanish_owner === undefined
+        ? null
+        : String(r.vanish_owner),
+    }));
+  }
+
+  async countPendingVanish(owner: string, options: VanishCountOptions = {}): Promise<number> {
+    const {
+      failedIds = [],
+      failedHash = null,
+      failedHashes,
+      failedDeletions,
+      observedOwned,
+    } = options;
+    const excludedHashes = Array.from(
+      new Set([
+        ...(failedHash ? [failedHash.toLowerCase()] : []),
+        ...(failedHashes ? Array.from(failedHashes, (h) => h.toLowerCase()) : []),
+      ]),
+    );
+    const excludedDeletionArgs: (string | number)[] = [];
+    const excludedDeletionTerms: string[] = [];
+    if (failedDeletions) {
+      for (const [hash, revision] of failedDeletions) {
+        excludedDeletionTerms.push("(hash = ? AND deletion_revision IS ?)");
+        excludedDeletionArgs.push(hash.toLowerCase(), revision);
+      }
+    }
+    const excludeIds = failedIds.length
+      ? `AND id NOT IN (${failedIds.map(() => "?").join(",")})`
+      : "";
+    const excludeHashSql = excludedHashes.length
+      ? `AND hash NOT IN (${excludedHashes.map(() => "?").join(",")})`
+      : "";
+    const excludeDeletionsSql = excludedDeletionTerms.length
+      ? `AND NOT (${excludedDeletionTerms.join(" OR ")})`
+      : "";
+    // Count both sources in one snapshot, including owners added before
+    // the scan cursor. A rolled-back mutation or per-hash lookup error remains
+    // indexed but counts only as an error. Legacy observations may exceed the
+    // primary count.
+    const result = await this.client.execute({
+      sql: `SELECT
+        (SELECT COUNT(*) FROM (SELECT 1 FROM purge_outbox
+          WHERE vanish_owner = ? ${excludeHashSql} ${excludeIds} ${excludeDeletionsSql} LIMIT 100))
+        + MAX(?, (SELECT COUNT(*) FROM (SELECT 1 FROM blob_owners
+          WHERE owner = ? ${excludeHashSql} LIMIT 100))) AS cnt`,
+      args: [
+        owner.toLowerCase(),
+        ...excludedHashes,
+        ...failedIds,
+        ...excludedDeletionArgs,
+        observedOwned ?? 0,
+        observedOwned === undefined ? null : owner.toLowerCase(),
+        ...excludedHashes,
+      ],
+    });
+    return Number(result.rows[0].cnt);
+  }
+
+  private static parseLeasedCursor(raw: string): {
+    expiresAt: number | null;
+    token: string | null;
+    cursor: string | null;
+  } {
+    if (raw.startsWith("lease:")) {
+      const m = /^lease:(\d+):([^:]+):(.*)$/s.exec(raw);
+      if (m) {
+        return {
+          expiresAt: Number(m[1]),
+          token: m[2],
+          cursor: m[3].length > 0 ? m[3] : null,
+        };
+      }
+    }
+    return { expiresAt: null, token: null, cursor: raw.length > 0 ? raw : null };
+  }
+
+  async acquireVanishLease(owner: string, now: number): Promise<VanishLease | null> {
+    const normalizedOwner = owner.toLowerCase();
+    const lease: VanishLease = {
+      token: crypto.randomUUID(),
+      expiresAt: Date.now() + 60_000,
+    };
+    const prefix = `lease:${lease.expiresAt}:${lease.token}:`;
+    const inserted = await this.client.execute({
+      sql:
+        "INSERT OR IGNORE INTO vanish_cursors(owner, cursor, updated_at) VALUES (?, ?, ?) RETURNING owner",
+      args: [normalizedOwner, prefix, now],
+    });
+    if (inserted.rows.length === 1) return lease;
+
+    const existing = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
+      args: [normalizedOwner],
+    });
+    if (!existing.rows.length) return null;
+    const raw = String(existing.rows[0].cursor);
+    const parsed = SqlCatalog.parseLeasedCursor(raw);
+    if (parsed.expiresAt !== null && parsed.expiresAt > Date.now()) {
+      return null;
+    }
+    const nextValue = `${prefix}${parsed.cursor ?? ""}`;
+    const updated = await this.client.execute({
+      sql: `UPDATE vanish_cursors SET cursor = ?, updated_at = ?
+        WHERE owner = ? AND cursor = ? RETURNING owner`,
+      args: [nextValue, now, normalizedOwner, raw],
+    });
+    return updated.rows.length === 1 ? lease : null;
+  }
+
+  async releaseVanishLease(owner: string, lease: VanishLease, clearRow: boolean): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    const pattern = `lease:${lease.expiresAt}:${lease.token}:%`;
+    if (clearRow) {
+      const del = await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ? AND cursor LIKE ? RETURNING owner",
+        args: [normalizedOwner, pattern],
+      });
+      if (del.rows.length !== 1) {
+        throw new Error("vanish cursor lease lost");
+      }
+      return;
+    }
+    const existing = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ? AND cursor LIKE ?",
+      args: [normalizedOwner, pattern],
+    });
+    if (!existing.rows.length) return;
+    const raw = String(existing.rows[0].cursor);
+    const parsed = SqlCatalog.parseLeasedCursor(raw);
+    if (parsed.cursor === null) {
+      await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ? AND cursor = ?",
+        args: [normalizedOwner, raw],
+      });
+    } else {
+      await this.client.execute({
+        sql: "UPDATE vanish_cursors SET cursor = ? WHERE owner = ? AND cursor = ?",
+        args: [parsed.cursor, normalizedOwner, raw],
+      });
+    }
+  }
+
+  async getVanishCursor(owner: string): Promise<string | null> {
+    const result = await this.client.execute({
+      sql: "SELECT cursor FROM vanish_cursors WHERE owner = ?",
+      args: [owner.toLowerCase()],
+    });
+    if (!result.rows.length) return null;
+    return SqlCatalog.parseLeasedCursor(String(result.rows[0].cursor)).cursor;
+  }
+
+  async setVanishCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
+    const normalizedOwner = owner.toLowerCase();
+    if (lease) {
+      if (Date.now() >= lease.expiresAt) {
+        throw new Error("vanish cursor lease expired");
+      }
+      const prefix = `lease:${lease.expiresAt}:${lease.token}:`;
+      const pattern = `${prefix}%`;
+      const updated = await this.client.execute({
+        sql: `UPDATE vanish_cursors SET cursor = ?, updated_at = ?
+          WHERE owner = ? AND cursor LIKE ? RETURNING owner`,
+        args: [`${prefix}${cursor ?? ""}`, now, normalizedOwner, pattern],
+      });
+      if (updated.rows.length !== 1) {
+        throw new Error("vanish cursor lease lost");
+      }
+      return;
+    }
+    if (cursor === null) {
+      await this.client.execute({
+        sql: "DELETE FROM vanish_cursors WHERE owner = ?",
+        args: [normalizedOwner],
+      });
+      return;
+    }
+    if (!cursor.includes("kv:")) {
+      // Do not recreate a primary cursor if a competing request has already
+      // finished vanishing every owner and purge row for this account.
+      await this.client.execute({
+        sql: `INSERT INTO vanish_cursors(owner, cursor, updated_at)
+        SELECT ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM blob_owners WHERE owner = ?)
+           OR EXISTS (SELECT 1 FROM purge_outbox WHERE vanish_owner = ?)
+        ON CONFLICT(owner) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+        args: [normalizedOwner, cursor, now, normalizedOwner, normalizedOwner],
+      });
+      return;
+    }
+    await this.client.execute({
+      sql: `INSERT INTO vanish_cursors(owner, cursor, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(owner) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+      args: [normalizedOwner, cursor, now],
+    });
+  }
+
+  async completePurge(id: PurgeItem["id"]): Promise<void> {
     await this.client.execute({
       sql: "DELETE FROM purge_outbox WHERE id = ?",
       args: [id],
     });
   }
 
-  async deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  async deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     await this.client.execute({
       sql: "UPDATE purge_outbox SET attempts = ?, next_retry_at = ? WHERE id = ?",
       args: [attempts, nextRetryAt, id],
@@ -604,6 +979,8 @@ export interface FastlyKvOverlayConfig {
   readQuarantineFallback?: boolean;
   /** Copy Fastly KV fallback hits into the primary catalog on read (idempotent, revision=1). */
   backfillOnRead?: boolean;
+  /** Operator verified a full legacy owner and hold import. Defaults to false. */
+  vanishImportVerified?: boolean;
   /** Base Fastly API URL (default "https://api.fastly.com"). */
   apiBaseUrl?: string;
   /** Per-request timeout in ms (default 8000). */
@@ -657,13 +1034,32 @@ export function parseFastlyKvBlob(
   const uploaded = parseFastlyUnixTs(raw.uploaded);
   const owners: string[] = [];
   const addOwner = (candidate: unknown) => {
-    if (typeof candidate === "string" && HASH.test(candidate.toLowerCase())) {
-      const lower = candidate.toLowerCase();
-      if (!owners.includes(lower)) owners.push(lower);
+    if (typeof candidate !== "string") {
+      throw new Error("corrupt metadata owner");
     }
+    const lower = candidate.trim().toLowerCase();
+    if (!HASH.test(lower)) {
+      throw new Error("corrupt metadata owner");
+    }
+    if (!owners.includes(lower)) owners.push(lower);
   };
-  addOwner(raw.owner);
-  if (Array.isArray(raw.owners)) {
+  const hasOwnerKey = Object.prototype.hasOwnProperty.call(raw, "owner");
+  if (hasOwnerKey || !isTombstone) {
+    if (typeof raw.owner === "string" && HASH.test(raw.owner.trim().toLowerCase())) {
+      addOwner(raw.owner);
+    } else {
+      const emptyOnTombstone = isTombstone &&
+        (raw.owner === null || raw.owner === undefined ||
+          (typeof raw.owner === "string" && raw.owner.trim().length === 0));
+      if (!emptyOnTombstone) {
+        throw new Error("corrupt metadata owner");
+      }
+    }
+  }
+  if (raw.owners !== undefined) {
+    if (!Array.isArray(raw.owners)) {
+      throw new Error("corrupt metadata owners");
+    }
     for (const o of raw.owners) addOwner(o);
   }
   for (const o of extraOwners) addOwner(o);
@@ -806,7 +1202,6 @@ export function parseFastlyQuarantineHolds(rawText: string): string[] {
 
 function parseFastlyBlobRefs(rawText: string): string[] {
   const parsed = JSON.parse(rawText) as unknown;
-  if (parsed === null) return [];
   if (!Array.isArray(parsed)) {
     throw new Error("corrupt Fastly KV blob refs");
   }
@@ -831,6 +1226,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   private readonly apiToken: string;
   private readonly readQuarantineFallback: boolean;
   private readonly backfillOnRead: boolean;
+  readonly vanishImportVerified: boolean;
   private readonly apiBaseUrl: string;
   private readonly timeoutMs: number;
 
@@ -853,6 +1249,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     this.apiToken = config.apiToken.trim();
     this.readQuarantineFallback = config.readQuarantineFallback !== false;
     this.backfillOnRead = config.backfillOnRead === true;
+    this.vanishImportVerified = config.vanishImportVerified === true;
     this.apiBaseUrl = base;
     this.timeoutMs = config.timeoutMs ?? 8_000;
   }
@@ -883,11 +1280,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const local = await this.primary.get(normalizedHash);
     if (local !== null) return local;
 
-    const [blobRes, tombstoneRes, refsRes] = await Promise.all([
-      this.fetchKvKey(`blob:${normalizedHash}`),
-      this.fetchKvKey(`tombstone:${normalizedHash}`),
-      this.fetchKvKey(`refs:${normalizedHash}`),
-    ]);
+    // Read legacy keys sequentially so bounded purge workers never exceed
+    // one concurrent fetch per worker on primary-catalog misses.
+    const blobRes = await this.fetchKvKey(`blob:${normalizedHash}`);
+    const tombstoneRes = await this.fetchKvKey(`tombstone:${normalizedHash}`);
+    const refsRes = await this.fetchKvKey(`refs:${normalizedHash}`);
     let legacy: BlobRecord | null = null;
     if (tombstoneRes.found) {
       let raw: Record<string, unknown> = {};
@@ -901,7 +1298,8 @@ export class FastlyKvOverlayCatalog implements Catalog {
           // Tombstone still wins even if stale blob JSON is unreadable.
         }
       }
-      legacy = parseFastlyKvBlob(normalizedHash, raw, true);
+      const extraOwners = refsRes.found ? parseFastlyBlobRefs(refsRes.text) : [];
+      legacy = parseFastlyKvBlob(normalizedHash, raw, true, extraOwners);
     } else if (blobRes.found) {
       const parsed = JSON.parse(blobRes.text);
       // Fastly Blossom writes literal JSON `null` to `blob:<hash>` as an erasure generation fence.
@@ -932,8 +1330,11 @@ export class FastlyKvOverlayCatalog implements Catalog {
     }
   }
 
-  async get(hash: string): Promise<BlobRecord | null> {
-    return await this.getInternal(hash, this.backfillOnRead);
+  async get(hash: string, options?: { backfill?: boolean }): Promise<BlobRecord | null> {
+    return await this.getInternal(
+      hash,
+      options?.backfill === undefined ? this.backfillOnRead : options.backfill,
+    );
   }
 
   async cas(
@@ -965,10 +1366,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     if (!this.readQuarantineFallback) {
       return await this.primary.getQuarantineHolds(normalizedHash);
     }
-    const [localHolds, kvHolds] = await Promise.all([
-      this.primary.getQuarantineHolds(normalizedHash),
-      this.fetchKvQuarantineHolds(normalizedHash),
-    ]);
+    // Read primary and legacy holds sequentially so each bounded purge worker
+    // issues at most one fetch at a time.
+    const localHolds = await this.primary.getQuarantineHolds(normalizedHash);
+    const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
     if (kvHolds.length === 0) return localHolds;
     const merged = new Set([...localHolds, ...kvHolds]);
     return Array.from(merged).sort();
@@ -992,6 +1393,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     }
 
     let localItems: BlobRecord[] = [];
+    let malformedHashExceptions = 0;
+    let pendingIndexCleanupHashes: string[] = [];
+    let pendingMalformedKeys: string[] = [];
+    let completedUnlinkHashes: string[] = [];
     if (kvOffset === null) {
       // The SQL query filters SQL holds only. Keep the additional Fastly
       // lookups bounded and preserve the cursor of the unfiltered SQL page.
@@ -999,6 +1404,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
       const sqlLimit = checkKvHolds ? Math.min(bounded, 10) : bounded;
       const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
       localItems = localPage.items;
+      malformedHashExceptions = localPage.malformedHashExceptions ?? 0;
+      pendingIndexCleanupHashes = localPage.pendingIndexCleanupHashes ?? [];
+      pendingMalformedKeys = localPage.pendingMalformedKeys ?? [];
+      completedUnlinkHashes = localPage.completedUnlinkHashes ?? [];
       if (checkKvHolds) {
         const holds = await Promise.all(
           localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
@@ -1006,7 +1415,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
         localItems = localItems.filter((_, index) => holds[index].length === 0);
       }
       if (localPage.nextCursor !== null) {
-        return { items: localItems, nextCursor: localPage.nextCursor };
+        return { ...localPage, items: localItems };
       }
     }
 
@@ -1032,6 +1441,16 @@ export class FastlyKvOverlayCatalog implements Catalog {
         rawHashes.push(entry);
       }
     }
+    if (rawHashes.length === 0) {
+      return {
+        items: localItems,
+        nextCursor: null,
+        ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+        ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+        ...(pendingMalformedKeys.length ? { pendingMalformedKeys } : {}),
+        ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
+      };
+    }
 
     const seen = new Set(localItems.map((item) => item.hash));
     const merged = [...localItems];
@@ -1047,9 +1466,12 @@ export class FastlyKvOverlayCatalog implements Catalog {
     while (idx < scanEnd && merged.length < bounded && kvFetches < maxKvFetches) {
       const candidate = rawHashes[idx];
       idx++;
-      if (typeof candidate !== "string") continue;
-      const h = candidate.toLowerCase();
-      if (!HASH.test(h) || seen.has(h)) continue;
+      const h = typeof candidate === "string" ? candidate.toLowerCase() : "";
+      if (!HASH.test(h)) {
+        malformedHashExceptions++;
+        continue;
+      }
+      if (seen.has(h)) continue;
       seen.add(h);
 
       // Primary already had its own pages. A promoted or deleted row must not
@@ -1060,14 +1482,16 @@ export class FastlyKvOverlayCatalog implements Catalog {
 
       if (!rec) continue;
       if (!rec.owners.includes(normalizedOwner)) continue;
-      if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
-        continue;
-      }
-      if (!options?.includeRestricted && rec.status === "restricted") {
-        continue;
-      }
-      if (!options?.includeQuarantined && (await this.getQuarantineHolds(h)).length > 0) {
-        continue;
+      if (!options?.includeAllOwned) {
+        if (rec.status === "deleted" || rec.status === "banned" || rec.held || rec.gate !== null) {
+          continue;
+        }
+        if (!options?.includeRestricted && rec.status === "restricted") {
+          continue;
+        }
+        if (!options?.includeQuarantined && (await this.getQuarantineHolds(h)).length > 0) {
+          continue;
+        }
       }
       merged.push(rec);
     }
@@ -1076,12 +1500,25 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const nextCursor = idx < rawHashes.length ? `kv:${idx}` : null;
     return {
       items: merged.slice(0, bounded),
+      ...(malformedHashExceptions ? { malformedHashExceptions } : {}),
+      ...(pendingIndexCleanupHashes.length ? { pendingIndexCleanupHashes } : {}),
+      ...(pendingMalformedKeys.length ? { pendingMalformedKeys } : {}),
+      ...(completedUnlinkHashes.length ? { completedUnlinkHashes } : {}),
       nextCursor,
     };
   }
 
   recent(limit: number): Promise<BlobRecord[]> {
     return this.primary.recent(limit);
+  }
+
+  recentPage(
+    limit: number,
+    cursor?: string | null,
+  ): Promise<{ items: BlobRecord[]; nextCursor: string | null }> {
+    return this.primary.recentPage
+      ? this.primary.recentPage(limit, cursor)
+      : this.primary.recent(limit).then((items) => ({ items, nextCursor: null }));
   }
 
   stats(): Promise<GlobalStats> {
@@ -1117,23 +1554,152 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.getSubtitleByHash(hash, lang);
   }
 
-  upsertSubtitleJob(job: SubtitleJob): Promise<void> {
-    return this.primary.upsertSubtitleJob(job);
+  async upsertSubtitleJob(
+    job: SubtitleJob,
+    options?: { expectedRevision?: number; requireUnquarantined?: boolean },
+  ): Promise<boolean> {
+    const normalizedHash = job.video_sha256.toLowerCase();
+    if (options?.requireUnquarantined && this.readQuarantineFallback) {
+      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
+      if (kvHolds.length > 0) return false;
+    }
+    return await this.primary.upsertSubtitleJob(job, options);
   }
 
-  enqueuePurge(hash: string, reason: string, deleteB2: boolean, now: number): Promise<void> {
-    return this.primary.enqueuePurge(hash, reason, deleteB2, now);
+  async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
+    const normalizedHash = hash.toLowerCase();
+    if (this.readQuarantineFallback) {
+      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
+      if (kvHolds.length > 0) return { remaining: true };
+    }
+    return this.primary.deleteSubtitleJobs
+      ? await this.primary.deleteSubtitleJobs(normalizedHash)
+      : { remaining: false };
+  }
+
+  enqueuePurge(
+    hash: string,
+    reason: string,
+    deleteB2: boolean,
+    now: number,
+    vanishOwner?: string | null,
+  ): Promise<void> {
+    return this.primary.enqueuePurge(hash, reason, deleteB2, now, vanishOwner);
   }
 
   listDuePurges(now: number, limit: number): Promise<PurgeItem[]> {
     return this.primary.listDuePurges(now, limit);
   }
 
-  completePurge(id: number): Promise<void> {
+  drainPurgeFinalizations(
+    limit: number,
+    excludeIds?: ReadonlySet<string>,
+    maxConcurrency?: number,
+  ): Promise<{ completed: number; pending: number; errors: number; attempted: number }> {
+    return this.primary.drainPurgeFinalizations
+      ? this.primary.drainPurgeFinalizations(limit, excludeIds, maxConcurrency)
+      : Promise.resolve({ completed: 0, pending: 0, errors: 0, attempted: 0 });
+  }
+
+  nextDrainTurn(): Promise<"due" | "finalizations"> {
+    return this.primary.nextDrainTurn ? this.primary.nextDrainTurn() : Promise.resolve("due");
+  }
+
+  checkpointDuePurgeScan(afterId: PurgeItem["id"]): Promise<void> {
+    return this.primary.checkpointDuePurgeScan
+      ? this.primary.checkpointDuePurgeScan(afterId)
+      : Promise.resolve();
+  }
+
+  listPendingVanishPurges(owner: string, limit: number): Promise<PurgeItem[]> {
+    return this.primary.listPendingVanishPurges
+      ? this.primary.listPendingVanishPurges(owner, limit)
+      : Promise.resolve([]);
+  }
+
+  drainOwnerIndexCleanup(
+    owner: string,
+    limit: number,
+    versionCursor?: string | null,
+  ): Promise<{
+    completedUnlinkHashes: string[];
+    pendingHashes: string[];
+    pendingMalformedKeys: string[];
+    nextVersionCursor: string | null;
+  }> {
+    if (!this.primary.drainOwnerIndexCleanup) {
+      if (versionCursor) throw new Error("invalid cursor");
+      return Promise.resolve({
+        completedUnlinkHashes: [],
+        pendingHashes: [],
+        pendingMalformedKeys: [],
+        nextVersionCursor: null,
+      });
+    }
+    return this.primary.drainOwnerIndexCleanup(owner, limit, versionCursor);
+  }
+
+  countPendingVanish(owner: string, options?: VanishCountOptions): Promise<number> {
+    return this.primary.countPendingVanish
+      ? this.primary.countPendingVanish(owner, options)
+      : Promise.resolve(options?.observedOwned ?? 0);
+  }
+
+  ownerGeneration(owner: string): Promise<string | null> {
+    return this.primary.ownerGeneration?.(owner) ?? Promise.resolve("sql");
+  }
+
+  acquireVanishLease(owner: string, now: number): Promise<VanishLease | null> {
+    return this.primary.acquireVanishLease
+      ? this.primary.acquireVanishLease(owner, now)
+      : Promise.resolve(null);
+  }
+
+  releaseVanishLease(owner: string, lease: VanishLease, clearRow: boolean): Promise<void> {
+    return this.primary.releaseVanishLease
+      ? this.primary.releaseVanishLease(owner, lease, clearRow)
+      : Promise.resolve();
+  }
+
+  getVanishCursor(owner: string): Promise<string | null> {
+    return this.primary.getVanishCursor
+      ? this.primary.getVanishCursor(owner)
+      : Promise.resolve(null);
+  }
+
+  setVanishCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
+    return this.primary.setVanishCursor
+      ? this.primary.setVanishCursor(owner, cursor, now, lease)
+      : Promise.resolve();
+  }
+
+  getVanishVersionCursor(owner: string): Promise<string | null> {
+    return this.primary.getVanishVersionCursor
+      ? this.primary.getVanishVersionCursor(owner)
+      : Promise.resolve(null);
+  }
+
+  setVanishVersionCursor(
+    owner: string,
+    cursor: string | null,
+    now: number,
+    lease?: VanishLease,
+  ): Promise<void> {
+    return this.primary.setVanishVersionCursor
+      ? this.primary.setVanishVersionCursor(owner, cursor, now, lease)
+      : Promise.resolve();
+  }
+
+  completePurge(id: PurgeItem["id"]): Promise<void> {
     return this.primary.completePurge(id);
   }
 
-  deferPurge(id: number, attempts: number, nextRetryAt: number): Promise<void> {
+  deferPurge(id: PurgeItem["id"], attempts: number, nextRetryAt: number): Promise<void> {
     return this.primary.deferPurge(id, attempts, nextRetryAt);
   }
 }
@@ -1147,8 +1713,8 @@ export interface B2BlobsConfig {
   key: string;
   /** Optional bucket-scoped B2 Native API eraser key (listFiles + deleteFiles). */
   eraser?: { id: string; key: string; bucketId: string };
-  /** Optional GCS HMAC fallback reader for unmigrated blobs. */
-  gcsFallback?: { bucket: string; id: string; key: string };
+  /** An unmigrated GCS bucket blocks erasure even without both read credentials. */
+  gcsFallback?: { bucket: string; id?: string; key?: string };
   /** Allow root prefix "" (production mode). Defaults false unless explicitly enabled. */
   allowCanonicalRoot?: boolean;
 }
@@ -1157,8 +1723,10 @@ export interface B2BlobsConfig {
  * Private Backblaze B2 S3 SigV4 blob adapter with optional GCS fallback and B2 Native all-version erasure.
  */
 export class B2Blobs implements Blobs {
+  readonly hasUncoveredStorage: boolean;
   private readonly aws: AwsClient;
   private readonly gcsAws: AwsClient | null;
+  private readonly bucket: string;
   private readonly endpoint: string;
   private readonly gcsEndpoint: string | null;
   private readonly prefix: string;
@@ -1185,6 +1753,7 @@ export class B2Blobs implements Blobs {
       throw new Error("invalid B2 object prefix");
     }
     this.prefix = config.prefix;
+    this.bucket = config.bucket;
     this.endpoint = `https://s3.${config.region}.backblazeb2.com/${config.bucket}/${config.prefix}`;
     this.aws = new AwsClient({
       accessKeyId: config.id,
@@ -1194,7 +1763,8 @@ export class B2Blobs implements Blobs {
       retries: 0,
     });
     this.eraser = config.eraser;
-    if (config.gcsFallback) {
+    this.hasUncoveredStorage = Boolean(config.gcsFallback);
+    if (config.gcsFallback?.id && config.gcsFallback.key) {
       this.gcsEndpoint = `https://storage.googleapis.com/${config.gcsFallback.bucket}/`;
       this.gcsAws = new AwsClient({
         accessKeyId: config.gcsFallback.id,
@@ -1275,7 +1845,11 @@ export class B2Blobs implements Blobs {
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
-    await result.body?.cancel();
+    await result.body?.cancel().catch(() => {});
+    // A timeout, transport failure or upstream error can still leave a live write.
+    if ([400, 401, 403, 413].includes(result.status)) {
+      throw new StorageWriteRejected(`storage write rejected (${result.status})`);
+    }
     if (!result.ok) throw new Error(`storage write not confirmed (${result.status})`);
   }
 
@@ -1305,45 +1879,89 @@ export class B2Blobs implements Blobs {
     }
     const authJson = await authRes.json() as {
       authorizationToken: string;
-      apiInfo: { storageApi: { apiUrl: string } };
+      apiInfo: {
+        storageApi: {
+          apiUrl: string;
+          allowed?: {
+            buckets?: { id: string; name: string | null }[] | null;
+            capabilities?: string[] | null;
+            namePrefix?: string | null;
+          };
+        };
+      };
     };
-    const apiUrl = authJson.apiInfo.storageApi.apiUrl;
+    const { apiUrl, allowed } = authJson.apiInfo.storageApi;
     const authToken = authJson.authorizationToken;
     const fullPrefix = `${this.prefix}${hashPrefix}`;
 
-    const listRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_list_file_versions`, {
-      method: "POST",
-      headers: { authorization: authToken, "content-type": "application/json" },
-      body: JSON.stringify({
-        bucketId: this.eraser.bucketId,
-        prefix: fullPrefix,
-        maxFileCount: 100,
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!listRes.ok) {
-      await listRes.body?.cancel();
-      throw new Error(`b2_list_file_versions failed (${listRes.status})`);
+    const { bucketId } = this.eraser;
+    const capabilities = Array.isArray(allowed?.capabilities) ? allowed.capabilities : null;
+    const hasExactCapabilities = capabilities !== null &&
+      capabilities.length === 2 &&
+      new Set(capabilities).size === 2 &&
+      capabilities.includes("listFiles") &&
+      capabilities.includes("deleteFiles");
+    // S3 addresses the media bucket by name, while Native lists by ID.
+    // Enforce the vanish contract: a dedicated credential restricted solely to
+    // the configured media bucket with exactly `listFiles` and `deleteFiles`,
+    // and prefix visibility covering the entire requested hash prefix.
+    if (
+      !bucketId || !Array.isArray(allowed?.buckets) ||
+      allowed.buckets.length !== 1 ||
+      allowed.buckets[0]?.id !== bucketId ||
+      allowed.buckets[0]?.name !== this.bucket ||
+      !hasExactCapabilities ||
+      (allowed.namePrefix != null && (typeof allowed.namePrefix !== "string" ||
+        !fullPrefix.startsWith(allowed.namePrefix)))
+    ) {
+      throw new Error("B2 eraser scope does not verify the media bucket and prefix");
     }
-    const listed = await listRes.json() as {
-      files: { fileName: string; fileId: string }[];
-      nextFileName: string | null;
+    const listVersions = async () => {
+      const listRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_list_file_versions`, {
+        method: "POST",
+        headers: { authorization: authToken, "content-type": "application/json" },
+        body: JSON.stringify({
+          bucketId,
+          prefix: fullPrefix,
+          maxFileCount: 100,
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!listRes.ok) {
+        await listRes.body?.cancel();
+        throw new Error(`b2_list_file_versions failed (${listRes.status})`);
+      }
+      const listed = await listRes.json() as {
+        files: { fileName: string; fileId: string }[];
+        nextFileName: string | null;
+      };
+
+      // Every version under this exact bucket prefix belongs to the hash,
+      // including hide markers and derivatives with nonstandard suffixes.
+      // Reject a malformed page before deleting any of its versions.
+      if (
+        !Array.isArray(listed.files) ||
+        listed.files.some((file) =>
+          typeof file?.fileName !== "string" || !file.fileName.startsWith(fullPrefix) ||
+          typeof file.fileId !== "string" || !file.fileId
+        )
+      ) throw new Error("invalid B2 version list");
+
+      return { matching: listed.files, more: listed.nextFileName !== null };
     };
+    const { matching, more } = await listVersions();
 
-    const matching = (listed.files ?? []).filter(
-      (f) =>
-        f.fileName === fullPrefix || f.fileName.startsWith(`${fullPrefix}/`) ||
-        f.fileName.startsWith(`${fullPrefix}.`),
-    );
-
-    // A concurrent drain may have finished cleanup and allowed a repost while we listed.
-    // Revalidate after listing. The version IDs in this batch then cannot include a later repost.
+    // Check after listing, including when the prefix appears empty.
     if (stillDeletable && !await stillDeletable()) return { deleted: 0, remaining: true };
 
     let deleted = 0;
     const batch = matching.slice(0, 20);
     for (const file of batch) {
+      // A hold or catalog change can land while the previous delete is in flight.
+      if (deleted > 0 && stillDeletable && !await stillDeletable()) {
+        return { deleted, remaining: true };
+      }
       const delRes = await this.fetcher(`${apiUrl}/b2api/v4/b2_delete_file_version`, {
         method: "POST",
         headers: { authorization: authToken, "content-type": "application/json" },
@@ -1358,8 +1976,12 @@ export class B2Blobs implements Blobs {
       deleted++;
     }
 
-    const remaining = matching.length > batch.length || listed.nextFileName !== null;
-    return { deleted, remaining };
+    if (matching.length > batch.length || more) return { deleted, remaining: true };
+    // A successful delete addresses only the listed version IDs. Confirm the
+    // prefix is empty before acknowledging completion to the janitor.
+    if (!deleted) return { deleted, remaining: false };
+    const verified = await listVersions();
+    return { deleted, remaining: verified.more || verified.matching.length > 0 };
   }
 }
 
