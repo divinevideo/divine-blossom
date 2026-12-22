@@ -10,6 +10,7 @@ mod b2_cdn_purge;
 mod blossom;
 mod bunny_publish;
 mod bunny_ready;
+mod camera_proof;
 mod canary;
 mod playback_cache;
 mod delete_policy;
@@ -121,12 +122,14 @@ const DERIVATIVE_MAX_ATTEMPTS: u32 = 3;
 mod subtitle_translation;
 use subtitle_translation::{finish_subtitle_translation, serve_translated_transcript};
 
-/// Send the client response before waiting for translation I/O. Dropping an
-/// outstanding backend request at guest exit can cancel the worker request.
+/// Send the client response before waiting for translation or camera-proof I/O.
+/// Dropping an outstanding backend request at guest exit can cancel the worker
+/// request.
 fn main() -> std::result::Result<(), Error> {
     fastly::init();
     handle_main(Request::from_client())?.send_to_client();
     finish_subtitle_translation();
+    camera_proof::finish();
     Ok(())
 }
 
@@ -183,6 +186,7 @@ fn handle_main(mut req: Request) -> std::result::Result<Response, Error> {
     if let Some(delivery) = delivery {
         delivery.finish(&mut response, started.elapsed());
     }
+    camera_proof::settle(&response);
     Ok(response)
 }
 
@@ -4223,6 +4227,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
     let hash = hex::encode(hasher.finalize());
 
     let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
+    camera_proof::note(&hash, &content_type, camera_proof::Route::DirectPut);
 
     // Reuse the record checked by upload eligibility to preserve ownership
     // and moderation state even when GCS cannot confirm the object exists.
@@ -4563,6 +4568,11 @@ fn publish_upload_service_upload(
     upload: UploadServicePublishedUpload,
     encoding_requested: bool,
 ) -> Result<Response> {
+    camera_proof::note(
+        &upload.sha256,
+        &upload.content_type,
+        camera_proof::Route::ResumableComplete,
+    );
     publish_upload_service_upload_with_policy(
         auth,
         base_url,
@@ -5409,6 +5419,11 @@ fn handle_upload_service_proxy(
             "Upload service returned a different content hash".into(),
         ));
     }
+    camera_proof::note(
+        &upload.sha256,
+        &content_type,
+        camera_proof::Route::DirectPut,
+    );
     publish_upload_service_upload_with_policy(
         auth,
         base_url,
@@ -7290,6 +7305,7 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
     // An unsigned mirror only learns the hash here, and a ban can land while the
     // fetch runs. Check before any metadata, transcription, or descriptor.
     let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
+    camera_proof::note(&hash, &content_type, camera_proof::Route::Mirror);
 
     // Check if metadata already exists
     if let Some(mut metadata) = existing_metadata {

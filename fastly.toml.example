@@ -62,6 +62,7 @@ language = "rust"
       gcs_project_id = "YOUR_GCP_PROJECT_ID"
       funnelcake_api_url = "https://relay.divine.video"
       b2_replica_enabled = "false"
+      camera_proof_check = "off"
       b2_bucket_id = "YOUR_B2_BUCKET_ID"
       bunny_delivery_zones = "v-a.example.com,v-b.example.com"
 
@@ -82,6 +83,9 @@ language = "rust"
 
         [local_server.secret_stores.blossom_secrets.contents.thumbnail_service_token]
         plaintext = "YOUR_THUMBNAIL_SERVICE_TOKEN"
+
+        [local_server.secret_stores.blossom_secrets.contents.camera_proof_secret]
+        plaintext = "YOUR_CAMERA_PROOF_SECRET"
 
         [local_server.secret_stores.blossom_secrets.contents.b2_vanish_application_key_id]
         plaintext = "YOUR_BUCKET_SCOPED_B2_KEY_ID"

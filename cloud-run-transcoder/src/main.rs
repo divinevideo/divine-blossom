@@ -44,6 +44,8 @@ use tracing::{error, info, warn};
 mod aspect_media;
 mod aspect_playlist;
 mod aspect_repair;
+mod camera_proof;
+mod camera_proof_rules;
 mod hls_claim;
 mod hls_dispatch;
 use hls_claim::{Claim, ClaimStore, Dirty};
@@ -153,6 +155,8 @@ struct Config {
     transcode_admission_secret: Option<String>,
     /// Admit ordinary jobs during cutover while all rendition writes are paused.
     transcode_writes_paused: bool,
+    /// Log-only camera-proof check of uploaded videos. Off unless configured.
+    camera_proof: camera_proof::CameraProofConfig,
 }
 
 impl Config {
@@ -324,6 +328,7 @@ impl Config {
             status_queue_name: lookup("STATUS_QUEUE_NAME")
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "derivative-status".to_string()),
+            camera_proof: camera_proof::CameraProofConfig::from_lookup(&mut lookup),
         }
     }
 
@@ -886,6 +891,7 @@ async fn main() -> Result<()> {
         .route("/backfill-fmp4", post(handle_backfill_fmp4))
         .route("/audio/extract", post(handle_audio_extract))
         .route("/audio/extract", options(handle_cors_preflight))
+        .merge(camera_proof::router(state.clone()))
         .route("/health", get(handle_health))
         .route("/", get(handle_health))
         .layer(cors)

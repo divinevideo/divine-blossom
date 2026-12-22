@@ -588,6 +588,27 @@ impl MediaStorage {
         }
         Ok(bytes)
     }
+    /// Read at most `limit` leading bytes, then drop the stream. Unverified:
+    /// only for deciding whether the full, verified read is worth starting.
+    pub(crate) async fn read_prefix(
+        &self,
+        object: &ObjectMetadata,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut body = self.body(object).await?;
+        let mut head = Vec::new();
+        while head.len() < limit {
+            let Some(chunk) = tokio::time::timeout(STREAM_STALL_TIMEOUT, body.next())
+                .await
+                .context("Media body stalled")?
+            else {
+                break;
+            };
+            let chunk = chunk?;
+            head.extend_from_slice(&chunk[..chunk.len().min(limit - head.len())]);
+        }
+        Ok(head)
+    }
     async fn hash_body(
         &self,
         object: &ObjectMetadata,
