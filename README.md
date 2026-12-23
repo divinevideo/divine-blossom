@@ -16,7 +16,7 @@ Content-addressed media storage for the [Divine](https://divine.video) platform,
 - **Admin soft-delete & restore** — DMCA/legal removal with a full audit trail while preserving recoverable storage, plus re-index/restore
 - **Tombstones & legal hold** — legally removed content is blocked from re-upload (returns 403)
 - **GDPR vanish** — user- and admin-initiated erasure of a pubkey's content
-- **C2PA trust checking** — validates Content Credentials manifests and signer trust chains on uploaded media
+- **Camera-proof log** — optionally records, for each uploaded video, whether its Content Credentials (C2PA) lead back to a Divine camera recording. Log only and off by default; see the [runbook](docs/runbooks/camera-proof-log.md)
 - **CDN fallback** — missing blobs are fetched from a fallback chain (`cdn.divine.video`, `blossom.divine.video`, `cdn.satellite.earth`, `image.nostr.build`)
 
 ### Supported Blossom endpoints (BUDs)
@@ -40,14 +40,14 @@ Client → Fastly Compute (Rust WASM) → GCS (blobs) + Fastly KV (metadata)
            ├── Cloud Run Upload (Rust) → GCS + transcoder trigger
            ├── Cloud Run Transcoder (Rust, NVIDIA GPU) → HLS segments to GCS
            ├── Cloud Run ASR / Parakeet (Python) → speech-to-text for transcripts
-           └── Cloud Run Process-Blob (Python) → C2PA validation + SafeSearch moderation
+           └── Cloud Run Process-Blob (Python) → SafeSearch moderation (C2PA validation off)
 ```
 
 - **Fastly Compute edge** (`src/`) — Rust WASM service. Handles blob retrieval, uploads, metadata in Fastly KV, HLS proxying, transcripts, admin, provenance, and auth. Pure-logic types and delete/moderation policy live in the `blossom-core` library crate so they can be unit-tested natively (outside the WASM runtime).
 - **Cloud Run Upload** (`cloud-run-upload/`) — Rust service on GCP. Receives large uploads over HTTP/2 (bypassing the Fastly body-size limit), sanitizes with `ffmpeg -c copy`, hashes, uploads to GCS, triggers the transcoder, and emits audit logs.
-- **Cloud Run Transcoder** (`cloud-run-transcoder/`) — Rust service on GCP with an NVIDIA GPU. Downloads source from GCS, transcodes to HLS via FFmpeg NVENC, and uploads segments back.
+- **Cloud Run Transcoder** (`cloud-run-transcoder/`) — Rust service on GCP with an NVIDIA GPU. Downloads source from GCS, transcodes to HLS via FFmpeg NVENC, and uploads segments back. Also runs the log-only camera-proof check.
 - **Cloud Run ASR / Parakeet** (`cloud-run-asr-parakeet/`) — Python service. Runs speech-to-text (Parakeet TDT) as a sidecar to the transcoder for WebVTT transcript generation.
-- **Cloud Run Process-Blob** (`cloud-functions/process-blob/`) — Python/Flask service triggered by GCS object finalization via Eventarc. Validates C2PA Content Credentials (`c2patool`) and runs SafeSearch moderation (Vision API), then updates Fastly KV metadata through a webhook.
+- **Cloud Run Process-Blob** (`cloud-functions/process-blob/`) — Python/Flask service triggered by GCS object finalization via Eventarc, so it sees only objects written to that bucket. Runs SafeSearch moderation (Vision API) and updates Fastly KV metadata through a webhook. It can also validate C2PA Content Credentials (`c2patool`), which CI deploys switched off.
 
 **Platform details**
 
@@ -164,16 +164,35 @@ Optional `--gcs-bucket` arguments inspect metadata using existing gcloud access.
 
 Required backend names are mirrored in `fastly.toml.example`: `gcs_storage` (GCS), `b2_api` (Backblaze account authorization), `bunny_api` (delivery-zone purge API), the CDN fallback chain (`cdn_divine`, `blossom_divine`, `cdn_satellite`, `nostr_build`), `upload_service` (large-upload/resumable control plane), `moderation_api`, and `funnelcake_api`. The service must permit dynamic backends before `b2_replica_enabled` is turned on because Backblaze returns a per-account API host for version listing and deletion.
 
+### Camera-proof check
+
+Records what each uploaded video is, and changes nothing about the upload. It
+runs only when both sides are switched on:
+
+| Where | Setting | Description | Default |
+|-------|---------|-------------|---------|
+| Fastly config store | `camera_proof_check` | `log` asks the transcoder to check each stored upload. Anything else is off. | off |
+| Fastly secret store | `camera_proof_secret` | Credential sent with that request | unset |
+| `divine-transcoder` | `CAMERA_PROOF_MODE` | `log` opens `POST /camera-proof`. Anything else is off. | `off` |
+| `divine-transcoder` | `CAMERA_PROOF_SECRET` | The same credential. Without it the route answers `503`. | unset |
+| `divine-transcoder` | `CAMERA_PROOF_TRUST_ANCHORS_URL` | PEM bundle of trusted signers | ProofSign's published bundle |
+
+There is no mode that acts on the outcome. Outcomes, log fields, rollout steps
+and gaps are in [`docs/runbooks/camera-proof-log.md`](docs/runbooks/camera-proof-log.md).
+
 ### Process-Blob (Cloud Run) environment
 
-C2PA validation in `cloud-functions/process-blob` is controlled by environment variables:
+C2PA validation in `cloud-functions/process-blob` is separate from the
+camera-proof check above. It covers only objects that reach the service's GCS
+trigger, and it knows trusted and untrusted signers but not camera recordings.
+CI deploys it with `C2PA_MODE=off`.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `C2PA_MODE` | `off`, `log`, or `enforce` | `off` |
 | `C2PA_TRUST_ANCHORS` | Path to trusted CA certificates (PEM) | `/app/trust_anchors.pem` |
 | `C2PA_CHECK_IMAGES` | Also validate image uploads | `false` |
-| `C2PA_MAX_FILE_SIZE` | Skip C2PA above this size (bytes) | `2147483648` |
+| `C2PA_MAX_FILE_SIZE` | Skip C2PA above this size (bytes) | `536870912` |
 | `C2PA_WARN_FILE_SIZE` | Warn above this size (bytes) | `268435456` |
 
 In `enforce` mode, unsigned or untrusted content is rejected (status set to `restricted`). C2PA runs before SafeSearch to short-circuit untrusted content and save Vision API cost.

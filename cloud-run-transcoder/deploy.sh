@@ -125,9 +125,11 @@ BUILD_CONTEXT="$(mktemp -d)"
 trap 'rm -rf "${BUILD_CONTEXT}"' EXIT
 bash "${SCRIPT_DIR}/prepare-build-context.sh" "${BUILD_CONTEXT}"
 echo "Building ${IMAGE} in Cloud Build..."
+# The image compiles two Rust programs, which can exceed the 10 minute default.
 gcloud builds submit "${BUILD_CONTEXT}" \
   --project "${PROJECT_ID}" \
   --region "${REGION}" \
+  --timeout 60m \
   --tag "${IMAGE}"
 
 echo "Deploying ${SERVICE_NAME} to Cloud Run..."

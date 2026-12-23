@@ -54,6 +54,9 @@ Sound classification only starts once all three of its parts are live:
 
 Without `AUDIO_ANALYZER_URL` the transcoder skips classification and `/analyze-sound` answers `not_configured`.
 
+The log-only camera-proof check also needs a transcoder deploy before its edge
+setting is switched on. See [Camera-proof log](camera-proof-log.md).
+
 `process-blob` also has `scripts/deploy-cloud-function.sh` for manual deploys.
 It targets the same Cloud Run service that CI deploys on merge, so treat the CI
 job and the manual script as competing deploy paths for one service, not two

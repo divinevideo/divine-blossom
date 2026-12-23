@@ -68,6 +68,18 @@ class ProcessBlobDeployContractTest(unittest.TestCase):
         self.assertIn("c2patool --version", dockerfile)
         self.assertNotIn("github.com/contentauth/c2patool/releases/", dockerfile)
 
+    def test_every_c2patool_install_uses_the_same_release(self) -> None:
+        process_blob = PROCESS_BLOB_DOCKERFILE.read_text(encoding="utf-8")
+        version = re.search(r"ARG C2PATOOL_VERSION=(\S+)", process_blob).group(1)
+        digest = re.search(r"ARG C2PATOOL_SHA256=(\S+)", process_blob).group(1)
+        transcoder = (ROOT / "cloud-run-transcoder/Dockerfile").read_text(encoding="utf-8")
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+
+        self.assertIn(f"cargo install c2patool --version {version} --locked", transcoder)
+        self.assertIn("RUN c2patool --version", transcoder)
+        self.assertIn(f"C2PATOOL_VERSION: {version}", workflow)
+        self.assertIn(f"C2PATOOL_SHA256: {digest}", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

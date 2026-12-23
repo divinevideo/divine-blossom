@@ -81,7 +81,7 @@ class TranscoderDeployGuardTest(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("builds submit", calls)
+        self.assertRegex(calls, r"builds submit .*--timeout 60m")
         self.assertIn("run deploy divine-transcoder-staging", calls)
         self.assertIn("--no-traffic", calls)
         self.assertIn("TRANSCODE_WRITES_PAUSED=true", calls)

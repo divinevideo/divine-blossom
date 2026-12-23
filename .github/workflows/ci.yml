@@ -73,6 +73,18 @@ jobs:
       - name: Install FFmpeg for generated-media regression tests
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
+      # Same release and digest as cloud-functions/process-blob/Dockerfile.
+      - name: Install c2patool for camera-proof tests
+        env:
+          C2PATOOL_VERSION: 0.26.53
+          C2PATOOL_SHA256: 7e2f6adaf31da3ec141dfd1865444832ab413529d5c4ac892c9bc07b7343c3d9
+        run: |
+          curl --retry 3 --retry-all-errors -sSfL -o /tmp/c2patool.tar.gz \
+            "https://github.com/contentauth/c2pa-rs/releases/download/c2patool-v${C2PATOOL_VERSION}/c2patool-v${C2PATOOL_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${C2PATOOL_SHA256}  /tmp/c2patool.tar.gz" | sha256sum -c -
+          tar xzf /tmp/c2patool.tar.gz -C /usr/local/bin/ --strip-components=1 c2patool/c2patool
+          c2patool --version
+
       - name: Run transcoder service tests
         run: cargo test --manifest-path cloud-run-transcoder/Cargo.toml --locked -- --include-ignored
 

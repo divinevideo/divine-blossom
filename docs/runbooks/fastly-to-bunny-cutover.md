@@ -49,6 +49,7 @@ Eliminates Fastly Compute (`fastly-blossom`) and Fastly KV (`blossom_metadata`) 
    - After verifying hold parity, switch the Pull Zone origin and writer routes together. Set `BLOSSOM_FASTLY_KV_READ_QUARANTINE=false` so Bunny SQL is the sole hold authority. Read misses still fall through to legacy metadata, but mutations promote rows into SQL rather than updating Fastly KV.
 3. **Internal archive traffic**: Coordinate `archive-publisher` (`divine-resurrection-publisher`) cutover or completion before switching canonical `media.divine.video` so `/internal/archive/v1/*` routes have full parity or are already drained.
 4. **Streaming uploads**: Verify `PUT /upload` and resumable `/upload/init` + `/upload/<id>/complete` in staging via both `nak blossom upload` and `blossom-client-sdk`. Note that Bunny Pull Zone Origin Middleware exhibited 502s on streamed `PUT` uploads in earlier probes (`divine-blossom#405`); validate Standalone vs direct `upload.divine.video` upload delegation before cutting over canonical `PUT /upload`.
+   - The Bunny upload path does not send the log-only [camera-proof check](camera-proof-log.md). If that check is in use, add the request to `publishDelegatedUpload` before canonical uploads move, or the log silently stops covering new uploads.
 5. **Required secret bindings**:
    - `BLOSSOM_PUBLIC_ORIGIN`, `BLOSSOM_ALLOWED_HOSTS`
    - `BLOSSOM_SQL_URL`, `BLOSSOM_SQL_TOKEN`
