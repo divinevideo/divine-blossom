@@ -4,24 +4,41 @@
 
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { createApp, hex } from "./app.ts";
-import type {
-  BlobRecord,
-  Blobs,
-  CasOptions,
-  Catalog,
-  GlobalStats,
-  ListPage,
-  PurgeItem,
-  SubtitleJob,
-  UserSummary,
+import {
+  type BlobRecord,
+  type Blobs,
+  type CasOptions,
+  type Catalog,
+  type GlobalStats,
+  HOLD_CAPACITY_EXCEEDED,
+  HOLD_VERSION_CONFLICT,
+  type ListPage,
+  MAX_QUARANTINE_HOLDS,
+  type PurgeItem,
+  type QuarantineAction,
+  QuarantineConflictError,
+  type QuarantineHoldEntry,
+  type SubtitleJob,
+  type UserSummary,
+  validateQuarantineHoldId,
+  validateQuarantineVersion,
 } from "./types.ts";
 
 class MemoryCatalog implements Catalog {
   private rows = new Map<string, BlobRecord>();
-  private holds = new Map<string, Set<string>>();
+  private holds = new Map<string, Map<string, QuarantineHoldEntry>>();
   private subs = new Map<string, SubtitleJob>();
   private purges: PurgeItem[] = [];
   private nextPurgeId = 1;
+
+  private hasActiveHolds(k: string): boolean {
+    const map = this.holds.get(k);
+    if (!map) return false;
+    for (const entry of map.values()) {
+      if (entry.active) return true;
+    }
+    return false;
+  }
 
   get(hash: string): Promise<BlobRecord | null> {
     const r = this.rows.get(hash.toLowerCase());
@@ -37,7 +54,7 @@ class MemoryCatalog implements Catalog {
     const cur = this.rows.get(k);
     if (
       (cur?.revision ?? null) !== expected ||
-      (options?.requireUnquarantined && this.holds.get(k)?.size)
+      (options?.requireUnquarantined && this.hasActiveHolds(k))
     ) {
       return Promise.resolve(false);
     }
@@ -118,18 +135,76 @@ class MemoryCatalog implements Catalog {
         .slice(0, limit),
     );
   }
+  getQuarantineHoldEntries(hash: string): Promise<QuarantineHoldEntry[]> {
+    const map = this.holds.get(hash.toLowerCase());
+    if (!map) return Promise.resolve([]);
+    return Promise.resolve(
+      [...map.values()]
+        .map((e) => ({ ...e }))
+        .sort((a, b) => (a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0)),
+    );
+  }
   getQuarantineHolds(hash: string): Promise<string[]> {
-    return Promise.resolve([...(this.holds.get(hash.toLowerCase()) ?? [])]);
+    const map = this.holds.get(hash.toLowerCase());
+    if (!map) return Promise.resolve([]);
+    return Promise.resolve(
+      [...map.values()]
+        .filter((e) => e.active)
+        .map((e) => e.hold_id)
+        .sort(),
+    );
+  }
+  async applyQuarantineAction(
+    hash: string,
+    holdId: string,
+    version: number,
+    action: QuarantineAction,
+    now: number,
+    options?: { enqueuePurge?: boolean },
+  ): Promise<QuarantineHoldEntry[]> {
+    const k = hash.toLowerCase();
+    validateQuarantineHoldId(holdId);
+    validateQuarantineVersion(version);
+    const nextActive = action === "hold";
+    const map = this.holds.get(k) ?? new Map<string, QuarantineHoldEntry>();
+    const existing = map.get(holdId);
+    if (existing) {
+      if (version === existing.version && nextActive !== existing.active) {
+        throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
+      }
+      if (version > existing.version) {
+        map.set(holdId, { hold_id: holdId, version, active: nextActive });
+      }
+    } else {
+      if (map.size >= MAX_QUARANTINE_HOLDS) {
+        throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
+      }
+      map.set(holdId, { hold_id: holdId, version, active: nextActive });
+    }
+    this.holds.set(k, map);
+    if (options?.enqueuePurge) {
+      await this.enqueuePurge(k, nextActive ? "quarantine_hold" : "quarantine_release", false, now);
+    }
+    return await this.getQuarantineHoldEntries(k);
   }
   addQuarantineHold(hash: string, holdId: string): Promise<void> {
     const k = hash.toLowerCase();
-    const set = this.holds.get(k) ?? new Set<string>();
-    set.add(holdId);
-    this.holds.set(k, set);
+    const map = this.holds.get(k) ?? new Map<string, QuarantineHoldEntry>();
+    const cur = map.get(holdId);
+    map.set(holdId, {
+      hold_id: holdId,
+      version: cur ? (cur.active ? cur.version : cur.version + 1) : 1,
+      active: true,
+    });
+    this.holds.set(k, map);
     return Promise.resolve();
   }
   removeQuarantineHold(hash: string, holdId: string): Promise<void> {
-    this.holds.get(hash.toLowerCase())?.delete(holdId);
+    const map = this.holds.get(hash.toLowerCase());
+    const cur = map?.get(holdId);
+    if (map && cur?.active) {
+      map.set(holdId, { hold_id: holdId, version: cur.version + 1, active: false });
+    }
     return Promise.resolve();
   }
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null> {
@@ -152,7 +227,7 @@ class MemoryCatalog implements Catalog {
         !cur || cur.gate !== null || cur.status === "deleted" || cur.status === "banned" ||
         cur.held ||
         (options.expectedRevision !== undefined && cur.revision !== options.expectedRevision) ||
-        (options.requireUnquarantined && (this.holds.get(k)?.size ?? 0) > 0)
+        (options.requireUnquarantined && this.hasActiveHolds(k))
       ) {
         return Promise.resolve(false);
       }
@@ -162,7 +237,7 @@ class MemoryCatalog implements Catalog {
   }
   deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const k = hash.toLowerCase();
-    if (this.rows.has(k) || (this.holds.get(k)?.size ?? 0) > 0) {
+    if (this.rows.has(k) || this.hasActiveHolds(k)) {
       return Promise.resolve({ remaining: true });
     }
     for (const [jobId, sub] of this.subs) {

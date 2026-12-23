@@ -9,7 +9,7 @@ import {
   normalizeCachedMediaRange,
   SqlCatalog,
 } from "./adapters.ts";
-import type { BlobRecord } from "./types.ts";
+import { type BlobRecord, type Catalog, QuarantineConflictError } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) {
@@ -911,4 +911,275 @@ Deno.test("B2 erasure refuses a version outside the configured hash prefix", asy
   });
   await rejects(() => blobs.deletePrefix(HASH));
   equal(deletes, 0);
+});
+
+Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds and enforce atomic outbox commit", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sql = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  try {
+    // 1. Versioned release stays stored as inactive and does not block CAS or deleteSubtitleJobs.
+    const entries1 = await sql.applyQuarantineAction(HASH, "review:1", 2, "release", 1800000100, {
+      enqueuePurge: true,
+    });
+    equal(entries1, [{ hold_id: "review:1", version: 2, active: false }]);
+    equal(await sql.getQuarantineHolds(HASH), []);
+    equal((await sql.listDuePurges(1800000100, 10)).length, 1);
+
+    // Delayed v1 hold cannot resurrect v2 release.
+    const entries2 = await sql.applyQuarantineAction(HASH, "review:1", 1, "hold", 1800000101, {
+      enqueuePurge: true,
+    });
+    equal(entries2, [{ hold_id: "review:1", version: 2, active: false }]);
+    equal(await sql.getQuarantineHolds(HASH), []);
+
+    // Same-version conflict rejects and rolls back without adding a purge outbox row.
+    const purgesBefore = (await sql.listDuePurges(1800000200, 10)).length;
+    await rejects(() =>
+      sql.applyQuarantineAction(HASH, "review:1", 2, "hold", 1800000102, { enqueuePurge: true })
+    );
+    equal((await sql.listDuePurges(1800000200, 10)).length, purgesBefore);
+
+    // Inactive hold must not block requireUnquarantined CAS or upsertSubtitleJob.
+    equal(await sql.cas(HASH, null, ROW, { requireUnquarantined: true }), true);
+    equal(
+      await sql.upsertSubtitleJob({
+        job_id: "sub-inactive-hold",
+        video_sha256: HASH,
+        lang: "en",
+        status: "ready",
+        vtt_key: `${HASH}.vtt`,
+        error: null,
+        created_at: 1800000100,
+        updated_at: 1800000100,
+      }, { expectedRevision: 1, requireUnquarantined: true }),
+      true,
+    );
+
+    // 2. Overlay honors inactive Fastly KV release so a delayed older hold cannot reactivate it,
+    // and still refuses releasing an active KV hold while readQuarantineFallback is enabled.
+    const kvReleasedHash = "c".repeat(64);
+    const kvActiveHash = "d".repeat(64);
+    const kvConflictHash = "e".repeat(64);
+    const kvMergedHash = "f".repeat(64);
+    const kvStore = new Map<string, string>([
+      [
+        `quarantine:v1:${kvReleasedHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:kv": { version: 3, active: false } } }),
+      ],
+      [
+        `quarantine:v1:${kvActiveHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:live": { version: 2, active: true } } }),
+      ],
+      [
+        `quarantine:v1:${kvConflictHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:split": { version: 2, active: false } } }),
+      ],
+      [
+        `quarantine:v1:${kvMergedHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:older": { version: 2, active: false } } }),
+      ],
+    ]);
+    const overlay = new FastlyKvOverlayCatalog(
+      sql,
+      { storeId: "store123456", apiToken: "synthetic", readQuarantineFallback: true },
+      (input) => {
+        const key = decodeURIComponent(String(input).split("/keys/")[1] ?? "");
+        const value = kvStore.get(key);
+        return Promise.resolve(
+          value === undefined ? new Response(null, { status: 404 }) : new Response(value),
+        );
+      },
+    );
+
+    const staleOverKv = await overlay.applyQuarantineAction!(
+      kvReleasedHash,
+      "rev:kv",
+      2,
+      "hold",
+      1800000105,
+      { enqueuePurge: true },
+    );
+    equal(staleOverKv, [{ hold_id: "rev:kv", version: 3, active: false }]);
+    equal(await overlay.getQuarantineHolds(kvReleasedHash), []);
+
+    // Same-version opposite action against active KV hold throws QuarantineConflictError (409),
+    // stale lower-version release is a no-op (200), and only a newer release hits the KV guard.
+    let conflictErr: unknown = null;
+    try {
+      await overlay.applyQuarantineAction!(kvActiveHash, "rev:live", 2, "release", 1800000106, {
+        enqueuePurge: true,
+      });
+    } catch (err) {
+      conflictErr = err;
+    }
+    equal(conflictErr instanceof QuarantineConflictError, true);
+
+    const staleReleaseOverActive = await overlay.applyQuarantineAction!(
+      kvActiveHash,
+      "rev:live",
+      1,
+      "release",
+      1800000107,
+      { enqueuePurge: true },
+    );
+    equal(staleReleaseOverActive, [{ hold_id: "rev:live", version: 2, active: true }]);
+
+    await rejects(() =>
+      overlay.applyQuarantineAction!(kvActiveHash, "rev:live", 3, "release", 1800000108, {
+        enqueuePurge: true,
+      })
+    );
+
+    // Cross-catalog conflict throws BEFORE enqueuing any purge outbox row.
+    await sql.applyQuarantineAction(kvConflictHash, "rev:split", 2, "hold", 1800000109);
+    const outboxBeforeConflict = Number(
+      (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+        kvConflictHash,
+      ) as { cnt: number }).cnt,
+    );
+    await rejects(() =>
+      overlay.applyQuarantineAction!(kvConflictHash, "rev:split", 1, "hold", 1800000110, {
+        enqueuePurge: true,
+      })
+    );
+    equal(
+      Number(
+        (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+          kvConflictHash,
+        ) as { cnt: number }).cnt,
+      ),
+      outboxBeforeConflict,
+    );
+    await rejects(() => overlay.getQuarantineHolds(kvConflictHash));
+
+    // Version precedence consistency: SQL v1 active + KV v2 released (and SQL v3 released +
+    // KV v1 active) => unquarantined across reads, list, cas, upsertSubtitleJob, deleteSubtitleJobs.
+    await sql.applyQuarantineAction(kvMergedHash, "rev:older", 1, "hold", 1800000111);
+    equal(await overlay.getQuarantineHoldEntries(kvMergedHash), [
+      { hold_id: "rev:older", version: 2, active: false },
+    ]);
+    equal(await overlay.getQuarantineHolds(kvMergedHash), []);
+    equal(
+      await overlay.cas(kvMergedHash, null, { ...ROW, hash: kvMergedHash }, {
+        requireUnquarantined: true,
+      }),
+      true,
+    );
+    const listedMerged = await overlay.list(OWNER, 50, null, { includeRestricted: true });
+    equal(listedMerged.items.some((item) => item.hash === kvMergedHash), true);
+    equal(
+      await overlay.upsertSubtitleJob({
+        job_id: "sub-kv-newer",
+        video_sha256: kvMergedHash,
+        lang: "en",
+        status: "ready",
+        vtt_key: `${kvMergedHash}.vtt`,
+        error: null,
+        created_at: 1800000112,
+        updated_at: 1800000112,
+      }, { expectedRevision: 1, requireUnquarantined: true }),
+      true,
+    );
+
+    const subOnlyKvNewer = "1".repeat(64);
+    await sql.applyQuarantineAction(subOnlyKvNewer, "rev:sub", 1, "hold", 1800000112);
+    kvStore.set(
+      `quarantine:v1:${subOnlyKvNewer}`,
+      JSON.stringify({ version: 1, holds: { "rev:sub": { version: 2, active: false } } }),
+    );
+    await sql.upsertSubtitleJob({
+      job_id: "sub-only-kv-newer",
+      video_sha256: subOnlyKvNewer,
+      lang: "en",
+      status: "ready",
+      vtt_key: `${subOnlyKvNewer}.vtt`,
+      error: null,
+      created_at: 1800000112,
+      updated_at: 1800000112,
+    });
+    equal(await overlay.deleteSubtitleJobs(subOnlyKvNewer), { remaining: false });
+
+    const sqlNewerHash = "2".repeat(64);
+    await sql.applyQuarantineAction(sqlNewerHash, "rev:sql", 3, "release", 1800000113);
+    kvStore.set(
+      `quarantine:v1:${sqlNewerHash}`,
+      JSON.stringify({ version: 1, holds: { "rev:sql": { version: 1, active: true } } }),
+    );
+    equal(await overlay.getQuarantineHolds(sqlNewerHash), []);
+    equal(
+      await overlay.cas(sqlNewerHash, null, { ...ROW, hash: sqlNewerHash }, {
+        requireUnquarantined: true,
+      }),
+      true,
+    );
+    const listedSqlNewer = await overlay.list(OWNER, 50, null, { includeRestricted: true });
+    equal(listedSqlNewer.items.some((item) => item.hash === sqlNewerHash), true);
+
+    // Overlay wrapping a primary without applyQuarantineAction must not expose applyQuarantineAction,
+    // and KV releases at v1 or v2 must never override or conflict with an unversioned primary hold.
+    const noVersionPrimary = Object.create(sql, {
+      applyQuarantineAction: { value: undefined },
+      getQuarantineHoldEntries: { value: undefined },
+      getQuarantineHolds: { value: () => Promise.resolve(["r"]) },
+    }) as Catalog;
+    const noVersionOverlay = new FastlyKvOverlayCatalog(
+      noVersionPrimary,
+      { storeId: "store123456", apiToken: "synthetic", readQuarantineFallback: false },
+    );
+    equal(noVersionOverlay.applyQuarantineAction, undefined);
+
+    const unversionedV2Hash = "3".repeat(64);
+    const unversionedV1Hash = "4".repeat(64);
+    kvStore.set(
+      `quarantine:v1:${unversionedV2Hash}`,
+      JSON.stringify({ version: 1, holds: { r: { version: 2, active: false } } }),
+    );
+    kvStore.set(
+      `quarantine:v1:${unversionedV1Hash}`,
+      JSON.stringify({ version: 1, holds: { r: { version: 1, active: false } } }),
+    );
+    const unversionedFallbackOverlay = new FastlyKvOverlayCatalog(
+      noVersionPrimary,
+      { storeId: "store123456", apiToken: "synthetic", readQuarantineFallback: true },
+      (input) => {
+        const key = decodeURIComponent(String(input).split("/keys/")[1] ?? "");
+        const value = kvStore.get(key);
+        return Promise.resolve(
+          value === undefined ? new Response(null, { status: 404 }) : new Response(value),
+        );
+      },
+    );
+    equal(await unversionedFallbackOverlay.getQuarantineHolds(unversionedV2Hash), ["r"]);
+    equal(await unversionedFallbackOverlay.getQuarantineHoldEntries(unversionedV2Hash), [
+      { hold_id: "r", version: 1, active: true },
+    ]);
+    equal(await unversionedFallbackOverlay.getQuarantineHolds(unversionedV1Hash), ["r"]);
+    equal(await unversionedFallbackOverlay.getQuarantineHoldEntries(unversionedV1Hash), [
+      { hold_id: "r", version: 1, active: true },
+    ]);
+
+    // SqlCatalog fails closed on corrupt persisted quarantine rows (e.g. active = 2).
+    const corruptDb = new DatabaseSync(":memory:");
+    try {
+      corruptDb.exec(`CREATE TABLE quarantine_holds (
+        hash TEXT NOT NULL, hold_id TEXT NOT NULL, version INTEGER NOT NULL,
+        active INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (hash, hold_id)
+      )`);
+      corruptDb.prepare(
+        "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(HASH, "bad:active", 1, 2, 1800000100);
+      const corruptSql = new SqlCatalog(
+        "https://primary.invalid",
+        "synthetic",
+        sqliteExecutor(corruptDb),
+      );
+      await rejects(() => corruptSql.getQuarantineHoldEntries(HASH));
+      await rejects(() => corruptSql.getQuarantineHolds(HASH));
+    } finally {
+      corruptDb.close();
+    }
+  } finally {
+    db.close();
+  }
 });

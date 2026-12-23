@@ -36,6 +36,8 @@ CREATE INDEX IF NOT EXISTS idx_blob_owners_list ON blob_owners(owner, uploaded D
 CREATE TABLE IF NOT EXISTS quarantine_holds (
   hash TEXT NOT NULL CHECK(length(hash) = 64),
   hold_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1 AND version <= 9007199254740991),
+  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
   created_at INTEGER NOT NULL,
   PRIMARY KEY (hash, hold_id)
 );

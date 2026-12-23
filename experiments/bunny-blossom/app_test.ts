@@ -319,16 +319,22 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
     equal(legacyBlossomRes.status, 200);
 
     // Quarantine hold blocks even authenticated viewers (404), but admin bypass still works
-    await ctx.app(
+    const holdRes = await ctx.app(
       new Request(`${ctx.origin}/admin/api/quarantine`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${ctx.adminToken}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ sha256: hash, hold_id: "review-1", action: "add" }),
+        body: JSON.stringify({ sha256: hash, hold_id: "review-1", version: 1, action: "hold" }),
       }),
     );
+    equal(holdRes.status, 200);
+    const holdJson = await holdRes.json();
+    equal(holdJson.quarantined, true);
+    equal(holdJson.effective_status, "quarantined");
+    equal(holdJson.hold_ids, ["review-1"]);
+    equal(holdJson.holds, [{ hold_id: "review-1", version: 1, active: true }]);
     equal(
       (await ctx.app(
         new Request(`${ctx.origin}/${hash}`, {
@@ -416,16 +422,21 @@ Deno.test("full media lifecycle: upload, transcode webhook, HLS/MP4/VTT/Range ca
     equal(reup.status, 403);
 
     // Release quarantine hold and restore, then verify GET drain is 405, then DELETE + POST drain erases B2
-    await ctx.app(
+    const releaseRes = await ctx.app(
       new Request(`${ctx.origin}/admin/api/quarantine`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${ctx.adminToken}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ sha256: hash, hold_id: "review-1", action: "remove" }),
+        body: JSON.stringify({ sha256: hash, hold_id: "review-1", version: 2, action: "release" }),
       }),
     );
+    equal(releaseRes.status, 200);
+    const releaseJson = await releaseRes.json();
+    equal(releaseJson.quarantined, false);
+    equal(releaseJson.hold_ids, []);
+    equal(releaseJson.holds, [{ hold_id: "review-1", version: 2, active: false }]);
     await ctx.app(
       new Request(`${ctx.origin}/admin/api/restore`, {
         method: "POST",
@@ -7432,6 +7443,221 @@ Deno.test("SQL admin vanish and public owner listing enforce both column-only an
     equal(vanishBody.fully_deleted, 1);
     equal(vanishBody.pending, 2);
     equal(ctx.blobs.deletedPrefixes, [publicHash]);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+Deno.test("versioned quarantine holds match Fastly semantics and commit purge outbox atomically", async () => {
+  const ctx = await setup();
+  try {
+    const ownerSk = generateSecretKey();
+    const ownerPub = getPublicKey(ownerSk);
+    const payload = new TextEncoder().encode("synthetic-quarantine-parity-video");
+    const hash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", payload)));
+    const absentHash = "f".repeat(64);
+
+    // Upload an active video so base_status is known.
+    const up = await ctx.app(
+      new Request(`${ctx.origin}/upload`, {
+        method: "PUT",
+        body: payload,
+        headers: {
+          "content-type": "video/mp4",
+          authorization: blossomAuth(ownerSk, "upload", ctx.now, hash),
+        },
+      }),
+    );
+    equal(up.status, 201);
+
+    const postQuarantine = (body: unknown) =>
+      ctx.app(
+        new Request(`${ctx.origin}/admin/api/quarantine`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ctx.adminToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const getQuarantine = (target: string) =>
+      ctx.app(
+        new Request(`${ctx.origin}/admin/api/quarantine/${target}`, {
+          headers: { authorization: `Bearer ${ctx.adminToken}` },
+        }),
+      );
+
+    // 1. Validation: reject legacy add/remove, unknown fields, missing/bad version, bad hold_id.
+    for (
+      const bad of [
+        { sha256: hash, hold_id: "review:1", action: "add" },
+        { sha256: hash, hold_id: "review:1", version: 1, action: "add" },
+        { sha256: hash, hold_id: "review:1", version: 1, action: "hold", extra: true },
+        { sha256: hash, hold_id: "review:1", version: 0, action: "hold" },
+        { sha256: hash, hold_id: "review:1", version: -1, action: "hold" },
+        { sha256: hash, hold_id: "review:1", version: 1.5, action: "hold" },
+        { sha256: hash, hold_id: "review:1", version: 9_007_199_254_740_992, action: "hold" },
+        { sha256: hash, hold_id: " review:1", version: 1, action: "hold" },
+        { sha256: hash, hold_id: "bad/slash", version: 1, action: "hold" },
+        { sha256: hash, hold_id: "", version: 1, action: "hold" },
+      ]
+    ) {
+      equal((await postQuarantine(bad)).status, 400);
+    }
+
+    // 2. Apply v1 hold on existing blob: returns Fastly status shape and commits purge_outbox row.
+    const h1 = await postQuarantine({
+      sha256: hash.toUpperCase(),
+      hold_id: "review:case-1",
+      version: 1,
+      action: "hold",
+    });
+    equal(h1.status, 200);
+    equal(h1.headers.get("cache-control"), "private, no-store");
+    equal(await h1.json(), {
+      sha256: hash,
+      base_status: "pending",
+      effective_status: "quarantined",
+      quarantined: true,
+      hold_ids: ["review:case-1"],
+      holds: [{ hold_id: "review:case-1", version: 1, active: true }],
+    });
+    equal((await ctx.catalog.listDuePurges(ctx.now, 20)).length, 1);
+
+    // 3. Same version + same action is idempotent (200) and still enqueues a retry purge.
+    const h1Dup = await postQuarantine({
+      sha256: hash,
+      hold_id: "review:case-1",
+      version: 1,
+      action: "hold",
+    });
+    equal(h1Dup.status, 200);
+    equal((await ctx.catalog.listDuePurges(ctx.now, 20)).length, 2);
+
+    // 4. Same version + opposite action returns 409 Conflict without mutating state or outbox.
+    const h1Conflict = await postQuarantine({
+      sha256: hash,
+      hold_id: "review:case-1",
+      version: 1,
+      action: "release",
+    });
+    equal(h1Conflict.status, 409);
+    equal((await ctx.catalog.listDuePurges(ctx.now, 20)).length, 2);
+
+    // 5. Higher version release (v2) releases hold while preserving inactive entry.
+    const r2 = await postQuarantine({
+      sha256: hash,
+      hold_id: "review:case-1",
+      version: 2,
+      action: "release",
+    });
+    equal(r2.status, 200);
+    equal(await r2.json(), {
+      sha256: hash,
+      base_status: "pending",
+      effective_status: "pending",
+      quarantined: false,
+      hold_ids: [],
+      holds: [{ hold_id: "review:case-1", version: 2, active: false }],
+    });
+
+    // 6. Delayed v1 hold after v2 release is a no-op and MUST NOT reactivate the hold.
+    const staleHold = await postQuarantine({
+      sha256: hash,
+      hold_id: "review:case-1",
+      version: 1,
+      action: "hold",
+    });
+    equal(staleHold.status, 200);
+    equal(await staleHold.json(), {
+      sha256: hash,
+      base_status: "pending",
+      effective_status: "pending",
+      quarantined: false,
+      hold_ids: [],
+      holds: [{ hold_id: "review:case-1", version: 2, active: false }],
+    });
+    // Viewer access, public list, and requireUnquarantined CAS all see the blob as unquarantined.
+    equal((await ctx.app(new Request(`${ctx.origin}/${hash}`))).status, 200);
+    equal(
+      ((await (await ctx.app(new Request(`${ctx.origin}/list/${ownerPub}`))).json()) as unknown[])
+        .length,
+      1,
+    );
+
+    // 7. GET /admin/api/quarantine/<sha256> returns identical shape, including for absent base blobs.
+    const getExisting = await getQuarantine(hash);
+    equal(getExisting.status, 200);
+    equal(await getExisting.json(), {
+      sha256: hash,
+      base_status: "pending",
+      effective_status: "pending",
+      quarantined: false,
+      hold_ids: [],
+      holds: [{ hold_id: "review:case-1", version: 2, active: false }],
+    });
+
+    const getAbsent = await getQuarantine(absentHash);
+    equal(getAbsent.status, 200);
+    equal(await getAbsent.json(), {
+      sha256: absentHash,
+      base_status: null,
+      effective_status: "not_found",
+      quarantined: false,
+      hold_ids: [],
+      holds: [],
+    });
+
+    // 8. 128 distinct hold IDs capacity (counting released entries); 129th new ID -> 409,
+    // while updating an existing ID still succeeds.
+    for (let i = 0; i < 128; i++) {
+      const res = await postQuarantine({
+        sha256: absentHash,
+        hold_id: `hold_${String(i).padStart(3, "0")}`,
+        version: 1,
+        action: i === 0 ? "release" : "hold",
+      });
+      equal(res.status, 200);
+    }
+    const overflow = await postQuarantine({
+      sha256: absentHash,
+      hold_id: "hold_overflow",
+      version: 1,
+      action: "hold",
+    });
+    equal(overflow.status, 409);
+    const updateExistingAtCap = await postQuarantine({
+      sha256: absentHash,
+      hold_id: "hold_000",
+      version: 2,
+      action: "hold",
+    });
+    equal(updateExistingAtCap.status, 200);
+
+    // 9. Immediate purger failure still leaves both the hold transition and durable purge outbox committed.
+    const origPurge = ctx.purger.purgeHash.bind(ctx.purger);
+    ctx.purger.purgeHash = () => Promise.reject(new Error("bunny purge 503"));
+    try {
+      const countOutbox = () =>
+        Number(
+          (ctx.db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+            hash,
+          ) as { cnt: number }).cnt,
+        );
+      const outboxBefore = countOutbox();
+      const hold3 = await postQuarantine({
+        sha256: hash,
+        hold_id: "review:case-1",
+        version: 3,
+        action: "hold",
+      });
+      equal(hold3.status, 200);
+      equal((await hold3.json()).quarantined, true);
+      equal(countOutbox(), outboxBefore + 1);
+    } finally {
+      ctx.purger.purgeHash = origPurge;
+    }
   } finally {
     ctx.db.close();
   }

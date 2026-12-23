@@ -284,9 +284,12 @@ Read back the row and verify its owner index and holds. Repeat the full check be
 - For SQL databases without `purge_outbox.vanish_owner`, apply `upgrade_vanish.sql` once. For a
   preview database with `vanish_owner` but no `deletion_revision`, run
   `ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER;` instead of the upgrade script.
-  **Then apply `schema.sql` to every catalog**, even if both columns already exist. It restores
-  missing indexes for array and legacy singular owners and respects explicitly empty arrays. The
-  local SQLite importer handles these steps automatically.
+  For SQL databases created before versioned quarantine holds (`quarantine_holds.version` /
+  `quarantine_holds.active`), apply `upgrade_quarantine.sql` once and re-import `quarantine:v1:*` so
+  pre-existing rows receive their true Fastly versions and inactive releases. **Then apply
+  `schema.sql` to every catalog**, even if those columns already exist. It restores missing indexes
+  for array and legacy singular owners and respects explicitly empty arrays. The local SQLite
+  importer handles these steps automatically.
 - For an existing B2 metadata bucket, run `deno run --allow-env --allow-net backfill_owners.ts` with
   the runtime's metadata bucket settings. Verify the scanned count against the canonical blob
   inventory. The idempotent backfill restores all canonical owner keys, including those for hidden
