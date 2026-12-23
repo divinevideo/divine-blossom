@@ -193,11 +193,12 @@ async fn each_reader_answer_gets_its_own_outcome() {
         assert_eq!(judged(&finding), (expected, None), "{plan}");
         assert_eq!(finding.container, Some(Container::Mp4));
         assert_eq!(finding.size, Some(video(&plan).len() as u64));
-        let signed = expected != Outcome::NoCredentials;
-        assert_eq!(
-            finding.signer.as_deref(),
-            signed.then_some("Synthetic Signer")
-        );
+        let expected_signer = match expected {
+            Outcome::Verified | Outcome::NotCameraCapture => Some(SignerCategory::Trusted),
+            Outcome::UntrustedSigner | Outcome::Invalid => Some(SignerCategory::Untrusted),
+            Outcome::NoCredentials | Outcome::Unavailable => None,
+        };
+        assert_eq!(finding.signer, expected_signer);
         assert_eq!(
             finding.signer_trusted,
             matches!(expected, Outcome::Verified | Outcome::NotCameraCapture)
@@ -347,11 +348,27 @@ fn containers_are_recognised_by_their_first_bytes() {
     let mut transport_stream = vec![0u8; 376];
     transport_stream[0] = 0x47;
     transport_stream[188] = 0x47;
+    // EBML headers with DocType (`0x42 0x82`), matching FFmpeg's WebM and Matroska layouts.
+    let webm_header =
+        b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x84webm\x42\x87\x81\x02\x42\x85\x81\x02";
+    let webm_nul_padded = b"\x1a\x45\xdf\xa3\x88\x42\x82\x85webm\x00";
+    let webm_indefinite = b"\x1a\x45\xdf\xa3\xff\x42\x82\x84webm";
+    let matroska_header =
+        b"\x1a\x45\xdf\xa3\x01\x00\x00\x00\x00\x00\x00\x23\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x88matroska\x42\x87\x81\x04\x42\x85\x81\x02";
+    let unknown_ebml = b"\x1a\x45\xdf\xa3\x88\x42\x82\x85other";
+    let malformed_ebml = b"\x1a\x45\xdf\xa3\x00\x42\x82\x84webm";
     for (head, expected) in [
         (&b"\x00\x00\x00\x18ftypisom"[..], Some(Container::Mp4)),
         (&b"\x00\x00\x00\x14ftypqt  "[..], Some(Container::Mov)),
         (&b"\x00\x00\x00\x08wide\x00\x00"[..], Some(Container::Mov)),
-        (&b"\x1a\x45\xdf\xa3\x01"[..], Some(Container::Matroska)),
+        (&webm_header[..], Some(Container::Webm)),
+        (&webm_nul_padded[..], Some(Container::Webm)),
+        (&webm_indefinite[..], Some(Container::Webm)),
+        (&matroska_header[..], Some(Container::Matroska)),
+        (&unknown_ebml[..], Some(Container::Ebml)),
+        (&malformed_ebml[..], Some(Container::Ebml)),
+        (&b"\x1a\x45\xdf\xa3\x01"[..], Some(Container::Ebml)),
+        (&b"\x1a\x45\xdf\xa3"[..], Some(Container::Ebml)),
         (&b"RIFF\x00\x00\x00\x00AVI "[..], Some(Container::Avi)),
         (&b"RIFF\x00\x00\x00\x00WAVE"[..], None),
         (&b"FLV\x01\x05"[..], Some(Container::Flv)),
@@ -364,6 +381,12 @@ fn containers_are_recognised_by_their_first_bytes() {
     ] {
         assert_eq!(Container::sniff(head), expected, "{head:?}");
     }
+    assert_eq!(Container::Webm.name(), "webm");
+    assert_eq!(Container::Webm.extension(), "webm");
+    assert_eq!(Container::Matroska.name(), "matroska");
+    assert_eq!(Container::Matroska.extension(), "mkv");
+    assert_eq!(Container::Ebml.name(), "ebml");
+    assert_eq!(Container::Ebml.extension(), "ebml");
 }
 
 #[tokio::test]
@@ -503,7 +526,7 @@ async fn the_log_line_names_the_file_and_nothing_about_the_uploader() {
             "sha256": hash,
             "outcome": "untrusted_signer",
             "reason": null,
-            "signer": "Synthetic Signer",
+            "signer": "untrusted",
             "signer_trusted": false,
             "size": video(&plan).len(),
             "declared_type": "application/octet-stream",
@@ -513,6 +536,102 @@ async fn the_log_line_names_the_file_and_nothing_about_the_uploader() {
             "duration_ms": null,
         })
     );
+}
+
+#[test]
+fn log_line_normalizes_media_type_and_omits_free_form_names_and_emails() {
+    assert_eq!(
+        normalize_media_type("VIDEO/MP4; codecs=\"avc1.42E01E\"; name=\"alice@example.com\"")
+            .as_deref(),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        normalize_media_type("  application/vnd.apple.mpegurl ; charset=utf-8 ").as_deref(),
+        Some("application/vnd.apple.mpegurl")
+    );
+    for invalid in [
+        "",
+        "video/",
+        "/mp4",
+        "alice@example.com",
+        "video/alice@example.com",
+        "video/mp4/extra",
+        "video/mp4 bad",
+        &format!("video/{}", "a".repeat(MAX_DECLARED_TYPE_CHARS)),
+    ] {
+        assert_eq!(normalize_media_type(invalid), None, "{invalid:?}");
+    }
+    assert!(is_video_type("VIDEO/MP4; name=\"alice@example.com\""));
+    assert!(!is_video_type("video/alice@example.com"));
+
+    let request = CheckRequest {
+        hash: "a".repeat(64),
+        declared_type: Some("VIDEO/MP4; name=\"carol@example.com\"".to_string()),
+        upload_route: Some(UploadRoute::DirectPut),
+        claimed_unverified_proof_headers: None,
+    };
+    let finding = Finding {
+        signer: Some(SignerCategory::Untrusted),
+        stored_type: Some("video/quicktime; name=\"dave@example.com\"".to_string()),
+        container: Some(Container::Matroska),
+        ..Finding::new(Outcome::UntrustedSigner)
+    };
+    let raw = log_line(&request, &finding, Instant::now());
+    assert!(!raw.contains('@'), "{raw}");
+    assert!(!raw.contains("carol"), "{raw}");
+    assert!(!raw.contains("dave"), "{raw}");
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["signer"], "untrusted");
+    assert_eq!(parsed["declared_type"], "video/mp4");
+    assert_eq!(parsed["container"], "matroska");
+
+    // Malformed client type falls back to the normalized stored type.
+    let bad_declared = CheckRequest {
+        declared_type: Some("carol@example.com".to_string()),
+        ..request.clone()
+    };
+    let parsed: Value =
+        serde_json::from_str(&log_line(&bad_declared, &finding, Instant::now())).unwrap();
+    assert_eq!(parsed["declared_type"], "video/quicktime");
+
+    // When neither type is a valid token pair, declared_type is null.
+    let bad_stored = Finding {
+        stored_type: Some("dave@example.com".to_string()),
+        ..finding
+    };
+    let parsed: Value =
+        serde_json::from_str(&log_line(&bad_declared, &bad_stored, Instant::now())).unwrap();
+    assert_eq!(parsed["declared_type"], Value::Null);
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn audio_only_mp4_is_skipped_even_when_declared_video_and_ebml_containers_distinguished() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |script: &str| {
+        let output = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{script}\n{stderr}");
+    };
+    run("ffmpeg -v error -f lavfi -i sine -t 1 -c:a aac -brand isom sound.mp4 && \
+         ffmpeg -v error -f lavfi -i testsrc=size=64x64:rate=5 -t 1 -c:v libvpx clip.webm && \
+         ffmpeg -v error -f lavfi -i testsrc=size=64x64:rate=5 -t 1 -c:v mpeg4 clip.mkv");
+
+    let lab = Lab::new().await;
+    let sound = std::fs::read(dir.path().join("sound.mp4")).unwrap();
+    for declared in ["application/octet-stream", "video/mp4"] {
+        let request = lab.store(sound.clone(), declared).await;
+        assert_eq!(lab.check(&request).await, None, "{declared}");
+    }
+
+    let webm = std::fs::read(dir.path().join("clip.webm")).unwrap();
+    let mkv = std::fs::read(dir.path().join("clip.mkv")).unwrap();
+    assert_eq!(Container::sniff(&webm), Some(Container::Webm));
+    assert_eq!(Container::sniff(&mkv), Some(Container::Matroska));
 }
 
 #[tokio::test]
@@ -798,49 +917,49 @@ mod with_c2patool {
                 "capture",
                 studio.read("capture.mp4"),
                 Outcome::Verified,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "edit",
                 studio.read("edit.mp4"),
                 Outcome::Verified,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "synthetic",
                 studio.read("synthetic.mp4"),
                 Outcome::NotCameraCapture,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "synthetic edit",
                 studio.read("synthetic-edit.mp4"),
                 Outcome::NotCameraCapture,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "unsigned edit",
                 studio.read("unsigned-edit.mp4"),
                 Outcome::NotCameraCapture,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "other",
                 studio.read("other.mp4"),
                 Outcome::UntrustedSigner,
-                Some("Synthetic Other"),
+                Some(SignerCategory::Untrusted),
             ),
             (
                 "other edit",
                 studio.read("other-edit.mp4"),
                 Outcome::UntrustedSigner,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             (
                 "tampered",
                 tampered,
                 Outcome::Invalid,
-                Some("Synthetic Ours"),
+                Some(SignerCategory::Trusted),
             ),
             ("broken", broken, Outcome::Invalid, None),
             (
@@ -854,14 +973,16 @@ mod with_c2patool {
             let request = lab.store(bytes, "application/octet-stream").await;
             let finding = lab.check(&request).await.expect(name);
             assert_eq!(judged(&finding), (expected, None), "{name}");
-            assert_eq!(finding.signer.as_deref(), signer, "{name}");
+            assert_eq!(finding.signer, signer, "{name}");
         }
 
-        // An audio file in the same container is not a video.
-        let request = lab
-            .store(studio.read("sound.mp4"), "application/octet-stream")
-            .await;
-        assert_eq!(lab.check(&request).await, None);
+        // An audio file in the same container is not a video, even when
+        // declared as one.
+        let sound = studio.read("sound.mp4");
+        for declared in ["application/octet-stream", "video/mp4"] {
+            let request = lab.store(sound.clone(), declared).await;
+            assert_eq!(lab.check(&request).await, None, "{declared}");
+        }
     }
 
     #[tokio::test]

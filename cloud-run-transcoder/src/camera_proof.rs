@@ -11,7 +11,7 @@
 //! `docs/runbooks/camera-proof-log.md`.
 
 use crate::{
-    camera_proof_rules::{evaluate, Outcome},
+    camera_proof_rules::{evaluate, Outcome, SignerCategory},
     constant_time_eq, media_command,
     object_storage::{MediaStorage, ObjectMetadata},
     valid_transcode_hash, AppState,
@@ -236,7 +236,7 @@ struct LogLine<'a> {
     outcome: Outcome,
     /// Why the check could not run, set only for `unavailable`.
     reason: Option<&'static str>,
-    signer: Option<&'a str>,
+    signer: Option<SignerCategory>,
     signer_trusted: bool,
     size: Option<u64>,
     declared_type: Option<String>,
@@ -255,14 +255,19 @@ fn log_line(request: &CheckRequest, finding: &Finding, started: Instant) -> Stri
         sha256: &request.hash,
         outcome: finding.outcome,
         reason: finding.reason,
-        signer: finding.signer.as_deref(),
+        signer: finding.signer,
         signer_trusted: finding.signer_trusted,
         size: finding.size,
         declared_type: request
             .declared_type
-            .as_ref()
-            .or(finding.stored_type.as_ref())
-            .map(|value| value.chars().take(MAX_DECLARED_TYPE_CHARS).collect()),
+            .as_deref()
+            .and_then(normalize_media_type)
+            .or_else(|| {
+                finding
+                    .stored_type
+                    .as_deref()
+                    .and_then(normalize_media_type)
+            }),
         container: finding.container.map(Container::name),
         upload_route: request.upload_route,
         claimed_unverified_proof_headers: request.claimed_unverified_proof_headers,
@@ -275,7 +280,7 @@ fn log_line(request: &CheckRequest, finding: &Finding, started: Instant) -> Stri
 struct Finding {
     outcome: Outcome,
     reason: Option<&'static str>,
-    signer: Option<String>,
+    signer: Option<SignerCategory>,
     signer_trusted: bool,
     size: Option<u64>,
     stored_type: Option<String>,
@@ -362,9 +367,7 @@ impl Checker {
         if container.is_none() && !declared_video {
             return None;
         }
-        let finding = self
-            .check_candidate(store, &object, container, declared_video)
-            .await?;
+        let finding = self.check_candidate(store, &object, container).await?;
         Some(Finding {
             size: Some(object.size),
             stored_type: Some(object.content_type),
@@ -378,7 +381,6 @@ impl Checker {
         store: &MediaStorage,
         object: &ObjectMetadata,
         container: Option<Container>,
-        declared_video: bool,
     ) -> Option<Finding> {
         if object.size > self.max_video_bytes {
             return Some(Finding::unavailable("too_large"));
@@ -390,7 +392,7 @@ impl Checker {
         // The reader picks its parser by file extension.
         let video = scratch.path().join(format!(
             "video.{}",
-            container.map_or("mp4", Container::name)
+            container.map_or("mp4", Container::extension)
         ));
         if let Err(error) = self
             .retry(|| store.download_original(object, hash, &video))
@@ -399,7 +401,7 @@ impl Checker {
             warn!("Camera-proof download failed for {hash}: {error:#}");
             return Some(Finding::unavailable("download_failed"));
         }
-        if !declared_video && has_no_video_stream(&video).await {
+        if has_no_video_stream(&video).await {
             return None;
         }
         Some(self.judge(hash, &video, scratch.path()).await)
@@ -439,17 +441,22 @@ impl Checker {
             Ok(Reading::Refused(message)) => {
                 let finding = classify_refusal(&message, video);
                 if finding.outcome != Outcome::NoCredentials {
-                    warn!("Camera-proof reader refused {hash}: {message:?}");
+                    warn!(
+                        "Camera-proof reader refused {hash}: outcome={:?} reason={}",
+                        finding.outcome,
+                        finding.reason.unwrap_or("none")
+                    );
                 }
                 finding
             }
             Err(error) => {
-                warn!("Camera-proof reader failed for {hash}: {error:#}");
-                Finding::unavailable(if error.is::<tokio::time::error::Elapsed>() {
+                let reason = if error.is::<tokio::time::error::Elapsed>() {
                     "reader_timeout"
                 } else {
                     "reader_failed"
-                })
+                };
+                warn!("Camera-proof reader failed for {hash}: reason={reason}");
+                Finding::unavailable(reason)
             }
         }
     }
@@ -610,9 +617,36 @@ fn has_manifest_box(mut file: impl Read + Seek) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Normalizes a media type to lowercase `type/subtype`, stripping MIME
+/// parameters and rejecting malformed or free-form strings.
+fn normalize_media_type(value: &str) -> Option<String> {
+    let essence = value.split(';').next()?.trim();
+    if essence.is_empty() || essence.len() > MAX_DECLARED_TYPE_CHARS {
+        return None;
+    }
+    let (kind, subtype) = essence.split_once('/')?;
+    if !is_media_type_token(kind) || !is_media_type_token(subtype) {
+        return None;
+    }
+    Some(essence.to_ascii_lowercase())
+}
+
+fn is_media_type_token(token: &str) -> bool {
+    token
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
+        })
+}
+
 fn is_video_type(value: &str) -> bool {
-    let value = value.trim().as_bytes();
-    value.len() > 6 && value[..6].eq_ignore_ascii_case(b"video/")
+    normalize_media_type(value).is_some_and(|media_type| media_type.starts_with("video/"))
 }
 
 /// Audio in an MP4 or WebM container starts with the same bytes as a video.
@@ -635,7 +669,9 @@ async fn has_no_video_stream(path: &Path) -> bool {
 enum Container {
     Mp4,
     Mov,
+    Webm,
     Matroska,
+    Ebml,
     Avi,
     MpegTs,
     MpegPs,
@@ -660,8 +696,10 @@ impl Container {
         if head.first() == Some(&0x47) && head.get(188) == Some(&0x47) {
             return Some(Self::MpegTs);
         }
+        if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            return Some(Self::from_ebml(head));
+        }
         [
-            (&[0x1a, 0x45, 0xdf, 0xa3][..], Self::Matroska),
             (&[0x00, 0x00, 0x01, 0xba][..], Self::MpegPs),
             (&b"FLV\x01"[..], Self::Flv),
             (
@@ -674,6 +712,58 @@ impl Container {
         .map(|(_, container)| container)
     }
 
+    /// Distinguishes WebM and Matroska via the EBML header's `DocType`
+    /// element (`0x42 0x82`), falling back to `Ebml` when unknown or truncated.
+    fn from_ebml(head: &[u8]) -> Self {
+        let Some((header_size, size_len)) = read_ebml_vint(&head[4..]) else {
+            return Self::Ebml;
+        };
+        let mut pos = 4 + size_len;
+        let header_end = match header_size {
+            Some(size) => usize::try_from(size)
+                .ok()
+                .and_then(|len| pos.checked_add(len))
+                .map_or(head.len(), |end| end.min(head.len())),
+            None => head.len(),
+        };
+        while pos < header_end {
+            let first = head[pos];
+            if first == 0 {
+                break;
+            }
+            let id_len = first.leading_zeros() as usize + 1;
+            if id_len > 4 || pos + id_len > header_end {
+                break;
+            }
+            let id = &head[pos..pos + id_len];
+            pos += id_len;
+            let Some((Some(data_size), len_bytes)) = read_ebml_vint(&head[pos..header_end]) else {
+                break;
+            };
+            pos += len_bytes;
+            let Some(next) = usize::try_from(data_size)
+                .ok()
+                .and_then(|len| pos.checked_add(len))
+                .filter(|&end| end <= header_end)
+            else {
+                break;
+            };
+            if id == [0x42, 0x82] {
+                let mut doc_type = &head[pos..next];
+                while let Some(0) = doc_type.last() {
+                    doc_type = &doc_type[..doc_type.len() - 1];
+                }
+                return match doc_type {
+                    b"webm" => Self::Webm,
+                    b"matroska" => Self::Matroska,
+                    _ => Self::Ebml,
+                };
+            }
+            pos = next;
+        }
+        Self::Ebml
+    }
+
     /// HEIF photos and audio-only files share the MP4 box layout.
     fn from_brand(brand: &[u8]) -> Option<Self> {
         match brand {
@@ -684,12 +774,14 @@ impl Container {
         }
     }
 
-    /// The name in the log, and the extension the reader sees.
+    /// The container name recorded in the log.
     fn name(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
-            Self::Matroska => "webm",
+            Self::Webm => "webm",
+            Self::Matroska => "matroska",
+            Self::Ebml => "ebml",
             Self::Avi => "avi",
             Self::MpegTs => "ts",
             Self::MpegPs => "mpg",
@@ -697,6 +789,36 @@ impl Container {
             Self::Asf => "asf",
         }
     }
+
+    /// The file extension passed to the C2PA reader.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Matroska => "mkv",
+            other => other.name(),
+        }
+    }
+}
+
+/// Decodes an EBML variable-size data length. Returns `(Some(size), width)`
+/// for a finite size, `(None, width)` for an unknown/indefinite size (all data
+/// bits set), or `None` if invalid or truncated.
+fn read_ebml_vint(bytes: &[u8]) -> Option<(Option<u64>, usize)> {
+    let &first = bytes.first()?;
+    if first == 0 {
+        return None;
+    }
+    let leading_zeros = first.leading_zeros() as usize;
+    let width = leading_zeros + 1;
+    if bytes.len() < width {
+        return None;
+    }
+    let mask = (1u8 << (7 - leading_zeros)) - 1;
+    let mut value = u64::from(first & mask);
+    for &byte in &bytes[1..width] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let all_ones = (1u64 << (7 * width)) - 1;
+    Some(((value != all_ones).then_some(value), width))
 }
 
 /// Holds a hash in the in-flight set until dropped.

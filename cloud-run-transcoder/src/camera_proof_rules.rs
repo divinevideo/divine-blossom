@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const CREATED: &str = "c2pa.created";
 const OPENED: &str = "c2pa.opened";
@@ -18,7 +18,6 @@ const DIGITAL_CAPTURE: &str = "newscodes/digitalsourcetype/digitalCapture";
 const COMPOSITE_CAPTURE: &str = "newscodes/digitalsourcetype/compositeCapture";
 /// How many edits deep a history is followed.
 const MAX_CHAIN_DEPTH: usize = 16;
-const MAX_SIGNER_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,12 +36,21 @@ pub(crate) enum Outcome {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SignerCategory {
+    /// Signed by a certificate in the configured ProofSign trust anchors.
+    Trusted,
+    /// Signed by a certificate outside the configured trust anchors.
+    Untrusted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Verdict {
     pub(crate) outcome: Outcome,
-    /// The name in the signing certificate. Anyone can put any name in a
-    /// certificate, so it identifies nobody unless `signer_trusted` is set.
-    pub(crate) signer: Option<String>,
+    /// Fixed trust category for the signing certificate. Free-form names from
+    /// untrusted certificates are never emitted.
+    pub(crate) signer: Option<SignerCategory>,
     pub(crate) signer_trusted: bool,
 }
 
@@ -53,10 +61,11 @@ pub(crate) fn evaluate(report: &Value) -> Option<Verdict> {
     let active_label = report.get("active_manifest")?.as_str()?;
     let active = report.get("manifests")?.get(active_label)?;
     let trusted = trusted_labels(report);
+    let signer_trusted = trusted.contains(active_label);
     Some(Verdict {
         outcome: outcome(report, active_label, &trusted),
-        signer: signer_name(active),
-        signer_trusted: trusted.contains(active_label),
+        signer: signer_category(active, signer_trusted),
+        signer_trusted,
     })
 }
 
@@ -85,10 +94,10 @@ fn outcome(report: &Value, active_label: &str, trusted: &HashSet<&str>) -> Outco
         manifests,
         trusted,
         visiting: HashSet::new(),
-        proven: HashSet::new(),
+        proven_height: HashMap::new(),
         problems: HashSet::new(),
     };
-    if every_source_is_capture && walk.leads_to_captures(active_label, 0) {
+    if every_source_is_capture && walk.leads_to_captures(active_label, 0).is_some() {
         return Outcome::Verified;
     }
     // The source-type check can fail before the walk has looked at anyone's
@@ -105,40 +114,36 @@ struct HistoryWalk<'a> {
     trusted: &'a HashSet<&'a str>,
     /// Manifests on the path being followed, so a cycle is refused.
     visiting: HashSet<&'a str>,
-    /// Manifests already shown to lead back to captures. A refusal is not
+    /// Manifests already shown to lead back to captures, mapped to the longest
+    /// edit chain from that manifest down to a capture. A refusal is not
     /// remembered: it can come from the depth limit on a longer path.
-    proven: HashSet<&'a str>,
+    proven_height: HashMap<&'a str, usize>,
     /// Why footage was refused, when that is more than its history.
     problems: HashSet<Outcome>,
 }
 
 impl<'a> HistoryWalk<'a> {
-    fn leads_to_captures(&mut self, label: &str, depth: usize) -> bool {
-        let Some((label, manifest)) = self
+    fn leads_to_captures(&mut self, label: &str, depth: usize) -> Option<usize> {
+        let (label, manifest) = self
             .manifests
             .as_object()
-            .and_then(|all| all.get_key_value(label))
-        else {
-            return false;
-        };
-        if self.proven.contains(label.as_str()) {
-            return true;
+            .and_then(|all| all.get_key_value(label))?;
+        if let Some(&height) = self.proven_height.get(label.as_str()) {
+            return (depth.saturating_add(height) <= MAX_CHAIN_DEPTH).then_some(height);
         }
         if depth > MAX_CHAIN_DEPTH || !self.visiting.insert(label) {
-            return false;
+            return None;
         }
-        let leads = self.manifest_leads_to_captures(manifest, depth);
+        let height = self.manifest_leads_to_captures(manifest, depth);
         self.visiting.remove(label.as_str());
-        if leads {
-            self.proven.insert(label);
+        if let Some(height) = height {
+            self.proven_height.insert(label, height);
         }
-        leads
+        height
     }
 
-    fn manifest_leads_to_captures(&mut self, manifest: &'a Value, depth: usize) -> bool {
-        let Some(first) = actions(manifest).next() else {
-            return false;
-        };
+    fn manifest_leads_to_captures(&mut self, manifest: &'a Value, depth: usize) -> Option<usize> {
+        let first = actions(manifest).next()?;
         let ingredients: Vec<&Value> = manifest["ingredients"]
             .as_array()
             .into_iter()
@@ -146,47 +151,57 @@ impl<'a> HistoryWalk<'a> {
             .filter(|ingredient| ingredient.is_object())
             .collect();
         match first["action"].as_str() {
-            Some(CREATED) if has_source_type(first, DIGITAL_CAPTURE) => true,
+            Some(CREATED) if has_source_type(first, DIGITAL_CAPTURE) => Some(0),
             Some(CREATED) if has_source_type(first, COMPOSITE_CAPTURE) => {
-                ingredients.iter().any(|i| has_format(i, "video/"))
-                    && ingredients.iter().all(|ingredient| {
-                        !is_parent(ingredient)
-                            && self.ingredient_leads_to_captures(ingredient, depth)
-                    })
+                if !ingredients.iter().any(|i| has_format(i, "video/")) {
+                    return None;
+                }
+                ingredients.iter().try_fold(0usize, |max_height, ingredient| {
+                    if is_parent(ingredient) {
+                        return None;
+                    }
+                    let height = self.ingredient_leads_to_captures(ingredient, depth)?;
+                    Some(max_height.max(height))
+                })
             }
             Some(OPENED) => {
                 let parents: Vec<_> = ingredients.iter().filter(|i| is_parent(i)).collect();
-                parents.len() == 1
-                    && is_footage(parents[0])
-                    && ingredients
-                        .iter()
-                        .all(|ingredient| self.ingredient_leads_to_captures(ingredient, depth))
+                if parents.len() != 1 || !is_footage(parents[0]) {
+                    return None;
+                }
+                ingredients.iter().try_fold(0usize, |max_height, ingredient| {
+                    let height = self.ingredient_leads_to_captures(ingredient, depth)?;
+                    Some(max_height.max(height))
+                })
             }
-            _ => false,
+            _ => None,
         }
     }
 
-    fn ingredient_leads_to_captures(&mut self, ingredient: &'a Value, depth: usize) -> bool {
+    fn ingredient_leads_to_captures(
+        &mut self,
+        ingredient: &'a Value,
+        depth: usize,
+    ) -> Option<usize> {
         if ingredient["relationship"] == "inputTo" {
-            return false;
+            return None;
         }
         if !is_footage(ingredient) {
-            return true;
+            return Some(0);
         }
-        let Some(label) = ingredient["active_manifest"].as_str() else {
-            return false;
-        };
+        let label = ingredient["active_manifest"].as_str()?;
         // An ingredient keeps the validation recorded when it was added. The
         // app signs without trust anchors, so `untrusted` is expected there.
         if failure_codes(ingredient).iter().any(|c| *c != UNTRUSTED) {
             self.problems.insert(Outcome::Invalid);
-            return false;
+            return None;
         }
         if !self.trusted.contains(label) {
             self.problems.insert(Outcome::UntrustedSigner);
-            return false;
+            return None;
         }
         self.leads_to_captures(label, depth + 1)
+            .map(|height| height + 1)
     }
 }
 
@@ -270,14 +285,16 @@ fn signature_label(url: &str) -> Option<&str> {
     })
 }
 
-fn signer_name(manifest: &Value) -> Option<String> {
+fn signer_category(manifest: &Value, signer_trusted: bool) -> Option<SignerCategory> {
+    if signer_trusted {
+        return Some(SignerCategory::Trusted);
+    }
     let signature = &manifest["signature_info"];
-    ["issuer", "common_name"]
+    let has_name = ["issuer", "common_name"]
         .iter()
         .filter_map(|field| signature[*field].as_str())
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .map(|name| name.chars().take(MAX_SIGNER_CHARS).collect())
+        .any(|name| !name.trim().is_empty());
+    has_name.then_some(SignerCategory::Untrusted)
 }
 
 #[cfg(test)]
@@ -344,7 +361,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(verdict.outcome, Outcome::Verified);
-        assert_eq!(verdict.signer.as_deref(), Some("Synthetic Signer"));
+        assert_eq!(verdict.signer, Some(SignerCategory::Trusted));
         assert!(verdict.signer_trusted);
     }
 
@@ -462,7 +479,7 @@ mod tests {
             .unwrap();
             assert_eq!(verdict.outcome, expected, "{state} {codes:?}");
             assert!(!verdict.signer_trusted);
-            assert_eq!(verdict.signer.as_deref(), Some("Synthetic Signer"));
+            assert_eq!(verdict.signer, Some(SignerCategory::Untrusted));
         }
     }
 
@@ -496,6 +513,64 @@ mod tests {
     }
 
     #[test]
+    fn shared_clip_depth_limit_does_not_depend_on_ingredient_order() {
+        // `active` merges `shared` directly (depth 1) and via `branch` (depth 2).
+        // With `shared_edits` edits below `shared`, the longest path from `active`
+        // to the leaf capture is `shared_edits + 2`.
+        let check = |shared_edits: usize, short_first: bool| {
+            let mut manifests = serde_json::Map::new();
+            let ingredients = if short_first {
+                json!([
+                    footage("shared", "componentOf"),
+                    footage("branch", "componentOf"),
+                ])
+            } else {
+                json!([
+                    footage("branch", "componentOf"),
+                    footage("shared", "componentOf"),
+                ])
+            };
+            manifests.insert(
+                "active".to_string(),
+                manifest(CREATED, Some(COMPOSITE), ingredients),
+            );
+            manifests.insert(
+                "branch".to_string(),
+                manifest(OPENED, None, json!([footage("shared", "parentOf")])),
+            );
+            for index in 0..shared_edits {
+                let label = if index == 0 {
+                    "shared".to_string()
+                } else {
+                    format!("s{index}")
+                };
+                let parent = format!("s{}", index + 1);
+                manifests.insert(
+                    label,
+                    manifest(OPENED, None, json!([footage(&parent, "parentOf")])),
+                );
+            }
+            let leaf = if shared_edits == 0 {
+                "shared".to_string()
+            } else {
+                format!("s{shared_edits}")
+            };
+            manifests.insert(leaf, manifest(CREATED, Some(CAPTURE), json!([])));
+
+            let labels: Vec<String> = manifests.keys().cloned().collect();
+            let trusted: Vec<&str> = labels.iter().map(String::as_str).collect();
+            judged(report(Value::Object(manifests), &trusted))
+        };
+
+        // Longest path == MAX_CHAIN_DEPTH: both ingredient orders verify.
+        assert_eq!(check(MAX_CHAIN_DEPTH - 2, true), Outcome::Verified);
+        assert_eq!(check(MAX_CHAIN_DEPTH - 2, false), Outcome::Verified);
+        // Longest path == MAX_CHAIN_DEPTH + 1: both ingredient orders refuse.
+        assert_eq!(check(MAX_CHAIN_DEPTH - 1, true), Outcome::NotCameraCapture);
+        assert_eq!(check(MAX_CHAIN_DEPTH - 1, false), Outcome::NotCameraCapture);
+    }
+
+    #[test]
     fn a_report_without_an_active_manifest_is_no_verdict() {
         for report in [
             json!({}),
@@ -509,15 +584,21 @@ mod tests {
     }
 
     #[test]
-    fn signer_names_are_bounded_and_fall_back_to_the_common_name() {
-        let name = |info: Value| signer_name(&json!({ "signature_info": info }));
+    fn signer_is_a_fixed_category_and_never_copies_certificate_names() {
+        let category = |info: Value, trusted: bool| {
+            signer_category(&json!({ "signature_info": info }), trusted)
+        };
         assert_eq!(
-            name(json!({"issuer": " ", "common_name": "Leaf"})).as_deref(),
-            Some("Leaf")
+            category(json!({"issuer": "alice@example.com"}), false),
+            Some(SignerCategory::Untrusted)
         );
-        assert_eq!(name(json!({})), None);
-        let long = name(json!({"issuer": "é".repeat(500)})).unwrap();
-        assert_eq!(long.chars().count(), MAX_SIGNER_CHARS);
+        assert_eq!(
+            category(json!({"issuer": " ", "common_name": "bob@example.com"}), false),
+            Some(SignerCategory::Untrusted)
+        );
+        assert_eq!(category(json!({}), false), None);
+        assert_eq!(category(json!({"issuer": "   "}), false), None);
+        assert_eq!(category(json!({}), true), Some(SignerCategory::Trusted));
     }
 
     #[test]

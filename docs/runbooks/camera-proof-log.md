@@ -53,7 +53,7 @@ file does contain a manifest. Otherwise the check did not happen, and it is
 | `original_missing`, `storage_unavailable`, `download_failed` | The original could not be read back, or its bytes do not match the hash |
 | `trust_anchors_unavailable` | ProofSign's certificates could not be loaded, or were too old to call a signer foreign |
 | `timeout`, `reader_timeout` | The check, or the C2PA reader in it, took too long |
-| `unsupported_format` | The reader does not support this container, for example WebM |
+| `unsupported_format` | The reader does not support this container, for example WebM or Matroska |
 | `file_unreadable` | The file is damaged or incomplete |
 | `remote_manifest` | The file only links to a manifest. Links are not followed |
 | `reader_failed`, `report_unreadable`, `internal_error` | The check itself broke |
@@ -66,20 +66,23 @@ file does contain a manifest. Otherwise the check did not happen, and it is
 | `event`, `schema_version` | `camera_proof_check`, `1` |
 | `sha256` | Full hash of the stored file |
 | `outcome`, `reason` | See above |
-| `signer` | Name in the signing certificate |
-| `signer_trusted` | Whether that certificate belongs to ProofSign. The name alone proves nothing |
+| `signer` | Fixed signing certificate category: `trusted`, `untrusted`, or `null`. Free-form certificate names are not logged |
+| `signer_trusted` | Whether that certificate belongs to ProofSign |
 | `size` | Bytes |
-| `declared_type` | Type the client declared |
-| `container` | Container found in the bytes, or `null` |
+| `declared_type` | Normalized `type/subtype` declared by the client (lowercased, MIME parameters stripped, invalid values dropped), falling back to the stored type |
+| `container` | Container found in the bytes (`mp4`, `mov`, `webm`, `matroska`, `ebml`, `avi`, `ts`, `mpg`, `flv`, `asf`), or `null` |
 | `upload_route` | See above |
 | `claimed_unverified_proof_headers` | Which of the app's proof headers came with the upload, see below |
 | `duration_ms` | Time from accepting the job to the result |
 
-The line holds no pubkey, IP address, location or email address. Do not add
-any, and do not publish the hash next to a pubkey.
+The line holds no pubkey, IP address, location or email address. Reader
+warnings log only bounded outcome and reason codes rather than raw certificate
+names, MIME parameters or reader diagnostics. Do not add any personal data, and
+do not publish the hash next to a pubkey.
 
 Content decides what is a video. An MP4 sent as `application/octet-stream` is
-checked. Photos, sounds and other files leave no line.
+checked. Photos, audio-only files (even when declared `video/*`) and other
+non-video files leave no line.
 
 Count distinct hashes, not lines, because a repeated upload is checked again:
 
