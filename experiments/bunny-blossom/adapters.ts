@@ -1505,8 +1505,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   ): Promise<boolean> {
     const normalizedHash = hash.toLowerCase();
     if (options?.requireUnquarantined && this.readQuarantineFallback) {
-      const holds = await this.getQuarantineHolds(normalizedHash);
-      if (holds.length > 0) return false;
+      if (!(await this.prepareUnquarantinedWrite(normalizedHash))) return false;
     }
     if (expectedRevision === 0) {
       if (value.revision !== 1) throw new Error("invalid revision");
@@ -1526,15 +1525,62 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return entries.filter((e) => e.active).map((e) => e.hold_id);
   }
 
+  private async prepareUnquarantinedWrite(normalizedHash: string): Promise<boolean> {
+    if (!this.primary.getQuarantineHoldEntries) {
+      return (await this.fetchKvQuarantineHolds(normalizedHash)).length === 0;
+    }
+    const localEntries = await this.primary.getQuarantineHoldEntries(normalizedHash);
+    const kvEntries = await this.fetchKvQuarantineEntries(normalizedHash);
+    const merged = mergeQuarantineEntries(localEntries, kvEntries);
+    if (merged.some((entry) => entry.active)) return false;
+    if (this.primary.applyQuarantineAction) {
+      const localById = new Map(localEntries.map((entry) => [entry.hold_id, entry]));
+      const now = Math.floor(Date.now() / 1000);
+      for (const kv of kvEntries) {
+        const local = localById.get(kv.hold_id);
+        if (local?.active && !kv.active && kv.version > local.version) {
+          await this.primary.applyQuarantineAction(
+            normalizedHash,
+            kv.hold_id,
+            kv.version,
+            "release",
+            now,
+          );
+        }
+      }
+    }
+    return true;
+  }
+
   async getQuarantineHoldEntries(hash: string): Promise<QuarantineHoldEntry[]> {
     const normalizedHash = hash.toLowerCase();
-    const localEntries = this.primary.getQuarantineHoldEntries
-      ? await this.primary.getQuarantineHoldEntries(normalizedHash)
-      : (await this.primary.getQuarantineHolds(normalizedHash)).map((hold_id) => ({
-        hold_id,
-        version: 1,
-        active: true,
-      }));
+    if (!this.primary.getQuarantineHoldEntries) {
+      const localHolds = await this.primary.getQuarantineHolds(normalizedHash);
+      const localSet = new Set(localHolds);
+      const merged = new Map<string, QuarantineHoldEntry>();
+      for (const hold_id of localHolds) {
+        merged.set(hold_id, { hold_id, version: 1, active: true });
+      }
+      if (!this.readQuarantineFallback) {
+        return Array.from(merged.values()).sort((a, b) =>
+          a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0
+        );
+      }
+      const kvEntries = await this.fetchKvQuarantineEntries(normalizedHash);
+      for (const kv of kvEntries) {
+        if (localSet.has(kv.hold_id)) {
+          // Unversioned primary holds have unknown version: never let a KV release discount them.
+          if (kv.active) merged.set(kv.hold_id, kv);
+        } else {
+          merged.set(kv.hold_id, kv);
+        }
+      }
+      if (merged.size > MAX_QUARANTINE_HOLDS) throw new Error("corrupt quarantine state");
+      return Array.from(merged.values()).sort((a, b) =>
+        a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0
+      );
+    }
+    const localEntries = await this.primary.getQuarantineHoldEntries(normalizedHash);
     if (!this.readQuarantineFallback) {
       return localEntries;
     }
@@ -1588,8 +1634,14 @@ export class FastlyKvOverlayCatalog implements Catalog {
       // The SQL query filters SQL holds only. Keep the additional Fastly
       // lookups bounded and preserve the cursor of the unfiltered SQL page.
       const checkKvHolds = this.readQuarantineFallback && !options?.includeQuarantined;
+      const versionedPrimary = Boolean(this.primary.getQuarantineHoldEntries);
       const sqlLimit = checkKvHolds ? Math.min(bounded, 10) : bounded;
-      const localPage = await this.primary.list(normalizedOwner, sqlLimit, cursor, options);
+      const localPage = await this.primary.list(
+        normalizedOwner,
+        sqlLimit,
+        cursor,
+        checkKvHolds && versionedPrimary ? { ...options, includeQuarantined: true } : options,
+      );
       localItems = localPage.items;
       malformedHashExceptions = localPage.malformedHashExceptions ?? 0;
       pendingIndexCleanupHashes = localPage.pendingIndexCleanupHashes ?? [];
@@ -1597,7 +1649,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
       completedUnlinkHashes = localPage.completedUnlinkHashes ?? [];
       if (checkKvHolds) {
         const holds = await Promise.all(
-          localItems.map(({ hash }) => this.getQuarantineHolds(hash)),
+          localItems.map(({ hash }) =>
+            versionedPrimary ? this.getQuarantineHolds(hash) : this.fetchKvQuarantineHolds(hash)
+          ),
         );
         localItems = localItems.filter((_, index) => holds[index].length === 0);
       }
@@ -1825,8 +1879,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   ): Promise<boolean> {
     const normalizedHash = job.video_sha256.toLowerCase();
     if (options?.requireUnquarantined && this.readQuarantineFallback) {
-      const holds = await this.getQuarantineHolds(normalizedHash);
-      if (holds.length > 0) return false;
+      if (!(await this.prepareUnquarantinedWrite(normalizedHash))) return false;
     }
     return await this.primary.upsertSubtitleJob(job, options);
   }
@@ -1834,8 +1887,9 @@ export class FastlyKvOverlayCatalog implements Catalog {
   async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const normalizedHash = hash.toLowerCase();
     if (this.readQuarantineFallback) {
-      const holds = await this.getQuarantineHolds(normalizedHash);
-      if (holds.length > 0) return { remaining: true };
+      if (!(await this.prepareUnquarantinedWrite(normalizedHash))) {
+        return { remaining: true };
+      }
     }
     return this.primary.deleteSubtitleJobs
       ? await this.primary.deleteSubtitleJobs(normalizedHash)
