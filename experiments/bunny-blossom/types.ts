@@ -14,6 +14,38 @@ export type TranscriptStatus = "pending" | "processing" | "complete" | "failed";
 
 export type BlobAccess = "allowed" | "not_found" | "age_gated";
 
+export type QuarantineAction = "hold" | "release";
+
+export interface QuarantineHoldEntry {
+  hold_id: string;
+  version: number;
+  active: boolean;
+}
+
+export const MAX_QUARANTINE_HOLDS = 128;
+export const HOLD_VERSION_CONFLICT =
+  "A quarantine hold version cannot represent conflicting actions";
+export const HOLD_CAPACITY_EXCEEDED =
+  "The quarantine hold record already contains 128 distinct hold IDs";
+
+const QUARANTINE_HOLD_ID_RE = /^[a-zA-Z0-9:_-]{1,128}$/;
+
+export class QuarantineConflictError extends Error {}
+
+export function validateQuarantineHoldId(id: string): void {
+  if (!QUARANTINE_HOLD_ID_RE.test(id)) {
+    throw new Error(
+      "hold_id must contain 1–128 ASCII letters, digits, colons, underscores or hyphens",
+    );
+  }
+}
+
+export function validateQuarantineVersion(version: number): void {
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error("version must be a positive JavaScript-safe integer");
+  }
+}
+
 export interface ArchiveStorage {
   bucket: string;
   file_id: string;
@@ -189,6 +221,15 @@ export interface Catalog {
   stats(): Promise<GlobalStats>;
   users(limit: number): Promise<UserSummary[]>;
   getQuarantineHolds(hash: string): Promise<string[]>;
+  getQuarantineHoldEntries?(hash: string): Promise<QuarantineHoldEntry[]>;
+  applyQuarantineAction?(
+    hash: string,
+    holdId: string,
+    version: number,
+    action: QuarantineAction,
+    now: number,
+    options?: { enqueuePurge?: boolean },
+  ): Promise<QuarantineHoldEntry[]>;
   addQuarantineHold(hash: string, holdId: string, now: number): Promise<void>;
   removeQuarantineHold(hash: string, holdId: string): Promise<void>;
   getSubtitleJob(jobId: string): Promise<SubtitleJob | null>;

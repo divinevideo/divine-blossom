@@ -682,7 +682,13 @@ class MigrateKvToSqlTests(unittest.TestCase):
             backup_path = Path(tmp) / "backup.json"
             backup_path.write_text(json.dumps({
                 f"blob:{H2}": {"sha256": H2, "size": 1, "type": "video/mp4", "uploaded": 1, "owner": OWNER, "status": "active"},
-                f"quarantine:v1:{H1}": {"version": 1, "holds": {"review:active": {"version": 1, "active": True}}},
+                f"quarantine:v1:{H1}": {
+                    "version": 1,
+                    "holds": {
+                        "review:active": {"version": 1, "active": True},
+                        "review:released": {"version": 4, "active": False},
+                    },
+                },
             }))
             rc = migrate_kv_to_sql.main([
                 "--from-backup", str(backup_path),
@@ -693,8 +699,16 @@ class MigrateKvToSqlTests(unittest.TestCase):
             conn = sqlite3.connect(str(db_path))
             try:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 0)
-                rows = conn.execute("SELECT hash, hold_id FROM quarantine_holds").fetchall()
-                self.assertEqual(rows, [(H1, "review:active")])
+                rows = conn.execute(
+                    "SELECT hash, hold_id, version, active FROM quarantine_holds ORDER BY hold_id ASC"
+                ).fetchall()
+                self.assertEqual(
+                    rows,
+                    [
+                        (H1, "review:active", 1, 1),
+                        (H1, "review:released", 4, 0),
+                    ],
+                )
             finally:
                 conn.close()
 

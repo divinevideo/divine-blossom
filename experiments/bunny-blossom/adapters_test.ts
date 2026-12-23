@@ -912,3 +912,93 @@ Deno.test("B2 erasure refuses a version outside the configured hash prefix", asy
   await rejects(() => blobs.deletePrefix(HASH));
   equal(deletes, 0);
 });
+
+Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds and enforce atomic outbox commit", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sql = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  try {
+    // 1. Versioned release stays stored as inactive and does not block CAS or deleteSubtitleJobs.
+    const entries1 = await sql.applyQuarantineAction(HASH, "review:1", 2, "release", 1800000100, {
+      enqueuePurge: true,
+    });
+    equal(entries1, [{ hold_id: "review:1", version: 2, active: false }]);
+    equal(await sql.getQuarantineHolds(HASH), []);
+    equal((await sql.listDuePurges(1800000100, 10)).length, 1);
+
+    // Delayed v1 hold cannot resurrect v2 release.
+    const entries2 = await sql.applyQuarantineAction(HASH, "review:1", 1, "hold", 1800000101, {
+      enqueuePurge: true,
+    });
+    equal(entries2, [{ hold_id: "review:1", version: 2, active: false }]);
+    equal(await sql.getQuarantineHolds(HASH), []);
+
+    // Same-version conflict rejects and rolls back without adding a purge outbox row.
+    const purgesBefore = (await sql.listDuePurges(1800000200, 10)).length;
+    await rejects(() =>
+      sql.applyQuarantineAction(HASH, "review:1", 2, "hold", 1800000102, { enqueuePurge: true })
+    );
+    equal((await sql.listDuePurges(1800000200, 10)).length, purgesBefore);
+
+    // Inactive hold must not block requireUnquarantined CAS or upsertSubtitleJob.
+    equal(await sql.cas(HASH, null, ROW, { requireUnquarantined: true }), true);
+    equal(
+      await sql.upsertSubtitleJob({
+        job_id: "sub-inactive-hold",
+        video_sha256: HASH,
+        lang: "en",
+        status: "ready",
+        vtt_key: `${HASH}.vtt`,
+        error: null,
+        created_at: 1800000100,
+        updated_at: 1800000100,
+      }, { expectedRevision: 1, requireUnquarantined: true }),
+      true,
+    );
+
+    // 2. Overlay honors inactive Fastly KV release so a delayed older hold cannot reactivate it,
+    // and still refuses releasing an active KV hold while readQuarantineFallback is enabled.
+    const kvReleasedHash = "c".repeat(64);
+    const kvActiveHash = "d".repeat(64);
+    const kvStore = new Map<string, string>([
+      [
+        `quarantine:v1:${kvReleasedHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:kv": { version: 3, active: false } } }),
+      ],
+      [
+        `quarantine:v1:${kvActiveHash}`,
+        JSON.stringify({ version: 1, holds: { "rev:live": { version: 1, active: true } } }),
+      ],
+    ]);
+    const overlay = new FastlyKvOverlayCatalog(
+      sql,
+      { storeId: "store123456", apiToken: "synthetic", readQuarantineFallback: true },
+      (input) => {
+        const key = decodeURIComponent(String(input).split("/keys/")[1] ?? "");
+        const value = kvStore.get(key);
+        return Promise.resolve(
+          value === undefined ? new Response(null, { status: 404 }) : new Response(value),
+        );
+      },
+    );
+
+    const staleOverKv = await overlay.applyQuarantineAction(
+      kvReleasedHash,
+      "rev:kv",
+      2,
+      "hold",
+      1800000105,
+      { enqueuePurge: true },
+    );
+    equal(staleOverKv, [{ hold_id: "rev:kv", version: 3, active: false }]);
+    equal(await overlay.getQuarantineHolds(kvReleasedHash), []);
+
+    await rejects(() =>
+      overlay.applyQuarantineAction(kvActiveHash, "rev:live", 2, "release", 1800000106, {
+        enqueuePurge: true,
+      })
+    );
+  } finally {
+    db.close();
+  }
+});

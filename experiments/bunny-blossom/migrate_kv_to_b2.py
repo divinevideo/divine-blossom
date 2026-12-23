@@ -244,7 +244,7 @@ def migrate_to_b2(
     *,
     b2: B2S3Client | None,
     tombstones: set[str] | None = None,
-    quarantine_holds: list[tuple[str, str]] | None = None,
+    quarantine_holds: list[tuple[str, str, int, bool] | tuple[str, str]] | None = None,
     refs_by_hash: dict[str, list[str]] | None = None,
     workers: int = 16,
     dry_run: bool = False,
@@ -256,7 +256,14 @@ def migrate_to_b2(
     now_secs = now_ts if now_ts is not None else int(time.time())
     all_objects: list[tuple[str, bytes, str]] = []
     blob_records: dict[str, dict[str, Any]] = {}
-    quarantine_pairs: list[tuple[str, str]] = list(quarantine_holds or [])
+    quarantine_pairs: list[tuple[str, str]] = []
+    for item in quarantine_holds or ():
+        if len(item) == 4:
+            h, hid, _version, active = item
+            if active:
+                quarantine_pairs.append((h, hid))
+        else:
+            quarantine_pairs.append(item)
     skipped = 0
 
     for kv_key, raw in entries:

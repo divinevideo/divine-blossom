@@ -387,8 +387,8 @@ def fetch_fastly_kv_tombstones(
     }
 
 
-def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tuple[str, str]]:
-    """Extract active `(hash, hold_id)` rows from a `quarantine:v1:<hash>` KV entry (fail-closed)."""
+def extract_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tuple[str, str, int, bool]]:
+    """Extract all versioned `(hash, hold_id, version, active)` rows from a `quarantine:v1:<hash>` KV entry (fail-closed)."""
     if not kv_key.startswith("quarantine:v1:"):
         return []
     hash_val = kv_key[len("quarantine:v1:"):].strip().lower()
@@ -399,7 +399,7 @@ def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tu
     holds = raw.get("holds")
     if not isinstance(holds, dict) or len(holds) > 128:
         raise ValueError("corrupt quarantine holds map")
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, int, bool]] = []
     for hold_id, entry in sorted(holds.items()):
         if (
             not re.fullmatch(r"[a-zA-Z0-9:_-]{1,128}", hold_id)
@@ -410,9 +410,17 @@ def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tu
             or not isinstance(entry.get("active"), bool)
         ):
             raise ValueError("corrupt quarantine hold entry")
-        if entry["active"] is True:
-            out.append((hash_val, hold_id))
+        out.append((hash_val, hold_id, entry["version"], entry["active"]))
     return out
+
+
+def extract_active_quarantine_holds(kv_key: str, raw: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract active `(hash, hold_id)` rows from a `quarantine:v1:<hash>` KV entry (fail-closed)."""
+    return [
+        (h, hold_id)
+        for h, hold_id, _version, active in extract_quarantine_holds(kv_key, raw)
+        if active
+    ]
 
 
 def fetch_fastly_kv_quarantine_holds(
@@ -422,7 +430,7 @@ def fetch_fastly_kv_quarantine_holds(
     max_pages: int = 0,
     page_size: int = 100,
     allow_truncated: bool = False,
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, int, bool]]:
     entries = fetch_fastly_kv_entries(
         store_id,
         token,
@@ -432,9 +440,9 @@ def fetch_fastly_kv_quarantine_holds(
         allow_truncated=allow_truncated,
         fail_on_error=True,
     )
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, int, bool]] = []
     for key, raw in entries:
-        rows.extend(extract_active_quarantine_holds(key, raw))
+        rows.extend(extract_quarantine_holds(key, raw))
     return rows
 
 
@@ -535,7 +543,7 @@ def migrate_entries(
     *,
     tombstones: set[str] | None = None,
     refs_by_hash: dict[str, list[str]] | None = None,
-    quarantine_holds: list[tuple[str, str]] | None = None,
+    quarantine_holds: list[tuple[str, str, int, bool] | tuple[str, str]] | None = None,
     verify_unmatched_ref: Callable[[str], bool] | None = None,
     sqlite_path: Path | None = None,
     sql_url: str | None = None,
@@ -590,13 +598,18 @@ def migrate_entries(
             raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
-    hold_stmts: list[tuple[str, list[Any]]] = [
-        (
-            "INSERT OR IGNORE INTO quarantine_holds(hash, hold_id, created_at) VALUES (?, ?, ?)",
-            [h, hold_id, now_ts],
-        )
-        for h, hold_id in quarantine_holds
-    ]
+    hold_stmts: list[tuple[str, list[Any]]] = []
+    for item in quarantine_holds:
+        if len(item) == 4:
+            h, hold_id, version, active = item
+        else:
+            h, hold_id = item
+            version, active = 1, True
+        hold_stmts.append((
+            "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(hash, hold_id) DO NOTHING",
+            [h, hold_id, version, 1 if active else 0, now_ts],
+        ))
 
     written = 0
     holds_written = 0
@@ -610,6 +623,15 @@ def migrate_entries(
                     conn.executescript(Path(__file__).with_name("upgrade_vanish.sql").read_text())
                 elif columns and "deletion_revision" not in columns:
                     conn.execute("ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER")
+                q_columns = {row[1] for row in conn.execute("PRAGMA table_info(quarantine_holds)")}
+                if q_columns and "version" not in q_columns:
+                    conn.execute(
+                        "ALTER TABLE quarantine_holds ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+                    )
+                if q_columns and "active" not in q_columns:
+                    conn.execute(
+                        "ALTER TABLE quarantine_holds ADD COLUMN active INTEGER NOT NULL DEFAULT 1"
+                    )
                 conn.executescript(schema)
                 with conn:
                     for rec in records:
@@ -660,7 +682,7 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
-    list[tuple[str, dict[str, Any]]], set[str], dict[str, list[str]], list[tuple[str, str]]
+    list[tuple[str, dict[str, Any]]], set[str], dict[str, list[str]], list[tuple[str, str, int, bool]]
 ]:
     """Read a flat KV map or the envelope emitted by scripts/backup_kv_store.py."""
     raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
@@ -679,12 +701,12 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
     seen_blobs: set[str] = set()
     refs: dict[str, list[str]] = {}
     tombstones: set[str] = set()
-    holds: list[tuple[str, str]] = []
+    holds: list[tuple[str, str, int, bool]] = []
     for key, value in raw.items():
         if key.startswith("quarantine:v1:"):
             if not isinstance(value, dict):
                 raise ValueError("invalid quarantine state")
-            holds.extend(extract_active_quarantine_holds(key, value))
+            holds.extend(extract_quarantine_holds(key, value))
             continue
         if not quarantine_only and key.startswith(("audio_map:", "audio_refs:")):
             raise ValueError(DERIVED_AUDIO_ERROR)
@@ -742,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     entries: list[tuple[str, dict[str, Any]]] = []
     tombstones: set[str] = set()
     refs_by_hash: dict[str, list[str]] = {}
-    quarantine_holds: list[tuple[str, str]] = []
+    quarantine_holds: list[tuple[str, str, int, bool]] = []
     if args.from_backup:
         entries, tombstones, refs_by_hash, quarantine_holds = read_kv_backup(
             args.from_backup, quarantine_only=args.quarantine_only

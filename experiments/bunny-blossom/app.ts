@@ -24,8 +24,13 @@ import {
   evaluateAccess,
   normalizeStatus,
   type PurgeItem,
+  type QuarantineAction,
+  QuarantineConflictError,
+  type QuarantineHoldEntry,
   StorageWriteRejected,
   type SubtitleJob,
+  validateQuarantineHoldId,
+  validateQuarantineVersion,
   type VanishLease,
 } from "./types.ts";
 
@@ -847,17 +852,6 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       }),
     );
     return results;
-  }
-
-  async function bestEffortPurge(hash: string, reason: string, deleteB2 = false): Promise<void> {
-    await config.catalog.enqueuePurge(hash, reason, deleteB2, now());
-    if (config.purger && !deleteB2) {
-      try {
-        await config.purger.purgeHash(hash);
-      } catch {
-        // Outbox retains durable retry.
-      }
-    }
   }
 
   async function serveMedia(
@@ -3307,37 +3301,105 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       return jsonResp(200, { success: true, sha256: hash, status: target });
     }
 
+    async function quarantineStatusResponse(
+      hash: string,
+      entries?: QuarantineHoldEntry[],
+    ): Promise<Response> {
+      const [row, resolvedEntries] = await Promise.all([
+        config.catalog.get(hash),
+        entries !== undefined
+          ? Promise.resolve(entries)
+          : config.catalog.getQuarantineHoldEntries
+          ? config.catalog.getQuarantineHoldEntries(hash)
+          : config.catalog.getQuarantineHolds(hash).then((ids) =>
+            ids.map((hold_id) => ({ hold_id, version: 1, active: true }))
+          ),
+      ]);
+      const holdIds = resolvedEntries.filter((entry) => entry.active).map((entry) => entry.hold_id);
+      const quarantined = holdIds.length > 0;
+      const baseStatus = row && !isUnpublished(row) ? row.status : null;
+      return jsonResp(200, {
+        sha256: hash,
+        base_status: baseStatus,
+        effective_status: quarantined ? "quarantined" : (baseStatus ?? "not_found"),
+        quarantined,
+        hold_ids: holdIds,
+        holds: resolvedEntries,
+      });
+    }
+
     if (path === "/admin/api/quarantine" && method === "POST") {
       if (!isAdminRequest(req, config.secrets)) {
         return jsonResp(401, { error: "Admin authentication required" });
       }
-      const body = await readJson<{ sha256?: string; hold_id?: string; action?: string }>(req);
-      const hash = body.sha256?.toLowerCase() ?? "";
-      const holdId = body.hold_id?.trim() ?? "";
-      const action = (body.action ?? "add").toLowerCase();
-      if (!HASH.test(hash) || !holdId || holdId.length > 128) {
+      if (!config.catalog.applyQuarantineAction) {
+        return jsonResp(503, { error: "Versioned quarantine holds unavailable on this catalog" });
+      }
+      let rawBody: unknown;
+      try {
+        rawBody = await readJson<unknown>(req);
+      } catch {
+        return jsonResp(400, { error: "Invalid JSON" });
+      }
+      if (!isPlainObject(rawBody)) {
         return jsonResp(400, { error: "Invalid quarantine parameters" });
       }
-      if (action === "add") {
-        await config.catalog.addQuarantineHold(hash, holdId, now());
-        await bestEffortPurge(hash, "quarantine_add", false);
-      } else if (action === "remove") {
-        await config.catalog.removeQuarantineHold(hash, holdId);
-      } else {
-        return jsonResp(400, { error: "action must be add or remove" });
+      const allowedKeys = new Set(["sha256", "hold_id", "version", "action"]);
+      for (const key of Object.keys(rawBody)) {
+        if (!allowedKeys.has(key)) {
+          return jsonResp(400, { error: `Unknown field: ${key}` });
+        }
       }
-      const holds = await config.catalog.getQuarantineHolds(hash);
-      return jsonResp(200, { sha256: hash, holds });
+      const rawHash = typeof rawBody.sha256 === "string" ? rawBody.sha256 : "";
+      const hash = rawHash.toLowerCase();
+      const holdId = typeof rawBody.hold_id === "string" ? rawBody.hold_id : "";
+      const version = rawBody.version;
+      const action = rawBody.action;
+      if (!HASH.test(hash) || (action !== "hold" && action !== "release")) {
+        return jsonResp(400, { error: "Invalid quarantine parameters" });
+      }
+      try {
+        validateQuarantineHoldId(holdId);
+        validateQuarantineVersion(version as number);
+      } catch (err) {
+        return jsonResp(400, { error: err instanceof Error ? err.message : "Invalid parameters" });
+      }
+
+      let entries: QuarantineHoldEntry[];
+      try {
+        entries = await config.catalog.applyQuarantineAction(
+          hash,
+          holdId,
+          version as number,
+          action as QuarantineAction,
+          now(),
+          { enqueuePurge: true },
+        );
+      } catch (err) {
+        if (err instanceof QuarantineConflictError) {
+          return jsonResp(409, { error: err.message });
+        }
+        throw err;
+      }
+
+      if (config.purger) {
+        try {
+          await config.purger.purgeHash(hash);
+        } catch {
+          // Durable outbox entry was committed atomically with the hold update.
+        }
+      }
+      return await quarantineStatusResponse(hash, entries);
     }
 
     if (path.startsWith("/admin/api/quarantine/") && method === "GET") {
       if (!isAdminRequest(req, config.secrets)) {
         return jsonResp(401, { error: "Admin authentication required" });
       }
-      const hash = path.slice("/admin/api/quarantine/".length).toLowerCase();
+      const rawHash = path.slice("/admin/api/quarantine/".length);
+      const hash = rawHash.toLowerCase();
       if (!HASH.test(hash)) return jsonResp(400, { error: "Invalid sha256" });
-      const holds = await config.catalog.getQuarantineHolds(hash);
-      return jsonResp(200, { sha256: hash, holds });
+      return await quarantineStatusResponse(hash);
     }
 
     if (path === "/admin/api/bulk-approve" && method === "POST") {
