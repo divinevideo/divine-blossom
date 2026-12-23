@@ -227,7 +227,7 @@ class MemoryCatalog implements Catalog {
         !cur || cur.gate !== null || cur.status === "deleted" || cur.status === "banned" ||
         cur.held ||
         (options.expectedRevision !== undefined && cur.revision !== options.expectedRevision) ||
-        (options.requireUnquarantined && (this.holds.get(k)?.size ?? 0) > 0)
+        (options.requireUnquarantined && this.hasActiveHolds(k))
       ) {
         return Promise.resolve(false);
       }
@@ -237,7 +237,7 @@ class MemoryCatalog implements Catalog {
   }
   deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const k = hash.toLowerCase();
-    if (this.rows.has(k) || (this.holds.get(k)?.size ?? 0) > 0) {
+    if (this.rows.has(k) || this.hasActiveHolds(k)) {
       return Promise.resolve({ remaining: true });
     }
     for (const [jobId, sub] of this.subs) {

@@ -160,6 +160,53 @@ SELECT NULL WHERE NOT EXISTS (
 """
 RECONCILE_ERROR = "SQL tombstone differs from source, reconcile ownership and holds before enabling deletes"
 ORPHAN_REFS_ERROR = "nonempty Fastly owner references lack blob metadata or tombstone, reconcile before import"
+QUARANTINE_CONFLICT = """
+INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at)
+SELECT NULL, NULL, 1, 1, 0
+WHERE EXISTS (
+    SELECT 1 FROM quarantine_holds
+    WHERE hash = ? AND hold_id = ? AND version = ? AND active != ?
+)
+"""
+QUARANTINE_CAPACITY = """
+INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at)
+SELECT NULL, NULL, 1, 1, 0
+WHERE NOT EXISTS (
+    SELECT 1 FROM quarantine_holds WHERE hash = ? AND hold_id = ?
+) AND (
+    SELECT COUNT(*) FROM quarantine_holds WHERE hash = ?
+) >= 128
+"""
+QUARANTINE_CONFLICT_ERROR = (
+    "SQL quarantine hold conflicts with source at the same version, reconcile before import"
+)
+QUARANTINE_CAPACITY_ERROR = (
+    "SQL quarantine hold record would exceed 128 distinct hold IDs after merge"
+)
+
+
+def build_quarantine_upsert_statements(
+    hash_val: str,
+    hold_id: str,
+    version: int,
+    active: bool,
+    now_ts: int,
+) -> list[tuple[str, list[Any]]]:
+    active_int = 1 if active else 0
+    return [
+        (QUARANTINE_CONFLICT, [hash_val, hold_id, version, active_int]),
+        (QUARANTINE_CAPACITY, [hash_val, hold_id, hash_val]),
+        (
+            """INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(hash, hold_id) DO UPDATE SET
+              version = excluded.version,
+              active = excluded.active,
+              created_at = excluded.created_at
+            WHERE excluded.version > quarantine_holds.version""",
+            [hash_val, hold_id, version, active_int, now_ts],
+        ),
+    ]
 
 
 def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]]]:
@@ -441,7 +488,13 @@ def fetch_fastly_kv_quarantine_holds(
         fail_on_error=True,
     )
     rows: list[tuple[str, str, int, bool]] = []
+    seen_quarantine: set[str] = set()
     for key, raw in entries:
+        if key.startswith("quarantine:v1:"):
+            h = key[len("quarantine:v1:"):].strip().lower()
+            if h in seen_quarantine:
+                raise ValueError("duplicate normalized quarantine hash in Fastly KV")
+            seen_quarantine.add(h)
         rows.extend(extract_quarantine_holds(key, raw))
     return rows
 
@@ -598,18 +651,16 @@ def migrate_entries(
             raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
-    hold_stmts: list[tuple[str, list[Any]]] = []
+    hold_batches: list[list[tuple[str, list[Any]]]] = []
     for item in quarantine_holds:
         if len(item) == 4:
             h, hold_id, version, active = item
         else:
             h, hold_id = item
             version, active = 1, True
-        hold_stmts.append((
-            "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(hash, hold_id) DO NOTHING",
-            [h, hold_id, version, 1 if active else 0, now_ts],
-        ))
+        hold_batches.append(
+            build_quarantine_upsert_statements(h, hold_id, version, active, now_ts)
+        )
 
     written = 0
     holds_written = 0
@@ -624,14 +675,17 @@ def migrate_entries(
                 elif columns and "deletion_revision" not in columns:
                     conn.execute("ALTER TABLE purge_outbox ADD COLUMN deletion_revision INTEGER")
                 q_columns = {row[1] for row in conn.execute("PRAGMA table_info(quarantine_holds)")}
-                if q_columns and "version" not in q_columns:
-                    conn.execute(
-                        "ALTER TABLE quarantine_holds ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
-                    )
-                if q_columns and "active" not in q_columns:
-                    conn.execute(
-                        "ALTER TABLE quarantine_holds ADD COLUMN active INTEGER NOT NULL DEFAULT 1"
-                    )
+                if q_columns and ("version" not in q_columns or "active" not in q_columns):
+                    if "version" not in q_columns:
+                        conn.execute(
+                            "ALTER TABLE quarantine_holds ADD COLUMN version INTEGER NOT NULL DEFAULT 1 "
+                            "CHECK(version >= 1 AND version <= 9007199254740991)"
+                        )
+                    if "active" not in q_columns:
+                        conn.execute(
+                            "ALTER TABLE quarantine_holds ADD COLUMN active INTEGER NOT NULL DEFAULT 1 "
+                            "CHECK(active IN (0, 1))"
+                        )
                 conn.executescript(schema)
                 with conn:
                     for rec in records:
@@ -643,8 +697,16 @@ def migrate_entries(
                                     raise RuntimeError(RECONCILE_ERROR) from exc
                                 raise
                         written += 1
-                    for sql, args in hold_stmts:
-                        conn.execute(sql, args)
+                    for stmts in hold_batches:
+                        for sql, args in stmts:
+                            try:
+                                conn.execute(sql, args)
+                            except sqlite3.IntegrityError as exc:
+                                if sql == QUARANTINE_CONFLICT:
+                                    raise RuntimeError(QUARANTINE_CONFLICT_ERROR) from exc
+                                if sql == QUARANTINE_CAPACITY:
+                                    raise RuntimeError(QUARANTINE_CAPACITY_ERROR) from exc
+                                raise
                         holds_written += 1
             finally:
                 conn.close()
@@ -656,8 +718,8 @@ def migrate_entries(
                 if len(batch) >= 50:
                     execute_libsql_batch(sql_url, sql_token, batch)
                     batch.clear()
-            for stmt in hold_stmts:
-                batch.append(stmt)
+            for stmts in hold_batches:
+                batch.extend(stmts)
                 holds_written += 1
                 if len(batch) >= 50:
                     execute_libsql_batch(sql_url, sql_token, batch)
@@ -699,6 +761,7 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
 
     blobs: dict[str, dict[str, Any]] = {}
     seen_blobs: set[str] = set()
+    seen_quarantine: set[str] = set()
     refs: dict[str, list[str]] = {}
     tombstones: set[str] = set()
     holds: list[tuple[str, str, int, bool]] = []
@@ -706,6 +769,10 @@ def read_kv_backup(path: Path, *, quarantine_only: bool) -> tuple[
         if key.startswith("quarantine:v1:"):
             if not isinstance(value, dict):
                 raise ValueError("invalid quarantine state")
+            qh = key[len("quarantine:v1:"):].strip().lower()
+            if qh in seen_quarantine:
+                raise ValueError("duplicate normalized quarantine hash in KV backup")
+            seen_quarantine.add(qh)
             holds.extend(extract_quarantine_holds(key, value))
             continue
         if not quarantine_only and key.startswith(("audio_map:", "audio_refs:")):

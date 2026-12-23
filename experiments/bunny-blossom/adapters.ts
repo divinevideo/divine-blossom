@@ -273,6 +273,57 @@ function decodeSqlRow(body: unknown, colGate: unknown, expectedHash?: string): B
   return rec;
 }
 
+function decodeSqlQuarantineRow(row: Record<string, unknown>): QuarantineHoldEntry {
+  const holdId = row.hold_id;
+  if (typeof holdId !== "string") throw new Error("corrupt quarantine state");
+  try {
+    validateQuarantineHoldId(holdId);
+  } catch {
+    throw new Error("corrupt quarantine state");
+  }
+  const rawVersion = typeof row.version === "bigint" ? Number(row.version) : row.version;
+  if (typeof rawVersion !== "number") throw new Error("corrupt quarantine state");
+  try {
+    validateQuarantineVersion(rawVersion);
+  } catch {
+    throw new Error("corrupt quarantine state");
+  }
+  const rawActive = typeof row.active === "bigint" ? Number(row.active) : row.active;
+  if (rawActive !== 0 && rawActive !== 1) throw new Error("corrupt quarantine state");
+  return {
+    hold_id: holdId,
+    version: rawVersion,
+    active: rawActive === 1,
+  };
+}
+
+function decodeSqlQuarantineRows(rows: Record<string, unknown>[]): QuarantineHoldEntry[] {
+  if (rows.length > MAX_QUARANTINE_HOLDS) throw new Error("corrupt quarantine state");
+  return rows.map(decodeSqlQuarantineRow).sort((a, b) =>
+    a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0
+  );
+}
+
+function mergeQuarantineEntries(
+  localEntries: QuarantineHoldEntry[],
+  kvEntries: QuarantineHoldEntry[],
+): QuarantineHoldEntry[] {
+  const merged = new Map<string, QuarantineHoldEntry>();
+  for (const entry of localEntries) merged.set(entry.hold_id, entry);
+  for (const kv of kvEntries) {
+    const local = merged.get(kv.hold_id);
+    if (!local || kv.version > local.version) {
+      merged.set(kv.hold_id, kv);
+    } else if (kv.version === local.version && kv.active !== local.active) {
+      throw new Error("conflicting quarantine hold version across catalogs");
+    }
+  }
+  if (merged.size > MAX_QUARANTINE_HOLDS) throw new Error("corrupt quarantine state");
+  return Array.from(merged.values()).sort((a, b) =>
+    a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0
+  );
+}
+
 const SQL_UNGATED_CLAUSE =
   "b.gate IS NULL AND (json_type(b.body, '$.gate') IS NULL OR json_type(b.body, '$.gate') = 'null')";
 
@@ -549,12 +600,8 @@ export class SqlCatalog implements Catalog {
   }
 
   async getQuarantineHolds(hash: string): Promise<string[]> {
-    const result = await this.client.execute({
-      sql:
-        "SELECT hold_id FROM quarantine_holds WHERE hash = ? AND active = 1 ORDER BY hold_id ASC",
-      args: [hash.toLowerCase()],
-    });
-    return result.rows.map((r) => String(r.hold_id));
+    const entries = await this.getQuarantineHoldEntries(hash);
+    return entries.filter((entry) => entry.active).map((entry) => entry.hold_id);
   }
 
   async getQuarantineHoldEntries(hash: string): Promise<QuarantineHoldEntry[]> {
@@ -563,11 +610,7 @@ export class SqlCatalog implements Catalog {
         "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? ORDER BY hold_id ASC",
       args: [hash.toLowerCase()],
     });
-    return result.rows.map((r) => ({
-      hold_id: String(r.hold_id),
-      version: Number(r.version),
-      active: Number(r.active) !== 0,
-    }));
+    return decodeSqlQuarantineRows(result.rows);
   }
 
   async applyQuarantineAction(
@@ -588,16 +631,15 @@ export class SqlCatalog implements Catalog {
     const tx = await this.client.transaction("write");
     try {
       const existingRes = await tx.execute({
-        sql: "SELECT version, active FROM quarantine_holds WHERE hash = ? AND hold_id = ?",
+        sql: "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? AND hold_id = ?",
         args: [normalizedHash, holdId],
       });
       if (existingRes.rows.length > 0) {
-        const curVersion = Number(existingRes.rows[0].version);
-        const curActive = Number(existingRes.rows[0].active) !== 0;
-        if (version === curVersion && nextActive !== curActive) {
+        const existing = decodeSqlQuarantineRow(existingRes.rows[0]);
+        if (version === existing.version && nextActive !== existing.active) {
           throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
         }
-        if (version > curVersion) {
+        if (version > existing.version) {
           await tx.execute({
             sql:
               "UPDATE quarantine_holds SET version = ?, active = ?, created_at = ? WHERE hash = ? AND hold_id = ?",
@@ -635,12 +677,9 @@ export class SqlCatalog implements Catalog {
           "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? ORDER BY hold_id ASC",
         args: [normalizedHash],
       });
+      const entries = decodeSqlQuarantineRows(allRes.rows);
       await tx.commit();
-      return allRes.rows.map((r) => ({
-        hold_id: String(r.hold_id),
-        version: Number(r.version),
-        active: Number(r.active) !== 0,
-      }));
+      return entries;
     } catch (err) {
       await tx.rollback().catch(() => {});
       throw err;
@@ -1345,6 +1384,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
   readonly vanishImportVerified: boolean;
   private readonly apiBaseUrl: string;
   private readonly timeoutMs: number;
+  readonly applyQuarantineAction?: Catalog["applyQuarantineAction"];
 
   constructor(
     private readonly primary: Catalog,
@@ -1368,6 +1408,10 @@ export class FastlyKvOverlayCatalog implements Catalog {
     this.vanishImportVerified = config.vanishImportVerified === true;
     this.apiBaseUrl = base;
     this.timeoutMs = config.timeoutMs ?? 8_000;
+    if (this.primary.applyQuarantineAction) {
+      this.applyQuarantineAction = (hash, holdId, version, action, now, options) =>
+        this.applyQuarantineActionImpl(hash, holdId, version, action, now, options);
+    }
   }
 
   private async fetchKvKey(key: string): Promise<{ found: true; text: string } | { found: false }> {
@@ -1461,8 +1505,8 @@ export class FastlyKvOverlayCatalog implements Catalog {
   ): Promise<boolean> {
     const normalizedHash = hash.toLowerCase();
     if (options?.requireUnquarantined && this.readQuarantineFallback) {
-      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
-      if (kvHolds.length > 0) return false;
+      const holds = await this.getQuarantineHolds(normalizedHash);
+      if (holds.length > 0) return false;
     }
     if (expectedRevision === 0) {
       if (value.revision !== 1) throw new Error("invalid revision");
@@ -1496,19 +1540,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     }
     const kvEntries = await this.fetchKvQuarantineEntries(normalizedHash);
     if (kvEntries.length === 0) return localEntries;
-    const merged = new Map<string, QuarantineHoldEntry>();
-    for (const entry of localEntries) merged.set(entry.hold_id, entry);
-    for (const kv of kvEntries) {
-      const local = merged.get(kv.hold_id);
-      if (!local || kv.version > local.version) {
-        merged.set(kv.hold_id, kv);
-      } else if (kv.version === local.version && kv.active !== local.active) {
-        throw new Error("conflicting quarantine hold version across catalogs");
-      }
-    }
-    return Array.from(merged.values()).sort((a, b) =>
-      a.hold_id < b.hold_id ? -1 : a.hold_id > b.hold_id ? 1 : 0
-    );
+    return mergeQuarantineEntries(localEntries, kvEntries);
   }
 
   async getQuarantineHolds(hash: string): Promise<string[]> {
@@ -1516,8 +1548,13 @@ export class FastlyKvOverlayCatalog implements Catalog {
     if (!this.readQuarantineFallback) {
       return await this.primary.getQuarantineHolds(normalizedHash);
     }
-    // Read primary and legacy holds sequentially so each bounded purge worker
-    // issues at most one fetch at a time.
+    if (this.primary.getQuarantineHoldEntries) {
+      const entries = await this.getQuarantineHoldEntries(normalizedHash);
+      return entries.filter((entry) => entry.active).map((entry) => entry.hold_id);
+    }
+    // Fallback for primaries without versioned quarantine entries (e.g. B2Catalog):
+    // read primary and legacy holds sequentially so bounded purge workers issue
+    // at most one fetch at a time.
     const localHolds = await this.primary.getQuarantineHolds(normalizedHash);
     const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
     if (kvHolds.length === 0) return localHolds;
@@ -1560,7 +1597,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
       completedUnlinkHashes = localPage.completedUnlinkHashes ?? [];
       if (checkKvHolds) {
         const holds = await Promise.all(
-          localItems.map(({ hash }) => this.fetchKvQuarantineHolds(hash)),
+          localItems.map(({ hash }) => this.getQuarantineHolds(hash)),
         );
         localItems = localItems.filter((_, index) => holds[index].length === 0);
       }
@@ -1679,7 +1716,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     return this.primary.users(limit);
   }
 
-  async applyQuarantineAction(
+  private async applyQuarantineActionImpl(
     hash: string,
     holdId: string,
     version: number,
@@ -1696,17 +1733,28 @@ export class FastlyKvOverlayCatalog implements Catalog {
     const nextActive = action === "hold";
 
     if (this.readQuarantineFallback) {
+      const localEntries = this.primary.getQuarantineHoldEntries
+        ? await this.primary.getQuarantineHoldEntries(normalizedHash)
+        : (await this.primary.getQuarantineHolds(normalizedHash)).map((id) => ({
+          hold_id: id,
+          version: 1,
+          active: true,
+        }));
       const kvEntries = await this.fetchKvQuarantineEntries(normalizedHash);
+      // Merge and fail closed on cross-catalog conflicts or capacity corruption
+      // before evaluating version transitions or enqueuing any purge.
+      const merged = mergeQuarantineEntries(localEntries, kvEntries);
+      const effective = merged.find((entry) => entry.hold_id === holdId);
       const kvEntry = kvEntries.find((entry) => entry.hold_id === holdId);
-      if (!nextActive && kvEntry?.active) {
-        throw new Error(
-          "cannot release Fastly KV quarantine hold while BLOSSOM_FASTLY_KV_READ_QUARANTINE is enabled",
-        );
-      }
-      if (kvEntry && version === kvEntry.version && nextActive !== kvEntry.active) {
+
+      if (effective && version === effective.version && nextActive !== effective.active) {
         throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
       }
-      if (kvEntry && version < kvEntry.version) {
+      if (
+        effective &&
+        (version < effective.version ||
+          (version === effective.version && nextActive === effective.active))
+      ) {
         if (options?.enqueuePurge) {
           await this.primary.enqueuePurge(
             normalizedHash,
@@ -1715,21 +1763,28 @@ export class FastlyKvOverlayCatalog implements Catalog {
             now,
           );
         }
-        return await this.getQuarantineHoldEntries(normalizedHash);
+        return merged;
       }
-      const localEntries = this.primary.getQuarantineHoldEntries
-        ? await this.primary.getQuarantineHoldEntries(normalizedHash)
-        : [];
-      const distinctIds = new Set<string>([
-        ...localEntries.map((e) => e.hold_id),
-        ...kvEntries.map((e) => e.hold_id),
-      ]);
-      if (!distinctIds.has(holdId) && distinctIds.size >= MAX_QUARANTINE_HOLDS) {
+      if (!nextActive && kvEntry?.active) {
+        throw new Error(
+          "cannot release Fastly KV quarantine hold while BLOSSOM_FASTLY_KV_READ_QUARANTINE is enabled",
+        );
+      }
+      if (!effective && merged.length >= MAX_QUARANTINE_HOLDS) {
         throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
       }
+      const updatedLocal = await this.primary.applyQuarantineAction(
+        normalizedHash,
+        holdId,
+        version,
+        action,
+        now,
+        options,
+      );
+      return mergeQuarantineEntries(updatedLocal, kvEntries);
     }
 
-    await this.primary.applyQuarantineAction(
+    return await this.primary.applyQuarantineAction(
       normalizedHash,
       holdId,
       version,
@@ -1737,7 +1792,6 @@ export class FastlyKvOverlayCatalog implements Catalog {
       now,
       options,
     );
-    return await this.getQuarantineHoldEntries(normalizedHash);
   }
 
   addQuarantineHold(hash: string, holdId: string, now: number): Promise<void> {
@@ -1771,8 +1825,8 @@ export class FastlyKvOverlayCatalog implements Catalog {
   ): Promise<boolean> {
     const normalizedHash = job.video_sha256.toLowerCase();
     if (options?.requireUnquarantined && this.readQuarantineFallback) {
-      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
-      if (kvHolds.length > 0) return false;
+      const holds = await this.getQuarantineHolds(normalizedHash);
+      if (holds.length > 0) return false;
     }
     return await this.primary.upsertSubtitleJob(job, options);
   }
@@ -1780,8 +1834,8 @@ export class FastlyKvOverlayCatalog implements Catalog {
   async deleteSubtitleJobs(hash: string): Promise<{ remaining: boolean }> {
     const normalizedHash = hash.toLowerCase();
     if (this.readQuarantineFallback) {
-      const kvHolds = await this.fetchKvQuarantineHolds(normalizedHash);
-      if (kvHolds.length > 0) return { remaining: true };
+      const holds = await this.getQuarantineHolds(normalizedHash);
+      if (holds.length > 0) return { remaining: true };
     }
     return this.primary.deleteSubtitleJobs
       ? await this.primary.deleteSubtitleJobs(normalizedHash)

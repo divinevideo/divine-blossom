@@ -712,6 +712,141 @@ class MigrateKvToSqlTests(unittest.TestCase):
             finally:
                 conn.close()
 
+            # Re-importing a newer version updates the row (both re-hold and release),
+            # while an older version does not downgrade SQL.
+            backup_path.write_text(json.dumps({
+                f"quarantine:v1:{H1}": {
+                    "version": 1,
+                    "holds": {
+                        "review:active": {"version": 2, "active": False},
+                        "review:released": {"version": 5, "active": True},
+                    },
+                },
+            }))
+            self.assertEqual(
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(backup_path),
+                    "--quarantine-only",
+                    "--sqlite-path", str(db_path),
+                ]),
+                0,
+            )
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute(
+                    "SELECT hash, hold_id, version, active FROM quarantine_holds ORDER BY hold_id ASC"
+                ).fetchall()
+                self.assertEqual(
+                    rows,
+                    [
+                        (H1, "review:active", 2, 0),
+                        (H1, "review:released", 5, 1),
+                    ],
+                )
+            finally:
+                conn.close()
+
+            # Same-version conflict fails closed and rolls back.
+            backup_path.write_text(json.dumps({
+                f"quarantine:v1:{H1}": {
+                    "version": 1,
+                    "holds": {"review:released": {"version": 5, "active": False}},
+                },
+            }))
+            with self.assertRaisesRegex(RuntimeError, "conflicts with source"):
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(backup_path),
+                    "--quarantine-only",
+                    "--sqlite-path", str(db_path),
+                ])
+
+            # Duplicate normalized quarantine keys in backup fail closed.
+            dup_backup = Path(tmp) / "dup_quarantine.json"
+            dup_backup.write_text(json.dumps({
+                f"quarantine:v1:{H1}": {"version": 1, "holds": {"h1": {"version": 1, "active": True}}},
+                f"quarantine:v1:{H1.upper()}": {"version": 1, "holds": {"h2": {"version": 1, "active": True}}},
+            }))
+            with self.assertRaisesRegex(ValueError, "duplicate normalized quarantine"):
+                migrate_kv_to_sql.read_kv_backup(dup_backup, quarantine_only=True)
+
+            # Pre-versioned SQLite DB upgraded with upgrade_quarantine.sql gets CHECK constraints
+            # and upgrades synthetic v1 holds on re-import.
+            legacy_db = Path(tmp) / "legacy_quarantine.db"
+            lconn = sqlite3.connect(str(legacy_db))
+            try:
+                lconn.execute(
+                    "CREATE TABLE quarantine_holds (hash TEXT NOT NULL, hold_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (hash, hold_id))"
+                )
+                lconn.execute(
+                    "INSERT INTO quarantine_holds(hash, hold_id, created_at) VALUES (?, ?, ?)",
+                    (H1, "review:legacy", 100),
+                )
+                lconn.commit()
+                lconn.executescript(
+                    (Path(__file__).resolve().parent / "upgrade_quarantine.sql").read_text()
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    lconn.execute(
+                        "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) VALUES (?, ?, 1, 2, 100)",
+                        (H2, "bad:active"),
+                    )
+            finally:
+                lconn.close()
+            upgrade_backup = Path(tmp) / "upgrade_quarantine.json"
+            upgrade_backup.write_text(json.dumps({
+                f"quarantine:v1:{H1}": {
+                    "version": 1,
+                    "holds": {"review:legacy": {"version": 3, "active": False}},
+                },
+            }))
+            self.assertEqual(
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(upgrade_backup),
+                    "--quarantine-only",
+                    "--sqlite-path", str(legacy_db),
+                ]),
+                0,
+            )
+            lconn = sqlite3.connect(str(legacy_db))
+            try:
+                rows = lconn.execute(
+                    "SELECT hash, hold_id, version, active FROM quarantine_holds"
+                ).fetchall()
+                self.assertEqual(rows, [(H1, "review:legacy", 3, 0)])
+            finally:
+                lconn.close()
+
+            # Merged 128-hold capacity overflow fails closed.
+            cap_db = Path(tmp) / "cap_quarantine.db"
+            cap_backup1 = Path(tmp) / "cap1.json"
+            cap_backup1.write_text(json.dumps({
+                f"quarantine:v1:{H2}": {
+                    "version": 1,
+                    "holds": {f"h_{i:03d}": {"version": 1, "active": False} for i in range(128)},
+                },
+            }))
+            self.assertEqual(
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(cap_backup1),
+                    "--quarantine-only",
+                    "--sqlite-path", str(cap_db),
+                ]),
+                0,
+            )
+            cap_backup2 = Path(tmp) / "cap2.json"
+            cap_backup2.write_text(json.dumps({
+                f"quarantine:v1:{H2}": {
+                    "version": 1,
+                    "holds": {"h_overflow": {"version": 1, "active": True}},
+                },
+            }))
+            with self.assertRaisesRegex(RuntimeError, "128 distinct hold IDs"):
+                migrate_kv_to_sql.main([
+                    "--from-backup", str(cap_backup2),
+                    "--quarantine-only",
+                    "--sqlite-path", str(cap_db),
+                ])
+
     def test_derived_audio_mappings_block_backup_and_live_sql_import(self) -> None:
         audio = "d" * 64
         other_owner = "e" * 64
