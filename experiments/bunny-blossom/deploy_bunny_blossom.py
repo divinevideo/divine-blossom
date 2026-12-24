@@ -139,8 +139,7 @@ class BunnyClient:
 def find_script(client: BunnyClient, name: str) -> dict[str, Any] | None:
     page = 1
     while True:
-        path = "/compute/script" if page == 1 else f"/compute/script?page={page}&perPage=100"
-        resp = client.req("GET", path)
+        resp = client.req("GET", f"/compute/script?page={page}&perPage=100")
         if isinstance(resp, dict):
             items = resp.get("Items")
             if not isinstance(items, list):
@@ -154,7 +153,7 @@ def find_script(client: BunnyClient, name: str) -> dict[str, Any] | None:
         for item in items:
             if isinstance(item, dict) and item.get("Name") == name:
                 return item
-        if not has_more:
+        if not has_more or not items:
             return None
         page += 1
 
@@ -332,6 +331,8 @@ def desired_blossom_edge_rules() -> list[dict[str, Any]]:
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
             "ActionParameter2": "",
+            "ActionParameter3": "",
+            "ExtraActions": [],
             "TriggerMatchingType": 0,
             "Triggers": triggers,
         })
@@ -341,21 +342,25 @@ def desired_blossom_edge_rules() -> list[dict[str, Any]]:
             "ActionType": 5,  # SetResponseHeader
             "ActionParameter1": "Cache-Control",
             "ActionParameter2": "private, no-store",
+            "ActionParameter3": "",
+            "ExtraActions": [],
             "TriggerMatchingType": 0,
             "Triggers": triggers,
         })
     return rules
 
 
-def _normalize_triggers(triggers: Any) -> list[dict[str, Any]]:
+def _normalize_triggers(triggers: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(triggers, list):
+        return None
     normalized: list[dict[str, Any]] = []
-    for trig in triggers or []:
+    for trig in triggers:
         if not isinstance(trig, dict):
-            continue
+            return None
         normalized.append({
             "Type": trig.get("Type"),
             "PatternMatchingType": trig.get("PatternMatchingType"),
-            "Parameter1": trig.get("Parameter1") or "",
+            "Parameter1": _str_param(trig.get("Parameter1")),
             "PatternMatches": list(trig.get("PatternMatches") or []),
         })
     return normalized
@@ -417,8 +422,9 @@ def audit_bindings(
         raise ValueError(f"Unsupported audit profile: {profile}")
 
     bound = {name.strip() for name in bound_names if isinstance(name, str) and name.strip()}
+    # Preserve exact case to match Deno.env.get(name)?.trim() === "true" / !== "false" in bunny.ts.
     flags = {
-        k: str(v).strip().lower()
+        k: str(v).strip()
         for k, v in (flag_values or {}).items()
         if k in INSPECTABLE_BOOLEAN_FLAGS
     }
@@ -529,11 +535,13 @@ def audit_bindings(
                 "Fastly KV overlay is bound without BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED; "
                 "POST /admin/api/vanish fails closed with HTTP 503 until legacy import parity is verified."
             )
-        elif flags.get("BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED") == "false":
-            conflicts.append(
-                "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED is false; POST /admin/api/vanish fails closed with HTTP 503."
-            )
-        elif "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED" not in flags:
+        elif "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED" in flags:
+            if flags["BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED"] != "true":
+                conflicts.append(
+                    "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED must be exact lowercase \"true\"; "
+                    "otherwise POST /admin/api/vanish fails closed with HTTP 503."
+                )
+        else:
             warnings.append(
                 "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED is bound as an opaque secret; verify its value is \"true\" before enabling admin vanish."
             )
@@ -542,11 +550,12 @@ def audit_bindings(
             conflicts.append(
                 "Fastly KV overlay defaults BLOSSOM_FASTLY_KV_READ_QUARANTINE to true; set it to \"false\" before b2-erasure cutover so SQL is the sole quarantine authority."
             )
-        elif flags.get("BLOSSOM_FASTLY_KV_READ_QUARANTINE") not in (None, "false"):
-            conflicts.append(
-                "BLOSSOM_FASTLY_KV_READ_QUARANTINE must be \"false\" in b2-erasure profile so SQL is the sole quarantine authority."
-            )
-        elif "BLOSSOM_FASTLY_KV_READ_QUARANTINE" not in flags:
+        elif "BLOSSOM_FASTLY_KV_READ_QUARANTINE" in flags:
+            if flags["BLOSSOM_FASTLY_KV_READ_QUARANTINE"] != "false":
+                conflicts.append(
+                    "BLOSSOM_FASTLY_KV_READ_QUARANTINE must be exact lowercase \"false\" in b2-erasure profile so SQL is the sole quarantine authority."
+                )
+        else:
             warnings.append(
                 "BLOSSOM_FASTLY_KV_READ_QUARANTINE is bound as an opaque secret; verify its value is \"false\" before b2-erasure cutover."
             )
@@ -713,39 +722,47 @@ def configure_blossom_pull_zone(
         existing_by_desc.setdefault(str(rule.get("Description", "")), []).append(rule)
 
     desired_rules = desired_blossom_edge_rules()
-    kept_guids: set[str] = set()
+    updated_guid_by_desc: dict[str, str] = {}
     for desired in desired_rules:
         payload = dict(desired)
         matches = existing_by_desc.get(desired["Description"], [])
         if matches and matches[0].get("Guid"):
             guid = str(matches[0]["Guid"])
             payload["Guid"] = guid
-            kept_guids.add(guid)
+            updated_guid_by_desc[desired["Description"]] = guid
         client.req("POST", f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate", payload)
 
     # Re-read the Pull Zone to confirm every desired rule was retained before deleting stale ones.
     after_upsert = client.req("GET", f"/pullzone/{pull_zone_id}")
-    after_rules = after_upsert.get("EdgeRules") or []
+    after_blossom = [
+        rule
+        for rule in (after_upsert.get("EdgeRules") or [])
+        if str(rule.get("Description") or "").startswith("blossom:")
+    ]
     retained_by_desc: dict[str, list[dict[str, Any]]] = {}
-    for rule in after_rules:
-        desc = str(rule.get("Description") or "")
-        if desc.startswith("blossom:"):
-            retained_by_desc.setdefault(desc, []).append(rule)
+    for rule in after_blossom:
+        retained_by_desc.setdefault(str(rule.get("Description") or ""), []).append(rule)
 
+    # Select exactly one verified matching Guid per desired rule (preferring the updated Guid
+    # only if it actually verified) so drifted or duplicate rules are always removed.
+    kept_guids: set[str] = set()
     for desired in desired_rules:
-        matches = retained_by_desc.get(desired["Description"], [])
-        if not any(_rule_matches(m, desired) for m in matches):
+        desc = desired["Description"]
+        verified = [m for m in retained_by_desc.get(desc, []) if _rule_matches(m, desired)]
+        if not verified:
             raise RuntimeError(
-                f"Bunny Pull Zone {pull_zone_id} did not retain Edge Rule {desired['Description']!r}"
+                f"Bunny Pull Zone {pull_zone_id} did not retain Edge Rule {desc!r}"
             )
-        # Keep the first matching verified rule's Guid (covers newly created rules too).
-        for m in matches:
-            if _rule_matches(m, desired) and m.get("Guid"):
-                kept_guids.add(str(m["Guid"]))
-                break
+        preferred_guid = updated_guid_by_desc.get(desc)
+        chosen = next(
+            (m for m in verified if preferred_guid and str(m.get("Guid") or "") == preferred_guid),
+            verified[0],
+        )
+        if chosen.get("Guid"):
+            kept_guids.add(str(chosen["Guid"]))
 
-    # Remove stale or duplicate managed `blossom:` rules only after every desired rule is verified.
-    for rule in existing_blossom:
+    # Remove stale, drifted, or duplicate managed `blossom:` rules from the post-upsert state.
+    for rule in after_blossom:
         guid = rule.get("Guid")
         if guid and str(guid) not in kept_guids:
             client.req("DELETE", f"/pullzone/{pull_zone_id}/edgerules/{guid}")
@@ -763,7 +780,8 @@ def _load_env_file_for_audit(path: Path) -> tuple[set[str], dict[str, str]]:
     bound: set[str] = set()
     flag_values: dict[str, str] = {}
     for section in ("env", "secrets"):
-        mapping = cfg.get(section) or {}
+        raw = cfg.get(section)
+        mapping = {} if raw is None else raw
         if not isinstance(mapping, dict):
             raise ValueError(f"env-file section {section!r} must be a JSON object")
         for key, value in mapping.items():
@@ -908,19 +926,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Bound {len(cfg.get('env', {}))} env vars and {len(cfg.get('secrets', {}))} secrets")
 
     # Configure known Pull Zone rules BEFORE publishing so updated code never serves through an
-    # unconfigured Pull Zone. For a newly created middleware script, defer attaching MiddlewareScriptId
-    # until after /code and /publish succeed so an unpublished script is never linked live.
+    # unconfigured Pull Zone. In middleware mode, always defer attaching MiddlewareScriptId until
+    # after /code and /publish succeed (covers new scripts, retried failed deploys, and existing scripts).
     refreshed = client.req("GET", f"/compute/script/{script_id}")
     linked = refreshed.get("LinkedPullZones") or []
     pz_id = args.pull_zone_id or (int(linked[0]["Id"]) if linked else None)
-    defer_middleware_attach = created and args.mode == "middleware"
     if pz_id:
         configure_blossom_pull_zone(
             client,
             pz_id,
-            middleware_script_id=(
-                script_id if (args.mode == "middleware" and not defer_middleware_attach) else None
-            ),
+            middleware_script_id=None,
         )
         pz = client.req("GET", f"/pullzone/{pz_id}")
         hosts = [h["Value"] for h in pz.get("Hostnames") or []]
@@ -930,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
     client.req("POST", f"/compute/script/{script_id}/publish", {"Note": f"deploy {args.name}"})
     print(f"Published script id={script_id}")
 
-    if defer_middleware_attach and pz_id:
+    if args.mode == "middleware" and pz_id:
         client.req("POST", f"/pullzone/{pz_id}", {"MiddlewareScriptId": script_id})
         print(f"Attached published middleware script id={script_id} to Pull Zone id={pz_id}")
     elif created and not pz_id:
