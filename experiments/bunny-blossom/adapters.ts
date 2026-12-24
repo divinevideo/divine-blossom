@@ -625,6 +625,11 @@ export class SqlCatalog implements Catalog {
     if (!HASH.test(normalizedHash)) throw new Error("invalid quarantine hash");
     validateQuarantineHoldId(holdId);
     validateQuarantineVersion(version);
+    if (options?.reservedHoldIds) {
+      for (const reserved of options.reservedHoldIds) {
+        validateQuarantineHoldId(reserved);
+      }
+    }
     const nextActive = action === "hold";
     const activeInt = nextActive ? 1 : 0;
 
@@ -654,6 +659,9 @@ export class SqlCatalog implements Catalog {
         const combined = new Set<string>(idsRes.rows.map((r) => String(r.hold_id)));
         if (options?.reservedHoldIds) {
           for (const reserved of options.reservedHoldIds) combined.add(reserved);
+        }
+        if (combined.size > MAX_QUARANTINE_HOLDS) {
+          throw new Error("corrupt quarantine state");
         }
         if (!combined.has(holdId) && combined.size >= MAX_QUARANTINE_HOLDS) {
           throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);

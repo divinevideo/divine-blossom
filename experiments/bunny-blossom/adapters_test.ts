@@ -1208,6 +1208,67 @@ Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds
       true,
     );
     equal((await overlay.getQuarantineHoldEntries(capHash)).length, 128);
+    // Only the winning request committed a purge_outbox entry.
+    equal(
+      Number(
+        (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+          capHash,
+        ) as { cnt: number }).cnt,
+      ),
+      1,
+    );
+    // Updating an existing KV-only hold ID still succeeds at the 128-ID cap.
+    const updateExistingKvAtCap = await overlay.applyQuarantineAction!(
+      capHash,
+      "kv_00",
+      2,
+      "hold",
+      1800000121,
+      { enqueuePurge: true },
+    );
+    equal(updateExistingKvAtCap.length, 128);
+    equal(updateExistingKvAtCap.find((e) => e.hold_id === "kv_00"), {
+      hold_id: "kv_00",
+      version: 2,
+      active: true,
+    });
+
+    // SqlCatalog.applyQuarantineAction rejects invalid reservedHoldIds and fails closed when
+    // SQL ∪ reservedHoldIds already exceeds 128 (even if holdId is in reservedHoldIds).
+    await rejects(() =>
+      sql.applyQuarantineAction(capHash, "kv_01", 2, "hold", 1800000122, {
+        reservedHoldIds: ["bad/id"],
+      })
+    );
+    const overflowHash = "7".repeat(64);
+    for (let i = 0; i < 65; i++) {
+      await sql.applyQuarantineAction(
+        overflowHash,
+        `s_${String(i).padStart(2, "0")}`,
+        1,
+        "release",
+        1,
+      );
+    }
+    const disjointReserved = Array.from(
+      { length: 64 },
+      (_, i) => `k_${String(i).padStart(2, "0")}`,
+    );
+    await rejects(() =>
+      sql.applyQuarantineAction(overflowHash, "k_00", 2, "hold", 1800000123, {
+        enqueuePurge: true,
+        reservedHoldIds: disjointReserved,
+      })
+    );
+    equal((await sql.getQuarantineHoldEntries(overflowHash)).length, 65);
+    equal(
+      Number(
+        (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+          overflowHash,
+        ) as { cnt: number }).cnt,
+      ),
+      0,
+    );
 
     // SqlCatalog fails closed on corrupt persisted quarantine rows (e.g. active = 2).
     const corruptDb = new DatabaseSync(":memory:");

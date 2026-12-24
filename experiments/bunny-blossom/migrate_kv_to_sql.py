@@ -265,6 +265,16 @@ def _libsql_arg(val: Any) -> dict[str, Any]:
     return {"type": "text", "value": str(val)}
 
 
+def _is_constraint_step_error(err: Any) -> bool:
+    if not isinstance(err, dict):
+        return False
+    code = str(err.get("code") or "")
+    if code.startswith("SQLITE_CONSTRAINT"):
+        return True
+    message = str(err.get("message") or "").lower()
+    return "constraint failed" in message
+
+
 def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[Any]]]) -> None:
     http_url = sql_url.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
     # A pipeline alone does not stop later requests on error. Chain Hrana
@@ -296,7 +306,7 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
     rows = batch["step_results"]
     step_errors = batch["step_errors"]
     for i, (sql, _) in enumerate(stmts, start=1):
-        if i < len(step_errors) and step_errors[i] is not None:
+        if i < len(step_errors) and _is_constraint_step_error(step_errors[i]):
             if sql == TOMBSTONE_CONFLICT:
                 raise RuntimeError(RECONCILE_ERROR)
             if sql == QUARANTINE_CONFLICT:
