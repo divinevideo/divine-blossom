@@ -1027,7 +1027,9 @@ pub fn download_hls_from_gcs(gcs_key: &str, range: Option<&str>) -> Result<Respo
     let resp = download_derived_media_object(gcs_key, range, false)?;
 
     match resp.get_status() {
-        StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(resp),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
+            Ok(resp)
+        }
         StatusCode::NOT_FOUND => Err(BlossomError::NotFound("HLS content not found".into())),
         status => Err(BlossomError::StorageError(format!(
             "HLS download failed with status: {}",
