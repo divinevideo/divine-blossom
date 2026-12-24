@@ -619,23 +619,40 @@ export class SqlCatalog implements Catalog {
     version: number,
     action: QuarantineAction,
     now: number,
-    options?: { enqueuePurge?: boolean },
+    options?: { enqueuePurge?: boolean; reservedHoldIds?: readonly string[] },
   ): Promise<QuarantineHoldEntry[]> {
     const normalizedHash = hash.toLowerCase();
     if (!HASH.test(normalizedHash)) throw new Error("invalid quarantine hash");
     validateQuarantineHoldId(holdId);
     validateQuarantineVersion(version);
+    if (options?.reservedHoldIds) {
+      for (const reserved of options.reservedHoldIds) {
+        validateQuarantineHoldId(reserved);
+      }
+    }
     const nextActive = action === "hold";
     const activeInt = nextActive ? 1 : 0;
 
     const tx = await this.client.transaction("write");
     try {
-      const existingRes = await tx.execute({
-        sql: "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? AND hold_id = ?",
-        args: [normalizedHash, holdId],
+      // Load and validate the full hold set before any mutation or conflict check
+      // (matching blossom-core::quarantine::mutate_holds).
+      const existingAllRes = await tx.execute({
+        sql:
+          "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? ORDER BY hold_id ASC",
+        args: [normalizedHash],
       });
-      if (existingRes.rows.length > 0) {
-        const existing = decodeSqlQuarantineRow(existingRes.rows[0]);
+      const existingEntries = decodeSqlQuarantineRows(existingAllRes.rows);
+      const combined = new Set<string>(existingEntries.map((entry) => entry.hold_id));
+      if (options?.reservedHoldIds) {
+        for (const reserved of options.reservedHoldIds) combined.add(reserved);
+      }
+      if (combined.size > MAX_QUARANTINE_HOLDS) {
+        throw new Error("corrupt quarantine state");
+      }
+
+      const existing = existingEntries.find((entry) => entry.hold_id === holdId);
+      if (existing) {
         if (version === existing.version && nextActive !== existing.active) {
           throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
         }
@@ -647,11 +664,7 @@ export class SqlCatalog implements Catalog {
           });
         }
       } else {
-        const countRes = await tx.execute({
-          sql: "SELECT COUNT(*) AS cnt FROM quarantine_holds WHERE hash = ?",
-          args: [normalizedHash],
-        });
-        if (Number(countRes.rows[0]?.cnt ?? 0) >= MAX_QUARANTINE_HOLDS) {
+        if (!combined.has(holdId) && combined.size >= MAX_QUARANTINE_HOLDS) {
           throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
         }
         await tx.execute({
@@ -1776,7 +1789,7 @@ export class FastlyKvOverlayCatalog implements Catalog {
     version: number,
     action: QuarantineAction,
     now: number,
-    options?: { enqueuePurge?: boolean },
+    options?: { enqueuePurge?: boolean; reservedHoldIds?: readonly string[] },
   ): Promise<QuarantineHoldEntry[]> {
     if (!this.primary.applyQuarantineAction) {
       throw new Error("primary catalog does not support versioned quarantine holds");
@@ -1799,15 +1812,29 @@ export class FastlyKvOverlayCatalog implements Catalog {
       // before evaluating version transitions or enqueuing any purge.
       const merged = mergeQuarantineEntries(localEntries, kvEntries);
       const effective = merged.find((entry) => entry.hold_id === holdId);
+      const localEntry = localEntries.find((entry) => entry.hold_id === holdId);
       const kvEntry = kvEntries.find((entry) => entry.hold_id === holdId);
 
       if (effective && version === effective.version && nextActive !== effective.active) {
         throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
       }
+      if (effective && version < effective.version) {
+        if (options?.enqueuePurge) {
+          await this.primary.enqueuePurge(
+            normalizedHash,
+            nextActive ? "quarantine_hold" : "quarantine_release",
+            false,
+            now,
+          );
+        }
+        return merged;
+      }
+      // On an idempotent match against the merged state, skip primary write only
+      // when primary already holds this version; if primary is stale behind KV,
+      // advance primary atomically so SQL stays synchronized on replay.
       if (
-        effective &&
-        (version < effective.version ||
-          (version === effective.version && nextActive === effective.active))
+        effective && version === effective.version && nextActive === effective.active &&
+        localEntry && localEntry.version >= version
       ) {
         if (options?.enqueuePurge) {
           await this.primary.enqueuePurge(
@@ -1824,16 +1851,15 @@ export class FastlyKvOverlayCatalog implements Catalog {
           "cannot release Fastly KV quarantine hold while BLOSSOM_FASTLY_KV_READ_QUARANTINE is enabled",
         );
       }
-      if (!effective && merged.length >= MAX_QUARANTINE_HOLDS) {
-        throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
-      }
+      const reservedHoldIds = new Set<string>(options?.reservedHoldIds ?? []);
+      for (const entry of kvEntries) reservedHoldIds.add(entry.hold_id);
       const updatedLocal = await this.primary.applyQuarantineAction(
         normalizedHash,
         holdId,
         version,
         action,
         now,
-        options,
+        { ...options, reservedHoldIds: Array.from(reservedHoldIds) },
       );
       return mergeQuarantineEntries(updatedLocal, kvEntries);
     }

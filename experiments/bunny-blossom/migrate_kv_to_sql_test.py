@@ -3,6 +3,7 @@
 
 import io
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -348,9 +349,9 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     rows = db.execute(stmt["sql"], args).fetchall()
                     results.append({"rows": rows})
                     errors.append(None)
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
                     results.append(None)
-                    errors.append({"message": "synthetic failure"})
+                    errors.append({"message": str(exc)})
             result = {"step_results": results, "step_errors": errors}
             return io.BytesIO(json.dumps({"results": [
                 {"type": "ok", "response": {"type": "batch", "result": result}},
@@ -846,6 +847,148 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     "--quarantine-only",
                     "--sqlite-path", str(cap_db),
                 ])
+
+            # Remote --sql-url drives real SQLite Hrana batches:
+            # 1) Small hash + >17-hold hash flush at hash boundaries without splitting the large hash.
+            # 2) Same-version conflict or 128-ID overflow on hold #25 rolls back holds #1..#24 atomically.
+            # 3) Non-constraint step errors (schema/lock) are not misclassified as conflict/capacity.
+            remote_db = sqlite3.connect(":memory:", isolation_level=None)
+            try:
+                remote_db.executescript(Path(__file__).with_name("schema.sql").read_text())
+                batch_sizes: list[int] = []
+
+                def remote_pipeline(req, timeout):
+                    batch, close = json.loads(req.data)["requests"]
+                    self.assertEqual((batch["type"], close["type"]), ("batch", "close"))
+                    steps = batch["batch"]["steps"]
+                    batch_sizes.append(len(steps) - 3)
+                    results, errors = [], []
+                    for step in steps:
+                        cond = step.get("condition")
+                        if cond:
+                            check = cond.get("cond", cond)
+                            self.assertEqual(check["type"], "ok")
+                            ok = results[check["step"]] is not None
+                            if ok == (cond["type"] == "not"):
+                                results.append(None)
+                                errors.append(None)
+                                continue
+                        stmt = step["stmt"]
+                        args = [
+                            int(arg["value"]) if arg.get("type") == "integer" else arg.get("value")
+                            for arg in stmt.get("args", [])
+                        ]
+                        try:
+                            rows = remote_db.execute(stmt["sql"], args).fetchall()
+                            results.append({"rows": rows})
+                            errors.append(None)
+                        except sqlite3.Error as exc:
+                            results.append(None)
+                            errors.append({"message": str(exc)})
+                    result = {"step_results": results, "step_errors": errors}
+                    return io.BytesIO(json.dumps({"results": [
+                        {"type": "ok", "response": {"type": "batch", "result": result}},
+                        {"type": "ok", "response": {"type": "close"}},
+                    ]}).encode())
+
+                # Multi-hash flush: 1-hold H2 precedes 25-hold H1 -> 2 batches (3 stmts, then 75 stmts).
+                h3 = "e" * 64
+                many_holds = [(H2, "first_0", 1, True)] + [
+                    (H1, f"h_{i:02d}", 1, i % 2 == 0) for i in range(25)
+                ]
+                with mock.patch("urllib.request.urlopen", side_effect=remote_pipeline):
+                    migrate_entries(
+                        [],
+                        quarantine_holds=many_holds,
+                        sql_url="https://remote.invalid",
+                        sql_token="tok",
+                    )
+                self.assertEqual(batch_sizes, [3, 25 * 3])
+                self.assertEqual(
+                    remote_db.execute(
+                        "SELECT COUNT(*) FROM quarantine_holds WHERE hash = ?", (H1,)
+                    ).fetchone()[0],
+                    25,
+                )
+
+                # Conflict on hold #25 for h3 rolls back holds #1..#24 atomically.
+                remote_db.execute(
+                    "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) VALUES (?, ?, 2, 1, 100)",
+                    (h3, "h_24"),
+                )
+                conflict_holds = [(h3, f"h_{i:02d}", 1, True) for i in range(24)] + [
+                    (h3, "h_24", 2, False)
+                ]
+                with mock.patch("urllib.request.urlopen", side_effect=remote_pipeline), \
+                        self.assertRaisesRegex(RuntimeError, re.escape(migrate_kv_to_sql.QUARANTINE_CONFLICT_ERROR)):
+                    migrate_entries(
+                        [],
+                        quarantine_holds=conflict_holds,
+                        sql_url="https://remote.invalid",
+                        sql_token="tok",
+                    )
+                # Only the pre-existing row survives; holds h_00..h_23 rolled back completely.
+                self.assertEqual(
+                    remote_db.execute(
+                        "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ?", (h3,)
+                    ).fetchall(),
+                    [("h_24", 2, 1)],
+                )
+
+                # Capacity overflow on hold #25 for H4 (104 pre-existing + 25 new = 129) rolls back all 25.
+                h4 = "f" * 64
+                for i in range(104):
+                    remote_db.execute(
+                        "INSERT INTO quarantine_holds(hash, hold_id, version, active, created_at) VALUES (?, ?, 1, 0, 100)",
+                        (h4, f"pre_{i:03d}"),
+                    )
+                overflow_holds = [(h4, f"new_{i:02d}", 1, True) for i in range(25)]
+                with mock.patch("urllib.request.urlopen", side_effect=remote_pipeline), \
+                        self.assertRaisesRegex(RuntimeError, re.escape(migrate_kv_to_sql.QUARANTINE_CAPACITY_ERROR)):
+                    migrate_entries(
+                        [],
+                        quarantine_holds=overflow_holds,
+                        sql_url="https://remote.invalid",
+                        sql_token="tok",
+                    )
+                self.assertEqual(
+                    remote_db.execute(
+                        "SELECT COUNT(*) FROM quarantine_holds WHERE hash = ?", (h4,)
+                    ).fetchone()[0],
+                    104,
+                )
+            finally:
+                remote_db.close()
+
+            # Non-constraint step errors (missing column, database locked) must NOT be misclassified
+            # as quarantine version conflicts or capacity overflows.
+            stmts = migrate_kv_to_sql.build_quarantine_upsert_statements(H1, "rev:1", 2, False, 100)
+            for fail_idx, raw_err in (
+                (1, {"code": "SQLITE_ERROR", "message": "no such column: version"}),
+                (2, {"code": "SQLITE_BUSY", "message": "database is locked"}),
+            ):
+                step_errors: list[object] = [None] * (len(stmts) + 3)
+                step_errors[fail_idx] = raw_err
+                fake_body = json.dumps({
+                    "results": [
+                        {
+                            "type": "ok",
+                            "response": {
+                                "result": {
+                                    "step_results": [None] * (len(stmts) + 3),
+                                    "step_errors": step_errors,
+                                }
+                            },
+                        },
+                        {"type": "ok", "response": {}},
+                    ]
+                }).encode()
+                with mock.patch.object(
+                    migrate_kv_to_sql.urllib.request,
+                    "urlopen",
+                    return_value=io.BytesIO(fake_body),
+                ), self.assertRaisesRegex(RuntimeError, "libSQL import batch failed"):
+                    migrate_kv_to_sql.execute_libsql_batch("https://remote.invalid", "tok", stmts)
 
     def test_derived_audio_mappings_block_backup_and_live_sql_import(self) -> None:
         audio = "d" * 64

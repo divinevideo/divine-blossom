@@ -1159,6 +1159,130 @@ Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds
       { hold_id: "r", version: 1, active: true },
     ]);
 
+    // Idempotent replay of a KV-newer release advances stale SQL atomically.
+    const replayHealHash = "5".repeat(64);
+    await sql.applyQuarantineAction(replayHealHash, "rev:heal", 1, "hold", 1800000114);
+    kvStore.set(
+      `quarantine:v1:${replayHealHash}`,
+      JSON.stringify({ version: 1, holds: { "rev:heal": { version: 2, active: false } } }),
+    );
+    equal(
+      await overlay.applyQuarantineAction!(replayHealHash, "rev:heal", 2, "release", 1800000115, {
+        enqueuePurge: true,
+      }),
+      [{ hold_id: "rev:heal", version: 2, active: false }],
+    );
+    equal(await sql.getQuarantineHoldEntries(replayHealHash), [
+      { hold_id: "rev:heal", version: 2, active: false },
+    ]);
+
+    // Cross-catalog 128-hold capacity is enforced atomically inside SQL's write lock under
+    // concurrent distinct-ID writes (63 SQL + 64 disjoint KV = 127 -> only 1 of 2 new IDs wins).
+    const capHash = "6".repeat(64);
+    const kvCapHolds: Record<string, { version: number; active: boolean }> = {};
+    for (let i = 0; i < 64; i++) {
+      kvCapHolds[`kv_${String(i).padStart(2, "0")}`] = { version: 1, active: false };
+    }
+    kvStore.set(`quarantine:v1:${capHash}`, JSON.stringify({ version: 1, holds: kvCapHolds }));
+    for (let i = 0; i < 63; i++) {
+      await sql.applyQuarantineAction(
+        capHash,
+        `sql_${String(i).padStart(2, "0")}`,
+        1,
+        "release",
+        1,
+      );
+    }
+    const racedCap = await Promise.allSettled([
+      overlay.applyQuarantineAction!(capHash, "new_1", 1, "hold", 1800000120, {
+        enqueuePurge: true,
+      }),
+      overlay.applyQuarantineAction!(capHash, "new_2", 1, "hold", 1800000120, {
+        enqueuePurge: true,
+      }),
+    ]);
+    equal(racedCap.filter((r) => r.status === "fulfilled").length, 1);
+    const rejectedCap = racedCap.find((r) => r.status === "rejected");
+    equal(
+      rejectedCap?.status === "rejected" && rejectedCap.reason instanceof QuarantineConflictError,
+      true,
+    );
+    equal((await overlay.getQuarantineHoldEntries(capHash)).length, 128);
+    // Only the winning request committed a purge_outbox entry.
+    equal(
+      Number(
+        (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+          capHash,
+        ) as { cnt: number }).cnt,
+      ),
+      1,
+    );
+    // Updating an existing KV-only hold ID still succeeds at the 128-ID cap.
+    const updateExistingKvAtCap = await overlay.applyQuarantineAction!(
+      capHash,
+      "kv_00",
+      2,
+      "hold",
+      1800000121,
+      { enqueuePurge: true },
+    );
+    equal(updateExistingKvAtCap.length, 128);
+    equal(updateExistingKvAtCap.find((e) => e.hold_id === "kv_00"), {
+      hold_id: "kv_00",
+      version: 2,
+      active: true,
+    });
+
+    // SqlCatalog.applyQuarantineAction rejects invalid reservedHoldIds and fails closed when
+    // SQL ∪ reservedHoldIds already exceeds 128 (even if holdId is in reservedHoldIds).
+    await rejects(() =>
+      sql.applyQuarantineAction(capHash, "kv_01", 2, "hold", 1800000122, {
+        reservedHoldIds: ["bad/id"],
+      })
+    );
+    const overflowHash = "7".repeat(64);
+    for (let i = 0; i < 65; i++) {
+      await sql.applyQuarantineAction(
+        overflowHash,
+        `s_${String(i).padStart(2, "0")}`,
+        1,
+        "release",
+        1,
+      );
+    }
+    const disjointReserved = Array.from(
+      { length: 64 },
+      (_, i) => `k_${String(i).padStart(2, "0")}`,
+    );
+    await rejects(() =>
+      sql.applyQuarantineAction(overflowHash, "k_00", 2, "hold", 1800000123, {
+        enqueuePurge: true,
+        reservedHoldIds: disjointReserved,
+      })
+    );
+    // Updating an already-existing SQL hold ID also fails closed on overflow without mutating SQL or outbox.
+    await rejects(() =>
+      sql.applyQuarantineAction(overflowHash, "s_00", 2, "hold", 1800000124, {
+        enqueuePurge: true,
+        reservedHoldIds: disjointReserved,
+      })
+    );
+    const overflowEntries = await sql.getQuarantineHoldEntries(overflowHash);
+    equal(overflowEntries.length, 65);
+    equal(overflowEntries.find((e) => e.hold_id === "s_00"), {
+      hold_id: "s_00",
+      version: 1,
+      active: false,
+    });
+    equal(
+      Number(
+        (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(
+          overflowHash,
+        ) as { cnt: number }).cnt,
+      ),
+      0,
+    );
+
     // SqlCatalog fails closed on corrupt persisted quarantine rows (e.g. active = 2).
     const corruptDb = new DatabaseSync(":memory:");
     try {
