@@ -1260,7 +1260,20 @@ Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds
         reservedHoldIds: disjointReserved,
       })
     );
-    equal((await sql.getQuarantineHoldEntries(overflowHash)).length, 65);
+    // Updating an already-existing SQL hold ID also fails closed on overflow without mutating SQL or outbox.
+    await rejects(() =>
+      sql.applyQuarantineAction(overflowHash, "s_00", 2, "hold", 1800000124, {
+        enqueuePurge: true,
+        reservedHoldIds: disjointReserved,
+      })
+    );
+    const overflowEntries = await sql.getQuarantineHoldEntries(overflowHash);
+    equal(overflowEntries.length, 65);
+    equal(overflowEntries.find((e) => e.hold_id === "s_00"), {
+      hold_id: "s_00",
+      version: 1,
+      active: false,
+    });
     equal(
       Number(
         (db.prepare("SELECT COUNT(*) AS cnt FROM purge_outbox WHERE hash = ?").get(

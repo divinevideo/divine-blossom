@@ -635,12 +635,24 @@ export class SqlCatalog implements Catalog {
 
     const tx = await this.client.transaction("write");
     try {
-      const existingRes = await tx.execute({
-        sql: "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? AND hold_id = ?",
-        args: [normalizedHash, holdId],
+      // Load and validate the full hold set before any mutation or conflict check
+      // (matching blossom-core::quarantine::mutate_holds).
+      const existingAllRes = await tx.execute({
+        sql:
+          "SELECT hold_id, version, active FROM quarantine_holds WHERE hash = ? ORDER BY hold_id ASC",
+        args: [normalizedHash],
       });
-      if (existingRes.rows.length > 0) {
-        const existing = decodeSqlQuarantineRow(existingRes.rows[0]);
+      const existingEntries = decodeSqlQuarantineRows(existingAllRes.rows);
+      const combined = new Set<string>(existingEntries.map((entry) => entry.hold_id));
+      if (options?.reservedHoldIds) {
+        for (const reserved of options.reservedHoldIds) combined.add(reserved);
+      }
+      if (combined.size > MAX_QUARANTINE_HOLDS) {
+        throw new Error("corrupt quarantine state");
+      }
+
+      const existing = existingEntries.find((entry) => entry.hold_id === holdId);
+      if (existing) {
         if (version === existing.version && nextActive !== existing.active) {
           throw new QuarantineConflictError(HOLD_VERSION_CONFLICT);
         }
@@ -652,17 +664,6 @@ export class SqlCatalog implements Catalog {
           });
         }
       } else {
-        const idsRes = await tx.execute({
-          sql: "SELECT hold_id FROM quarantine_holds WHERE hash = ?",
-          args: [normalizedHash],
-        });
-        const combined = new Set<string>(idsRes.rows.map((r) => String(r.hold_id)));
-        if (options?.reservedHoldIds) {
-          for (const reserved of options.reservedHoldIds) combined.add(reserved);
-        }
-        if (combined.size > MAX_QUARANTINE_HOLDS) {
-          throw new Error("corrupt quarantine state");
-        }
         if (!combined.has(holdId) && combined.size >= MAX_QUARANTINE_HOLDS) {
           throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
         }

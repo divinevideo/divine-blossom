@@ -172,6 +172,13 @@ class MemoryCatalog implements Catalog {
     }
     const nextActive = action === "hold";
     const map = this.holds.get(k) ?? new Map<string, QuarantineHoldEntry>();
+    const combined = new Set<string>(map.keys());
+    if (options?.reservedHoldIds) {
+      for (const reserved of options.reservedHoldIds) combined.add(reserved);
+    }
+    if (combined.size > MAX_QUARANTINE_HOLDS) {
+      throw new Error("corrupt quarantine state");
+    }
     const existing = map.get(holdId);
     if (existing) {
       if (version === existing.version && nextActive !== existing.active) {
@@ -181,13 +188,6 @@ class MemoryCatalog implements Catalog {
         map.set(holdId, { hold_id: holdId, version, active: nextActive });
       }
     } else {
-      const combined = new Set<string>(map.keys());
-      if (options?.reservedHoldIds) {
-        for (const reserved of options.reservedHoldIds) combined.add(reserved);
-      }
-      if (combined.size > MAX_QUARANTINE_HOLDS) {
-        throw new Error("corrupt quarantine state");
-      }
       if (!combined.has(holdId) && combined.size >= MAX_QUARANTINE_HOLDS) {
         throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
       }
