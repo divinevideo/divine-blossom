@@ -635,6 +635,48 @@ def audit_script(
     }
 
 
+# Bunny Edge Rule ActionTypes that override client/browser Cache-Control behavior
+# (10=ForceDownload/CacheControl, 16=OverrideBrowserCacheTime, 25/26=cache-control variants).
+_BROWSER_CACHE_OVERRIDE_ACTION_TYPES: frozenset[int] = frozenset({10, 16, 25, 26})
+
+
+def _rule_order_index(rule: dict[str, Any]) -> int | None:
+    idx = rule.get("OrderIndex")
+    return idx if isinstance(idx, int) and not isinstance(idx, bool) else None
+
+
+def _rule_actions(rule: dict[str, Any]) -> list[dict[str, Any]]:
+    actions = [rule]
+    for extra in rule.get("ExtraActions") or []:
+        if isinstance(extra, dict):
+            actions.append(extra)
+    return actions
+
+
+def _runs_before_or_ambiguous(
+    u_rule: dict[str, Any], u_idx: int, b_rule: dict[str, Any], b_idx: int
+) -> bool:
+    u_ord = _rule_order_index(u_rule)
+    b_ord = _rule_order_index(b_rule)
+    if (u_ord is None or u_ord == 0) and (b_ord is None or b_ord == 0):
+        return u_idx <= b_idx
+    if u_ord is not None and b_ord is not None and u_ord != 0 and b_ord != 0:
+        return u_ord <= b_ord
+    return True
+
+
+def _runs_after_or_ambiguous(
+    u_rule: dict[str, Any], u_idx: int, b_rule: dict[str, Any], b_idx: int
+) -> bool:
+    u_ord = _rule_order_index(u_rule)
+    b_ord = _rule_order_index(b_rule)
+    if (u_ord is None or u_ord == 0) and (b_ord is None or b_ord == 0):
+        return u_idx >= b_idx
+    if u_ord is not None and b_ord is not None and u_ord != 0 and b_ord != 0:
+        return u_ord >= b_ord
+    return True
+
+
 def audit_pull_zone(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
     """Compare a live Pull Zone's caching settings and `blossom:` Edge Rules against desired state (read-only)."""
     pz = client.req("GET", f"/pullzone/{pull_zone_id}")
@@ -651,13 +693,22 @@ def audit_pull_zone(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
 
     desired_by_desc = {rule["Description"]: rule for rule in desired_blossom_edge_rules()}
     blossom_by_desc: dict[str, list[dict[str, Any]]] = {}
-    unmanaged_rule_count = 0
-    for rule in pz.get("EdgeRules") or []:
+    blossom_bypass_rules: list[tuple[int, dict[str, Any]]] = []
+    blossom_header_rules: list[tuple[int, dict[str, Any]]] = []
+    unmanaged_rules: list[tuple[int, dict[str, Any]]] = []
+    for idx, rule in enumerate(pz.get("EdgeRules") or []):
         desc = str(rule.get("Description") or "")
         if desc.startswith("blossom:"):
             blossom_by_desc.setdefault(desc, []).append(rule)
+            if rule.get("ActionType") == 3:
+                blossom_bypass_rules.append((idx, rule))
+            elif (
+                rule.get("ActionType") == 5
+                and _str_param(rule.get("ActionParameter1")).strip().lower() == "cache-control"
+            ):
+                blossom_header_rules.append((idx, rule))
         else:
-            unmanaged_rule_count += 1
+            unmanaged_rules.append((idx, rule))
 
     missing_rules: list[str] = []
     drifted_rules: list[str] = []
@@ -672,6 +723,40 @@ def audit_pull_zone(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
         if not all(_rule_matches(m, expected_rule) for m in matches):
             drifted_rules.append(desc)
 
+    conflicting_unmanaged_rules: list[str] = []
+    for u_idx, u_rule in unmanaged_rules:
+        if not u_rule.get("Enabled"):
+            continue
+        label = str(u_rule.get("Description") or u_rule.get("Guid") or f"rule#{u_idx}")
+        actions = _rule_actions(u_rule)
+        has_cache_override = any(a.get("ActionType") == 3 for a in actions)
+        has_cache_control_header = any(
+            a.get("ActionType") == 5
+            and _str_param(a.get("ActionParameter1")).strip().lower() == "cache-control"
+            for a in actions
+        )
+        has_browser_cache_override = any(
+            a.get("ActionType") in _BROWSER_CACHE_OVERRIDE_ACTION_TYPES for a in actions
+        )
+        if has_cache_override and any(
+            _runs_before_or_ambiguous(u_rule, u_idx, b_rule, b_idx)
+            for b_idx, b_rule in blossom_bypass_rules
+        ):
+            conflicting_unmanaged_rules.append(
+                f"{label}: enabled OverrideCacheTime rule can take precedence over blossom: cache-bypass rules"
+            )
+        if has_cache_control_header and any(
+            _runs_after_or_ambiguous(u_rule, u_idx, b_rule, b_idx)
+            for b_idx, b_rule in blossom_header_rules
+        ):
+            conflicting_unmanaged_rules.append(
+                f"{label}: enabled Cache-Control SetResponseHeader rule can override blossom: private, no-store rules"
+            )
+        if has_browser_cache_override and blossom_header_rules:
+            conflicting_unmanaged_rules.append(
+                f"{label}: enabled browser-cache override rule can conflict with blossom: private, no-store rules"
+            )
+
     extra_blossom_rules = sorted(desc for desc in blossom_by_desc if desc not in desired_by_desc)
     ok = not (
         setting_drifts
@@ -679,6 +764,7 @@ def audit_pull_zone(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
         or drifted_rules
         or duplicate_blossom_rules
         or extra_blossom_rules
+        or conflicting_unmanaged_rules
     )
     return {
         "ok": ok,
@@ -688,7 +774,8 @@ def audit_pull_zone(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
         "drifted_rules": drifted_rules,
         "duplicate_blossom_rules": duplicate_blossom_rules,
         "extra_blossom_rules": extra_blossom_rules,
-        "unmanaged_rule_count": unmanaged_rule_count,
+        "conflicting_unmanaged_rules": conflicting_unmanaged_rules,
+        "unmanaged_rule_count": len(unmanaged_rules),
     }
 
 

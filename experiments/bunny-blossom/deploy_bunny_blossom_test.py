@@ -601,6 +601,107 @@ class PassthroughZoneTest(unittest.TestCase):
                 self.assertEqual(len(attach_indices), 1)
                 self.assertGreater(attach_indices[0], publish_idx)
 
+    def test_audit_pull_zone_flags_unmanaged_rules_that_override_bypass_or_cache_control(self):
+        desired = desired_blossom_edge_rules()
+        blossom_rules = [
+            {**r, "Guid": f"g-{i}", "OrderIndex": 10 + i} for i, r in enumerate(desired)
+        ]
+        # Conflicting custom rules: OverrideCacheTime before blossom:, equal-OrderIndex tie,
+        # Cache-Control after blossom:, and browser-cache override (ActionType 16).
+        conflicting_rules = [
+            {
+                "Guid": "custom-cache",
+                "Description": "custom: force cache",
+                "Enabled": True,
+                "OrderIndex": 1,
+                "ActionType": 3,
+                "ActionParameter1": "86400",
+            },
+            *blossom_rules,
+            {
+                "Guid": "custom-tie",
+                "Description": "custom: equal-order override",
+                "Enabled": True,
+                "OrderIndex": 20,
+                "ActionType": 3,
+                "ActionParameter1": "86400",
+            },
+            {
+                "Guid": "custom-hdr",
+                "Description": "custom: public header",
+                "Enabled": True,
+                "OrderIndex": 99,
+                "ActionType": 5,
+                "ActionParameter1": "Cache-Control",
+                "ActionParameter2": "public, max-age=300",
+            },
+            {
+                "Guid": "custom-browser-cache",
+                "Description": "custom: browser cache override",
+                "Enabled": True,
+                "OrderIndex": 5,
+                "ActionType": 16,
+                "ActionParameter1": "3600",
+            },
+        ]
+        client = Mock(
+            req=Mock(return_value={
+                "Id": 55,
+                **deploy_bunny_blossom.DESIRED_PULL_ZONE_SETTINGS,
+                "EdgeRules": conflicting_rules,
+            })
+        )
+        rep = audit_pull_zone(client, 55)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(len(rep["conflicting_unmanaged_rules"]), 4)
+        for name in (
+            "custom: force cache",
+            "custom: equal-order override",
+            "custom: public header",
+            "custom: browser cache override",
+        ):
+            self.assertTrue(any(name in msg for msg in rep["conflicting_unmanaged_rules"]))
+
+        # Safe ordering (Cache-Control before blossom:, OverrideCacheTime after blossom:) and disabled rules pass.
+        safe_rules = [
+            {
+                "Guid": "custom-hdr-before",
+                "Description": "custom: default header",
+                "Enabled": True,
+                "OrderIndex": 5,
+                "ActionType": 5,
+                "ActionParameter1": "Cache-Control",
+                "ActionParameter2": "public, max-age=300",
+            },
+            {
+                "Guid": "custom-disabled",
+                "Description": "custom: disabled override",
+                "Enabled": False,
+                "OrderIndex": 1,
+                "ActionType": 3,
+                "ActionParameter1": "86400",
+            },
+            *blossom_rules,
+            {
+                "Guid": "custom-cache-after",
+                "Description": "custom: fallback cache",
+                "Enabled": True,
+                "OrderIndex": 50,
+                "ActionType": 3,
+                "ActionParameter1": "86400",
+            },
+        ]
+        client_safe = Mock(
+            req=Mock(return_value={
+                "Id": 55,
+                **deploy_bunny_blossom.DESIRED_PULL_ZONE_SETTINGS,
+                "EdgeRules": safe_rules,
+            })
+        )
+        rep_safe = audit_pull_zone(client_safe, 55)
+        self.assertTrue(rep_safe["ok"])
+        self.assertEqual(rep_safe["conflicting_unmanaged_rules"], [])
+
     @staticmethod
     def client(**overrides):
         zone = {"Id": 42, "EdgeRules": []}
