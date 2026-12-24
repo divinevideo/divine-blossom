@@ -2,7 +2,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -58,12 +58,16 @@ class PassthroughZoneTest(unittest.TestCase):
         client.req.assert_not_called()
 
     def test_links_middleware_as_a_hook_and_keeps_the_existing_origin(self):
-        client = Mock()
-        client.req.return_value = {"EdgeRules": []}
+        client = self.client()
 
         configure_blossom_pull_zone(client, 42, middleware_script_id=17)
 
-        method, path, config = client.req.call_args_list[0].args
+        pz_updates = [
+            call.args for call in client.req.call_args_list
+            if call.args[:2] == ("POST", "/pullzone/42")
+        ]
+        self.assertEqual(len(pz_updates), 1)
+        method, path, config = pz_updates[0]
         self.assertEqual((method, path), ("POST", "/pullzone/42"))
         self.assertEqual(config["MiddlewareScriptId"], 17)
         self.assertNotIn("EdgeScriptId", config)
@@ -77,12 +81,17 @@ class PassthroughZoneTest(unittest.TestCase):
             self.assertIn(ext, config["AccessControlOriginHeaderExtensions"])
 
         # Every OverrideCacheTime=0 rule must have a paired SetResponseHeader private, no-store rule
-        # so Bunny never normalizes origin no-store into `public, max-age=0`.
-        added_rules = [
-            call.args[2]
-            for call in client.req.call_args_list
+        # and all 12 rules must be upserted BEFORE the Pull Zone settings / middleware attach POST.
+        add_indices = [
+            i for i, call in enumerate(client.req.call_args_list)
             if call.args[:2] == ("POST", "/pullzone/42/edgerules/addOrUpdate")
         ]
+        pz_post_index = next(
+            i for i, call in enumerate(client.req.call_args_list)
+            if call.args[:2] == ("POST", "/pullzone/42")
+        )
+        self.assertTrue(pz_post_index > max(add_indices))
+        added_rules = [client.req.call_args_list[i].args[2] for i in add_indices]
         bypass_rules = [r for r in added_rules if r["ActionType"] == 3 and r["ActionParameter1"] == "0"]
         nostore_rules = [
             r
@@ -101,18 +110,34 @@ class PassthroughZoneTest(unittest.TestCase):
     def test_reconciles_existing_blossom_rules_in_place_before_deleting_stale_ones(self):
         desired = desired_blossom_edge_rules()
         first_rule = desired[0]
-        existing_rules = [
+        live_rules = [
             {**first_rule, "Guid": "guid-keep-1"},
             {**first_rule, "Guid": "guid-dup-1"},
             {"Guid": "guid-stale", "Description": "blossom: obsolete rule", "Enabled": True},
             {"Guid": "guid-custom", "Description": "custom: preserve prod header", "Enabled": True},
         ]
         calls: list[tuple[str, str, dict | None]] = []
+        next_guid = 100
 
         def fake_req(method, path, body=None):
+            nonlocal next_guid
             calls.append((method, path, body))
             if method == "GET" and path == "/pullzone/42":
-                return {"Id": 42, "EdgeRules": existing_rules}
+                return {"Id": 42, "EdgeRules": list(live_rules)}
+            if method == "POST" and path == "/pullzone/42/edgerules/addOrUpdate":
+                if "Guid" in body:
+                    for idx, r in enumerate(live_rules):
+                        if r.get("Guid") == body["Guid"]:
+                            live_rules[idx] = dict(body)
+                            break
+                else:
+                    next_guid += 1
+                    live_rules.append({**body, "Guid": f"guid-new-{next_guid}"})
+                return None
+            if method == "DELETE" and path.startswith("/pullzone/42/edgerules/"):
+                guid = path.rsplit("/", 1)[-1]
+                live_rules[:] = [r for r in live_rules if r.get("Guid") != guid]
+                return None
             return None
 
         client = Mock(req=Mock(side_effect=fake_req))
@@ -126,9 +151,15 @@ class PassthroughZoneTest(unittest.TestCase):
             (i, p) for i, (m, p, _) in enumerate(calls)
             if m == "DELETE"
         ]
-        # All 12 desired rules must be upserted BEFORE any stale/duplicate rule is deleted.
+        pz_post_indices = [
+            i for i, (m, p, _) in enumerate(calls)
+            if (m, p) == ("POST", "/pullzone/42")
+        ]
+        # All 12 desired rules must be upserted & verified BEFORE any stale/duplicate rule is deleted
+        # and BEFORE Pull Zone settings are updated.
         self.assertEqual(len(add_indices), 12)
         self.assertTrue(all(di > max(add_indices) for di, _ in del_calls))
+        self.assertTrue(all(pi > max(di for di, _ in del_calls) for pi in pz_post_indices))
         # The matched existing rule must be updated in place via its Guid.
         first_upsert = calls[add_indices[0]][2]
         self.assertEqual(first_upsert["Guid"], "guid-keep-1")
@@ -141,6 +172,22 @@ class PassthroughZoneTest(unittest.TestCase):
                 "/pullzone/42/edgerules/guid-stale",
             },
         )
+
+        # If Bunny fails to retain a desired Edge Rule, fail closed without deleting existing rules.
+        broken_calls: list[tuple[str, str]] = []
+        broken_client = Mock(
+            req=Mock(
+                side_effect=lambda m, p, b=None: (
+                    broken_calls.append((m, p)),
+                    {"Id": 42, "EdgeRules": [{"Guid": "guid-stale", "Description": "blossom: old", "Enabled": True}]}
+                    if m == "GET"
+                    else None,
+                )[1]
+            )
+        )
+        with self.assertRaisesRegex(RuntimeError, "did not retain Edge Rule"):
+            configure_blossom_pull_zone(broken_client, 42)
+        self.assertFalse(any(m == "DELETE" for m, _ in broken_calls))
 
     def test_audit_bindings_validates_required_catalog_pairs_and_mutually_exclusive_flags(self):
         clean_prod = set(REQUIRED_BASE_BINDINGS) | {"BLOSSOM_SQL_URL", "BLOSSOM_SQL_TOKEN"}
@@ -199,9 +246,16 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertFalse(fixture_res["ok"])
         self.assertTrue(any("SPIKE_FIXTURE_SHA256" in c for c in fixture_res["conflicts"]))
 
-        # Shadow profile requires Fastly KV overlay and blocks writes/backfill-on-read.
+        # Shadow profile requires Fastly KV overlay and fails closed when shadow-unsafe flags are
+        # bound without verifiable safe values (both explicit bad values and opaque live secrets).
         shadow_bad = audit_bindings(
-            clean_prod | {"BLOSSOM_FASTLY_KV_STORE_ID", "BLOSSOM_FASTLY_API_TOKEN"},
+            clean_prod
+            | {
+                "BLOSSOM_FASTLY_KV_STORE_ID",
+                "BLOSSOM_FASTLY_API_TOKEN",
+                "BLOSSOM_WRITES_ENABLED",
+                "BLOSSOM_FASTLY_KV_BACKFILL_ON_READ",
+            },
             profile="shadow",
             flag_values={
                 "BLOSSOM_WRITES_ENABLED": "true",
@@ -211,6 +265,63 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertFalse(shadow_bad["ok"])
         self.assertTrue(any("BLOSSOM_WRITES_ENABLED" in c for c in shadow_bad["conflicts"]))
         self.assertTrue(any("BLOSSOM_FASTLY_KV_BACKFILL_ON_READ" in c for c in shadow_bad["conflicts"]))
+
+        shadow_opaque = audit_bindings(
+            clean_prod
+            | {
+                "BLOSSOM_FASTLY_KV_STORE_ID",
+                "BLOSSOM_FASTLY_API_TOKEN",
+                "BLOSSOM_WRITES_ENABLED",
+                "BLOSSOM_FASTLY_KV_READ_QUARANTINE",
+            },
+            profile="shadow",
+        )
+        self.assertFalse(shadow_opaque["ok"])
+        self.assertTrue(any("BLOSSOM_WRITES_ENABLED" in c for c in shadow_opaque["conflicts"]))
+        self.assertTrue(any("BLOSSOM_FASTLY_KV_READ_QUARANTINE" in c for c in shadow_opaque["conflicts"]))
+
+        shadow_clean = audit_bindings(
+            clean_prod | {"BLOSSOM_FASTLY_KV_STORE_ID", "BLOSSOM_FASTLY_API_TOKEN"},
+            profile="shadow",
+        )
+        self.assertTrue(shadow_clean["ok"])
+
+        # b2-erasure profile with Fastly KV overlay requires VANISH_IMPORT_VERIFIED and
+        # READ_QUARANTINE=false so POST /admin/api/vanish does not fail closed with HTTP 503.
+        erasure_unverified = audit_bindings(
+            clean_prod | {"BLOSSOM_FASTLY_KV_STORE_ID", "BLOSSOM_FASTLY_API_TOKEN"},
+            profile="b2-erasure",
+        )
+        self.assertFalse(erasure_unverified["ok"])
+        self.assertTrue(
+            any("BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED" in c for c in erasure_unverified["conflicts"])
+        )
+        self.assertTrue(
+            any("BLOSSOM_FASTLY_KV_READ_QUARANTINE" in c for c in erasure_unverified["conflicts"])
+        )
+
+        erasure_verified = audit_bindings(
+            clean_prod
+            | {
+                "BLOSSOM_FASTLY_KV_STORE_ID",
+                "BLOSSOM_FASTLY_API_TOKEN",
+                "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED",
+                "BLOSSOM_FASTLY_KV_READ_QUARANTINE",
+            },
+            profile="b2-erasure",
+            flag_values={
+                "BLOSSOM_FASTLY_KV_VANISH_IMPORT_VERIFIED": "true",
+                "BLOSSOM_FASTLY_KV_READ_QUARANTINE": "false",
+            },
+        )
+        self.assertTrue(erasure_verified["ok"])
+
+        # BLOSSOM_CACHE_PENDING_PUBLIC produces a warning unless explicitly false.
+        pending_warn = audit_bindings(
+            clean_prod | {"BLOSSOM_CACHE_PENDING_PUBLIC"}, profile="production"
+        )
+        self.assertTrue(pending_warn["ok"])
+        self.assertTrue(any("BLOSSOM_CACHE_PENDING_PUBLIC" in w for w in pending_warn["warnings"]))
 
     def test_audit_script_and_pull_zone_are_strictly_read_only_and_never_expose_values(self):
         secret_canary = "SUPER_SECRET_CANARY_VALUE_99999"
@@ -298,6 +409,108 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertEqual(rep["duplicate_blossom_rules"], [desired[1]["Description"]])
         self.assertEqual(rep["extra_blossom_rules"], ["blossom: leftover"])
 
+        # Extra manual actions or non-empty ActionParameter3 also count as rule drift.
+        extra_action_rules = [
+            {**desired[0], "Guid": "g-0", "ExtraActions": [{"ActionType": 5}]},
+        ] + [{**r, "Guid": f"g-{i}"} for i, r in enumerate(desired[1:], start=1)]
+        client2 = Mock(
+            req=Mock(return_value={"Id": 55, **deploy_bunny_blossom.DESIRED_PULL_ZONE_SETTINGS, "EdgeRules": extra_action_rules})
+        )
+        rep2 = audit_pull_zone(client2, 55)
+        self.assertFalse(rep2["ok"])
+        self.assertEqual(rep2["drifted_rules"], [desired[0]["Description"]])
+
+    def test_cli_validation_and_env_file_override_edges(self):
+        # Audit-only flags without --audit must fail instead of silently deploying.
+        for bad_args in (
+            ["--name", "blossom", "--profile", "b2-erasure"],
+            ["--name", "blossom", "--allow-uncovered-storage"],
+            ["--audit", "--mode", "passthrough", "--name", "blossom"],
+            ["--audit"],
+            ["--audit", "--pull-zone-id", "0"],
+            ["--audit", "--pull-zone-id", "-5"],
+        ):
+            with self.subTest(args=bad_args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                deploy_bunny_blossom.main(bad_args)
+            self.assertEqual(ctx.exception.code, 2)
+
+        # Blank override in secrets removes an earlier non-empty key in env; non-string fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "override.json"
+            p.write_text(json.dumps({
+                "env": {"BLOSSOM_ADMIN_TOKEN": "nonempty", "BLOSSOM_WRITES_ENABLED": "true"},
+                "secrets": {"BLOSSOM_ADMIN_TOKEN": "  ", "BLOSSOM_WRITES_ENABLED": ""},
+            }))
+            bound, flags = deploy_bunny_blossom._load_env_file_for_audit(p)
+            self.assertNotIn("BLOSSOM_ADMIN_TOKEN", bound)
+            self.assertNotIn("BLOSSOM_WRITES_ENABLED", bound)
+            self.assertEqual(flags, {})
+
+            p_bad = Path(tmp) / "nonstring.json"
+            p_bad.write_text(json.dumps({"env": {"BLOSSOM_WRITES_ENABLED": True}, "secrets": {}}))
+            with self.assertRaisesRegex(ValueError, "must be a string"):
+                deploy_bunny_blossom._load_env_file_for_audit(p_bad)
+
+    def test_find_script_paginates_and_rejects_malformed_dict_responses(self):
+        pages = [
+            {"Items": [{"Id": 1, "Name": "other"}], "HasMoreItems": True},
+            {"Items": [{"Id": 2, "Name": "target-script"}], "HasMoreItems": False},
+        ]
+        client = Mock(req=Mock(side_effect=pages))
+        found = deploy_bunny_blossom.find_script(client, "target-script")
+        self.assertEqual(found, {"Id": 2, "Name": "target-script"})
+        self.assertEqual(
+            [c.args for c in client.req.call_args_list],
+            [("GET", "/compute/script"), ("GET", "/compute/script?page=2&perPage=100")],
+        )
+
+        bad_client = Mock(req=Mock(return_value={"Error": "unexpected"}))
+        with self.assertRaisesRegex(RuntimeError, "missing Items"):
+            deploy_bunny_blossom.find_script(bad_client, "target-script")
+
+    def test_new_middleware_deploy_publishes_script_before_attaching_to_pull_zone(self):
+        calls: list[tuple[str, str, dict | None]] = []
+        zone = {"Id": 42, "Hostnames": [{"Value": "media.example.net"}], "EdgeRules": []}
+        next_guid = 0
+
+        def fake_req(method, path, body=None):
+            nonlocal next_guid
+            calls.append((method, path, body))
+            if method == "GET" and path == "/compute/script":
+                return {"Items": [], "HasMoreItems": False}
+            if method == "POST" and path == "/compute/script":
+                return {"Id": 88}
+            if method == "GET" and path == "/compute/script/88":
+                return {"Id": 88, "LinkedPullZones": []}
+            if method == "GET" and path == "/pullzone/42":
+                return {"Id": 42, "Hostnames": zone["Hostnames"], "EdgeRules": list(zone["EdgeRules"])}
+            if method == "POST" and path == "/pullzone/42/edgerules/addOrUpdate":
+                next_guid += 1
+                zone["EdgeRules"].append({**body, "Guid": f"g-{next_guid}"})
+                return None
+            return None
+
+        fake_client = Mock(req=Mock(side_effect=fake_req))
+
+        def fake_bundle(cmd, cwd, check):
+            out_path = Path(cmd[cmd.index("-o") + 1])
+            out_path.write_text("// synthetic bundle\n")
+
+        with patch.object(deploy_bunny_blossom, "load_api_key", return_value="synthetic"), \
+                patch.object(deploy_bunny_blossom, "BunnyClient", return_value=fake_client), \
+                patch.object(deploy_bunny_blossom.subprocess, "run", side_effect=fake_bundle):
+            rc = deploy_bunny_blossom.main([
+                "--name", "blossom-mw", "--mode", "middleware", "--pull-zone-id", "42",
+            ])
+        self.assertEqual(rc, 0)
+        publish_idx = next(i for i, (m, p, _) in enumerate(calls) if (m, p) == ("POST", "/compute/script/88/publish"))
+        attach_indices = [
+            i for i, (m, p, b) in enumerate(calls)
+            if (m, p) == ("POST", "/pullzone/42") and isinstance(b, dict) and b.get("MiddlewareScriptId") == 88
+        ]
+        self.assertEqual(len(attach_indices), 1)
+        self.assertGreater(attach_indices[0], publish_idx)
+
     @staticmethod
     def client(**overrides):
         zone = {"Id": 42, "EdgeRules": []}
@@ -306,6 +519,9 @@ class PassthroughZoneTest(unittest.TestCase):
             if method == "POST" and path == "/pullzone":
                 zone.update(body)
                 return {"Id": 42}
+            if method == "POST" and path == "/pullzone/42":
+                zone.update(body)
+                return None
             if method == "POST" and path == "/pullzone/42/edgerules/addOrUpdate":
                 zone["EdgeRules"].append(body)
                 return None
