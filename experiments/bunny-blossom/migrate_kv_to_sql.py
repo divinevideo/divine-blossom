@@ -296,8 +296,13 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
     rows = batch["step_results"]
     step_errors = batch["step_errors"]
     for i, (sql, _) in enumerate(stmts, start=1):
-        if sql == TOMBSTONE_CONFLICT and i < len(step_errors) and step_errors[i] is not None:
-            raise RuntimeError(RECONCILE_ERROR)
+        if i < len(step_errors) and step_errors[i] is not None:
+            if sql == TOMBSTONE_CONFLICT:
+                raise RuntimeError(RECONCILE_ERROR)
+            if sql == QUARANTINE_CONFLICT:
+                raise RuntimeError(QUARANTINE_CONFLICT_ERROR)
+            if sql == QUARANTINE_CAPACITY:
+                raise RuntimeError(QUARANTINE_CAPACITY_ERROR)
     if any(step_errors) or len(rows) <= commit or any(r is None for r in rows[:commit + 1]):
         raise RuntimeError("libSQL import batch failed, verify the catalog before retrying")
 
@@ -651,14 +656,14 @@ def migrate_entries(
             raise ValueError(ORPHAN_REFS_ERROR)
 
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
-    hold_batches: list[list[tuple[str, list[Any]]]] = []
+    hold_groups: dict[str, list[list[tuple[str, list[Any]]]]] = {}
     for item in quarantine_holds:
         if len(item) == 4:
             h, hold_id, version, active = item
         else:
             h, hold_id = item
             version, active = 1, True
-        hold_batches.append(
+        hold_groups.setdefault(h, []).append(
             build_quarantine_upsert_statements(h, hold_id, version, active, now_ts)
         )
 
@@ -697,17 +702,18 @@ def migrate_entries(
                                     raise RuntimeError(RECONCILE_ERROR) from exc
                                 raise
                         written += 1
-                    for stmts in hold_batches:
-                        for sql, args in stmts:
-                            try:
-                                conn.execute(sql, args)
-                            except sqlite3.IntegrityError as exc:
-                                if sql == QUARANTINE_CONFLICT:
-                                    raise RuntimeError(QUARANTINE_CONFLICT_ERROR) from exc
-                                if sql == QUARANTINE_CAPACITY:
-                                    raise RuntimeError(QUARANTINE_CAPACITY_ERROR) from exc
-                                raise
-                        holds_written += 1
+                    for group in hold_groups.values():
+                        for stmts in group:
+                            for sql, args in stmts:
+                                try:
+                                    conn.execute(sql, args)
+                                except sqlite3.IntegrityError as exc:
+                                    if sql == QUARANTINE_CONFLICT:
+                                        raise RuntimeError(QUARANTINE_CONFLICT_ERROR) from exc
+                                    if sql == QUARANTINE_CAPACITY:
+                                        raise RuntimeError(QUARANTINE_CAPACITY_ERROR) from exc
+                                    raise
+                            holds_written += 1
             finally:
                 conn.close()
         elif sql_url and sql_token:
@@ -718,9 +724,18 @@ def migrate_entries(
                 if len(batch) >= 50:
                     execute_libsql_batch(sql_url, sql_token, batch)
                     batch.clear()
-            for stmts in hold_batches:
-                batch.extend(stmts)
-                holds_written += 1
+            if batch:
+                execute_libsql_batch(sql_url, sql_token, batch)
+                batch.clear()
+            # Keep every hold for a given hash in one remote transaction so a
+            # conflict or capacity failure rolls back the entire hash atomically.
+            for group in hold_groups.values():
+                hash_stmts = [stmt for stmts in group for stmt in stmts]
+                if batch and len(batch) + len(hash_stmts) > 50:
+                    execute_libsql_batch(sql_url, sql_token, batch)
+                    batch.clear()
+                batch.extend(hash_stmts)
+                holds_written += len(group)
                 if len(batch) >= 50:
                     execute_libsql_batch(sql_url, sql_token, batch)
                     batch.clear()

@@ -160,7 +160,7 @@ class MemoryCatalog implements Catalog {
     version: number,
     action: QuarantineAction,
     now: number,
-    options?: { enqueuePurge?: boolean },
+    options?: { enqueuePurge?: boolean; reservedHoldIds?: readonly string[] },
   ): Promise<QuarantineHoldEntry[]> {
     const k = hash.toLowerCase();
     validateQuarantineHoldId(holdId);
@@ -176,7 +176,11 @@ class MemoryCatalog implements Catalog {
         map.set(holdId, { hold_id: holdId, version, active: nextActive });
       }
     } else {
-      if (map.size >= MAX_QUARANTINE_HOLDS) {
+      const combined = new Set<string>(map.keys());
+      if (options?.reservedHoldIds) {
+        for (const reserved of options.reservedHoldIds) combined.add(reserved);
+      }
+      if (!combined.has(holdId) && combined.size >= MAX_QUARANTINE_HOLDS) {
         throw new QuarantineConflictError(HOLD_CAPACITY_EXCEEDED);
       }
       map.set(holdId, { hold_id: holdId, version, active: nextActive });

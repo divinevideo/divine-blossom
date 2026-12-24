@@ -3,6 +3,7 @@
 
 import io
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -846,6 +847,52 @@ class MigrateKvToSqlTests(unittest.TestCase):
                     "--quarantine-only",
                     "--sqlite-path", str(cap_db),
                 ])
+
+            # Remote --sql-url keeps all holds for one hash in one atomic Hrana transaction
+            # (even when >17 holds / >50 statements) and maps conflict/capacity step errors.
+            seen_batches: list[list[tuple[str, list[object]]]] = []
+            many_holds = [(H1, f"h_{i:02d}", 1, i % 2 == 0) for i in range(25)]
+            with mock.patch.object(
+                migrate_kv_to_sql,
+                "execute_libsql_batch",
+                side_effect=lambda _u, _t, stmts: seen_batches.append(list(stmts)),
+            ):
+                migrate_entries(
+                    [],
+                    quarantine_holds=many_holds,
+                    sql_url="https://remote.invalid",
+                    sql_token="tok",
+                )
+            self.assertEqual(len(seen_batches), 1)
+            self.assertEqual(len(seen_batches[0]), 25 * 3)
+
+            stmts = migrate_kv_to_sql.build_quarantine_upsert_statements(H1, "rev:1", 2, False, 100)
+            for fail_idx, expected_err in (
+                (1, migrate_kv_to_sql.QUARANTINE_CONFLICT_ERROR),
+                (2, migrate_kv_to_sql.QUARANTINE_CAPACITY_ERROR),
+            ):
+                step_errors: list[object] = [None] * (len(stmts) + 3)
+                step_errors[fail_idx] = {"message": "NOT NULL constraint failed"}
+                fake_body = json.dumps({
+                    "results": [
+                        {
+                            "type": "ok",
+                            "response": {
+                                "result": {
+                                    "step_results": [None] * (len(stmts) + 3),
+                                    "step_errors": step_errors,
+                                }
+                            },
+                        },
+                        {"type": "ok", "response": {}},
+                    ]
+                }).encode()
+                with mock.patch.object(
+                    migrate_kv_to_sql.urllib.request,
+                    "urlopen",
+                    return_value=io.BytesIO(fake_body),
+                ), self.assertRaisesRegex(RuntimeError, re.escape(expected_err)):
+                    migrate_kv_to_sql.execute_libsql_batch("https://remote.invalid", "tok", stmts)
 
     def test_derived_audio_mappings_block_backup_and_live_sql_import(self) -> None:
         audio = "d" * 64

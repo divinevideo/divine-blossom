@@ -228,7 +228,7 @@ export interface Catalog {
     version: number,
     action: QuarantineAction,
     now: number,
-    options?: { enqueuePurge?: boolean },
+    options?: { enqueuePurge?: boolean; reservedHoldIds?: readonly string[] },
   ): Promise<QuarantineHoldEntry[]>;
   addQuarantineHold(hash: string, holdId: string, now: number): Promise<void>;
   removeQuarantineHold(hash: string, holdId: string): Promise<void>;
