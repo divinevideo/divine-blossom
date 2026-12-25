@@ -1100,6 +1100,14 @@ fn handle_get_hls_master(req: Request, path: &str) -> Result<Response> {
         return Err(BlossomError::NotFound("Content not found".into()));
     }
 
+    let meta = metadata.as_ref().unwrap();
+    if should_short_circuit_recent_transcode(&hash, meta) {
+        return Ok(transcode_in_progress_response(
+            5,
+            r#"{"status":"processing","message":"HLS transcoding in progress"}"#,
+        ));
+    }
+
     // The configured derived-media origin can have HLS before metadata is updated.
     let gcs_path = format!("{}/hls/master.m3u8", hash);
     match download_hls_content(&gcs_path, None) {
@@ -1304,7 +1312,8 @@ fn handle_get_hls_content(req: Request, path: &str) -> Result<Response> {
     // Propagate KV errors instead of swallowing them as "no metadata, allow":
     // a transient KV failure must fail closed so we don't leak HLS variants
     // for moderated/vanished blobs.
-    match get_blob_metadata(&hash)? {
+    let metadata = get_blob_metadata(&hash)?;
+    match metadata {
         Some(ref meta) => {
             let (requester_pk, auth_diagnostics) = media_viewer_context(&req, "hls_content")?;
             match meta.access_for(requester_pk.as_deref(), is_admin) {
@@ -1342,6 +1351,17 @@ fn handle_get_hls_content(req: Request, path: &str) -> Result<Response> {
         }
     }
 
+    if filename == "master.m3u8"
+        && metadata
+            .as_ref()
+            .is_some_and(|meta| should_short_circuit_recent_transcode(&hash, meta))
+    {
+        return Ok(transcode_in_progress_response(
+            5,
+            r#"{"status":"processing","message":"HLS transcoding in progress"}"#,
+        ));
+    }
+
     // Construct GCS path
     let gcs_path = format!("{}/hls/{}", hash, filename);
 
@@ -1365,9 +1385,12 @@ fn handle_get_hls_content(req: Request, path: &str) -> Result<Response> {
             };
 
             resp.set_header("Content-Type", content_type);
-            // Admin bypass responses stay private, mirroring handle_get_blob
-            // and the HLS master route.
-            if is_admin || is_restricted {
+            // Admin bypass responses and unsatisfiable ranges stay private,
+            // mirroring handle_get_blob and the HLS master route.
+            if is_admin
+                || is_restricted
+                || resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
+            {
                 add_private_cache_headers(&mut resp, &hash);
             } else {
                 add_derivative_cache_headers(&mut resp, &hash);
@@ -1383,9 +1406,7 @@ fn handle_get_hls_content(req: Request, path: &str) -> Result<Response> {
             Ok(resp)
         }
         Err(BlossomError::NotFound(_)) if filename == "master.m3u8" => {
-            // HLS not found - check metadata and trigger on-demand transcoding
-            let metadata = get_blob_metadata(&hash)?;
-
+            // HLS not found - reuse metadata fetched above and trigger on-demand transcoding
             if let Some(ref meta) = metadata {
                 // Handle banned/deleted content
                 if !is_admin && meta.status.blocks_public_access() {
@@ -1540,6 +1561,26 @@ fn handle_head_hls_content(path: &str) -> Result<Response> {
 }
 
 /// Download HLS content from GCS (with POP-local Simple Cache for non-range requests)
+/// Range-probe a derivative object for existence. Only 200 or 206 counts as
+/// present: an empty object answers `bytes=0-0` with 416, which
+/// `download_hls_from_gcs` passes through as `Ok` so 0-byte variants can be
+/// detected, and must not be mistaken for a usable legacy `.ts` segment.
+fn hls_object_present(gcs_path: &str) -> bool {
+    probe_response_indicates_present(download_hls_content(gcs_path, Some("bytes=0-0")))
+}
+
+fn probe_response_indicates_present(result: Result<Response>) -> bool {
+    match result {
+        Ok(resp) => {
+            matches!(
+                resp.get_status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            ) && !is_zero_byte_derivative_response(&resp)
+        }
+        Err(_) => false,
+    }
+}
+
 fn download_hls_content(gcs_path: &str, range: Option<&str>) -> Result<Response> {
     use crate::storage::download_hls_from_gcs;
 
@@ -3029,6 +3070,67 @@ fn head_original_as_quality_variant(hash: &str, meta: &BlobMetadata) -> Result<R
     Ok(resp)
 }
 
+/// Return true when a derived-media origin response indicates an empty (0-byte)
+/// derivative object. Caching a 0-byte 200 OK derivative at Fastly VCL causes
+/// every subsequent browser `Range: bytes=0-` request to fail with HTTP 416 for
+/// the entire edge TTL.
+fn is_zero_byte_derivative_response(resp: &Response) -> bool {
+    match resp.get_status() {
+        StatusCode::OK => resp
+            .get_header_str("content-length")
+            .or_else(|| resp.get_header_str("x-goog-stored-content-length"))
+            .is_some_and(|v| v.trim() == "0"),
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            resp.get_header_str("content-range")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes */0"))
+                || resp
+                    .get_header_str("x-goog-stored-content-length")
+                    .is_some_and(|v| v.trim() == "0")
+        }
+        _ => false,
+    }
+}
+
+fn transcode_admitted_cache_key(hash: &str) -> String {
+    format!("hls-admitted:v1:{hash}")
+}
+
+/// Return true when this POP already admitted transcoding for `hash` within
+/// the 10s admission marker window and metadata does not yet report completion
+/// or a terminal failure, allowing an immediate 202 without redundant origin
+/// miss round-trips.
+fn should_short_circuit_recent_transcode(hash: &str, meta: &BlobMetadata) -> bool {
+    if crate::storage::is_local_mode()
+        || meta.transcode_status == Some(TranscodeStatus::Complete)
+        || meta.transcode_terminal
+    {
+        return false;
+    }
+    matches!(simple_cache::get(transcode_admitted_cache_key(hash)), Ok(Some(_)))
+}
+
+/// Skip the extra legacy `.ts` probe when transcoding is already queued or in
+/// progress; those blobs are actively being encoded into fMP4 rather than
+/// waiting on a legacy `.ts` remux. Terminal/failed blobs still probe `.ts` so
+/// a surviving legacy TS rendition can trigger fMP4 remux instead of falling
+/// back early.
+fn should_probe_ts_for_fmp4_backfill(meta: &BlobMetadata) -> bool {
+    !matches!(
+        meta.transcode_status,
+        Some(TranscodeStatus::Pending | TranscodeStatus::Processing)
+    )
+}
+
+fn transcode_in_progress_response(retry_after_secs: u64, body: &'static str) -> Response {
+    let mut resp = Response::from_status(StatusCode::ACCEPTED);
+    resp.set_header("Retry-After", retry_after_secs.to_string());
+    resp.set_header("Content-Type", "application/json");
+    resp.set_body(body);
+    add_no_cache_headers(&mut resp);
+    add_cors_headers(&mut resp);
+    resp
+}
+
 /// GET /<sha256>/720p or /<sha256>/480p - Direct access to transcoded quality variant
 fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
     let (hash, ts_filename, content_type) = parse_quality_variant_path(path)
@@ -3057,6 +3159,16 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
     }
 
     let meta = metadata.as_ref().unwrap();
+    if content_type == "video/mp4"
+        && meta.allows_video_encoding()
+        && should_short_circuit_recent_transcode(&hash, meta)
+    {
+        return Ok(transcode_in_progress_response(
+            5,
+            r#"{"status":"processing","message":"Video is being transcoded, please retry"}"#,
+        ));
+    }
+
     let gcs_path = format!("{}/hls/{}", hash, ts_filename);
 
     // Extract Range header from client request to forward to GCS
@@ -3067,8 +3179,35 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
 
     match download_hls_content(&gcs_path, range.as_deref()) {
         Ok(mut resp) => {
+            if is_zero_byte_derivative_response(&resp) {
+                eprintln!(
+                    "[VARIANT_ZERO_BYTE] hash={} path={} status={}",
+                    hash,
+                    gcs_path,
+                    resp.get_status().as_u16()
+                );
+                if can_fallback_quality_variant_to_original(content_type, meta) {
+                    if let Some(fallback) = try_serve_original_as_quality_variant(
+                        &req,
+                        &hash,
+                        meta,
+                        range.as_deref(),
+                        is_admin,
+                    ) {
+                        return Ok(fallback);
+                    }
+                }
+                return Ok(derivative_failure_response(
+                    Some("empty_derivative"),
+                    Some("Transcoded video variant is empty"),
+                    "Video variant unavailable",
+                ));
+            }
             resp.set_header("Content-Type", content_type);
-            if is_admin || status_requires_private_response(meta.status) {
+            if is_admin
+                || status_requires_private_response(meta.status)
+                || resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
+            {
                 add_private_cache_headers(&mut resp, &hash);
             } else {
                 add_derivative_cache_headers(&mut resp, &hash);
@@ -3096,11 +3235,13 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
                     "Use the original video",
                 ));
             }
-            // For .mp4 requests, check if the .ts counterpart exists for lazy remux
-            if content_type == "video/mp4" {
+            // For .mp4 requests, check if a completed legacy .ts counterpart
+            // exists for lazy remux. Skip the extra origin miss when metadata
+            // already indicates transcoding is pending, processing, or failed.
+            if content_type == "video/mp4" && should_probe_ts_for_fmp4_backfill(meta) {
                 let ts_name = ts_filename.replace(".mp4", ".ts");
                 let ts_gcs_path = format!("{}/hls/{}", hash, ts_name);
-                if download_hls_content(&ts_gcs_path, Some("bytes=0-0")).is_ok() {
+                if hls_object_present(&ts_gcs_path) {
                     let _ = trigger_fmp4_backfill(&hash);
 
                     let mut resp = Response::from_status(StatusCode::ACCEPTED);
@@ -3192,6 +3333,22 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
 
     let gcs_path = format!("{}/hls/{}", hash, ts_filename);
     match download_hls_content(&gcs_path, None) {
+        Ok(resp) if is_zero_byte_derivative_response(&resp) => {
+            eprintln!(
+                "[VARIANT_ZERO_BYTE] hash={} path={} method=HEAD status={}",
+                hash,
+                gcs_path,
+                resp.get_status().as_u16()
+            );
+            if can_fallback_quality_variant_to_original(content_type, &metadata) {
+                return head_original_as_quality_variant(&hash, &metadata);
+            }
+            return Ok(derivative_failure_response(
+                Some("empty_derivative"),
+                Some("Transcoded video variant is empty"),
+                "Video variant unavailable",
+            ));
+        }
         Err(BlossomError::NotFound(_)) if content_type == "video/mp4" && !metadata.allows_video_encoding() => {
             if can_fallback_quality_variant_to_original(content_type, &metadata) {
                 return head_original_as_quality_variant(&hash, &metadata);
@@ -3216,11 +3373,11 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
                     ),
                     TranscodeFetchAction::Terminal
                 )
-                && download_hls_content(
-                    &format!("{}/hls/{}", hash, ts_filename.replace(".mp4", ".ts")),
-                    Some("bytes=0-0"),
-                )
-                .is_err() =>
+                && !hls_object_present(&format!(
+                    "{}/hls/{}",
+                    hash,
+                    ts_filename.replace(".mp4", ".ts")
+                )) =>
         {
             return head_original_as_quality_variant(&hash, &metadata);
         }
@@ -3321,7 +3478,7 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
             if content_type == "video/mp4" {
                 let ts_name = ts_filename.replace(".mp4", ".ts");
                 let ts_gcs_path = format!("{}/hls/{}", hash, ts_name);
-                if download_hls_content(&ts_gcs_path, Some("bytes=0-0")).is_ok() {
+                if hls_object_present(&ts_gcs_path) {
                     let _ = trigger_fmp4_backfill(&hash);
 
                     let mut resp = Response::from_status(StatusCode::ACCEPTED);
@@ -3812,7 +3969,7 @@ fn trigger_on_demand_transcoding(hash: &str, owner: &str) -> Result<()> {
 
     // A short POP-local marker avoids queue churn while a durable task awaits
     // dispatch. The transcoder's distributed claim owns write exclusion.
-    let key = format!("hls-admitted:v1:{hash}");
+    let key = transcode_admitted_cache_key(hash);
     if matches!(simple_cache::get(key.clone()), Ok(Some(_))) {
         return Ok(());
     }
@@ -11014,6 +11171,139 @@ mod tests {
         assert_eq!(bunny_batch_purge_hash_limit(1, 2), 28);
         assert_eq!(bunny_batch_purge_hash_limit(2, 30), 0);
         assert_eq!(bunny_batch_purge_hash_limit(0, 2), 0);
+    }
+
+    #[test]
+    fn zero_byte_derivative_response_detects_empty_200_and_416_objects() {
+        let mut empty_200 = Response::from_status(StatusCode::OK);
+        empty_200.set_header("Content-Length", "0");
+        assert!(super::is_zero_byte_derivative_response(&empty_200));
+
+        let mut empty_stored_200 = Response::from_status(StatusCode::OK);
+        empty_stored_200.set_header("x-goog-stored-content-length", "0");
+        assert!(super::is_zero_byte_derivative_response(&empty_stored_200));
+
+        let mut empty_416 = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
+        empty_416.set_header("Content-Range", "bytes */0");
+        assert!(super::is_zero_byte_derivative_response(&empty_416));
+
+        let mut valid_200 = Response::from_status(StatusCode::OK);
+        valid_200.set_header("Content-Length", "1048576");
+        assert!(!super::is_zero_byte_derivative_response(&valid_200));
+
+        let mut valid_206 = Response::from_status(StatusCode::PARTIAL_CONTENT);
+        valid_206.set_header("Content-Length", "1024");
+        valid_206.set_header("Content-Range", "bytes 0-1023/1048576");
+        assert!(!super::is_zero_byte_derivative_response(&valid_206));
+
+        let mut nonempty_416 = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
+        nonempty_416.set_header("Content-Range", "bytes */1048576");
+        assert!(!super::is_zero_byte_derivative_response(&nonempty_416));
+    }
+
+    #[test]
+    fn derivative_probe_treats_empty_and_missing_objects_as_absent() {
+        let mut empty_416 = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
+        empty_416.set_header("Content-Range", "bytes */0");
+        assert!(!super::probe_response_indicates_present(Ok(empty_416)));
+
+        let mut empty_200 = Response::from_status(StatusCode::OK);
+        empty_200.set_header("Content-Length", "0");
+        assert!(!super::probe_response_indicates_present(Ok(empty_200)));
+
+        assert!(!super::probe_response_indicates_present(Err(
+            BlossomError::NotFound("missing".into())
+        )));
+
+        let mut valid_206 = Response::from_status(StatusCode::PARTIAL_CONTENT);
+        valid_206.set_header("Content-Length", "1");
+        valid_206.set_header("Content-Range", "bytes 0-0/1048576");
+        assert!(super::probe_response_indicates_present(Ok(valid_206)));
+
+        let mut valid_200 = Response::from_status(StatusCode::OK);
+        valid_200.set_header("Content-Length", "1048576");
+        assert!(super::probe_response_indicates_present(Ok(valid_200)));
+    }
+
+    #[test]
+    fn ts_backfill_probe_skips_pending_and_processing_transcodes() {
+        let make_meta = |status: Option<TranscodeStatus>, terminal: bool| -> crate::blossom::BlobMetadata {
+            serde_json::from_value(serde_json::json!({
+                "sha256": "a".repeat(64),
+                "size": 1000,
+                "type": "video/mp4",
+                "uploaded": "2026-01-01T00:00:00Z",
+                "owner": "b".repeat(64),
+                "status": "active",
+                "transcode_status": status,
+                "transcode_terminal": terminal,
+            }))
+            .unwrap()
+        };
+
+        assert!(!super::should_probe_ts_for_fmp4_backfill(&make_meta(
+            Some(TranscodeStatus::Pending),
+            false
+        )));
+        assert!(!super::should_probe_ts_for_fmp4_backfill(&make_meta(
+            Some(TranscodeStatus::Processing),
+            false
+        )));
+        assert!(super::should_probe_ts_for_fmp4_backfill(&make_meta(
+            Some(TranscodeStatus::Failed),
+            true
+        )));
+        assert!(super::should_probe_ts_for_fmp4_backfill(&make_meta(
+            Some(TranscodeStatus::Complete),
+            false
+        )));
+        assert!(super::should_probe_ts_for_fmp4_backfill(&make_meta(None, false)));
+    }
+
+    #[test]
+    fn recent_transcode_short_circuit_respects_admission_marker_and_completion() {
+        let hash = "d1".repeat(32);
+        let make_meta = |status: Option<TranscodeStatus>, terminal: bool| -> crate::blossom::BlobMetadata {
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 1000,
+                "type": "video/mp4",
+                "uploaded": "2026-01-01T00:00:00Z",
+                "owner": "b".repeat(64),
+                "status": "active",
+                "transcode_status": status,
+                "transcode_terminal": terminal,
+            }))
+            .unwrap()
+        };
+
+        assert!(!super::should_short_circuit_recent_transcode(
+            &hash,
+            &make_meta(Some(TranscodeStatus::Pending), false)
+        ));
+
+        let _ = simple_cache::get_or_set(
+            super::transcode_admitted_cache_key(&hash),
+            "submitted",
+            Duration::from_secs(10),
+        );
+
+        assert!(super::should_short_circuit_recent_transcode(
+            &hash,
+            &make_meta(Some(TranscodeStatus::Pending), false)
+        ));
+        assert!(super::should_short_circuit_recent_transcode(
+            &hash,
+            &make_meta(Some(TranscodeStatus::Processing), false)
+        ));
+        assert!(!super::should_short_circuit_recent_transcode(
+            &hash,
+            &make_meta(Some(TranscodeStatus::Complete), false)
+        ));
+        assert!(!super::should_short_circuit_recent_transcode(
+            &hash,
+            &make_meta(Some(TranscodeStatus::Failed), true)
+        ));
     }
 }
 
