@@ -20,6 +20,26 @@ export async function fetchTransfer(
   // While awaiting headers the upstream may still be consuming the upload.
   // Each non-empty chunk buys another window; EOF starts a full window for the reply.
   let body = init.body;
+  if (
+    maxUploadBytes !== undefined &&
+    body !== undefined &&
+    body !== null &&
+    !(body instanceof ReadableStream)
+  ) {
+    const byteLength = typeof body === "string"
+      ? new TextEncoder().encode(body).byteLength
+      : body instanceof Blob
+      ? body.size
+      : body instanceof ArrayBuffer
+      ? body.byteLength
+      : ArrayBuffer.isView(body)
+      ? body.byteLength
+      : undefined;
+    if (byteLength !== undefined && byteLength > maxUploadBytes) {
+      throw new RangeError("body limit");
+    }
+  }
+
   let upload: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let sizeError: RangeError | undefined;
   let stopUploadPromise: Promise<void> | undefined;
@@ -49,12 +69,15 @@ export async function fetchTransfer(
     let sent = 0;
     body = new ReadableStream<Uint8Array>({
       async pull(controller) {
+        signal.throwIfAborted();
         if (upload) {
           const { done, value } = await upload.read();
+          signal.throwIfAborted();
           if (upload && !done) {
             sent += value.byteLength;
             if (maxUploadBytes !== undefined && sent > maxUploadBytes) {
               sizeError = new RangeError("body limit");
+              deadline.abort(sizeError);
               await stopUpload(sizeError);
               throw sizeError;
             }
@@ -68,6 +91,7 @@ export async function fetchTransfer(
             arm();
           }
         }
+        signal.throwIfAborted();
         controller.close();
       },
       cancel(reason) {
@@ -80,19 +104,22 @@ export async function fetchTransfer(
   arm();
   try {
     response = await fetcher(input, { ...init, body, signal });
-    if (signal.aborted) {
-      await response.body?.cancel(signal.reason).catch(() => {});
-      signal.throwIfAborted();
-    }
   } catch (error) {
     deadline.abort(error);
     // fetch can wrap request stream errors in TypeError. Preserve the 413 signal.
     throw sizeError ?? error;
   } finally {
-    // A final reply can arrive before the upstream has drained the request.
+    // Disarm the header timer before awaiting upload cleanup so a slow cancel
+    // cannot fire a spurious TimeoutError after headers already arrived.
+    clearTimeout(timer);
     signal.removeEventListener("abort", onUploadAbort);
     await stopUpload();
-    clearTimeout(timer);
+  }
+  if (sizeError || signal.aborted) {
+    const reason = sizeError ?? signal.reason;
+    await response.body?.cancel(reason).catch(() => {});
+    if (sizeError) throw sizeError;
+    signal.throwIfAborted();
   }
   if (!response.body) return response;
 
@@ -130,6 +157,7 @@ export async function fetchTransfer(
         }
       } catch (error) {
         stop();
+        reader.cancel(error).catch(() => {});
         controller.error(error);
       } finally {
         clearTimeout(timer);

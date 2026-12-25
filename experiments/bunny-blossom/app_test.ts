@@ -15,6 +15,15 @@ function equal(a: unknown, b: unknown) {
   }
 }
 
+async function rejects(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await fn();
+  } catch (err) {
+    return err;
+  }
+  throw new Error("expected rejection");
+}
+
 class FakeBlobs implements Blobs {
   store = new Map<string, { body: Uint8Array; type: string }>();
   deletedPrefixes: string[] = [];
@@ -7746,9 +7755,9 @@ Deno.test("transfer: early reply, timeout, and mid-read upload stall cancel byte
               equal((await reader.read()).value?.byteLength, 1);
               const stalledRead = reader.read();
               tick(60_001);
-              await stalledRead;
-              init!.signal!.throwIfAborted();
-              throw new Error("expected mid-read stall timeout");
+              // Wrapped upload stream must error (not cleanly close EOF) when aborted/stalled.
+              await rejects(() => stalledRead);
+              throw init!.signal!.reason ?? new Error("expected mid-read stall timeout");
             }
             tick(60_001);
             init!.signal!.throwIfAborted();
@@ -7839,5 +7848,154 @@ Deno.test("transfer: delegated PUT /upload enforces maxBodyBytes mid-stream and 
     equal(result.status, 413);
     equal(cancelled, true);
     equal(body.locked, false);
+  });
+});
+
+Deno.test("transfer: slow upload cancel, abort during cleanup, and racing maxBodyBytes reply stay leak-free", async () => {
+  await withTransferClock(async (tick) => {
+    const { fetchTransfer } = await import("./transfer.ts");
+
+    // 1. Slow upload.cancel() after headers arrive must not trip the header deadline.
+    let releaseCancel!: () => void;
+    let respCancelled = false;
+    const slowCancelBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(Uint8Array.of(1));
+      },
+      cancel() {
+        return new Promise<void>((resolve) => {
+          releaseCancel = resolve;
+        });
+      },
+    });
+    const slowCancelTransfer = fetchTransfer(
+      () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(Uint8Array.of(79, 75));
+                c.close();
+              },
+              cancel() {
+                respCancelled = true;
+              },
+            }),
+            { status: 413 },
+          ),
+        ),
+      "https://upload.invalid/upload",
+      { method: "PUT", body: slowCancelBody },
+      10_000,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    tick(20_000);
+    releaseCancel();
+    const slowCancelResp = await slowCancelTransfer;
+    equal(slowCancelResp.status, 413);
+    equal(await slowCancelResp.text(), "OK");
+    equal(respCancelled, false);
+
+    // 2. Client abort arriving during async upload.cancel() must cancel response.body and reject.
+    let releaseAbortCancel!: () => void;
+    let abortedRespCancelled = false;
+    const callerAbort = new AbortController();
+    const abortCancelBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(Uint8Array.of(1));
+      },
+      cancel() {
+        return new Promise<void>((resolve) => {
+          releaseAbortCancel = resolve;
+        });
+      },
+    });
+    const abortDuringCleanup = fetchTransfer(
+      () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              cancel() {
+                abortedRespCancelled = true;
+              },
+            }),
+            { status: 200 },
+          ),
+        ),
+      "https://upload.invalid/upload",
+      { method: "PUT", body: abortCancelBody, signal: callerAbort.signal },
+      10_000,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    callerAbort.abort(new DOMException("client gone", "AbortError"));
+    releaseAbortCancel();
+    await rejects(() => abortDuringCleanup);
+    equal(abortedRespCancelled, true);
+
+    // 3. maxUploadBytes breach aborts signal and wins even if fetcher races to resolve 200.
+    let racedRespCancelled = false;
+    let seenSignalAborted = false;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(6));
+        c.enqueue(new Uint8Array(6));
+        c.close();
+      },
+    });
+    await rejects(async () => {
+      try {
+        await fetchTransfer(
+          async (_, init) => {
+            const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+            await reader.read();
+            try {
+              await reader.read();
+            } catch {
+              seenSignalAborted = init!.signal!.aborted;
+            }
+            return new Response(
+              new ReadableStream({
+                cancel() {
+                  racedRespCancelled = true;
+                },
+              }),
+              { status: 200 },
+            );
+          },
+          "https://upload.invalid/upload",
+          { method: "PUT", body: oversizedStream },
+          10_000,
+          10,
+        );
+      } catch (err) {
+        equal(err instanceof RangeError, true);
+        throw err;
+      }
+    });
+    equal(seenSignalAborted, true);
+    equal(racedRespCancelled, true);
+
+    // 4. Non-ReadableStream body exceeding maxUploadBytes rejects immediately with RangeError.
+    let fetcherCalled = false;
+    await rejects(async () => {
+      try {
+        await fetchTransfer(
+          () => {
+            fetcherCalled = true;
+            return Promise.resolve(new Response("ok"));
+          },
+          "https://upload.invalid/upload",
+          { method: "PUT", body: new Uint8Array(11) },
+          10_000,
+          10,
+        );
+      } catch (err) {
+        equal(err instanceof RangeError, true);
+        throw err;
+      }
+    });
+    equal(fetcherCalled, false);
   });
 });
