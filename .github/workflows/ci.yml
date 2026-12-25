@@ -62,7 +62,7 @@ jobs:
           viceroy --version
 
       - name: Run edge crate tests under Viceroy
-        run: ./scripts/run-edge-tests.sh
+        run: ./scripts/run-edge-tests.sh --unit-only
 
       - name: Run blossom-core tests
         run: cargo test -p blossom-core --locked
@@ -123,8 +123,53 @@ jobs:
            (github.event_name == 'workflow_dispatch' && inputs.publish_compute && !inputs.purge_cache))
         run: python3 scripts/check_deploy_ref.py check --sha "$GITHUB_SHA" --ref refs/heads/main
 
+  # The loopback drivers took 40 of the 45 minutes this workflow needed when they
+  # ran one after another. Each group in scripts/run_edge_drivers.py gets its own
+  # runner instead of sharing one, because some drivers assert wall-clock budgets.
+  edge-drivers:
+    name: edge drivers (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [canary, bunny, cdn, delivery]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup target add wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: edge-drivers
+          save-if: ${{ matrix.group == 'bunny' }}
+
+      # Viceroy supplies the Fastly host functions the edge crate links against,
+      # which plain `cargo test` on the host target cannot provide.
+      # Release assets on this tag are mutable, so pin the digest as well as the
+      # version: a substituted binary could otherwise fake the test output the
+      # step below relies on. Update both together when bumping.
+      - name: Install Viceroy
+        env:
+          VICEROY_VERSION: v0.22.0
+          VICEROY_SHA256: 03f66f27275e8adc0c1857c4f571bd6f5ae997e38cc43760b19c6840a92b298d
+        run: |
+          curl --retry 3 --retry-all-errors -sSfL -o /tmp/viceroy.tar.gz \
+            "https://github.com/fastly/Viceroy/releases/download/${VICEROY_VERSION}/viceroy_${VICEROY_VERSION}_linux-amd64.tar.gz"
+          echo "${VICEROY_SHA256}  /tmp/viceroy.tar.gz" | sha256sum -c -
+          tar xzf /tmp/viceroy.tar.gz -C /usr/local/bin/
+          viceroy --version
+
+      - name: Run edge drivers
+        env:
+          VICEROY: viceroy
+        run: python3 scripts/run_edge_drivers.py --group ${{ matrix.group }}
+
   docker:
-    needs: test
+    needs: [test, edge-drivers]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.is_main_head == 'true'
     concurrency:
       group: docker-publish
@@ -174,7 +219,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   deploy:
-    needs: test
+    needs: [test, edge-drivers]
     if: >-
       github.ref == 'refs/heads/main' &&
       needs.test.outputs.is_main_head == 'true' &&
@@ -446,7 +491,7 @@ jobs:
   # so keep this separate from publishing and require an explicit manual input.
   # Prefer targeted Surrogate-Key purges for individual content-addressed blobs.
   purge-cache:
-    needs: test
+    needs: [test, edge-drivers]
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.purge_cache && !inputs.publish_compute
     concurrency:
       group: fastly-deploy
@@ -465,7 +510,7 @@ jobs:
         run: fastly purge --all --service-id "$FASTLY_SERVICE_ID" --token "$FASTLY_API_TOKEN"
 
   deploy-process-blob:
-    needs: test
+    needs: [test, edge-drivers]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.is_main_head == 'true'
     concurrency:
       group: deploy-process-blob
