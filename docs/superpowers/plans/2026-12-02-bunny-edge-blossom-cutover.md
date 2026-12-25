@@ -15,10 +15,10 @@
 | Draft item | State on `main` | Where |
 |---|---|---|
 | Task 1: thumbnail token, media-status route, admission bindings | Done (#445). Bindings exist; nothing reads the admission bindings yet (see open item 2). | `app.ts:1625`, `bunny.ts:128-142` |
-| Task 1: purge on transcode complete/failed | Not implemented. **The first 2026-12-23 revision proposed leaving it out; this pass reverses that.** The premise was that every Bunny JSON response is `private, no-store` (`app.ts:43-54`), which is true, but a quality URL can also serve a *publicly cacheable original MP4* (`app.ts:897-913`, `:1039-1053`), and that cached copy outlives the derivative's arrival. See Task 2 step 1.6 and Task 5. | Task 2, Task 5 |
+| Task 1: purge on transcode complete/failed | Not implemented. **The first 2026-12-23 revision proposed leaving it out; this pass reverses that.** The premise was that every Bunny JSON response is `private, no-store` (`app.ts:43-54`), which is true, but a quality URL can also serve a *publicly cacheable original MP4* (`app.ts:897-913`, `:1035-1055`), and that cached copy outlives the derivative's arrival. See Task 2 step 1.6 and Task 5. | Task 2, Task 5 |
 | Task 2: Pull Zone rules for `private, no-store`, uppercase and percent-encoded paths | Done (#445) as rule generation. Actual matching on live zones is still unproven. | `deploy_bunny_blossom.py:155-310` |
 | Task 2: required-secret audit mode | Not done | Task 6 |
-| Task 3: bulk KV to SQL migration with a pause and delta sync | Replaced by a read-through overlay with a single-writer switch (#446, #448). The importer carries co-owners, review holds, and the encoding flag, and fails closed on derived-audio keys. The importer is seed-only (`ON CONFLICT DO NOTHING`, `migrate_kv_to_sql.py:188`) and must not be used as a delta sync. The overlay does not read the derivative overlay keys (`transcode:v1:*`). See Task 0. | `adapters.ts:1224`, `migrate_kv_to_sql.py`, runbook Phase 2 item 2 |
+| Task 3: bulk KV to SQL migration with a pause and delta sync | Replaced by a read-through overlay with a single-writer switch (#446, #448). The importer carries co-owners, review holds, and the encoding flag, and fails closed on derived-audio keys. For blob rows the importer only seeds: they use `ON CONFLICT DO NOTHING`, so it must not be used as a delta sync for them. Since #464, quarantine holds are upserted by version (`migrate_kv_to_sql.py:200-206`). The overlay does not read the derivative overlay keys (`transcode:v1:*`). See Task 0. | `adapters.ts:1224`, `migrate_kv_to_sql.py`, runbook Phase 2 item 2 |
 | Task 5: detach and reattach the custom hostname | Replaced by "switch the Pull Zone origin and writer routes together". The in-place switch is untested. | runbook Phase 2 item 2, Task 6 |
 | Task 5: rollback by replaying SQL writes to Fastly KV | Replaced by an explicit rule: repoint to Fastly only if Bunny has accepted no writes, or after freezing Bunny and proving Fastly parity. | runbook "Phase 2 rollback" |
 | Host validation blocked testing before hostname attach | Addressed with `BLOSSOM_ALLOWED_HOSTS` | `app.ts:478-480`, `app.ts:1584` |
@@ -26,15 +26,15 @@
 
 ## Still open from the review
 
-Verified against `origin/main` at `0495a44` on 2026-12-23. `main` is now at `734814c` (2026-12-25): #464 and #465 changed only the quarantine path (item 10), and the other line references below have not been re-checked against it. Tasks 0 to 5b close items 1 to 6 and 9 to 12. Items 7 and 8 need a decision first and are carried in Tasks 7 and 8.
+Verified against `origin/main` at `0495a44` on 2026-12-23. `main` is now at `734814c` (2026-12-25): #464 and #465 changed the quarantine path (item 10). That path runs inside the list and erasure loops: on a versioned SQL primary each hold check is now a SQL read plus a KV read (`adapters.ts:1596-1610`, `:1650-1667` at `0e37a5f`). So the subrequest counts in item 11 and Task 0 are probably low and need re-measuring at head. #469 closed item 4. The Bunny line references below match `0495a44` and have since drifted (for example `/admin/transcode-status` `:2777` is now `:2771`, and `adapters.ts:1801` is now `:2146`). The Rust `src/` references are unchanged. Tasks 0 to 5b close items 1 to 6 and 9 to 12. Items 7 and 8 need a decision first and are carried in Tasks 7 and 8.
 
 1. **Derivative status webhooks do not match the Fastly contract.** `app.ts:2777-2820` reads `dim` and `thumbnail`; the transcoder's payload builder emits `display_width`, `display_height`, and optionally `new_size` and `retry_after` (`cloud-run-transcoder/src/main.rs:9957`). A missing blob returns 404 and a write conflict returns 409 after one attempt. Fastly answers 202 for a missing blob and retries the transcode write up to 8 total conditional update attempts (`src/metadata.rs:4898`) under a per-hash lock with 4 takeover attempts (`src/metadata.rs:65`, `update_transcode_status_with_metadata` at `:3852`); `update_transcript_status` (`src/metadata.rs:4963`) does not use the transcode lock/overlay loop.
 2. **Nothing starts a transcode or transcript.** `transcoderUrl`, `hetznerTranscodeAdmissionUrl`, and `transcodeAdmissionSecret` are bound in `bunny.ts:128-142` and never read in `app.ts`. Fastly starts jobs on upload and on a GET of a missing derivative, answering 202 with `Retry-After`, and **answers 503 + `Retry-After: 5` when admission fails** (`src/main.rs:3866`).
 3. **`GET /internal/media-policy/<sha256>` is not ported.** The off-GCP worker depends on it (`docs/runbooks/off-cloud-run-worker.md`).
-4. **Fixed timeouts cover the whole stream.** `adapters.ts:1801` aborts a storage read 15 seconds after it starts, including the body. `:1929` uses the same limit for a bounded listing call and can keep it. `app.ts:1188` aborts a forwarded upload at 60 seconds.
+4. **~~Fixed timeouts cover the whole stream.~~ Closed on `main` by #469 (2026-12-25); see Task 3.** As reviewed at `0495a44`: `adapters.ts:1801` aborts a storage read 15 seconds after it starts, including the body. `:1929` uses the same limit for a bounded listing call and can keep it. `app.ts:1188` aborts a forwarded upload at 60 seconds.
 5. **Catalog writes use interactive transactions.** `adapters.ts:409`, `:640`, `:675`. Each statement is a separate HTTP round trip that holds the single write lock. `blob_owners` has no hash-leading index, so delete-by-hash scans the table.
 6. **Purges are URL and wildcard calls per host.** The Bunny purge API is rate-limited per account, and there is no tag-based purge.
-7. **Routes with no decision recorded:** the admin OAuth dashboard, `/admin/api/scan-flagged`, `backfill`, `backfill-vtt`, `reset-stuck-transcodes`, `b2-parent-gate/*`. The second review also lists the pilot publishing endpoints and MP4 repair; `src/main.rs` now has **68** canonical route matchers (vs. 64 recorded in `routes.json`). Task 7 step 2 regenerates the full list.
+7. **~~Routes with no decision recorded.~~ Dispositions recorded in `experiments/bunny-blossom/CUTOVER_PARITY.md` by #468, which also regenerated `routes.json` to 68 matchers; rows marked `decide` still need sign-off.** As reviewed at `0495a44`: the admin OAuth dashboard, `/admin/api/scan-flagged`, `backfill`, `backfill-vtt`, `reset-stuck-transcodes`, `b2-parent-gate/*`. The second review also lists the pilot publishing endpoints and MP4 repair; `src/main.rs` now has **68** canonical route matchers (64 were recorded in `routes.json` at `0495a44`). Task 7 step 2 regenerates the full list.
 8. **Owner `DELETE /<sha256>` differs.** Bunny returns 202 and queues physical erasure (`app.ts:2413-2485`); Fastly soft-deletes and returns 200.
 9. **The quality-variant fallback is ungated and publicly cacheable.** Bunny serves the original MP4 for *any* missing quality file on an active MP4 (`app.ts:897-913`, `:1035-1055`). Fastly does so only for copy-only media (`src/main.rs:3081`) or a terminal transcode failure (`:3127`); otherwise it starts the transcode and answers 202.
 10. **~~Quarantine API is incompatible.~~ Closed on `main` by #464 and #465 (2026-12-24); see Task 5a.** As reviewed at `0495a44`: Fastly takes `{hold_id, version, action: hold|release}` and keeps inactive entries so a delayed hold cannot undo a release (`blossom-core/src/quarantine.rs:86-110`, `src/admin.rs`). Bunny takes `action: add|remove` with no version (`app.ts:3317-3327`), so a Fastly-shaped call gets a 400. The SQL schema stores no version (`schema.sql`, `quarantine_holds`).
@@ -49,7 +49,7 @@ Verified against `origin/main` at `0495a44` on 2026-12-23. `main` is now at `734
 
 | Decision | Options | Default if undecided |
 |---|---|---|
-| Primary catalog | `SqlCatalog` on a durable libSQL primary; `B2Catalog`; Bunny Database (preview, 1 GB cap, documented write loss on failover) | `SqlCatalog` on a durable primary. Do not use Bunny Database for policy state. |
+| Primary catalog | `SqlCatalog` on a durable libSQL primary; `B2Catalog`; Bunny Database (preview, 1 GB cap, documented write loss on failover) | `SqlCatalog` on a durable primary. Do not use Bunny Database for policy state. The runbook (`docs/runbooks/fastly-to-bunny-cutover.md:43`) still lists Bunny Database as an option; it governs, so this needs a runbook change. |
 | Runtime shape | Standalone Edge Script, a separate worker for expensive jobs, or an HTTP origin running `createApp` behind Pull Zone `7067084` | Keep Standalone provisional. Measure smaller bounded pages and drain batches first. Move only the paths that cannot make timely progress within budget. An HTTP origin does not change Fastly API quota. |
 | Upload service & B2-only erasure boundary (B11) | Decouple `uploadServiceUrl` from `uncoveredStorage` once `cloud-run-upload` is verified B2-only (and resumable/temp objects are covered); or split thumbnails/`/transcribe`/resumable uploads onto a B2-only path | **Decouple after verifying `cloud-run-upload` writes exclusively to covered B2 prefixes**, so one single deployment supports resumable/large uploads, thumbnails, `/transcribe`, and physical erasure (Task 5b). |
 | Overlay backfill per phase (`backfillOnRead`) | Explicit per-phase setting | Off in disposable shadow, during frozen import and at initial cutover. Consider enabling only after proving source immutability, promotion parity and quota benefit. |
@@ -64,15 +64,16 @@ Snapshot taken 2026-12-25. `origin/main` was at `0e37a5f`.
 - #464 and #465: Task 5a, quarantine parity.
 - #466: Task 6 step 5, the read-only deploy and binding audit plus edge-rule reconciliation without coverage gaps.
 - #468: Task 7 dispositions in `experiments/bunny-blossom/CUTOVER_PARITY.md` and a regenerated route inventory.
+- #469: Task 3, timeouts on stalled transfers rather than long ones.
 
-**Uncommitted work in local worktrees.** None of these branches has a commit beyond `main`, and none is pushed. Check with the owner before starting the same task. All of them except the timeouts branch modify `app.ts` and `adapters.ts`, so expect merge conflicts. Land them one at a time and rebase each onto the previous.
+**Uncommitted work in local worktrees.** None of these branches has a commit beyond `main`, and none is pushed. Check with the owner before starting the same task. All of them modify `app.ts` and `adapters.ts`, so expect merge conflicts. Land them one at a time and rebase each onto the previous.
 
 | Task | Branch | Base | Uncommitted files |
 |---|---|---|---|
 | 1 (webhook contract) | `fix/bunny-derivative-callbacks` | `0495a44` | 16 |
 | 2 (derivative admission) | `feat/bunny-derivative-admission` | `0495a44` | 17 |
 | 2 (derivatives, second branch; overlap with the row above unclear) | `feat/bunny-derivatives` | `7009a07` | 17 |
-| 3 (stream timeouts) | `fix/bunny-stream-timeouts` | `0495a44` | 6, including new `transfer.ts` |
+| 3 (stream timeouts) | `fix/bunny-stream-timeouts` | `0495a44` | 6. **Superseded:** Task 3 landed in #469 from a different branch, so this worktree is probably redundant. Its owner should confirm and discard it. |
 | 4 (single-request SQL writes) | `perf/bunny-sql-writes` | `7009a07` | 19 |
 | 5 (tag purges) | `feat/bunny-tag-purges` | `7009a07` | 26, including the runbook |
 | Integration | `feat/bunny-cutover-integration` | `734814c` | 26, including the runbook |
@@ -152,7 +153,7 @@ Static estimates below assume one fetch per SQL operation. Measure actual calls 
 
 ### Task 3: Let long transfers finish
 
-Local implementation on `fix/bunny-stream-timeouts` against `0495a44`. Keep live transfer checks in Task 8.
+**Landed in #469** (`5cbd32d`, from `fix/bunny-transfer-timeouts`). It changed `adapters.ts`, `app.ts` and `deno.json`, and added `transfer.ts` and `transfer_test_support.ts`. Live transfer checks through a real Pull Zone remain in Task 8.
 
 **Files:**
 - Add shared `transfer.ts` and virtual clock support in `transfer_test_support.ts`.
@@ -162,12 +163,12 @@ Local implementation on `fix/bunny-stream-timeouts` against `0495a44`. Keep live
 - [x] **Step 1: Write failing tests** with a slow fake upstream: a read whose headers arrive quickly and whose body takes longer than 15 seconds completes; a read whose headers never arrive still times out; a stalled body (no bytes for the idle window) is aborted. For uploads, test a slow request body separately from a slow response.
 - [x] **Step 2: Implement** a time-to-headers timeout plus an idle timeout on the body, replacing `AbortSignal.timeout` on the whole fetch. For forwarded uploads, reset the deadline as request bytes flow and give headers their own window after upload completion. Time response reads only while demanded. Propagate cancellation, preserve size limits and keep bounded listing calls unchanged.
 - [x] **Step 3: Run** `deno task verify`. Passed 169 Deno and 51 Python tests. Local HTTP checks passed for slow uploads, slow downloads and stalled headers and bodies. Production-equivalent Bunny tests are outstanding.
-- [ ] **Step 4: Commit** `fix(bunny): time out stalled transfers instead of long ones`.
+- [x] **Step 4: Commit** `fix(bunny): time out stalled transfers instead of long ones` (#469).
 
 ### Task 4: Make catalog writes one round trip, then load-test
 
 **Files:**
-- Modify: `experiments/bunny-blossom/adapters.ts` (`SqlCatalog`, the three `transaction("write")` sites), `schema.sql`
+- Modify: `experiments/bunny-blossom/adapters.ts` (`SqlCatalog`, the `transaction("write")` sites (four at `0e37a5f`: `adapters.ts:468`, `:636`, `:799`, `:835`; `:636` is #464's quarantine action)), `schema.sql`
 - Test: `adapters_test.ts`, `sql_test_support.ts`
 
 Skip this task if the catalog decision is `B2Catalog`; run the load gate against that catalog instead.
@@ -252,7 +253,7 @@ Steps 1, 2, and 4 touch live Bunny or Fastly accounts outside production paths. 
 These are disposition records, not implementations. Rows marked `decide` still need rabble's sign-off, and rows marked `partial` or `missing` stay open until the owning task passes staging. Treat that file as the source of truth for the steps below. They are kept for the record.
 
 - [ ] **Step 1:** Review `b2_catalog.ts`, `FastlyKvOverlayCatalog`, and both importers against the Fastly KV key families in `src/metadata.rs`. Done in part by the second 2026-12-23 review (see Review record): fetch errors (429, 503, timeout) stop the run and only 404 is skipped. Still open: derivative-overlay merge (`transcode:v1:*`, sized by Task 0 step 3), inactive quarantine entries (Task 5a), subtitle jobs, provenance, and the families listed in the review's table. Record a port, drain, or retire decision per family.
-- [ ] **Step 2:** Regenerate `routes.json` with `inventory.py` (confirmed stale: `src/main.rs` has **68** canonical route matchers against 64 recorded) and record a port, retire, or host-elsewhere decision for every Fastly route with no Bunny handler.
+- [ ] **Step 2:** Regenerate `routes.json` with `inventory.py` (done in #468: `routes.json` now records all 68 canonical matchers) and record a port, retire, or host-elsewhere decision for every Fastly route with no Bunny handler.
 - [ ] **Step 3:** Decide compatibility per endpoint for the verified auth deltas between `auth.ts:141-208` and `src/viewer_auth.rs:136-164`: Fastly treats `expiration` as optional on Blossom auth events while Bunny rejects missing `expiration` by default (except list), and Bunny requires *every* `server` tag to match `reqHost`. Also verify subtitle and user vanish (`"delete"` vs. `"vanish"`) auth acceptance against active clients.
 
 ### Task 8: Extend the staging gate, then cut over by the runbook
@@ -290,13 +291,14 @@ These are disposition records, not implementations. Rows marked `decide` still n
 | First 2026-12-23 revision of this plan | Plan author | `origin/main` `f760d99` | The plan as it stood before the second pass |
 | Second review, verdict **RETHINK** | Independent agent review, private, run for rabble and pasted into a Claude Code session | `origin/main` `0495a44`, plan blob `bd5a94de` | 14 blocking findings (B1–B14), non-blocking notes, and a test matrix. Included read-only Bunny settings reads, in-memory SQLite replay of the importer, and mocked importer failure probes. |
 | Second-pass verification & edit | Claude Code (Opus 5.5), at rabble's request | `origin/main` `0495a44`, read-only | Re-checked subset of findings in code and applied second-pass edits. |
-| Third-pass verification & edit | Antigravity, at rabble's request | `origin/main` `0495a44`, read-only code check | Independently verified B1–B3, B5–B9, B11–B13, auth deltas, and 68-route count — closing the unverified gaps on B11, B6's 8-attempt bound, B1's ~83 list / 61–81+ erasure subrequest counts, and B13's deploy script. Updated runtime recommendation (D2) and added Task 5b. |
+| Third-pass verification & edit | Antigravity, at rabble's request | `origin/main` `0495a44`, read-only code check | Independently verified B1–B3, B5–B9, B11–B13, auth deltas, and 68-route count — closing the unverified gaps on B11, B6's 8-attempt bound, B1's ~83 list / 62–82+ erasure subrequest counts, and B13's deploy script. Updated runtime recommendation (D2) and added Task 5b. |
 | Quarantine implementation | #464 (with Daniel Cadenas as co-author) and #465, merged to `main` | `origin/main` `7009a07`, `734814c` | Implemented Task 5a and closed B5 in code |
 | Re-check after #464/#465 | Claude Code (Opus 5.5), at rabble's request, 2026-12-25 | `origin/main` `734814c`, read-only | The same second review was submitted again. The assessment did not change. Marked Task 5a, item 10, and B5 as landed and flagged that the other line references predate `734814c`. No code changes. |
 | Deploy audit | #466 (co-authored with Daniel Cadenas), merged to `main` | `origin/main` `15787e6` | Implemented Task 6 step 5 and the rule-reconciliation part of B13 |
-| In-flight snapshot | Claude Code (Opus 5.5), at rabble's request, 2026-12-25 | `origin/main` `15787e6` and the local task worktrees, read-only | Listed the uncommitted task branches under "In-flight work". Did not touch those worktrees. |
+| In-flight snapshot | Claude Code (Opus 5.5), at rabble's request, 2026-12-25 | `origin/main` `15787e6`–`0e37a5f` and the local task worktrees, read-only | Listed the uncommitted task branches under "In-flight work". Did not touch those worktrees. |
 | Parity inventory | #468, merged to `main` | `origin/main` `0e37a5f` | Recorded dispositions for routes, KV families, and auth deltas (Task 7) |
 | Plan committed | Claude Code (Opus 5.5), at rabble's request, 2026-12-25 | `origin/main` `0e37a5f` | Committed this file to `docs/bunny-cutover-plan`. Before that it existed only as an untracked file in a worktree due for cleanup. |
+| Review of #471 | Fresh-context Claude Code reviewer (Opus 5.5), at rabble's request, 2026-12-25 | head `75582d3` | REQUEST_CHANGES. Blocking: Task 3 was shown as open after #469 landed it. Non-blocking: quarantine effect on subrequest counts, four write-transaction sites, stale route-count text, importer "seed-only" wording, Bunny Database conflicting with the runbook, drifted line references, internal number mismatches. All were fixed in this revision except re-measuring the counts, which stays in Task 0. Review posted on the PR. |
 | Decisions | rabble (owner) | — | Pending; see Decisions needed |
 
 ### Findings and dispositions
@@ -307,7 +309,7 @@ These are disposition records, not implementations. Rows marked `decide` still n
 |---|---|---|---|
 | B1 | List and erasure can exceed 50 fetches | Static counts confirmed | Task 0 measures bounded alternatives before deciding runtime. |
 | B2 | Migration omits Fastly KV families, notably the derivative overlay `transcode:v1:*` | Verified that `FastlyKvOverlayCatalog` never reads `transcode:v1:*`; other families from review | **Accepted, sized first.** Task 0 step 3 counts live KV families before Task 7 commits to merge vs. drain/retire per family. |
-| B3 | Re-running the importer does not update changed records | Verified (`ON CONFLICT DO NOTHING`, seed-only by design) | **Accepted, reframed.** The importer is not used as a delta sync in this plan. Stale-row risk in shadow is avoided by `backfillOnRead=false` during shadow + discarding/rebuilding from a frozen snapshot before cutover (D1) and a keyed comparison (Task 8 check 11). |
+| B3 | Re-running the importer does not update changed records | Verified (blob rows: `ON CONFLICT DO NOTHING`, seed-only by design; holds upsert by version since #464) | **Accepted, reframed.** The importer is not used as a delta sync in this plan. Stale-row risk in shadow is avoided by `backfillOnRead=false` during shadow + discarding/rebuilding from a frozen snapshot before cutover (D1) and a keyed comparison (Task 8 check 11). |
 | B4 | No enforceable single-writer boundary | Verified that Fastly has no global write-freeze switch | **Accepted in part.** Fence the old writer and legacy hostnames *before* the switch (Task 8 step 3) and rehearse an enforceable freeze covering GET-side writes and late callbacks (Task 6 step 4). A durable intake queue is deferred unless the rehearsal shows writes that cannot be stopped. |
 | B5 | Quarantine semantics incompatible | Verified at `0495a44`, and worse than stated: Fastly-shaped `hold`/`release` calls got a 400 | **Accepted; fixed on `main` by #464/#465.** Versioned hold/release, retained releases, importer parity, and an atomic purge outbox. Remaining: caller check and staging check 13 (Task 5a). |
 | B6 | Task 1 underspecifies the webhook contract | Verified (lock takeover 4 at `src/metadata.rs:65`; 8 total conditional update attempts at `:4898`; completion resets at `:4815-4848`; transcript path diverges at `:4963`) | **Accepted.** Task 1 tests and retry bounds updated with confirmed Rust constants. |
