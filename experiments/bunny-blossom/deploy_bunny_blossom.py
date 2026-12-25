@@ -357,11 +357,18 @@ def _normalize_triggers(triggers: Any) -> list[dict[str, Any]] | None:
     for trig in triggers:
         if not isinstance(trig, dict):
             return None
+        patterns = trig.get("PatternMatches")
+        if patterns is None:
+            pattern_list: list[Any] = []
+        elif isinstance(patterns, list):
+            pattern_list = list(patterns)
+        else:
+            return None
         normalized.append({
             "Type": trig.get("Type"),
             "PatternMatchingType": trig.get("PatternMatchingType"),
             "Parameter1": _str_param(trig.get("Parameter1")),
-            "PatternMatches": list(trig.get("PatternMatches") or []),
+            "PatternMatches": pattern_list,
         })
     return normalized
 
@@ -635,8 +642,8 @@ def audit_script(
     }
 
 
-# Bunny Edge Rule ActionTypes that override client/browser Cache-Control behavior
-# (10=ForceDownload/CacheControl, 16=OverrideBrowserCacheTime, 25/26=cache-control variants).
+# Bunny Edge Rule ActionTypes that override edge/browser cache-control behavior
+# (10=OverrideCacheTimePublic, 16=OverrideBrowserCacheTime, 25/26=cache-control variants).
 _BROWSER_CACHE_OVERRIDE_ACTION_TYPES: frozenset[int] = frozenset({10, 16, 25, 26})
 
 
