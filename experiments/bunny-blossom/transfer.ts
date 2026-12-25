@@ -41,11 +41,13 @@ export async function fetchTransfer(
   }
 
   let upload: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let uploadStopped = false;
   let sizeError: RangeError | undefined;
   let stopUploadPromise: Promise<void> | undefined;
   function stopUpload(reason?: unknown): Promise<void> {
     if (stopUploadPromise) return stopUploadPromise;
     if (!upload) return Promise.resolve();
+    uploadStopped = true;
     const reader = upload;
     upload = undefined;
     stopUploadPromise = Promise.resolve()
@@ -70,9 +72,11 @@ export async function fetchTransfer(
     body = new ReadableStream<Uint8Array>({
       async pull(controller) {
         signal.throwIfAborted();
+        if (uploadStopped) return;
         if (upload) {
           const { done, value } = await upload.read();
           signal.throwIfAborted();
+          if (uploadStopped) return;
           if (upload && !done) {
             sent += value.byteLength;
             if (maxUploadBytes !== undefined && sent > maxUploadBytes) {

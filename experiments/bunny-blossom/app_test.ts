@@ -7997,5 +7997,41 @@ Deno.test("transfer: slow upload cancel, abort during cleanup, and racing maxBod
       }
     });
     equal(fetcherCalled, false);
+
+    // 5. Early reply while upload is mid-read must cancel/unlock source without faking clean EOF.
+    let earlySourceCancelled = false;
+    let earlySent = false;
+    const earlyBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!earlySent) {
+          earlySent = true;
+          controller.enqueue(Uint8Array.of(1));
+        }
+      },
+      cancel() {
+        earlySourceCancelled = true;
+      },
+    });
+    let forwardedReadSettled = false;
+    const earlyResp = await fetchTransfer(
+      async (_, init) => {
+        const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+        equal((await reader.read()).value?.byteLength, 1);
+        void reader.read().then(() => {
+          forwardedReadSettled = true;
+        });
+        return new Response("early", { status: 413 });
+      },
+      "https://upload.invalid/upload",
+      { method: "PUT", body: earlyBody },
+      10_000,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    equal(earlyResp.status, 413);
+    equal(await earlyResp.text(), "early");
+    equal(earlySourceCancelled, true);
+    equal(earlyBody.locked, false);
+    equal(forwardedReadSettled, false);
   });
 });
