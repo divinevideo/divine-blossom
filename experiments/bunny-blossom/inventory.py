@@ -5,11 +5,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-PRE_MATCH_MARKERS = (
-    "match b2_cdn::route",
-    "match canary::route",
-    'path.strip_prefix("/api/bunny-playback/")',
-)
+# Top-level `match ...` or `if ...` dispatch statements inside `route_request`
+# before the main `match (method, path.as_str())` block (4-space Rust indent).
+PRE_MATCH_RE = re.compile(r"^    (?:match\s+|if\s+)")
 
 
 def extract_inventory(source: str) -> dict[str, Any]:
@@ -20,7 +18,7 @@ def extract_inventory(source: str) -> dict[str, Any]:
     prefix_lines = source[start:match_start].splitlines()
     prefix_offset = source[:start].count("\n") + 1
     for number, line in enumerate(prefix_lines, prefix_offset):
-        if any(marker in line for marker in PRE_MATCH_MARKERS):
+        if PRE_MATCH_RE.match(line):
             pre_match.append({
                 "source_line": number,
                 "matcher": line.strip(),

@@ -37,6 +37,35 @@ class InventoryTests(unittest.TestCase):
             "routes.json canonical routes drifted from src/main.rs; run python3 inventory.py",
         )
 
+    def test_extract_inventory_captures_unlisted_pre_match_dispatch(self):
+        sample = """
+fn route_request(req: Request) -> Result<Response> {
+    match b2_cdn::route(&req) {
+        _ => {}
+    }
+    if path.starts_with("/new-pre-match/") {
+        return handle_new(req);
+    }
+    match (method, path.as_str()) {
+        (Method::GET, "/") => Ok(handle_landing_page()),
+    }
+}
+
+fn next_fn() {}
+"""
+        extracted = inventory.extract_inventory(sample)
+        self.assertEqual(
+            [row["matcher"] for row in extracted["pre_match_dispatches"]],
+            [
+                "match b2_cdn::route(&req) {",
+                'if path.starts_with("/new-pre-match/") {',
+            ],
+        )
+        self.assertEqual(
+            [row["matcher"] for row in extracted["routes"]],
+            ['(Method::GET, "/")'],
+        )
+
     def test_every_fastly_route_has_cutover_parity_entry(self):
         recorded = json.loads((HERE / "routes.json").read_text())
         parity_doc = (HERE / "CUTOVER_PARITY.md").read_text()
