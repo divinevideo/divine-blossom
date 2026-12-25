@@ -39,7 +39,24 @@ class EdgeDriverManifestTests(unittest.TestCase):
         repeated = [item for item, n in Counter(self.invocations).items() if n > 1]
         self.assertEqual(repeated, [])
 
-    def test_every_invalidation_contract_is_selected(self):
+    def test_every_purge_backend_contract_is_selected(self):
+        ignored = re.compile(
+            r'#\[ignore = "[^"]*\bpurge backend"\]\s*(?:#\[[^\]]*\]\s*)*(?:async )?fn (\w+)'
+        )
+        contracts = [
+            name
+            for path in (ROOT / "src").rglob("*.rs")
+            for name in ignored.findall(path.read_text())
+        ]
+        selected = [
+            dict(env)["TEST_CDN_CONTRACT"]
+            for _, env in self.invocations
+            if "TEST_CDN_CONTRACT" in dict(env)
+        ]
+        self.assertTrue(contracts)
+        self.assertEqual(sorted(selected), sorted(contracts))
+
+    def test_every_invalidation_setting_is_used(self):
         source = (ROOT / "scripts" / drivers.INVALIDATION).read_text()
         for name in set(re.findall(r'environ(?:\.get)?[\(\[]"(TEST_CDN_\w+)"', source)):
             with self.subTest(variable=name):
@@ -50,11 +67,23 @@ class EdgeDriverManifestTests(unittest.TestCase):
 
     def test_ci_runs_every_group(self):
         job = self.jobs["edge-drivers"]
-        groups = re.search(r"^        group: \[(.+)\]$", job, re.MULTILINE).group(1)
-        self.assertEqual(sorted(groups.split(", ")), sorted(drivers.GROUPS))
-        self.assertIn("run_edge_drivers.py --group ${{ matrix.group }}", job)
+        # Nothing but the group list, so no `exclude` can drop one.
+        groups = re.search(r"^      matrix:\n        group: \[(.+)\]\n    steps:$", job, re.MULTILINE)
+        self.assertIsNotNone(groups)
+        self.assertEqual(sorted(groups.group(1).split(", ")), sorted(drivers.GROUPS))
+        self.assertRegex(
+            job,
+            r"(?m)^        run: python3 scripts/run_edge_drivers\.py --group \$\{\{ matrix\.group \}\}$",
+        )
         self.assertNotIn("continue-on-error", job)
-        self.assertNotRegex(job, r"(?m)^    if:")
+        self.assertNotRegex(job, r"(?m)^\s+(?:- )?if:")
+
+    def test_unit_tests_still_run_in_ci_and_everything_runs_locally(self):
+        self.assertRegex(
+            self.jobs["test"], r"(?m)^        run: \./scripts/run-edge-tests\.sh --unit-only$"
+        )
+        script = (ROOT / "scripts/run-edge-tests.sh").read_text()
+        self.assertRegex(script, r"(?m)^VICEROY=\S+ python3 scripts/run_edge_drivers\.py$")
 
     def test_everything_after_the_tests_waits_for_the_drivers(self):
         waiting = {name for name in self.jobs if name not in ("test", "edge-drivers")}

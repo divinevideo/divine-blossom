@@ -20,8 +20,8 @@ or readiness check fails, the automatic Fastly publish is skipped.
 
 ## What ships automatically
 
-`.github/workflows/ci.yml` runs on every push to `main`. After the `test` job
-passes, it deploys:
+`.github/workflows/ci.yml` runs on every push to `main`. After the `test`
+and `edge-drivers` jobs pass, it deploys:
 
 - the upload service to Cloud Run when its source changed
 - the upload-service contract readiness check on every edge publish

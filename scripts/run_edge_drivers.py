@@ -34,11 +34,11 @@ def _invalidation(contract=None, **env):
 # Each entry is (script under scripts/, extra environment). Seconds are from one
 # CI run on a standard 4-core runner; rebalance when a group drifts.
 GROUPS = {
-    # 590s. Canary policy/readiness runs before every uncached pinned-version read.
+    # 733s. Canary policy/readiness runs before every uncached pinned-version read.
     "canary": [
         ("run-b2-canary-tests.py", {}),
     ],
-    # 610s. Bunny revocation, publication and purge, plus archive imports.
+    # 701s. Bunny revocation, publication and purge, plus archive imports.
     "bunny": [
         ("run-bunny-pilot-revocation-tests.py", {}),
         ("run-bunny-pilot-publication-tests.py", {}),
@@ -48,7 +48,7 @@ GROUPS = {
         # erasure exclusion.
         ("run-archive-import-tests.py", {}),
     ],
-    # 556s. B2 CDN routing, durable eviction and erasure.
+    # 599s. B2 CDN routing, durable eviction and erasure.
     "cdn": [
         # Default-off production CDN routing admits only final verified B2 originals.
         ("run-b2-cdn-tests.py", {}),
@@ -96,7 +96,7 @@ GROUPS = {
         # Canonical B2 misses queue the verified mirror after GCS fallback, never on outage.
         ("run-b2-canonical-demand-tests.py", {}),
     ],
-    # 596s. Request handling, playback delivery and its telemetry.
+    # 728s. Request handling, playback delivery and its telemetry.
     "delivery": [
         # These exercise actual asynchronous host I/O against a delayed loopback backend.
         ("run-probe-deadline-tests.py", {}),

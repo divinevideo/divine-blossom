@@ -210,7 +210,7 @@ installed before Cloud Run is touched):
 - Before manually rolling back Cloud Run or Fastly while `main` CI is active,
   first delete `FASTLY_OUTER_DIAGNOSTICS_ACTIVE` (`gh variable delete
   FASTLY_OUTER_DIAGNOSTICS_ACTIVE --repo divinevideo/divine-blossom`). That
-  fails the in-job gate inside `fastly-deploy` so runs still in `test` cannot
+  fails the in-job gate inside `fastly-deploy` so runs still testing cannot
   mutate Cloud Run or Fastly once they reach `deploy`; because an already-running
   `deploy` job may have passed that gate, also drain or cancel any running or
   queued `main` CI runs and confirm submitted provider operations have settled
@@ -260,7 +260,7 @@ and drain in-flight runs so CI cannot overwrite the rollback:
    ```
 
 2. Because an already-running `deploy` job may have passed that gate, check for
-   running or queued `main` CI runs (both `test` and `deploy` in
+   running or queued `main` CI runs (`test`, `edge-drivers` and `deploy` in
    `fastly-deploy`), cancel any active runs, and wait until any already-submitted
    Cloud Run or Fastly publish operations have settled (verify the live
    versions before continuing).
