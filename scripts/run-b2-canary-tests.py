@@ -271,6 +271,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     case = "valid" if case.startswith("b2_") or case in ("multiple", "malformed") else case
                     case = "missing_ready" if case in ("max_fanout","missing_ready_head", "missing_ready_range", "missing_ready_416", "gcs_missing", "gcs_failed", "gcs_forbidden", "dedup") else case
                     server.requests = []
+                    Origin.last_arrival.clear()
                     server.bucket_name, server.bucket_id = "private-test", "synthetic-bucket-id"
                     server.status, server.version, server.auth_status = 200, VERSION, 200
                     server.gcs_status, server.gcs_size, server.range_mode = 200, 9, "normal"
