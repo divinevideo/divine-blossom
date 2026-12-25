@@ -417,12 +417,6 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     settings.write_text(json.dumps(values))
                     kv.write_text(json.dumps({k: json.dumps(v) for k, v in data.items()}))
                     test_output = run(repo, env, "demand_cached_oversize_streams_without_fill" if "_oversize_" in original_case and "_cached_" in original_case else "demand_cached_large_contract" if "_large_" in original_case else "demand_cached_fill_failure_contract" if original_case in ("demand_cached_wrong_version_b2", "demand_cached_timeout_b2") else "demand_cached_playback_contract" if original_case.startswith("demand_cached_") else "demand_endpoint_contract" if demand or original_case.startswith("range_") else "canary_endpoint_integration_contract")
-                    if original_case == "demand_origin_slow":
-                        # From the slow read to its fallback, as the origins saw it. Timing the
-                        # whole run would also count cargo and Viceroy starting up.
-                        fallback_after = (Origin.last_arrival[f"/gcs-test/{HASH}"]
-                                          - Origin.last_arrival[f"/private-test/{HASH}"])
-                        assert 0 < fallback_after < 5, f"origin fallback took {fallback_after:.1f}s"
                     storage = [r for r in server.requests if r[1].startswith("/private-test/")]
                     if original_case.startswith("demand_cached_"):
                         origin = "/private-test/" if original_case.endswith("_b2") else "/gcs-test/"
@@ -448,6 +442,13 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             assert not gcs, server.requests
                         if original_case.endswith("_head"):
                             assert (storage if case == "valid" else gcs)[0][0] == "HEAD", server.requests
+                        if original_case == "demand_origin_slow":
+                            # From the slow read to its fallback, as the origins saw it. Timing the
+                            # whole run would also count cargo and Viceroy starting up. An instant
+                            # fallback would mean the slow read failed instead of timing out.
+                            fallback_after = (Origin.last_arrival[f"/gcs-test/{HASH}"]
+                                              - Origin.last_arrival[f"/private-test/{HASH}"])
+                            assert 1 < fallback_after < 5, f"origin fallback took {fallback_after:.1f}s"
                         print(f"PASS {original_case}")
                         continue
                     if case in ("valid", "pending"):
