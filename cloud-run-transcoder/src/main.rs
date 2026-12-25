@@ -4066,12 +4066,22 @@ fn build_gemini_request_body(
 
 fn extract_gemini_response_text(resp_json: &serde_json::Value) -> Option<String> {
     let parts = resp_json["candidates"][0]["content"]["parts"].as_array()?;
-    parts
-        .iter()
-        .find(|part| part.get("thought").and_then(|v| v.as_bool()) != Some(true))
-        .and_then(|part| part.get("text"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    let mut combined = String::new();
+    let mut found_text = false;
+    for part in parts {
+        if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+            found_text = true;
+            combined.push_str(text);
+        }
+    }
+    if found_text {
+        Some(combined)
+    } else {
+        None
+    }
 }
 
 /// Transcribe audio using Gemini via Vertex AI generateContent.
@@ -6592,7 +6602,12 @@ mod tests {
 
     #[test]
     fn gemini_request_omits_thinking_config_by_default_for_pro_and_older_models() {
-        for model in ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-flash"] {
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+        ] {
             let body = super::build_gemini_request_body("prompt", "AAAA", model, None);
             assert!(
                 body["generationConfig"].get("thinkingConfig").is_none(),
@@ -6617,7 +6632,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_response_extractor_skips_thought_parts() {
+    fn gemini_response_extractor_skips_thought_parts_and_combines_text_parts() {
         let with_thought = serde_json::json!({
             "candidates": [{
                 "content": {
@@ -6630,6 +6645,24 @@ mod tests {
         });
         assert_eq!(
             super::extract_gemini_response_text(&with_thought).as_deref(),
+            Some("{\"language\":\"en\",\"sound_event\":\"none\",\"segments\":[]}")
+        );
+
+        let non_text_and_multipart = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thoughtSignature": "opaque-sig"},
+                        {"text": ""},
+                        {"text": "{\"language\":\"en\","},
+                        {"text": "ignored thought", "thought": true},
+                        {"text": "\"sound_event\":\"none\",\"segments\":[]}"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            super::extract_gemini_response_text(&non_text_and_multipart).as_deref(),
             Some("{\"language\":\"en\",\"sound_event\":\"none\",\"segments\":[]}")
         );
 
@@ -6646,6 +6679,53 @@ mod tests {
             super::extract_gemini_response_text(&plain).as_deref(),
             Some("{\"language\":\"en\",\"sound_event\":\"silence\",\"segments\":[]}")
         );
+
+        let thought_only = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "only thoughts", "thought": true}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(super::extract_gemini_response_text(&thought_only), None);
+
+        let empty_parts = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": []
+                }
+            }]
+        });
+        assert_eq!(super::extract_gemini_response_text(&empty_parts), None);
+    }
+
+    #[test]
+    fn gemini_thinking_budget_env_parsing() {
+        let cfg_unset = Config::from_lookup(|_| None);
+        assert_eq!(cfg_unset.transcription_thinking_budget, None);
+
+        for (raw, expected) in [
+            ("", None),
+            ("   ", None),
+            ("0", Some(0)),
+            (" 256 ", Some(256)),
+            ("-1", None),
+            ("invalid", None),
+        ] {
+            let cfg = Config::from_lookup(|k| {
+                if k == "TRANSCRIPTION_THINKING_BUDGET" {
+                    Some(raw.to_string())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(
+                cfg.transcription_thinking_budget, expected,
+                "unexpected parse result for TRANSCRIPTION_THINKING_BUDGET={raw:?}"
+            );
+        }
     }
 
     // ---- loop-hallucination guard tests ----
