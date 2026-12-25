@@ -79,6 +79,10 @@ struct Config {
     transcription_api_key: Option<String>,
     /// Model name for transcription API requests
     transcription_model: String,
+    /// Optional explicit Vertex AI Gemini `thinkingConfig.thinkingBudget` override.
+    /// When unset, `gemini-2.5-flash*` models default to `0` (thinking disabled)
+    /// so speech-to-text does not burn hidden reasoning tokens or extra latency.
+    transcription_thinking_budget: Option<u32>,
     /// Transcription provider: "gemini" or "openai"
     transcription_provider: String,
     /// GCP project ID for Vertex AI (required for Gemini provider)
@@ -212,6 +216,22 @@ impl Config {
             transcription_model: lookup("TRANSCRIPTION_MODEL")
                 .or_else(|| lookup("OPENAI_MODEL"))
                 .unwrap_or_else(|| "whisper-1".to_string()),
+            transcription_thinking_budget: lookup("TRANSCRIPTION_THINKING_BUDGET").and_then(|v| {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match trimmed.parse::<u32>() {
+                        Ok(budget) => Some(budget),
+                        Err(e) => {
+                            warn!(
+                                "Ignoring invalid TRANSCRIPTION_THINKING_BUDGET={trimmed:?}: {e}"
+                            );
+                            None
+                        }
+                    }
+                }
+            }),
             transcription_provider: lookup("TRANSCRIPTION_PROVIDER")
                 .unwrap_or_else(|| "gemini".to_string()),
             gcp_project_id: lookup("GCP_PROJECT_ID")
@@ -3974,6 +3994,96 @@ fn build_gemini_prompt(language: Option<&str>) -> String {
     )
 }
 
+/// Resolve the Vertex AI `thinkingConfig.thinkingBudget` for Gemini transcription.
+///
+/// Gemini 2.5 Flash enables dynamic thinking by default, which multiplies both
+/// latency and output-token cost for pure speech-to-text transcription. Default
+/// `gemini-2.5-flash*` models to `0` (thinking off) unless explicitly overridden
+/// via `TRANSCRIPTION_THINKING_BUDGET`. Omit `thinkingConfig` for models that do
+/// not support `thinkingBudget: 0` (such as `gemini-2.5-pro` or Gemini 2.0).
+fn effective_gemini_thinking_budget(model: &str, configured: Option<u32>) -> Option<u32> {
+    if configured.is_some() {
+        return configured;
+    }
+    let normalized = model.trim().to_ascii_lowercase();
+    let short = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    if short.starts_with("gemini-2.5-flash") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn build_gemini_request_body(
+    prompt: &str,
+    audio_b64: &str,
+    model: &str,
+    configured_thinking_budget: Option<u32>,
+) -> serde_json::Value {
+    let mut generation_config = serde_json::json!({
+        "audioTimestamp": true,
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "object",
+            "properties": {
+                "language": {"type": "string"},
+                "sound_event": {
+                    "type": "string",
+                    "enum": ["none", "music", "applause", "crowd", "ambient", "silence"]
+                },
+                "segments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "start": {"type": "number"},
+                            "end": {"type": "number"},
+                            "text": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(budget) = effective_gemini_thinking_budget(model, configured_thinking_budget) {
+        generation_config["thinkingConfig"] = serde_json::json!({
+            "thinkingBudget": budget
+        });
+    }
+
+    serde_json::json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": prompt},
+                {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}}
+            ]
+        }],
+        "generationConfig": generation_config
+    })
+}
+
+fn extract_gemini_response_text(resp_json: &serde_json::Value) -> Option<String> {
+    let parts = resp_json["candidates"][0]["content"]["parts"].as_array()?;
+    let mut combined = String::new();
+    let mut found_text = false;
+    for part in parts {
+        if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+            found_text = true;
+            combined.push_str(text);
+        }
+    }
+    if found_text {
+        Some(combined)
+    } else {
+        None
+    }
+}
+
 /// Transcribe audio using Gemini via Vertex AI generateContent.
 /// Returns raw JSON text with segments and timestamps.
 async fn transcribe_via_gemini(
@@ -3994,41 +4104,12 @@ async fn transcribe_via_gemini(
     );
 
     let prompt = build_gemini_prompt(language);
-
-    let body = serde_json::json!({
-        "contents": [{
-            "role": "user",
-            "parts": [
-                {"text": prompt},
-                {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}}
-            ]
-        }],
-        "generationConfig": {
-            "audioTimestamp": true,
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "object",
-                "properties": {
-                    "language": {"type": "string"},
-                    "sound_event": {
-                        "type": "string",
-                        "enum": ["none", "music", "applause", "crowd", "ambient", "silence"]
-                    },
-                    "segments": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "start": {"type": "number"},
-                                "end": {"type": "number"},
-                                "text": {"type": "string"}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let body = build_gemini_request_body(
+        &prompt,
+        &audio_b64,
+        &config.transcription_model,
+        config.transcription_thinking_budget,
+    );
 
     let client = reqwest::Client::new();
     let response = client
@@ -4062,22 +4143,19 @@ async fn transcribe_via_gemini(
         resp_body,
     )?;
 
-    // Extract text from Vertex AI response: candidates[0].content.parts[0].text
+    // Extract non-thought text from Vertex AI response candidates[0].content.parts
     let resp_json: serde_json::Value = serde_json::from_str(&resp_body).map_err(|e| {
         parse_provider_status(None, None, &format!("Invalid Vertex AI JSON: {}", e), false)
     })?;
 
-    resp_json["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            parse_provider_status(
-                None,
-                None,
-                &format!("No text in Vertex AI response: {}", resp_body),
-                false,
-            )
-        })
+    extract_gemini_response_text(&resp_json).ok_or_else(|| {
+        parse_provider_status(
+            None,
+            None,
+            &format!("No text in Vertex AI response: {}", resp_body),
+            false,
+        )
+    })
 }
 
 /// Build the Parakeet sidecar transcribe URL from a configured base URL.
@@ -6497,6 +6575,155 @@ mod tests {
             assert_eq!(
                 prompt, generic,
                 "sentinel `{sentinel}` should produce generic prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_request_disables_thinking_by_default_for_25_flash_models() {
+        for model in [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "models/gemini-2.5-flash-001",
+            " GEMINI-2.5-FLASH ",
+        ] {
+            let body = super::build_gemini_request_body("prompt", "AAAA", model, None);
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                serde_json::json!(0),
+                "expected thinkingBudget=0 for {model}"
+            );
+            assert_eq!(
+                body["generationConfig"]["audioTimestamp"],
+                serde_json::json!(true)
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_request_omits_thinking_config_by_default_for_pro_and_older_models() {
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+        ] {
+            let body = super::build_gemini_request_body("prompt", "AAAA", model, None);
+            assert!(
+                body["generationConfig"].get("thinkingConfig").is_none(),
+                "expected no thinkingConfig by default for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_request_respects_explicit_thinking_budget_override() {
+        let body = super::build_gemini_request_body("prompt", "AAAA", "gemini-2.5-pro", Some(256));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            serde_json::json!(256)
+        );
+        let flash_override =
+            super::build_gemini_request_body("prompt", "AAAA", "gemini-2.5-flash", Some(128));
+        assert_eq!(
+            flash_override["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            serde_json::json!(128)
+        );
+    }
+
+    #[test]
+    fn gemini_response_extractor_skips_thought_parts_and_combines_text_parts() {
+        let with_thought = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "internal reasoning", "thought": true},
+                        {"text": "{\"language\":\"en\",\"sound_event\":\"none\",\"segments\":[]}"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            super::extract_gemini_response_text(&with_thought).as_deref(),
+            Some("{\"language\":\"en\",\"sound_event\":\"none\",\"segments\":[]}")
+        );
+
+        let non_text_and_multipart = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thoughtSignature": "opaque-sig"},
+                        {"text": ""},
+                        {"text": "{\"language\":\"en\","},
+                        {"text": "ignored thought", "thought": true},
+                        {"text": "\"sound_event\":\"none\",\"segments\":[]}"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            super::extract_gemini_response_text(&non_text_and_multipart).as_deref(),
+            Some("{\"language\":\"en\",\"sound_event\":\"none\",\"segments\":[]}")
+        );
+
+        let plain = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "{\"language\":\"en\",\"sound_event\":\"silence\",\"segments\":[]}"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            super::extract_gemini_response_text(&plain).as_deref(),
+            Some("{\"language\":\"en\",\"sound_event\":\"silence\",\"segments\":[]}")
+        );
+
+        let thought_only = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "only thoughts", "thought": true}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(super::extract_gemini_response_text(&thought_only), None);
+
+        let empty_parts = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": []
+                }
+            }]
+        });
+        assert_eq!(super::extract_gemini_response_text(&empty_parts), None);
+    }
+
+    #[test]
+    fn gemini_thinking_budget_env_parsing() {
+        let cfg_unset = Config::from_lookup(|_| None);
+        assert_eq!(cfg_unset.transcription_thinking_budget, None);
+
+        for (raw, expected) in [
+            ("", None),
+            ("   ", None),
+            ("0", Some(0)),
+            (" 256 ", Some(256)),
+            ("-1", None),
+            ("invalid", None),
+        ] {
+            let cfg = Config::from_lookup(|k| {
+                if k == "TRANSCRIPTION_THINKING_BUDGET" {
+                    Some(raw.to_string())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(
+                cfg.transcription_thinking_budget, expected,
+                "unexpected parse result for TRANSCRIPTION_THINKING_BUDGET={raw:?}"
             );
         }
     }
