@@ -1561,6 +1561,26 @@ fn handle_head_hls_content(path: &str) -> Result<Response> {
 }
 
 /// Download HLS content from GCS (with POP-local Simple Cache for non-range requests)
+/// Range-probe a derivative object for existence. Only 200 or 206 counts as
+/// present: an empty object answers `bytes=0-0` with 416, which
+/// `download_hls_from_gcs` passes through as `Ok` so 0-byte variants can be
+/// detected, and must not be mistaken for a usable legacy `.ts` segment.
+fn hls_object_present(gcs_path: &str) -> bool {
+    probe_response_indicates_present(download_hls_content(gcs_path, Some("bytes=0-0")))
+}
+
+fn probe_response_indicates_present(result: Result<Response>) -> bool {
+    match result {
+        Ok(resp) => {
+            matches!(
+                resp.get_status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            ) && !is_zero_byte_derivative_response(&resp)
+        }
+        Err(_) => false,
+    }
+}
+
 fn download_hls_content(gcs_path: &str, range: Option<&str>) -> Result<Response> {
     use crate::storage::download_hls_from_gcs;
 
@@ -3221,7 +3241,7 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
             if content_type == "video/mp4" && should_probe_ts_for_fmp4_backfill(meta) {
                 let ts_name = ts_filename.replace(".mp4", ".ts");
                 let ts_gcs_path = format!("{}/hls/{}", hash, ts_name);
-                if download_hls_content(&ts_gcs_path, Some("bytes=0-0")).is_ok() {
+                if hls_object_present(&ts_gcs_path) {
                     let _ = trigger_fmp4_backfill(&hash);
 
                     let mut resp = Response::from_status(StatusCode::ACCEPTED);
@@ -3353,11 +3373,11 @@ fn handle_head_quality_variant(path: &str) -> Result<Response> {
                     ),
                     TranscodeFetchAction::Terminal
                 )
-                && download_hls_content(
-                    &format!("{}/hls/{}", hash, ts_filename.replace(".mp4", ".ts")),
-                    Some("bytes=0-0"),
-                )
-                .is_err() =>
+                && !hls_object_present(&format!(
+                    "{}/hls/{}",
+                    hash,
+                    ts_filename.replace(".mp4", ".ts")
+                )) =>
         {
             return head_original_as_quality_variant(&hash, &metadata);
         }
@@ -3458,7 +3478,7 @@ fn handle_admin_quality_variant(req: Request, path: &str) -> Result<Response> {
             if content_type == "video/mp4" {
                 let ts_name = ts_filename.replace(".mp4", ".ts");
                 let ts_gcs_path = format!("{}/hls/{}", hash, ts_name);
-                if download_hls_content(&ts_gcs_path, Some("bytes=0-0")).is_ok() {
+                if hls_object_present(&ts_gcs_path) {
                     let _ = trigger_fmp4_backfill(&hash);
 
                     let mut resp = Response::from_status(StatusCode::ACCEPTED);
@@ -11179,6 +11199,30 @@ mod tests {
         let mut nonempty_416 = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
         nonempty_416.set_header("Content-Range", "bytes */1048576");
         assert!(!super::is_zero_byte_derivative_response(&nonempty_416));
+    }
+
+    #[test]
+    fn derivative_probe_treats_empty_and_missing_objects_as_absent() {
+        let mut empty_416 = Response::from_status(StatusCode::RANGE_NOT_SATISFIABLE);
+        empty_416.set_header("Content-Range", "bytes */0");
+        assert!(!super::probe_response_indicates_present(Ok(empty_416)));
+
+        let mut empty_200 = Response::from_status(StatusCode::OK);
+        empty_200.set_header("Content-Length", "0");
+        assert!(!super::probe_response_indicates_present(Ok(empty_200)));
+
+        assert!(!super::probe_response_indicates_present(Err(
+            BlossomError::NotFound("missing".into())
+        )));
+
+        let mut valid_206 = Response::from_status(StatusCode::PARTIAL_CONTENT);
+        valid_206.set_header("Content-Length", "1");
+        valid_206.set_header("Content-Range", "bytes 0-0/1048576");
+        assert!(super::probe_response_indicates_present(Ok(valid_206)));
+
+        let mut valid_200 = Response::from_status(StatusCode::OK);
+        valid_200.set_header("Content-Length", "1048576");
+        assert!(super::probe_response_indicates_present(Ok(valid_200)));
     }
 
     #[test]
