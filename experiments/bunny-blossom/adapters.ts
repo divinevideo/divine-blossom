@@ -3,6 +3,7 @@
 
 import { createClient } from "@libsql/client/web";
 import { AwsClient } from "aws4fetch";
+import { fetchTransfer } from "./transfer.ts";
 import {
   type BlobRecord,
   type Blobs,
@@ -2141,10 +2142,15 @@ export class B2Blobs implements Blobs {
     const range = normalizeCachedMediaRange(request.headers.get("range"), options?.expectedSize);
     if (range) headers.set("range", range);
     const signed = await aws.sign(url, { method: request.method, headers });
-    const result = await this.fetcher(signed, {
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
+    const result = await fetchTransfer(
+      this.fetcher,
+      signed,
+      {
+        redirect: "error",
+        signal: request.signal,
+      },
+      15_000,
+    );
     if (![200, 206, 403, 404, 416].includes(result.status)) {
       await result.body?.cancel();
       throw new Error(`storage unavailable (${result.status})`);

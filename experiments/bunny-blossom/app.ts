@@ -2,6 +2,7 @@
 // Covers BUD-01/02/04/06/09, NIP-98 viewer auth, HLS/MP4/VTT/audio/provenance,
 // subtitle jobs, resumable upload proxy, webhooks, quarantine, erasure/purge outbox, and admin API.
 
+import { fetchTransfer } from "./transfer.ts";
 import {
   isAdminRequest,
   isArchiveImportAuthorized,
@@ -170,27 +171,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function allowsVideoEncoding(record: BlobRecord): boolean {
   return record.videoEncodingAllowed === true && !record.archiveStorage;
-}
-
-function limitStreamBytes(
-  stream: ReadableStream<Uint8Array>,
-  maxBytes: number,
-  onExceeded: () => void,
-): ReadableStream<Uint8Array> {
-  let seen = 0;
-  return stream.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        seen += chunk.byteLength;
-        if (seen > maxBytes) {
-          onExceeded();
-          controller.error(new RangeError("body limit"));
-          return;
-        }
-        controller.enqueue(chunk);
-      },
-    }),
-  );
 }
 
 function normalizeThumbnailForOrigin(
@@ -1162,32 +1142,25 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
     }
     const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
     let body: BodyInit | undefined;
-    let bodyLimitExceeded = false;
     if (options && "body" in options) {
       body = options.body ?? undefined;
       headers.delete("content-length");
     } else if (hasBody && req.body) {
-      body = options?.maxBodyBytes !== undefined
-        ? limitStreamBytes(req.body, options.maxBodyBytes, () => {
-          bodyLimitExceeded = true;
-        })
-        : req.body;
+      body = req.body;
     }
-    try {
-      return await fetcher(targetUrl, {
+    return await fetchTransfer(
+      fetcher,
+      targetUrl,
+      {
         method: req.method,
         headers,
         body,
         redirect: "error",
-        signal: AbortSignal.timeout(options?.timeoutMs ?? 60_000),
-      });
-    } catch (error) {
-      // Standard WHATWG/Deno fetch wraps stream errors as TypeError; preserve our explicit body-limit signal.
-      if (bodyLimitExceeded) {
-        throw new RangeError("body limit");
-      }
-      throw error;
-    }
+        signal: req.signal,
+      },
+      options?.timeoutMs ?? 60_000,
+      options?.maxBodyBytes,
+    );
   }
 
   async function proxyUpstream(
