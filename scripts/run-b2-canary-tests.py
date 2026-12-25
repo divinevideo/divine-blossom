@@ -19,6 +19,10 @@ BODY = b"b2 bytes!"
 
 
 class Origin(BaseHTTPRequestHandler):
+    # Path -> when it was last requested. On the class because other drivers
+    # reuse this handler with servers of their own.
+    last_arrival = {}
+
     def log_message(self, *_):
         pass
 
@@ -34,6 +38,7 @@ class Origin(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append((self.command, self.path, self.headers.get("Range")))
+        self.last_arrival[urlparse(self.path).path] = time.monotonic()
         if self.path == "/b2api/v4/b2_authorize_account":
             assert self.headers.get("Authorization", "").startswith("Basic ")
             if self.server.auth_status == "disconnect":
@@ -266,6 +271,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                     case = "valid" if case.startswith("b2_") or case in ("multiple", "malformed") else case
                     case = "missing_ready" if case in ("max_fanout","missing_ready_head", "missing_ready_range", "missing_ready_416", "gcs_missing", "gcs_failed", "gcs_forbidden", "dedup") else case
                     server.requests = []
+                    Origin.last_arrival.clear()
                     server.bucket_name, server.bucket_id = "private-test", "synthetic-bucket-id"
                     server.status, server.version, server.auth_status = 200, VERSION, 200
                     server.gcs_status, server.gcs_size, server.range_mode = 200, 9, "normal"
@@ -410,10 +416,7 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             server.body_override = payload
                     settings.write_text(json.dumps(values))
                     kv.write_text(json.dumps({k: json.dumps(v) for k, v in data.items()}))
-                    started = time.monotonic()
                     test_output = run(repo, env, "demand_cached_oversize_streams_without_fill" if "_oversize_" in original_case and "_cached_" in original_case else "demand_cached_large_contract" if "_large_" in original_case else "demand_cached_fill_failure_contract" if original_case in ("demand_cached_wrong_version_b2", "demand_cached_timeout_b2") else "demand_cached_playback_contract" if original_case.startswith("demand_cached_") else "demand_endpoint_contract" if demand or original_case.startswith("range_") else "canary_endpoint_integration_contract")
-                    if original_case == "demand_origin_slow":
-                        assert time.monotonic() - started < 8, "origin timeout exceeded request budget"
                     storage = [r for r in server.requests if r[1].startswith("/private-test/")]
                     if original_case.startswith("demand_cached_"):
                         origin = "/private-test/" if original_case.endswith("_b2") else "/gcs-test/"
@@ -439,6 +442,13 @@ blossom_secrets = [{{key="gcs_access_key",data="synthetic"}},{{key="gcs_secret_k
                             assert not gcs, server.requests
                         if original_case.endswith("_head"):
                             assert (storage if case == "valid" else gcs)[0][0] == "HEAD", server.requests
+                        if original_case == "demand_origin_slow":
+                            # From the slow read to its fallback, as the origins saw it. Timing the
+                            # whole run would also count cargo and Viceroy starting up. An instant
+                            # fallback would mean the slow read failed instead of timing out.
+                            fallback_after = (Origin.last_arrival[f"/gcs-test/{HASH}"]
+                                              - Origin.last_arrival[f"/private-test/{HASH}"])
+                            assert 1 < fallback_after < 5, f"origin fallback took {fallback_after:.1f}s"
                         print(f"PASS {original_case}")
                         continue
                     if case in ("valid", "pending"):
