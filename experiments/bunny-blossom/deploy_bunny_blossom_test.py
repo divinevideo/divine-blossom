@@ -702,6 +702,33 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertTrue(rep_safe["ok"])
         self.assertEqual(rep_safe["conflicting_unmanaged_rules"], [])
 
+    def test_normalize_triggers_rejects_non_list_pattern_matches(self):
+        self.assertIsNone(deploy_bunny_blossom._normalize_triggers([{"Type": 0, "PatternMatches": "*"}]))
+        self.assertIsNone(deploy_bunny_blossom._normalize_triggers([{"Type": 0, "PatternMatches": 123}]))
+        self.assertEqual(
+            deploy_bunny_blossom._normalize_triggers([{"Type": 0, "PatternMatches": None}]),
+            [{"Type": 0, "PatternMatchingType": None, "Parameter1": "", "PatternMatches": []}],
+        )
+
+        desired = desired_blossom_edge_rules()
+        malformed_rules = [
+            {**r, "Guid": f"g-{i}"} for i, r in enumerate(desired)
+        ]
+        malformed_rules[0] = {
+            **malformed_rules[0],
+            "Triggers": [{"Type": 1, "PatternMatchingType": 0, "Parameter1": "Authorization", "PatternMatches": "*"}],
+        }
+        client = Mock(
+            req=Mock(return_value={
+                "Id": 55,
+                **deploy_bunny_blossom.DESIRED_PULL_ZONE_SETTINGS,
+                "EdgeRules": malformed_rules,
+            })
+        )
+        rep = audit_pull_zone(client, 55)
+        self.assertFalse(rep["ok"])
+        self.assertIn(desired[0]["Description"], rep["drifted_rules"])
+
     @staticmethod
     def client(**overrides):
         zone = {"Id": 42, "EdgeRules": []}
