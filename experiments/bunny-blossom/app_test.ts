@@ -2,6 +2,7 @@
 
 import { Buffer } from "node:buffer";
 import { DatabaseSync } from "node:sqlite";
+import { withTransferClock } from "./transfer_test_support.ts";
 import { sqliteExecutor } from "./sql_test_support.ts";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { B2Blobs, FastlyKvOverlayCatalog, SqlCatalog } from "./adapters.ts";
@@ -7661,4 +7662,182 @@ Deno.test("versioned quarantine holds match Fastly semantics and commit purge ou
   } finally {
     ctx.db.close();
   }
+});
+
+Deno.test("transfer: delegated upload progress, headers, and response each have a fresh window", async () => {
+  await withTransferClock(async (tick) => {
+    const origin = "https://media.invalid";
+    const now = 1800000100;
+    const sk = generateSecretKey();
+    const catalog = new SqlCatalog("https://primary.invalid", "synthetic");
+    const app = createApp({
+      origin,
+      catalog,
+      blobs: new FakeBlobs(),
+      writesEnabled: true,
+      now: () => now,
+      upstreams: {
+        uploadServiceUrl: "https://upload.invalid",
+        fetcher: async (_, init) => {
+          const signal = init!.signal!;
+          const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+          for (let i = 0; i < 3; i++) {
+            tick(35_000);
+            equal((await reader.read()).value?.byteLength, 1);
+            signal.throwIfAborted();
+          }
+          equal((await reader.read()).done, true);
+          tick(55_000);
+          signal.throwIfAborted();
+          const parts = ['{"error":"', 'slow response"}'];
+          return new Response(
+            new ReadableStream({
+              pull(controller) {
+                tick(40_000);
+                signal.throwIfAborted();
+                controller.enqueue(new TextEncoder().encode(parts.shift()));
+                if (parts.length === 0) controller.close();
+              },
+            }, { highWaterMark: 0 }),
+            { status: 422 },
+          );
+        },
+      },
+    });
+    const result = await app(
+      new Request(origin + "/upload", {
+        method: "PUT",
+        headers: { authorization: blossomAuth(sk, "upload", now), "content-type": "video/mp4" },
+        body: new ReadableStream({
+          start(controller) {
+            for (let i = 0; i < 3; i++) controller.enqueue(Uint8Array.of(i));
+            controller.close();
+          },
+        }),
+      }),
+    );
+    equal(result.status, 422);
+    equal(await result.json(), { error: "slow response" });
+  });
+});
+
+Deno.test("transfer: early reply, timeout, and mid-read upload stall cancel bytes and unlock stream", async () => {
+  await withTransferClock(async (tick) => {
+    const origin = "https://media.invalid";
+    const now = 1800000100;
+    const authorization = blossomAuth(generateSecretKey(), "upload", now);
+    for (const mode of ["earlyReply", "headerTimeout", "midReadStall"] as const) {
+      let cancelled = false;
+      const app = createApp({
+        origin,
+        catalog: new SqlCatalog("https://primary.invalid", "synthetic"),
+        blobs: new FakeBlobs(),
+        writesEnabled: true,
+        now: () => now,
+        upstreams: {
+          uploadServiceUrl: "https://upload.invalid",
+          fetcher: async (_, init) => {
+            if (mode === "earlyReply") {
+              return Response.json({ error: "rejected" }, { status: 413 });
+            }
+            if (mode === "midReadStall") {
+              const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+              // Pull first chunk, then block waiting for a second chunk that never arrives.
+              equal((await reader.read()).value?.byteLength, 1);
+              const stalledRead = reader.read();
+              tick(60_001);
+              await stalledRead;
+              init!.signal!.throwIfAborted();
+              throw new Error("expected mid-read stall timeout");
+            }
+            tick(60_001);
+            init!.signal!.throwIfAborted();
+            throw new Error("expected timeout");
+          },
+        },
+      });
+      let sentFirst = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sentFirst) {
+            sentFirst = true;
+            controller.enqueue(Uint8Array.of(1));
+          }
+          // Leave stream open without closing to simulate unconsumed/stalled upload bytes.
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const result = await app(
+        new Request(origin + "/upload", {
+          method: "PUT",
+          headers: { authorization, "content-type": "video/mp4" },
+          body,
+        }),
+      );
+      equal(result.status, mode === "earlyReply" ? 413 : 503);
+      if (mode === "earlyReply") equal(await result.json(), { error: "rejected" });
+      equal(cancelled, true);
+      equal(body.locked, false);
+    }
+  });
+});
+
+Deno.test("transfer: delegated PUT /upload enforces maxBodyBytes mid-stream and returns 413", async () => {
+  await withTransferClock(async () => {
+    const origin = "https://media.invalid";
+    const now = 1800000100;
+    const authorization = blossomAuth(generateSecretKey(), "upload", now);
+    let cancelled = false;
+    const app = createApp({
+      origin,
+      catalog: new SqlCatalog("https://primary.invalid", "synthetic"),
+      blobs: new FakeBlobs(),
+      writesEnabled: true,
+      maxUploadBytes: 10,
+      now: () => now,
+      upstreams: {
+        uploadServiceUrl: "https://upload.invalid",
+        fetcher: async (_, init) => {
+          const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+          try {
+            while (true) {
+              const { done } = await reader.read();
+              if (done) break;
+            }
+          } catch (err) {
+            // Simulate WHATWG/Deno fetch wrapping request body stream errors in TypeError.
+            throw new TypeError(`request body failed: ${err}`);
+          }
+          return new Response("ok");
+        },
+      },
+    });
+    const chunk = new Uint8Array(6);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent < 3) {
+          sent++;
+          controller.enqueue(chunk);
+        } else {
+          controller.close();
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const result = await app(
+      new Request(origin + "/upload", {
+        method: "PUT",
+        headers: { authorization, "content-type": "video/mp4" },
+        body,
+      }),
+    );
+    equal(result.status, 413);
+    equal(cancelled, true);
+    equal(body.locked, false);
+  });
 });

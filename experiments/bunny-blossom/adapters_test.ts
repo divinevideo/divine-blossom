@@ -1,6 +1,7 @@
 // Real SQLite + SigV4 + B2 erasure + Bunny purge adapter tests.
 
 import { DatabaseSync } from "node:sqlite";
+import { withTransferClock } from "./transfer_test_support.ts";
 import { sqliteExecutor } from "./sql_test_support.ts";
 import {
   B2Blobs,
@@ -1306,4 +1307,113 @@ Deno.test("SQL and overlay catalogs preserve versioned inactive quarantine holds
   } finally {
     db.close();
   }
+});
+
+Deno.test("transfer: B2 range reads survive progress and downstream backpressure", async () => {
+  await withTransferClock(async (tick) => {
+    let signal: AbortSignal;
+    let chunks = 3;
+    const blobs = new B2Blobs(B2_CONFIG, (_, init) => {
+      signal = init!.signal!;
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              tick(10_000);
+              signal.throwIfAborted();
+              controller.enqueue(Uint8Array.of(65));
+              if (--chunks === 0) controller.close();
+            },
+          }, { highWaterMark: 0 }),
+          { status: 206 },
+        ),
+      );
+    });
+    const result = await blobs.read(HASH, new Request("https://spike.invalid"));
+    equal(result.status, 206);
+    tick(20_000); // consumer has not demanded bytes yet
+    equal(await result.text(), "AAA");
+    tick(20_000);
+    equal(signal!.aborted, false);
+  });
+});
+
+Deno.test("transfer: B2 header and stalled body waits abort within 15 seconds", async () => {
+  await withTransferClock(async (tick) => {
+    const req = new Request("https://spike.invalid");
+    const slowHeaders = new B2Blobs(B2_CONFIG, (_, init) => {
+      tick(15_001);
+      init!.signal!.throwIfAborted();
+      return Promise.resolve(new Response(null));
+    });
+    await rejects(() => slowHeaders.read(HASH, req));
+    let cancelled = false;
+    let signal: AbortSignal;
+    const stalled = new B2Blobs(B2_CONFIG, (_, init) => {
+      signal = init!.signal!;
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+      );
+    });
+    const result = await stalled.read(HASH, req);
+    const read = result.body!.getReader().read();
+    tick(15_001);
+    equal(signal!.aborted, true);
+    equal(cancelled, true);
+    await rejects(() => read);
+  });
+});
+
+Deno.test("transfer: cancelling a B2 read or aborting request signal stops provider and deadline", async () => {
+  await withTransferClock(async (tick) => {
+    let cancelled = false;
+    let signal: AbortSignal;
+    const blobs = new B2Blobs(B2_CONFIG, (_, init) => {
+      signal = init!.signal!;
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+      );
+    });
+    const reader = (await blobs.read(HASH, new Request("https://spike.invalid"))).body!.getReader();
+    const pending = reader.read();
+    await reader.cancel();
+    equal((await pending).done, true);
+    equal(cancelled, true);
+    tick(30_000);
+    equal(signal!.aborted, false);
+
+    // Client request abort also cancels an in-flight body read immediately.
+    let clientCancelled = false;
+    const clientAbort = new AbortController();
+    const abortBlobs = new B2Blobs(B2_CONFIG, () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              clientCancelled = true;
+            },
+          }),
+        ),
+      ));
+    const abortedResp = await abortBlobs.read(
+      HASH,
+      new Request("https://spike.invalid", { signal: clientAbort.signal }),
+    );
+    const abortedRead = abortedResp.body!.getReader().read();
+    clientAbort.abort(new DOMException("client disconnected", "AbortError"));
+    equal(clientCancelled, true);
+    await rejects(() => abortedRead);
+  });
 });
