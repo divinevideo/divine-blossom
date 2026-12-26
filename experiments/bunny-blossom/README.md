@@ -86,25 +86,28 @@ existing storage.
 ## Refusing media to AI crawlers
 
 `media.divine.video` is Bunny Pull Zone `7067084`. The rules use Block Request, which runs before
-the cache lookup, so cached files are refused too. Search engines and link previews keep access.
-Only bots that identify themselves are stopped.
+the cache lookup, so cached files are refused too. Google, Bing, Apple and link previews keep
+access. Only bots that identify themselves are stopped.
 
 ```bash
 python3 block_media_bots.py --pull-zone-id 7067084           # compare, read-only
 python3 block_media_bots.py --pull-zone-id 7067084 --apply   # operator step, changes production
 ```
 
-Then check a public clip that is already cached. The browser request comes last, to show that
-viewers did not inherit the refusal:
+If `--apply` fails partway, run it again. Then check a public clip that is already cached. The bots
+cover both rules and a hyphenated name, and the browser request comes last, to show that viewers did
+not inherit a refusal:
 
 ```bash
 URL=https://media.divine.video/<sha256>
-for UA in 'Mozilla/5.0' 'GPTBot/1.3' 'Googlebot-Video/1.0' 'Mozilla/5.0'; do
-  curl -sI -A "$UA" "$URL" | grep -iE '^HTTP|^cdn-cache:'
-done   # 200, 403, 200, 200
+for UA in 'Mozilla/5.0' 'GPTBot/1.3' 'ClaudeBot/1.0' 'ChatGPT-User/1.0' 'OAI-SearchBot/1.3' \
+  'Googlebot-Video/1.0' 'ShowyouBot' 'Mozilla/5.0'; do
+  echo "$UA: $(curl -sI -A "$UA" "$URL" | grep -iE '^HTTP|^cdn-cache:' | tr -d '\r' | paste -sd' ' -)"
+done   # the four AI bots are refused; everyone else gets 200
 ```
 
-To undo it, disable or delete the rules whose description starts with `media-bots:`.
+To undo it, disable or delete the rules whose description starts with `media-bots:`. The next
+`--apply` puts them back.
 
 ## Admin vanish retries
 

@@ -5,12 +5,14 @@ import unittest
 from block_media_bots import (
     BLOCKED_TOKENS,
     MAX_RULES_PER_ZONE,
+    MEDIA_HOSTNAME,
     PATTERNS_PER_TRIGGER,
     RULE_PREFIX,
     TRIGGERS_PER_RULE,
     apply,
     compare,
     desired_rules,
+    token_patterns,
 )
 from deploy_bunny_blossom import audit_pull_zone, configure_blossom_pull_zone
 
@@ -29,14 +31,22 @@ def refused(user_agent: str) -> bool:
 class FakeBunny:
     """Stores Edge Rules the way the API does, and records every write."""
 
-    def __init__(self, rules=()):
+    def __init__(self, rules=(), hostname=MEDIA_HOSTNAME, ignore_writes=False):
+        self.hostname = hostname
+        self.ignore_writes = ignore_writes
         self.rules = [copy.deepcopy(rule) for rule in rules]
         self.writes = []
 
     def req(self, method, path, body=None):
         if method == "GET":
-            return {"Id": 42, "EdgeRules": copy.deepcopy(self.rules)}
+            return {
+                "Id": 42,
+                "Hostnames": [{"Value": self.hostname}],
+                "EdgeRules": copy.deepcopy(self.rules),
+            }
         self.writes.append((method, path))
+        if self.ignore_writes:
+            return None
         if method == "DELETE":
             self.rules = [r for r in self.rules if r["Guid"] != path.rsplit("/", 1)[1]]
         elif path.endswith("/edgerules/addOrUpdate"):
@@ -57,15 +67,31 @@ class RefusedAgentsTest(unittest.TestCase):
                     self.assertTrue(refused(f"{spelling}/1.0"))
                     self.assertTrue(refused(f"Mozilla/5.0 (compatible; {spelling}/1.0; +https://example.com)"))
 
-    def test_the_bots_that_must_not_be_dropped(self):
-        for user_agent in [
-            "GPTBot/1.3", "OAI-SearchBot/1.3", "ChatGPT-User/1.0", "ClaudeBot/1.0", "Claude-User/1.0",
-            "Claude-SearchBot/1.0", "PerplexityBot/1.0", "Perplexity-User/1.0", "CCBot/2.0", "Bytespider",
-            "Amazonbot/0.1", "meta-externalagent/1.1", "GoogleOther-Video/1.0", "Applebot-Extended/0.1",
-            "AI2Bot-Dolma/1.0", "Reflectionbot/1.0", "AhrefsBot/7.0", "SemrushBot/7", "Scrapy/2.11",
-        ]:
+    def test_each_bot_is_refused_by_name(self):
+        """Written out by hand, so dropping or misspelling a token fails here."""
+        agents = [
+            "GPTBot/1.3", "ClaudeBot/1.0", "anthropic-ai", "Bytespider", "Amazonbot/0.1",
+            "meta-externalagent/1.1", "FacebookBot/1.0", "GoogleOther-Video/1.0", "CCBot/2.0",
+            "PetalBot", "SemrushBot/7", "AhrefsBot/7.0", "MJ12bot/v1.4.8", "DotBot/1.2",
+            "DataForSeoBot/1.0", "BLEXBot/1.0", "Diffbot/0.1", "Applebot-Extended/0.1", "Scrapy/2.11",
+            "ImagesiftBot", "YouBot/1.0", "cohere-ai", "cohere-training-data-crawler",
+            "AI2Bot-Dolma/1.0", "Timpibot/0.8", "omgilibot/0.4", "Webzio-Extended", "DeepSeekBot/1.0",
+            "PanguBot", "Reflectionbot/1.0", "ChatGPT-User/1.0", "OAI-SearchBot/1.3", "Claude-Web/1.0",
+            "Claude-User/1.0", "Claude-SearchBot/1.0", "meta-externalfetcher/1.1", "PerplexityBot/1.0",
+            "Perplexity-User/1.0", "meta-webindexer/1.1", "Google-CloudVertexBot", "MistralAI-User/1.0",
+            "DuckAssistBot/1.2",
+        ]
+        self.assertEqual(len(agents), len(BLOCKED_TOKENS))
+        for user_agent in agents:
             with self.subTest(user_agent=user_agent):
                 self.assertTrue(refused(user_agent))
+
+    def test_hyphens_are_escaped_for_lua(self):
+        # A bare "-" repeats the previous class in Lua, which Python's re does not show.
+        self.assertEqual(
+            token_patterns("oai-searchbot"),
+            ["pattern:[oO][aA][iI]%-[sS][eE][aA][rR][cC][hH][bB][oO][tT]"],
+        )
 
     def test_viewers_search_engines_and_link_previews_are_served(self):
         for user_agent in [
@@ -140,6 +166,25 @@ class ApplyTest(unittest.TestCase):
         self.assertTrue(apply(client, 42)["ok"])
 
         self.assertEqual({r["Guid"] for r in client.rules}, {*(r["Guid"] for r in rules), "theirs"})
+
+    def test_deletes_nothing_when_bunny_does_not_keep_the_new_rules(self):
+        older = {**live(desired_rules()[0], "older"), "Description": f"{RULE_PREFIX} an older rule"}
+        client = FakeBunny([older], ignore_writes=True)
+        with self.assertRaisesRegex(RuntimeError, "did not keep"):
+            apply(client, 42)
+        self.assertNotIn("DELETE", {method for method, _ in client.writes})
+
+    def test_refuses_a_zone_that_does_not_serve_the_media_host(self):
+        client = FakeBunny(hostname="api.divine.video")
+        with self.assertRaisesRegex(RuntimeError, "does not serve"):
+            apply(client, 42)
+        self.assertEqual(client.writes, [])
+
+    def test_repairs_a_disabled_rule_on_a_full_zone(self):
+        rules = [live(rule, f"bots-{i}") for i, rule in enumerate(desired_rules())]
+        rules[0]["Enabled"] = False
+        others = [{**self.other, "Guid": f"g{i}"} for i in range(MAX_RULES_PER_ZONE - len(rules))]
+        self.assertTrue(apply(FakeBunny([*rules, *others]), 42)["ok"])
 
     def test_refuses_to_pass_the_zone_rule_limit(self):
         client = FakeBunny({**self.other, "Guid": f"g{i}"} for i in range(MAX_RULES_PER_ZONE))

@@ -9,8 +9,8 @@ The rules use Bunny's Block Request action, which runs before the cache lookup,
 so a cached file is refused too and a refusal is never stored for a viewer:
 https://bunny.net/docs/cdn/edge-rules/ordering.md
 
-Search engines and link-preview bots keep the files, because video results and
-share cards need them. A bot that sends a browser User-Agent is not stopped.
+Google, Bing, Apple and link-preview bots keep the files, because video results
+and share cards need them. A bot that sends a browser User-Agent is not stopped.
 """
 
 from __future__ import annotations
@@ -23,9 +23,11 @@ from typing import Any
 from deploy_bunny_blossom import BunnyClient, _rule_matches, load_api_key
 
 RULE_PREFIX = "media-bots:"
+MEDIA_HOSTNAME = "media.divine.video"
+# https://bunny.net/docs/cdn/limits.md
 PATTERNS_PER_TRIGGER = 5
 TRIGGERS_PER_RULE = 5
-MAX_RULES_PER_ZONE = 20
+MAX_RULES_PER_ZONE = 50
 
 # The first two groups mirror divine-router, which refuses the same bots on
 # Divine's web and API hosts (SCRAPER_BYPASS_UA_TOKENS in bunny/deploy_bunny.py).
@@ -115,11 +117,20 @@ def compare(zone: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def apply(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
+def read_zone(client: BunnyClient, pull_zone_id: int, hostname: str) -> dict[str, Any]:
+    """Fetch the zone, refusing one that does not serve the media host."""
     zone = client.req("GET", f"/pullzone/{pull_zone_id}")
+    hostnames = [host.get("Value") for host in zone.get("Hostnames") or []]
+    if hostname not in hostnames:
+        raise RuntimeError(f"Pull Zone {pull_zone_id} does not serve {hostname}; it serves {hostnames}")
+    return zone
+
+
+def apply(client: BunnyClient, pull_zone_id: int, hostname: str = MEDIA_HOSTNAME) -> dict[str, Any]:
+    zone = read_zone(client, pull_zone_id, hostname)
     before = compare(zone)
     live = zone.get("EdgeRules") or []
-    if len(live) + len(before["missing"]) > MAX_RULES_PER_ZONE:
+    if before["missing"] and len(live) + len(before["missing"]) > MAX_RULES_PER_ZONE:
         raise RuntimeError(
             f"Pull Zone {pull_zone_id} has {len(live)} Edge Rules; adding "
             f"{len(before['missing'])} would pass Bunny's limit of {MAX_RULES_PER_ZONE}"
@@ -133,26 +144,34 @@ def apply(client: BunnyClient, pull_zone_id: int) -> dict[str, Any]:
         if name in before["missing"] or name in before["drifted"]:
             payload = {**rule, "Guid": guids[name]} if guids.get(name) else rule
             client.req("POST", f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate", payload)
-    for guid in before["leftover"]:
+
+    # Confirm the wanted rules are live before deleting anything that may still be blocking.
+    after = compare(read_zone(client, pull_zone_id, hostname))
+    if after["missing"] or after["drifted"]:
+        raise RuntimeError(f"Pull Zone {pull_zone_id} did not keep the rules: {json.dumps(after)}")
+    for guid in after["leftover"]:
         client.req("DELETE", f"/pullzone/{pull_zone_id}/edgerules/{guid}")
 
-    after = compare(client.req("GET", f"/pullzone/{pull_zone_id}"))
-    if not after["ok"]:
-        raise RuntimeError(f"Pull Zone {pull_zone_id} did not keep the rules: {json.dumps(after)}")
-    return after
+    final = compare(read_zone(client, pull_zone_id, hostname))
+    if not final["ok"]:
+        raise RuntimeError(f"Pull Zone {pull_zone_id} did not keep the rules: {json.dumps(final)}")
+    return final
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pull-zone-id", type=int, required=True)
+    parser.add_argument(
+        "--hostname", default=MEDIA_HOSTNAME, help="Host the zone must serve (default: %(default)s)"
+    )
     parser.add_argument("--apply", action="store_true", help="Write the rules (default: compare only)")
     args = parser.parse_args(argv)
 
     client = BunnyClient(load_api_key())
     if args.apply:
-        report = apply(client, args.pull_zone_id)
+        report = apply(client, args.pull_zone_id, args.hostname)
     else:
-        zone = client.req("GET", f"/pullzone/{args.pull_zone_id}")
+        zone = read_zone(client, args.pull_zone_id, args.hostname)
         report = {"zone_rule_count": len(zone.get("EdgeRules") or []), **compare(zone)}
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
