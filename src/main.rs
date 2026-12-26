@@ -6587,29 +6587,43 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         // attempt epoch, and queue the blocking final purge for a definite
         // outcome. A failed wave is purged too; it just cannot complete. An
         // unknown outcome stays pending for reconcile.
+        let mut final_intent_ensured: HashSet<String> = HashSet::new();
         for hash in &physical_hashes {
-            let Some(epoch) = wave_epochs.get(&hash.to_lowercase()) else {
+            let lower = hash.to_lowercase();
+            let Some(epoch) = wave_epochs.get(&lower) else {
                 continue;
             };
-            if let Err((stage, error)) = finish_vanish_phase_by_stage(
+            match finish_vanish_phase_by_stage(
                 hash,
                 epoch,
                 &storage_result.failed_hashes,
                 &storage_result.remaining_hashes,
             ) {
-                let stage = vanish_finish_error_stage(stage);
-                eprintln!(
-                    "[VANISH] pubkey={} hash={} failed to record purge phase stage={:?}: {}",
-                    pubkey, hash, stage, error
-                );
-                execution.add_error(stage);
+                Ok(true) => {
+                    final_intent_ensured.insert(lower);
+                }
+                Ok(false) => {}
+                Err((stage, error)) => {
+                    let stage = vanish_finish_error_stage(stage);
+                    eprintln!(
+                        "[VANISH] pubkey={} hash={} failed to record purge phase stage={:?}: {}",
+                        pubkey, hash, stage, error
+                    );
+                    execution.add_error(stage);
+                }
             }
         }
         // Repair a crash between recording the outcome and queueing the intent,
         // and cover hashes whose wave already finished on an earlier request so
-        // they never stay pending with no final intent. Idempotent.
+        // they never stay pending with no final intent. Idempotent; skipped for
+        // hashes whose physical finish already queued and marked `final_queued`
+        // in this request.
         for hash in &erase_hashes {
-            if wave_epochs.contains_key(&hash.to_lowercase()) || phase_blocked.contains(&hash.to_lowercase()) {
+            let lower = hash.to_lowercase();
+            if final_intent_ensured.contains(&lower) {
+                continue;
+            }
+            if wave_epochs.contains_key(&lower) || phase_blocked.contains(&lower) {
                 if let Err((stage, error)) = crate::b2_cdn_phase::ensure_final_intent_by_stage(hash) {
                     let stage = vanish_finish_error_stage(stage);
                     eprintln!(
