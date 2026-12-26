@@ -26,7 +26,7 @@
 
 use crate::error::{BlossomError, Result};
 use fastly::kv_store::{InsertMode, KVStore, KVStoreError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RECORD_PREFIX: &str = "b2-cdn-phase:v1:";
 const RECORD_VERSION: u64 = 1;
@@ -255,12 +255,15 @@ pub(crate) struct PurgeToken {
 pub(crate) enum PurgeTokenState {
     /// Phase is non-Pending and not yet acknowledged; ack with this token after purge.
     Ready(PurgeToken),
-    /// Phase still reads `Physical::Pending` (e.g. stale edge KV read while the
-    /// transition propagates). Do not clear the `Phase::Final` intent yet.
+    /// Phase still reads `Physical::Pending`, or no record is visible (e.g. stale
+    /// edge KV read while the write propagates). Do not clear the `Phase::Final`
+    /// intent yet. Intents are only queued for a hash that has a phase record,
+    /// and records are never deleted, so a missing record is never settled.
     Pending,
-    /// No phase record exists or the phase is already acknowledged; safe to
-    /// clear the intent after purge.
-    UnboundOrAcked,
+    /// The phase reads already acknowledged; clear the intent after purge. If
+    /// that read was stale, [`ensure_final_intent`] queues a new intent once
+    /// [`REQUEUE_FINAL_AFTER`] passes.
+    Acked,
 }
 
 /// Capture the purge target for a hash, or report why it is not ready to ack.
@@ -270,10 +273,10 @@ pub(crate) enum PurgeTokenState {
 pub(crate) fn purge_token(hash: &str) -> Result<PurgeTokenState> {
     let hash = hash.to_ascii_lowercase();
     let Some(observed) = observed_strict(&hash)? else {
-        return Ok(PurgeTokenState::UnboundOrAcked);
+        return Ok(PurgeTokenState::Pending);
     };
     if observed.record.final_acked {
-        return Ok(PurgeTokenState::UnboundOrAcked);
+        return Ok(PurgeTokenState::Acked);
     }
     if observed.record.physical == Physical::Pending {
         return Ok(PurgeTokenState::Pending);
@@ -447,8 +450,8 @@ pub(crate) fn record_physical(hash: &str, epoch: &str, outcome: Physical) -> Res
 /// `ensure_final_intent_by_stage` repairs the gap on retry without replaying
 /// the physical wave. When the previous state was already `final_acked` (for
 /// example, a retry after an acknowledged `Failed` wave), we first clear
-/// `final_acked` with `final_queued: false` so a concurrent drain cannot clear
-/// a new intent under the stale `final_acked: true` flag, and let
+/// `final_acked` with `final_queued: false` so a drain that reads the new record
+/// cannot clear a new intent under the old `final_acked: true` flag, and let
 /// `ensure_final_intent_by_stage` enqueue the fresh intent.
 ///
 /// Returns `Ok(true)` when a `Phase::Final` intent was durably committed and
@@ -565,7 +568,15 @@ pub(crate) fn record_physical_with_final_intent(
         .execute(&key, encode(&updated))
     {
         Ok(()) => Ok(true),
-        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(KVStoreError::ItemPreconditionFailed) => {
+            // The committed intent stays outstanding until a later attempt
+            // records an outcome it can acknowledge.
+            eprintln!(
+                "[B2-CDN-PHASE] hash={} outcome not recorded after queueing final intent: phase changed",
+                hash
+            );
+            Ok(false)
+        }
         Err(_) => Err(record(BlossomError::MetadataError(
             "B2 CDN phase unavailable".into(),
         ))),
@@ -594,6 +605,20 @@ pub(crate) fn final_queued(hash: &str) -> Result<bool> {
     Ok(observed(hash)?.is_some_and(|observed| observed.record.final_queued))
 }
 
+/// How long a queued final purge may stay unacknowledged before a later request
+/// queues another. The drain normally acknowledges within minutes. An intent can
+/// be lost if a drain cleared it after a stale read, or while an older version
+/// was still serving, and nothing else would ever finish that hash. Long enough
+/// that an ordinary drain backlog does not queue duplicates.
+const REQUEUE_FINAL_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Whether this record's queued final purge is overdue and needs a new intent.
+fn final_intent_overdue(record: &Record) -> bool {
+    record.final_queued
+        && !record.final_acked
+        && u128::from(now().saturating_sub(record.updated_at)) >= REQUEUE_FINAL_AFTER.as_nanos()
+}
+
 /// Record that a final intent was queued for the exact epoch.
 ///
 /// A stale epoch is refused rather than reported as success.
@@ -614,7 +639,7 @@ fn mark_final_queued_observed(
     // never marked queued by an older intent.
     if observed.generation != generation
         || observed.record.epoch != epoch
-        || observed.record.final_queued
+        || (observed.record.final_queued && !final_intent_overdue(&observed.record))
     {
         return Ok(false);
     }
@@ -643,7 +668,9 @@ fn mark_final_queued_observed(
 /// This repairs the crash gap where the physical outcome was recorded but the
 /// intent was never queued: the next request must still enqueue, even though
 /// `needs_physical` is now false. Idempotent through the durable `final_queued`
-/// flag. Returns `true` when an intent is durably queued.
+/// flag until [`REQUEUE_FINAL_AFTER`] passes without an acknowledgement, when it
+/// queues a replacement for a lost intent. Returns `true` when an intent is
+/// durably queued.
 pub(crate) fn ensure_final_intent(hash: &str) -> Result<bool> {
     ensure_final_intent_by_stage(hash).map_err(|(_, error)| error)
 }
@@ -663,7 +690,7 @@ pub(crate) fn ensure_final_intent_by_stage(
     let Some(observed) = lookup(&store, &key).map_err(record)? else {
         return Ok(false);
     };
-    if observed.record.final_queued {
+    if observed.record.final_queued && !final_intent_overdue(&observed.record) {
         return Ok(true);
     }
     if observed.record.physical == Physical::Pending {
@@ -1187,6 +1214,69 @@ mod tests {
             assert!(ensure_final_intent(&hash).unwrap());
             assert!(mark_final_purged(&store(), &hash, &epoch).unwrap());
             assert!(complete_ready(&hash).unwrap());
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn finishing_a_vanish_wave_arms_the_final_purge_without_a_follow_up_read() {
+            use crate::storage::{finish_vanish_phase_by_stage, vanish_complete};
+            use std::collections::HashSet;
+
+            reset_all();
+            let hash = "a8".repeat(32);
+            let none = HashSet::new();
+            // The call account erasure makes, with no ensure_final_intent after
+            // it, because that read can lag the write it follows.
+            let epoch = begin_erase(&hash).unwrap();
+            assert!(finish_vanish_phase_by_stage(&hash, &epoch, &none, &none).unwrap());
+            assert!(physical_absent(&hash).unwrap());
+            assert!(final_queued(&hash).unwrap());
+            assert!(mark_final_purged(&store(), &hash, &epoch).unwrap());
+            assert!(vanish_complete(&hash));
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn a_lost_final_intent_is_queued_again_once_overdue() {
+            reset_all();
+            let hash = "a7".repeat(32);
+            let epoch = begin_erase(&hash).unwrap();
+            assert!(record_physical_with_final_intent(&hash, &epoch, Physical::Absent).unwrap());
+            // Rewrite the record as if it was last updated this long ago.
+            let age = |by: Duration, final_acked: bool| {
+                let current = observed(&hash).unwrap().unwrap().record;
+                let record = Record {
+                    final_acked,
+                    updated_at: now() - by.as_nanos() as u64,
+                    ..current
+                };
+                store()
+                    .build_insert()
+                    .mode(InsertMode::Overwrite)
+                    .execute(&phase_key(&hash).unwrap(), encode(&record))
+                    .unwrap();
+            };
+            // Enqueueing fails here, so success means none was attempted.
+            let ensure_without_enqueue = || {
+                crate::b2_cdn_purge::fail_enqueue_for_test(true);
+                let result = ensure_final_intent(&hash);
+                crate::b2_cdn_purge::fail_enqueue_for_test(false);
+                result
+            };
+
+            age(REQUEUE_FINAL_AFTER - Duration::from_secs(60), false);
+            assert!(ensure_without_enqueue().unwrap(), "a recent intent is trusted");
+
+            age(REQUEUE_FINAL_AFTER, false);
+            assert!(ensure_without_enqueue().is_err(), "an overdue one is replaced");
+            assert!(ensure_final_intent(&hash).unwrap());
+            assert!(ensure_without_enqueue().unwrap(), "the replacement restarts the wait");
+            assert!(mark_final_purged(&store(), &hash, &epoch).unwrap());
+
+            age(REQUEUE_FINAL_AFTER, true);
+            assert!(ensure_without_enqueue().unwrap(), "an acknowledged purge is done");
             reset_all();
         }
 

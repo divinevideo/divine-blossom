@@ -180,7 +180,12 @@ hashes per execution. A recurring worker may use the dedicated Secret Store key
 moderation or general admin authority. Existing operator admin authentication
 remains supported. The response's `result`, `pending`, `errors` and `unknown`
 are nonnegative counts for this bounded pass, not proof of a globally empty
-queue. The request budget includes both URL/key rounds and
+queue. `pending` without `errors` can mean a final intent was selected before
+its physical outcome was visible: the drain evicts, keeps the intent and retries
+it after the cursor wraps. A runner that fails on `pending` can therefore fail
+one pass and recover on the next; alert when it persists. If a queued final
+purge is still unacknowledged after six hours, the next erasure attempt for that
+hash queues another. The request budget includes both URL/key rounds and
 metadata operations. Do not combine that drain with a physical erasure wave or
 raise its limit to accelerate a backlog. Cursor progress must pass blocked rows
 without discarding them. A functioning unattended drain and alert/recovery path
