@@ -558,7 +558,11 @@ def run_case(mode):
                 elif mode == "vanish-b2-replica-batch-finalize-complete-ready":
                     assert server.storage_requests["vanish-batch-complete-ready-1"] == 0, server.storage_requests
                     assert server.storage_requests["vanish-batch-complete-ready-2"] == 0, server.storage_requests
-                    assert server.storage_requests["vanish-batch-mixed"] > 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-1"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-2"] > 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-list-fail"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-stuck-plus-erasable-1"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-stuck-plus-erasable-2"] > 0, server.storage_requests
                 print(f"PASS {mode}: bunny={dict(server.bunny_counts)} fastly={dict(server.fastly_services)}")
         finally:
             server.shutdown()

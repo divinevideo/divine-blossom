@@ -6083,6 +6083,33 @@ fn should_stop_phased_vanish(
         || kv_origin_requests >= VANISH_PHASED_MAX_KV_ORIGIN_REQUESTS
 }
 
+/// Whether a phased B2 wave should stop before starting a 5-secret physical
+/// erase because earlier waves in this call already produced completions that
+/// still need to be committed by `update_user_list_for_vanish`. Running the B2
+/// physical wave first would fill all 5 secret slots and remove
+/// `kv_origin_read_token` stale-read recovery for that list write.
+fn should_defer_physical_for_uncommitted_completions(
+    phased: bool,
+    b2_enabled: bool,
+    has_physical_work: bool,
+    has_held: bool,
+    has_uncommitted_completions: bool,
+) -> bool {
+    phased && b2_enabled && has_physical_work && !has_held && has_uncommitted_completions
+}
+
+/// Whether a wave deferred for `kv_origin_read_token` should stop the loop
+/// without rotating this blob behind earlier retries, so the next call starts
+/// here with a clean secret budget instead of letting a recurring origin-read
+/// failure earlier in the list starve it.
+fn should_stop_without_rotating_on_kv_origin_defer(
+    phased: bool,
+    offset: usize,
+    has_held: bool,
+) -> bool {
+    phased && offset > 0 && !has_held
+}
+
 /// The post-purge delivery probe is observability, not erasure: run it only
 /// while the call still has the reserve left inside its time budget.
 fn should_probe_delivery(elapsed: Duration, reserve: Duration, budget: Duration) -> bool {
@@ -6579,6 +6606,17 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             .iter()
             .map(|hash| hash.to_lowercase())
             .collect();
+        let has_uncommitted_completions =
+            !completed_outcomes.is_empty() || completed_malformed > 0;
+        if should_defer_physical_for_uncommitted_completions(
+            phased,
+            b2_enabled,
+            !physical_plan.run.is_empty(),
+            !physical_plan.held.is_empty(),
+            has_uncommitted_completions,
+        ) {
+            break;
+        }
         let (physical_hashes, storage_result) = if physical_plan.run.is_empty() {
             (Vec::new(), crate::storage::VanishStorageResult::default())
         } else {
@@ -6588,6 +6626,13 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                     (physical_plan.run, result)
                 }
                 crate::storage::VanishPhysicalSecretBudget::DeferForKvOriginRetry => {
+                    if should_stop_without_rotating_on_kv_origin_defer(
+                        phased,
+                        offset,
+                        !physical_plan.held.is_empty(),
+                    ) {
+                        break;
+                    }
                     for hash in &physical_plan.run {
                         phase_blocked.insert(hash.to_lowercase());
                     }
@@ -9109,12 +9154,14 @@ mod tests {
         next_vanish_wave_range, parse_transcode_status_webhook_payload,
         parse_transcript_status_webhook_payload, parse_upload_service_response,
         reconcile_vanish_list_completion, run_vanish_request_with_ops, settle_vanish_list_update,
-        should_delete_derived_audio_blob, should_eagerly_trigger_transcription,
-        should_probe_delivery, should_record_upload_service_transcode_failure,
+        should_defer_physical_for_uncommitted_completions, should_delete_derived_audio_blob,
+        should_eagerly_trigger_transcription, should_probe_delivery,
+        should_record_upload_service_transcode_failure,
         should_record_upload_service_transcript_failure,
         should_reset_transcode_failure_on_clean_upload,
         should_reset_transcript_failure_on_clean_upload, should_set_audio_content_length,
-        should_start_vanish_wave, should_stop_phased_vanish, simple_cache,
+        should_start_vanish_wave, should_stop_phased_vanish,
+        should_stop_without_rotating_on_kv_origin_defer, simple_cache,
         surrogate_key_hash_from_path,
         trusted_upload_service_terminal_derivative_error, upload_capability_headers,
         upload_control_host, upload_exposed_headers, upload_from_resumable_completion,
@@ -10005,6 +10052,41 @@ mod tests {
             0,
             1,
             VANISH_PHASED_MAX_KV_ORIGIN_REQUESTS,
+        ));
+    }
+
+    #[test]
+    fn phased_b2_defers_physical_wave_when_completions_await_list_commit() {
+        assert!(should_defer_physical_for_uncommitted_completions(
+            true, true, true, false, true
+        ));
+        assert!(!should_defer_physical_for_uncommitted_completions(
+            true, true, true, false, false
+        ));
+        assert!(!should_defer_physical_for_uncommitted_completions(
+            true, false, true, false, true
+        ));
+        assert!(!should_defer_physical_for_uncommitted_completions(
+            true, true, false, false, true
+        ));
+        assert!(!should_defer_physical_for_uncommitted_completions(
+            true, true, true, true, true
+        ));
+    }
+
+    #[test]
+    fn phased_kv_origin_defer_stops_without_rotating_after_earlier_waves() {
+        assert!(should_stop_without_rotating_on_kv_origin_defer(
+            true, 1, false
+        ));
+        assert!(!should_stop_without_rotating_on_kv_origin_defer(
+            true, 0, false
+        ));
+        assert!(!should_stop_without_rotating_on_kv_origin_defer(
+            true, 1, true
+        ));
+        assert!(!should_stop_without_rotating_on_kv_origin_defer(
+            false, 1, false
         ));
     }
 
