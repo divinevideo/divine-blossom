@@ -4,21 +4,6 @@
 # Pass original host to Compute so it can generate correct URLs
 set req.http.X-Original-Host = req.http.Host;
 
-# Divine's pages may be read by AI search, but its media files may not: refuse
-# AI crawlers, AI assistants and scrapers here, before a lookup or a pass, so no
-# cached copy or origin read answers them. Search engines and link-preview bots
-# are left out because video results and share cards need the files. This only
-# stops bots that say who they are. The client-facing hop decides; the shield
-# never sees a refused request. Keep the names in step with
-# BLOCKED_SCRAPER_USER_AGENTS and ASSISTANT_GUIDE_ONLY_USER_AGENTS in
-# divine-router/src/main.rs.
-if (fastly.ff.visits_this_service == 0 &&
-    (req.method == "GET" || req.method == "HEAD") &&
-    req.url ~ "^/[0-9a-fA-F]{64}" &&
-    req.http.User-Agent ~ "(?i)gptbot|chatgpt-user|oai-searchbot|claudebot|claude-web|claude-user|claude-searchbot|anthropic-ai|perplexitybot|perplexity-user|meta-externalagent|meta-externalfetcher|meta-webindexer|facebookbot|googleother|google-cloudvertexbot|applebot-extended|amazonbot|bytespider|ccbot|cohere-ai|cohere-training-data-crawler|deepseekbot|pangubot|mistralai-user|duckassistbot|ai2bot|youbot|diffbot|timpibot|omgilibot|webzio-extended|imagesiftbot|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot|dataforseobot|blexbot|scrapy") {
-  error 640;
-}
-
 # Authenticate the viewer country across the VCL-to-Compute service chain.
 # A shield keeps the first POP's proof. An unconfigured signing key leaves
 # the market unknown and Compute selects canonical playback.

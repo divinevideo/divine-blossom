@@ -80,6 +80,31 @@ existing storage.
   - `deploy_bunny_blossom.py` — Bundles and deploys Standalone or Middleware script to Bunny Edge
     Scripting, binds runtime secrets, and configures Pull Zone `EnableCacheSlice=true` plus
     pre-cache bypass Edge Rules for `Authorization`, non-GET/HEAD, and control-plane routes.
+  - `block_media_bots.py` — Compares or applies the Edge Rules that refuse media to AI crawlers and
+    scrapers. It changes nothing else on the zone.
+
+## Refusing media to AI crawlers
+
+`media.divine.video` is Bunny Pull Zone `7067084`. The rules use Block Request, which runs before
+the cache lookup, so cached files are refused too. Search engines and link previews keep access.
+Only bots that identify themselves are stopped.
+
+```bash
+python3 block_media_bots.py --pull-zone-id 7067084           # compare, read-only
+python3 block_media_bots.py --pull-zone-id 7067084 --apply   # operator step, changes production
+```
+
+Then check a public clip that is already cached. The browser request comes last, to show that
+viewers did not inherit the refusal:
+
+```bash
+URL=https://media.divine.video/<sha256>
+for UA in 'Mozilla/5.0' 'GPTBot/1.3' 'Googlebot-Video/1.0' 'Mozilla/5.0'; do
+  curl -sI -A "$UA" "$URL" | grep -iE '^HTTP|^cdn-cache:'
+done   # 200, 403, 200, 200
+```
+
+To undo it, disable or delete the rules whose description starts with `media-bots:`.
 
 ## Admin vanish retries
 

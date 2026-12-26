@@ -29,13 +29,3 @@ if (obj.status == 503) {
   synthetic {"{"error":"Service temporarily unavailable","status":503}"};
   return(deliver);
 }
-
-# recv.vcl refuses media files to AI crawlers and scrapers with 640.
-if (obj.status == 640) {
-  set obj.status = 403;
-  set obj.response = "Forbidden";
-  set obj.http.Content-Type = "text/plain; charset=utf-8";
-  set obj.http.Cache-Control = "private, no-store";
-  synthetic "Divine's media files are not available to AI crawlers or scrapers.";
-  return(deliver);
-}

@@ -22,27 +22,6 @@ deploy it. After activation, verify a signed erasure of an owned fixture returns
 its completion response and independently confirm that all fixture versions are
 absent. A 503 alone does not establish whether deletion happened.
 
-## Media files are refused to AI crawlers
-
-`recv.vcl` answers `GET` and `HEAD` requests for a media path (`/{64-hex}...`:
-originals, HLS, renditions, audio, captions and images) with a `403` when the
-`User-Agent` names an AI crawler, an AI assistant or a scraper. Search engines
-and link-preview bots still get the files, because video results and share cards
-need them. The names mirror divine-router's two lists; update both together.
-
-This stops bots that identify themselves. It does not stop one that sends a
-browser `User-Agent`. It covers only hosts served by this service, so a delivery
-host on another CDN needs its own rule.
-
-After activation, check one public clip:
-
-```bash
-URL=https://media.divine.video/<sha256>
-curl -sI -A 'GPTBot/1.3' "$URL" | head -1        # 403
-curl -sI -A 'Googlebot-Video/1.0' "$URL" | head -1  # 200
-curl -sI -A 'Mozilla/5.0' "$URL" | head -1       # 200
-```
-
 ## Diff git against the active version
 
 Read-only. Uses the read-only Fastly credential namespace and exits `1` when
