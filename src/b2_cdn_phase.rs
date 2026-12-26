@@ -440,11 +440,16 @@ pub(crate) fn record_physical(hash: &str, epoch: &str, outcome: Physical) -> Res
 ///
 /// Avoiding a second edge KV read after writing the phase record prevents a
 /// stale-read `Pending` lookup from leaving `final_queued: false` after the
-/// intent was enqueued. The intent is prepared first (never cleared by drain),
-/// the phase CAS lands with `final_queued: true`, and the intent is committed
-/// last. If preparing the intent fails, the physical outcome is still recorded
-/// with `final_queued: false` so `ensure_final_intent_by_stage` can repair it
-/// on retry without replaying the physical wave.
+/// intent was enqueued. The `Phase::Final` intent is durably committed *before*
+/// `final_queued: true` is written, so a crash or commit failure can never
+/// strand `final_queued: true` without a committed intent. If enqueueing fails,
+/// the physical outcome is still recorded with `final_queued: false` so
+/// `ensure_final_intent_by_stage` repairs the gap on retry without replaying
+/// the physical wave. When the previous state was already `final_acked` (for
+/// example, a retry after an acknowledged `Failed` wave), we first clear
+/// `final_acked` with `final_queued: false` so a concurrent drain cannot clear
+/// a new intent under the stale `final_acked: true` flag, and let
+/// `ensure_final_intent_by_stage` enqueue the fresh intent.
 ///
 /// Returns `Ok(true)` when a `Phase::Final` intent was durably committed and
 /// `final_queued: true` was written for this epoch.
@@ -501,26 +506,50 @@ pub(crate) fn record_physical_with_final_intent(
         return Ok(false);
     }
 
-    let prepared = match crate::b2_cdn_purge::prepare_final(&hash) {
-        Ok(token) => token,
-        Err(enqueue_error) => {
-            if !unchanged {
-                let fallback = Record {
-                    physical: outcome,
-                    final_queued: false,
-                    final_acked: false,
-                    updated_at: now(),
-                    ..observed.record
-                };
-                let _ = store
-                    .build_insert()
-                    .mode(InsertMode::Overwrite)
-                    .if_generation_match(observed.generation)
-                    .execute(&key, encode(&fallback));
-            }
-            return Err(intent(enqueue_error));
+    if observed.record.final_acked {
+        // Previous state was already acknowledged (e.g. Failed -> Absent).
+        // Clear `final_acked` first so a concurrent drain cannot clear a newly
+        // committed intent under the old `final_acked: true` flag; the caller's
+        // `ensure_final_intent_by_stage` (or next retry) will queue the intent.
+        let reset = Record {
+            physical: outcome,
+            final_queued: false,
+            final_acked: false,
+            updated_at: now(),
+            ..observed.record
+        };
+        return match store
+            .build_insert()
+            .mode(InsertMode::Overwrite)
+            .if_generation_match(observed.generation)
+            .execute(&key, encode(&reset))
+        {
+            Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+            Err(_) => Err(record(BlossomError::MetadataError(
+                "B2 CDN phase unavailable".into(),
+            ))),
+        };
+    }
+
+    if let Err(enqueue_error) =
+        crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final)
+    {
+        if !unchanged {
+            let fallback = Record {
+                physical: outcome,
+                final_queued: false,
+                final_acked: false,
+                updated_at: now(),
+                ..observed.record
+            };
+            let _ = store
+                .build_insert()
+                .mode(InsertMode::Overwrite)
+                .if_generation_match(observed.generation)
+                .execute(&key, encode(&fallback));
         }
-    };
+        return Err(intent(enqueue_error));
+    }
 
     let updated = Record {
         physical: outcome,
@@ -535,26 +564,11 @@ pub(crate) fn record_physical_with_final_intent(
         .if_generation_match(observed.generation)
         .execute(&key, encode(&updated))
     {
-        Ok(()) => {}
-        Err(KVStoreError::ItemPreconditionFailed) => {
-            let _ = crate::b2_cdn_purge::discard_prepared(&store, &prepared);
-            return Ok(false);
-        }
-        Err(_) => {
-            let _ = crate::b2_cdn_purge::discard_prepared(&store, &prepared);
-            return Err(record(BlossomError::MetadataError(
-                "B2 CDN phase unavailable".into(),
-            )));
-        }
-    }
-
-    match crate::b2_cdn_purge::commit(&store, &prepared).map_err(intent)? {
-        crate::b2_cdn_purge::CommitOutcome::Committed => Ok(true),
-        crate::b2_cdn_purge::CommitOutcome::Superseded => Err(intent(
-            BlossomError::MetadataError(
-                "B2 CDN purge intent lost before commit; retry required".into(),
-            ),
-        )),
+        Ok(()) => Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(_) => Err(record(BlossomError::MetadataError(
+            "B2 CDN phase unavailable".into(),
+        ))),
     }
 }
 
@@ -1354,6 +1368,53 @@ mod tests {
             assert!(final_queued(&hash).unwrap());
             let PurgeTokenState::Ready(token) = purge_token(&hash).unwrap() else {
                 panic!("expected Ready purge token after crash-gap repair");
+            };
+            assert!(mark_final_purged_observed(&store, &token).unwrap());
+            assert!(complete_ready(&hash).unwrap());
+
+            for key in store
+                .build_list()
+                .limit(100)
+                .prefix("b2-cdn-purge:")
+                .execute()
+                .unwrap()
+                .keys()
+            {
+                let _ = store.build_delete().execute(key);
+            }
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn commit_failure_leaves_final_queued_false_and_recovers_on_retry() {
+            reset_all();
+            let store = store();
+            let hash = "fd".repeat(32);
+            let epoch = begin_erase(&hash).unwrap();
+
+            // Inject a commit failure after begin_phase succeeds: final_queued
+            // must stay false so retry can enqueue and acknowledge cleanly.
+            crate::b2_cdn_purge::fail_commit_for_test(true);
+            let result = record_physical_with_final_intent(&hash, &epoch, Physical::Absent);
+            crate::b2_cdn_purge::fail_commit_for_test(false);
+
+            assert!(matches!(
+                result,
+                Err((crate::storage::VanishFinishStage::FinalIntent, _))
+            ));
+            assert!(physical_absent(&hash).unwrap());
+            assert!(
+                !final_queued(&hash).unwrap(),
+                "failed commit must never leave final_queued=true"
+            );
+            assert!(!needs_physical(&hash).unwrap());
+
+            // Retry enqueues a committed intent, marks final_queued=true, and acks.
+            assert!(ensure_final_intent_by_stage(&hash).unwrap());
+            assert!(final_queued(&hash).unwrap());
+            let PurgeTokenState::Ready(token) = purge_token(&hash).unwrap() else {
+                panic!("expected Ready purge token after commit-failure retry");
             };
             assert!(mark_final_purged_observed(&store, &token).unwrap());
             assert!(complete_ready(&hash).unwrap());

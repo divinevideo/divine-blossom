@@ -434,6 +434,7 @@ pub(crate) fn begin_phase(hash: &str, phase: Phase) -> Result<Token> {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_ENQUEUE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COMMIT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make every [`enqueue`] on this thread fail until reset, so fixtures can
@@ -443,32 +444,11 @@ pub(crate) fn fail_enqueue_for_test(fail: bool) {
     FAIL_ENQUEUE_FOR_TEST.with(|flag| flag.set(fail));
 }
 
-/// Begin a `Phase::Final` intent in `Prepared` state so the caller can
-/// atomically CAS-update `b2-cdn-phase` with `final_queued: true` before
-/// committing the intent.
-pub(crate) fn prepare_final(hash: &str) -> Result<Token> {
-    #[cfg(test)]
-    if FAIL_ENQUEUE_FOR_TEST.with(std::cell::Cell::get) {
-        return Err(BlossomError::MetadataError(
-            "B2 CDN purge intent unavailable".into(),
-        ));
-    }
-    begin_phase(hash, Phase::Final)
-}
-
-/// Clear a `Prepared` intent that the caller abandoned because its phase CAS
-/// did not land. Only clears the exact prepared generation owned by `token`.
-pub(crate) fn discard_prepared(store: &KVStore, token: &Token) -> Result<bool> {
-    let Some(snapshot) = lookup(store, &token.key)? else {
-        return Ok(false);
-    };
-    if snapshot.generation != token.generation
-        || snapshot.record.attempt != token.attempt
-        || snapshot.record.state != RecordState::Prepared
-    {
-        return Ok(false);
-    }
-    complete_observed(store, &snapshot)
+/// Make [`commit`] on this thread fail until reset, so tests can exercise a
+/// commit failure after `begin_phase` succeeded.
+#[cfg(test)]
+pub(crate) fn fail_commit_for_test(fail: bool) {
+    FAIL_COMMIT_FOR_TEST.with(|flag| flag.set(fail));
 }
 
 /// Begin and commit an intent in one step for a caller that already persisted
@@ -499,6 +479,12 @@ pub(crate) fn enqueue(hash: &str, phase: Phase) -> Result<Token> {
 /// Returns [`CommitOutcome::Superseded`] when the record is gone or is no longer
 /// this attempt. A later writer's intent is never touched.
 pub(crate) fn commit(store: &KVStore, token: &Token) -> Result<CommitOutcome> {
+    #[cfg(test)]
+    if FAIL_COMMIT_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(BlossomError::MetadataError(
+            "B2 CDN purge commit unavailable".into(),
+        ));
+    }
     let Some(snapshot) = lookup(store, &token.key)? else {
         return Ok(CommitOutcome::Superseded);
     };
@@ -841,9 +827,15 @@ fn drain(
                             Ok(crate::b2_cdn_phase::PurgeTokenState::Pending) => {
                                 // The phase record still reads Pending (for
                                 // example, edge KV lag while a physical wave's
-                                // Absent/Failed transition propagates). Leave
-                                // the intent pending so a later pass purges
-                                // and acknowledges it once visible.
+                                // Absent/Failed transition propagates, or a
+                                // retry wave after Failed with remaining
+                                // versions). Evict cached bytes now so warm
+                                // outer-CDN copies do not keep serving, and
+                                // retain the intent until a non-Pending phase
+                                // state can be acknowledged.
+                                if purge(&[snapshot.hash.clone()]).is_err() {
+                                    outcome.errors += 1;
+                                }
                                 outcome.pending += 1;
                                 continue;
                             }
@@ -1927,6 +1919,7 @@ mod tests {
         #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
         fn final_drain_keeps_intent_pending_while_phase_reads_pending() {
             use crate::b2_cdn_phase::{self, Physical};
+            use std::cell::Cell;
             let store = store();
             reset_all(&store);
             let hash = "bb".repeat(32);
@@ -1934,18 +1927,32 @@ mod tests {
                 .build_delete()
                 .execute(&format!("b2-cdn-phase:v1:{hash}"));
 
-            // Phase is still Pending (e.g. cross-POP KV propagation lag) while a
-            // Committed Phase::Final intent is already visible. Drain must keep
-            // the intent pending rather than clearing it without acknowledging.
+            // Phase is still Pending (e.g. cross-POP KV propagation lag, or a
+            // Failed wave whose retry wave returned Pending) while a Committed
+            // Phase::Final intent is already visible. Drain must still evict
+            // cached bytes, count purge errors, and retain the intent rather
+            // than clearing it without acknowledging.
             let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
             let token = begin_phase(&hash, Phase::Final).unwrap();
             commit(&store, &token).unwrap();
 
-            let first = drain(&store, 2, purge_ok).unwrap();
+            let purge_calls = Cell::new(0u32);
+            let counting_purge = |_: &[String]| -> Result<()> {
+                purge_calls.set(purge_calls.get() + 1);
+                Ok(())
+            };
+            let first = drain(&store, 2, counting_purge).unwrap();
+            assert_eq!(purge_calls.get(), 1, "Pending phase must still evict cached bytes");
             assert_eq!(first.result, 0);
             assert_eq!(first.pending, 1);
             assert_eq!(first.errors, 0);
             assert!(!b2_cdn_phase::final_acked(&hash).unwrap());
+
+            // A failing purge under Pending counts the error and retains the intent.
+            let failed = drain(&store, 2, purge_fail).unwrap();
+            assert_eq!(failed.result, 0);
+            assert_eq!(failed.pending, 1);
+            assert_eq!(failed.errors, 1);
 
             // Once the phase record propagates to Absent + final_queued, drain
             // acknowledges and clears on the next pass.
