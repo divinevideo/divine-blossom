@@ -1202,8 +1202,8 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         // must leave the account pending without an error. The same loss in a
         // call that ran no physical wave is still an error.
         let owner = "f".repeat(64);
-        let (erased, untouched) = (hash(), "e".repeat(64));
-        for blob in [&erased, &untouched] {
+        let (erased, untouched, third) = (hash(), "e".repeat(64), "d".repeat(64));
+        for blob in [&erased, &untouched, &third] {
             crate::metadata::add_to_user_list(&owner, blob).unwrap();
         }
         // An open phase keeps kv_origin_read_token unspent, so the wave fits.
@@ -1222,10 +1222,10 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         let physical = vanish("vanish-list-failure-physical", true);
         assert!(b2_cdn_phase::physical_absent(&erased).unwrap());
         assert_eq!(physical.errors, 0);
-        assert_eq!(physical.pending, 2);
+        assert_eq!(physical.pending, 3);
         assert_eq!(physical.list_reorder_deferred, 1);
         assert!(!physical.vanished());
-        assert_eq!(list(), vec![erased.clone(), untouched.clone()]);
+        assert_eq!(list(), vec![erased.clone(), untouched.clone(), third.clone()]);
 
         let no_wave = vanish("vanish-list-failure-no-wave", true);
         assert_eq!(no_wave.errors, 1);
@@ -1233,9 +1233,193 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         assert_eq!(no_wave.list_reorder_deferred, 0);
 
         let recovered = vanish("vanish-list-recovered", false);
+        assert!(b2_cdn_phase::physical_absent(&untouched).unwrap());
+        assert!(!b2_cdn_phase::physical_absent(&third).unwrap());
         assert_eq!(recovered.errors, 0);
-        assert_eq!(recovered.pending, 2);
-        assert_eq!(list(), vec![untouched, erased]);
+        assert_eq!(recovered.pending, 3);
+        assert_eq!(list(), vec![third, erased, untouched]);
+        return;
+    }
+
+    if mode == "vanish-b2-replica-batch-finalize-complete-ready" {
+        let store = crate::metadata::open_store().unwrap();
+        let make_hash = |prefix: &str, idx: usize| format!("{prefix}{idx:062x}");
+        let seed_blob = |owner: &str, blob_hash: &str| {
+            let meta = serde_json::from_value(serde_json::json!({
+                "sha256": blob_hash,
+                "size": 9,
+                "type": "video/mp4",
+                "uploaded": "2026-01-01T00:00:00Z",
+                "owner": owner,
+                "status": "active"
+            }))
+            .unwrap();
+            put_blob_metadata(&meta).unwrap();
+            crate::metadata::add_to_user_list(owner, blob_hash).unwrap();
+        };
+        let mark_complete_ready = |blob_hash: &str| {
+            let epoch = b2_cdn_phase::begin_erase(blob_hash).unwrap();
+            b2_cdn_phase::record_physical(blob_hash, &epoch, b2_cdn_phase::Physical::Absent)
+                .unwrap();
+            b2_cdn_phase::ensure_final_intent(blob_hash).unwrap();
+            assert!(b2_cdn_phase::mark_final_purged(&store, blob_hash, &epoch).unwrap());
+            assert!(storage::vanish_complete(blob_hash));
+        };
+
+        // 1. Account with more complete_ready blobs than the per-call KV-only
+        // cap batch-finalizes up to the cap in call 1 and finishes in call 2,
+        // with zero physical storage requests.
+        let owner_a = "1".repeat(64);
+        let cap = crate::VANISH_PHASED_KV_ONLY_WAVES_PER_EXECUTION;
+        let overflow = 2usize;
+        for idx in 0..(cap + overflow) {
+            let blob_hash = make_hash("aa", idx);
+            seed_blob(&owner_a, &blob_hash);
+            mark_complete_ready(&blob_hash);
+        }
+
+        let mut exec_a1 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-complete-ready-1", || {
+            exec_a1 = Some(crate::execute_vanish(&owner_a));
+        });
+        let exec_a1 = exec_a1.unwrap();
+        assert_eq!(exec_a1.fully_deleted, cap as u32);
+        assert_eq!(exec_a1.errors, 0);
+        assert_eq!(exec_a1.pending, overflow as u32);
+        assert!(!exec_a1.vanished());
+
+        let mut exec_a2 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-complete-ready-2", || {
+            exec_a2 = Some(crate::execute_vanish(&owner_a));
+        });
+        let exec_a2 = exec_a2.unwrap();
+        assert_eq!(exec_a2.fully_deleted, overflow as u32);
+        assert_eq!(exec_a2.errors, 0);
+        assert_eq!(exec_a2.pending, 0);
+        assert!(exec_a2.vanished());
+
+        // 2. Mixed list: an un-acked already-absent blob at index 0 does not
+        // block finalizing subsequent complete_ready blobs, and the call stops
+        // before the 5-secret B2 physical wave so the trailing list commit keeps
+        // kv_origin_read_token available. Call 2 then runs at most one physical
+        // wave and leaves the second physical blob untouched.
+        let owner_b = "2".repeat(64);
+        let unacked = make_hash("bb", 0);
+        let ready_1 = make_hash("bb", 1);
+        let ready_2 = make_hash("bb", 2);
+        let phys_1 = make_hash("bb", 3);
+        let phys_2 = make_hash("bb", 4);
+        for blob in [&unacked, &ready_1, &ready_2, &phys_1, &phys_2] {
+            seed_blob(&owner_b, blob);
+        }
+        let unacked_epoch = b2_cdn_phase::begin_erase(&unacked).unwrap();
+        b2_cdn_phase::record_physical(&unacked, &unacked_epoch, b2_cdn_phase::Physical::Absent)
+            .unwrap();
+        b2_cdn_phase::ensure_final_intent(&unacked).unwrap();
+        mark_complete_ready(&ready_1);
+        mark_complete_ready(&ready_2);
+        b2_cdn_phase::begin_erase(&phys_1).unwrap();
+        b2_cdn_phase::begin_erase(&phys_2).unwrap();
+
+        let mut exec_b1 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-mixed-1", || {
+            exec_b1 = Some(crate::execute_vanish(&owner_b));
+        });
+        let exec_b1 = exec_b1.unwrap();
+        assert_eq!(exec_b1.fully_deleted, 2);
+        assert_eq!(exec_b1.errors, 0);
+        assert_eq!(exec_b1.pending, 3);
+        assert!(!exec_b1.vanished());
+        assert!(!b2_cdn_phase::physical_absent(&phys_1).unwrap());
+        assert!(!b2_cdn_phase::physical_absent(&phys_2).unwrap());
+        assert_eq!(
+            crate::metadata::get_user_blobs(&owner_b).unwrap(),
+            vec![phys_1.clone(), phys_2.clone(), unacked.clone()]
+        );
+
+        let mut exec_b2 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-mixed-2", || {
+            exec_b2 = Some(crate::execute_vanish(&owner_b));
+        });
+        let exec_b2 = exec_b2.unwrap();
+        assert_eq!(exec_b2.fully_deleted, 0);
+        assert_eq!(exec_b2.errors, 0);
+        assert_eq!(exec_b2.pending, 3);
+        assert!(!exec_b2.vanished());
+        assert!(b2_cdn_phase::physical_absent(&phys_1).unwrap());
+        assert!(!b2_cdn_phase::physical_absent(&phys_2).unwrap());
+        assert_eq!(
+            crate::metadata::get_user_blobs(&owner_b).unwrap(),
+            vec![phys_2, unacked, phys_1]
+        );
+
+        // 3. Mixed list with a failing list write still leaves
+        // kv_origin_read_token readable (the 5-secret B2 wave did not run
+        // ahead of committing the finalizations).
+        let owner_c = "3".repeat(64);
+        let c_ready_1 = make_hash("cc", 0);
+        let c_ready_2 = make_hash("cc", 1);
+        let c_phys = make_hash("cc", 2);
+        for blob in [&c_ready_1, &c_ready_2, &c_phys] {
+            seed_blob(&owner_c, blob);
+        }
+        mark_complete_ready(&c_ready_1);
+        mark_complete_ready(&c_ready_2);
+        b2_cdn_phase::begin_erase(&c_phys).unwrap();
+
+        let mut exec_c = None;
+        let mut can_read_origin_after_mixed_fail = false;
+        crate::delete_policy::fail_vanish_list_update_for_test(true);
+        crate::request_bindings::metered_scoped("vanish-batch-mixed-list-fail", || {
+            exec_c = Some(crate::execute_vanish(&owner_c));
+            can_read_origin_after_mixed_fail =
+                crate::request_bindings::can_read_secret("kv_origin_read_token");
+        });
+        crate::delete_policy::fail_vanish_list_update_for_test(false);
+        let exec_c = exec_c.unwrap();
+        assert!(can_read_origin_after_mixed_fail);
+        assert!(!b2_cdn_phase::physical_absent(&c_phys).unwrap());
+        assert_eq!(exec_c.fully_deleted, 0);
+        assert_eq!(exec_c.errors, 2);
+        assert_eq!(exec_c.error_stages.list_update, 2);
+
+        // 4. A stuck copying parent gate at index 0 spends kv_origin_read_token
+        // when trying to open its phase, but stopping without rotating the
+        // erasable blob behind it lets call 2 erase the erasable blob instead
+        // of starving it permanently.
+        let owner_d = "4".repeat(64);
+        let stuck_copying = make_hash("dd", 0);
+        let erasable = make_hash("dd", 1);
+        for blob in [&stuck_copying, &erasable] {
+            seed_blob(&owner_d, blob);
+        }
+        crate::parent_gate::archive_claim(&stuck_copying, &"1".repeat(32)).unwrap();
+        b2_cdn_phase::begin_erase(&erasable).unwrap();
+
+        let mut exec_d1 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-stuck-plus-erasable-1", || {
+            exec_d1 = Some(crate::execute_vanish(&owner_d));
+        });
+        let exec_d1 = exec_d1.unwrap();
+        assert_eq!(exec_d1.errors, 1);
+        assert_eq!(exec_d1.error_stages.phase_begin, 1);
+        assert!(!b2_cdn_phase::physical_absent(&erasable).unwrap());
+        assert_eq!(
+            crate::metadata::get_user_blobs(&owner_d).unwrap(),
+            vec![erasable.clone(), stuck_copying.clone()]
+        );
+
+        let mut exec_d2 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-stuck-plus-erasable-2", || {
+            exec_d2 = Some(crate::execute_vanish(&owner_d));
+        });
+        let exec_d2 = exec_d2.unwrap();
+        assert_eq!(exec_d2.errors, 0);
+        assert!(b2_cdn_phase::physical_absent(&erasable).unwrap());
+        assert_eq!(
+            crate::metadata::get_user_blobs(&owner_d).unwrap(),
+            vec![stuck_copying, erasable]
+        );
         return;
     }
 

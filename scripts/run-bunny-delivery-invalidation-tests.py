@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -105,28 +106,41 @@ class Provider(BaseHTTPRequestHandler):
         if parsed.path == "/b2api/v4/b2_list_file_versions":
             assert self.headers.get("Host") == B2_HOST
             assert self.headers.get("Authorization") == "synthetic-b2-token"
+            with self.server.lock:
+                self.server.storage_requests[self.server.meter[-1][0]] += 1
             return self.reply(200, {"files": [], "nextFileName": None, "nextFileId": None})
         if parsed.query == "delete":
-            xml = f"<DeleteResult><Deleted><Key>{HASH}</Key></Deleted></DeleteResult>".encode()
+            with self.server.lock:
+                self.server.storage_requests[self.server.meter[-1][0]] += 1
+            keys = re.findall(r"<Key>([^<]+)</Key>", raw.decode(errors="ignore")) or [HASH]
+            deleted = "".join(f"<Deleted><Key>{key}</Key></Deleted>" for key in keys)
+            xml = f"<DeleteResult>{deleted}</DeleteResult>".encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/xml")
             self.send_header("Content-Length", str(len(xml)))
             self.end_headers()
             return self.wfile.write(xml)
         if parsed.path == "/delete-blobs":
+            with self.server.lock:
+                self.server.storage_requests[self.server.meter[-1][0]] += 1
+            try:
+                hashes = json.loads(raw.decode()).get("hashes") or [HASH]
+            except (ValueError, AttributeError):
+                hashes = [HASH]
             return self.reply(
                 200,
                 {
                     "status": "completed",
                     "results": [
                         {
-                            "hash": HASH,
+                            "hash": item,
                             "status": "completed",
                             "main_deleted_or_absent": True,
                             "private_family": "absent",
                             "bounded_progress": False,
                             "failures": [],
                         }
+                        for item in hashes
                     ],
                 },
             )
@@ -220,6 +234,7 @@ def run_case(mode):
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         server.lock = threading.Lock()
         server.meter = [["setup", 0]]
+        server.storage_requests = Counter()
         server.errors = []
         server.bunny_counts = Counter()
         server.fastly_services = Counter()
@@ -243,6 +258,7 @@ def run_case(mode):
             "vanish-b2-replica-admin-auth-budget",
             "vanish-b2-replica-final-intent-failure",
             "vanish-b2-replica-list-reorder-failure",
+            "vanish-b2-replica-batch-finalize-complete-ready",
             "webhook-admin-moderate",
         ):
             server.origin_retained_zones = f"{PRIMARY_HOST},{ALIAS_HOST}"
@@ -385,6 +401,7 @@ def run_case(mode):
                     "vanish-b2-replica-admin-auth-budget",
                     "vanish-b2-replica-final-intent-failure",
                     "vanish-b2-replica-list-reorder-failure",
+                    "vanish-b2-replica-batch-finalize-complete-ready",
                 ):
                     configuration = {
                         "fixture_delivery_mode": mode,
@@ -538,6 +555,14 @@ def run_case(mode):
                 ):
                     assert server.bunny_counts == {PRIMARY_HOST: 2, ALIAS_HOST: 2}, server.bunny_counts
                     assert server.fastly_services == dict.fromkeys(FASTLY_SERVICES, 2), server.fastly_services
+                elif mode == "vanish-b2-replica-batch-finalize-complete-ready":
+                    assert server.storage_requests["vanish-batch-complete-ready-1"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-complete-ready-2"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-1"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-2"] > 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-mixed-list-fail"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-stuck-plus-erasable-1"] == 0, server.storage_requests
+                    assert server.storage_requests["vanish-batch-stuck-plus-erasable-2"] > 0, server.storage_requests
                 print(f"PASS {mode}: bunny={dict(server.bunny_counts)} fastly={dict(server.fastly_services)}")
         finally:
             server.shutdown()
@@ -563,6 +588,7 @@ if __name__ == "__main__":
         "vanish-b2-replica-admin-auth-budget",
         "vanish-b2-replica-final-intent-failure",
         "vanish-b2-replica-list-reorder-failure",
+        "vanish-b2-replica-batch-finalize-complete-ready",
         "vanish-cold-pop-pilot-rollback-blocks-completion",
         "bunny-retry-clears-on-target-error",
         "webhook-admin-moderate",
