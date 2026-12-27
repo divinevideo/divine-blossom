@@ -109,6 +109,9 @@ GROUPS = {
         ("run-media-origin-tests.py", {}),
         ("run-hls-alias-tests.py", {}),
         ("run-media-processing-policy-tests.py", {}),
+        # Finished compilations register without a transcript job, even when moderation
+        # asks for the transcript; ordinary uploads keep theirs.
+        ("run-compiler-output-tests.py", {}),
         # The internal status read reveals exact moderation state only to its own token.
         ("run-media-status-tests.py", {}),
         ("run-bunny-delivery-invalidation-tests.py", {}),

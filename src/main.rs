@@ -12,6 +12,7 @@ mod bunny_publish;
 mod bunny_ready;
 mod camera_proof;
 mod canary;
+mod compiler_output;
 mod playback_cache;
 mod delete_policy;
 mod hls_cache;
@@ -2167,6 +2168,11 @@ fn serve_transcript_by_hash(
             add_cors_headers(&mut resp);
             Ok(resp)
         }
+        // Moderation reads this URL for every upload it scans, so a miss must
+        // not start the job that registration skipped.
+        Err(BlossomError::NotFound(_)) if compiler_output::needs_no_transcript(&metadata) => Err(
+            BlossomError::NotFound("No transcript is made for this media".into()),
+        ),
         Err(BlossomError::NotFound(_)) if can_trigger => {
             // Transcript does not exist yet. Trigger transcription if needed.
             match decide_transcript_fetch_action(
@@ -2365,6 +2371,9 @@ fn handle_head_transcript_by_hash(hash: &str) -> Result<Response> {
             add_cors_headers(&mut resp);
             Ok(resp)
         }
+        Err(BlossomError::NotFound(_)) if compiler_output::needs_no_transcript(&metadata) => Err(
+            BlossomError::NotFound("No transcript is made for this media".into()),
+        ),
         Err(BlossomError::NotFound(_)) => match decide_transcript_fetch_action(
             metadata.transcript_status,
             metadata.transcript_last_attempt_at.as_deref(),
@@ -4215,6 +4224,9 @@ fn eagerly_trigger_transcription_if_needed(
                 "[VTT] Failed to eagerly trigger transcription for {}: {}",
                 hash, error
             );
+            if transcript_status.is_none() {
+                compiler_output::record_transcript_wanted(hash);
+            }
         }
     }
 }
@@ -4758,6 +4770,7 @@ fn publish_upload_service_upload_with_policy(
     // Last check before refs and derivative work. A completion that carried no
     // hash reaches here without the pre-proxy check if no session hash was recorded.
     let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
+    let from_compiler = compiler_output::is_signed_for(&auth, &hash);
 
     let auth_event_json = serde_json::to_string(&auth).unwrap_or_default();
 
@@ -4874,6 +4887,10 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
         }
+        if !from_compiler && compiler_output::needs_no_transcript(&metadata) {
+            // Someone else has this compilation too, so it now gets a transcript.
+            metadata.transcript_status = Some(TranscriptStatus::Pending);
+        }
         if let Some(sync) = transcode_overlay_sync {
             crate::metadata::sync_upload_transcode_state(
                 &hash,
@@ -4885,12 +4902,14 @@ fn publish_upload_service_upload_with_policy(
         } else {
             put_blob_metadata(&metadata)?;
         }
-        eagerly_trigger_transcription_if_needed(
-            &hash,
-            &auth.pubkey,
-            &metadata.mime_type,
-            metadata.transcript_status,
-        );
+        if !from_compiler {
+            eagerly_trigger_transcription_if_needed(
+                &hash,
+                &auth.pubkey,
+                &metadata.mime_type,
+                metadata.transcript_status,
+            );
+        }
         let descriptor = metadata.to_descriptor(&base_url);
         let mut resp = json_response(StatusCode::OK, &descriptor);
         add_cors_headers(&mut resp);
@@ -4930,7 +4949,7 @@ fn publish_upload_service_upload_with_policy(
         transcode_terminal,
         transcode_generation: None,
         dim: dim.clone(),
-        transcript_status: if is_transcribable_mime_type(&content_type) {
+        transcript_status: if is_transcribable_mime_type(&content_type) && !from_compiler {
             if transcript_error_code.is_some() {
                 Some(TranscriptStatus::Failed)
             } else {
@@ -4980,12 +4999,14 @@ fn publish_upload_service_upload_with_policy(
     if is_video_mime_type(&content_type) {
         trigger_moderation_scan(&hash, &auth.pubkey);
     }
-    eagerly_trigger_transcription_if_needed(
-        &hash,
-        &auth.pubkey,
-        &content_type,
-        metadata.transcript_status,
-    );
+    if !from_compiler {
+        eagerly_trigger_transcription_if_needed(
+            &hash,
+            &auth.pubkey,
+            &content_type,
+            metadata.transcript_status,
+        );
+    }
 
     let descriptor = metadata.to_descriptor(&base_url);
     let mut resp = json_response(new_blob_status, &descriptor);
@@ -5169,6 +5190,18 @@ fn resumable_duplicate(
         get_blob_metadata(&hash)?
     };
     let payload = if let Some(metadata) = metadata {
+        // This upload stops here, so nothing later would start the transcript
+        // its uploader expects if the compiler registered the bytes without one.
+        if !compiler_output::is_compiler(uploader)
+            && compiler_output::needs_no_transcript(&metadata)
+        {
+            eagerly_trigger_transcription_if_needed(
+                &hash,
+                uploader,
+                &metadata.mime_type,
+                metadata.transcript_status,
+            );
+        }
         serde_json::json!({"error": "Blob already exists", "descriptor": metadata.to_descriptor(base_url)})
     } else {
         serde_json::json!({"error": "Blob already exists", "sha256": hash})
@@ -11539,3 +11572,7 @@ mod media_status_tests;
 #[cfg(test)]
 #[path = "bunny_edge_purge_tests.rs"]
 mod bunny_edge_purge_tests;
+
+#[cfg(test)]
+#[path = "compiler_output_tests.rs"]
+mod compiler_output_tests;
