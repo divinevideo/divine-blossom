@@ -3,10 +3,18 @@ use super::*;
 use base64::Engine;
 use k256::schnorr::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 
+/// Secret key that signs `upload_request(true)`.
+const UPLOAD_REQUEST_KEY: [u8; 32] = [7u8; 32];
+
 /// Pubkey that signs `upload_request(true)`.
 pub(super) fn upload_request_pubkey() -> String {
+    pubkey_of(&UPLOAD_REQUEST_KEY)
+}
+
+/// Pubkey of a synthetic secret key.
+pub(super) fn pubkey_of(secret: &[u8; 32]) -> String {
     hex::encode(
-        SigningKey::from_bytes(&[7u8; 32])
+        SigningKey::from_bytes(secret)
             .unwrap()
             .verifying_key()
             .to_bytes(),
@@ -32,11 +40,20 @@ pub(super) fn upload_authorization(hash: Option<&str>) -> String {
 
 /// Signed `Nostr` authorization for `action` by `upload_request_pubkey()`.
 pub(super) fn signed_authorization(action: &str, hash: Option<&str>) -> String {
+    signed_authorization_by(&UPLOAD_REQUEST_KEY, action, hash)
+}
+
+/// Signed `Nostr` authorization for `action` by a chosen synthetic secret key.
+pub(super) fn signed_authorization_by(
+    secret: &[u8; 32],
+    action: &str,
+    hash: Option<&str>,
+) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
+    let key = SigningKey::from_bytes(secret).unwrap();
     let mut tags: Vec<Vec<String>> = vec![
         vec!["t".into(), action.into()],
         vec!["expiration".into(), (now + 300).to_string()],
@@ -404,9 +421,10 @@ fn canonical_upload_routing_contract() {
                 auth.clone(),
                 "https://media.divine.video".into(),
                 upload,
+                UploadServiceRoute::DirectPut {
+                    preserve_inline_dedupe: true,
+                },
                 true,
-                true,
-                StatusCode::CREATED,
             );
             if let Some(message) = expected_message {
                 let error = result.expect_err("hidden or deleted media must refuse attach");

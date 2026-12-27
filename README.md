@@ -126,6 +126,7 @@ Configuration is split across the Fastly config store (non-secret) and secret st
 | `b2_bucket_id` | Bucket ID for the approved-only B2 replica. |
 | `bunny_delivery_zones` | One or two comma-separated delivery hostnames that must be purged when B2 replica content is erased. |
 | `ENABLE_PHYSICAL_DELETE` | When `"true"`, creator-delete via `/admin/api/moderate` physically removes bytes from GCS and purges edge caches; when `"false"` (default), it flips status only. Admin DMCA via `/admin/api/delete` is always a soft-delete regardless of this flag. |
+| `compiler_output_pubkeys` | Comma-separated hex pubkeys (not `npub`) that divine-compiler signs its uploads with. A finished compilation registered through the resumable flow gets no automatic transcript when one of these keys signed for that exact file, and its `/<sha256>.vtt` answers 404 instead of starting one. An explicit subtitle job, an operator transcript backfill, or another person uploading the same bytes still produces a transcript. The moderation scan still runs, without transcript text to check. When the signing key is rotated, keep the old key listed, or its earlier outputs become ordinary again. Absent or unreadable means every upload is treated as ordinary. |
 | `REQUIRE_DERIVATIVE_STATUS_GENERATION` | Set to `"false"` only during rollback to a transcoder image that does not send derivative status `generation` values. Defaults to required once a blob has versioned derivative state. |
 
 ### Secret store (`blossom_secrets`)

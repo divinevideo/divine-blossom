@@ -63,6 +63,7 @@ language = "rust"
       funnelcake_api_url = "https://relay.divine.video"
       b2_replica_enabled = "false"
       camera_proof_check = "off"
+      compiler_output_pubkeys = ""
       b2_bucket_id = "YOUR_B2_BUCKET_ID"
       bunny_delivery_zones = "v-a.example.com,v-b.example.com"
 
