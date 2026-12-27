@@ -104,10 +104,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix="compiler-output-") as directory:
             config = write_manifest(
                 Path(directory), server.server_port, [*backends, "cloud_run_transcoder"])
-            run(config, 7, "compiler_output_tests", "--", "--skip", "unreachable_transcoder")
+            run(config, 8, "compiler_output_tests", "--", "--skip", "unreachable_transcoder")
         jobs = {path: Counter(digest[0] for sent, digest in server.jobs if sent == path)
                 for path, _ in server.jobs}
-        # Hashes 1-4 are compiler outputs nobody else uploaded. The others were
+        # Hashes 1-4 are compiler outputs nobody else uploaded, and f and 0 are
+        # ordinary media whose upload stopped at init. The others were
         # uploaded by someone else, or under a signature for a different file, and
         # are transcribed exactly once.
         assert jobs == {

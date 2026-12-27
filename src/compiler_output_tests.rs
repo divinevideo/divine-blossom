@@ -53,6 +53,17 @@ fn init(key: &[u8; 32], hash: &str) -> Response {
     )
 }
 
+/// Store a video that someone uploaded before the test began.
+fn store_earlier_upload(hash: &str, transcript_status: Option<&str>) {
+    let earlier: BlobMetadata = serde_json::from_value(serde_json::json!({
+        "sha256": hash, "size": 64, "type": "video/mp4",
+        "uploaded": "2026-01-01T00:00:00Z", "owner": pubkey_of(&SOMEONE),
+        "status": "active", "transcript_status": transcript_status
+    }))
+    .unwrap();
+    put_blob_metadata(&earlier).unwrap();
+}
+
 /// The moderation service reads this URL for every video it scans.
 fn transcript_status_code(hash: &str) -> StatusCode {
     let url = format!("https://media.divine.video/{hash}.vtt");
@@ -173,15 +184,21 @@ fn compiler_output_exemption_does_not_spread_to_media_uploaded_before() {
     // including on an older record that never had a transcript status.
     for (digit, transcript_status) in [("9", Some("pending")), ("c", None)] {
         let hash = digit.repeat(64);
-        let earlier: BlobMetadata = serde_json::from_value(serde_json::json!({
-            "sha256": hash, "size": 64, "type": "video/mp4",
-            "uploaded": "2026-01-01T00:00:00Z", "owner": pubkey_of(&SOMEONE),
-            "status": "active", "transcript_status": transcript_status
-        }))
-        .unwrap();
-        put_blob_metadata(&earlier).unwrap();
+        store_earlier_upload(&hash, transcript_status);
         assert_eq!(register(&COMPILER, &hash).get_status(), StatusCode::OK);
         assert_eq!(transcript_status_code(&hash), StatusCode::ACCEPTED);
+    }
+}
+
+#[test]
+#[ignore = "loopback fixtures; scripts/run-compiler-output-tests.py"]
+fn compiler_output_check_at_init_starts_nothing_for_ordinary_media() {
+    for (digit, transcript_status) in [("f", Some("pending")), ("0", None)] {
+        let hash = digit.repeat(64);
+        store_earlier_upload(&hash, transcript_status);
+        let before = stored(&hash).transcript_status;
+        assert_eq!(init(&SOMEONE, &hash).get_status(), StatusCode::CONFLICT);
+        assert_eq!(stored(&hash).transcript_status, before);
     }
 }
 
