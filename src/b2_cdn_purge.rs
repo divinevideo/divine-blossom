@@ -44,6 +44,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// queue can be inspected by the existing worker tooling.
 const PREFIX: &str = "b2-cdn-purge";
 const RECORD_PREFIX: &str = "b2-cdn-purge:v1:";
+/// Archived cleared intents: `b2-cdn-cleared:v1:{64 lowercase hex}:{32 lowercase hex}`.
+///
+/// Deliberately outside `PREFIX`: cleared records are retained as durable
+/// evidence, and keeping them under the active queue prefix would make every
+/// drain pass spend its scan budget on completed history.
+const CLEARED_PREFIX: &str = "b2-cdn-cleared";
+const CLEARED_RECORD_PREFIX: &str = "b2-cdn-cleared:v1:";
 /// Kept outside `PREFIX` so a cursor row is never mistaken for an intent.
 const CURSOR_KEY: &str = "b2-cdn-drain-cursor";
 const RECORD_VERSION: u64 = 1;
@@ -224,6 +231,18 @@ fn queue_key(hash: &str, attempt: &str) -> Option<String> {
 /// Split a queue key into `(hash, attempt)`. Anything else is not ours.
 fn queue_parts(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(RECORD_PREFIX)?;
+    let (hash, attempt) = rest.split_once(':')?;
+    (is_lower_hex_64(hash) && is_lower_hex(attempt, 32)).then_some((hash, attempt))
+}
+
+fn cleared_key(hash: &str, attempt: &str) -> Option<String> {
+    (is_lower_hex_64(hash) && is_lower_hex(attempt, 32))
+        .then(|| format!("{CLEARED_RECORD_PREFIX}{hash}:{attempt}"))
+}
+
+/// Split an archived cleared key into `(hash, attempt)`.
+fn cleared_parts(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(CLEARED_RECORD_PREFIX)?;
     let (hash, attempt) = rest.split_once(':')?;
     (is_lower_hex_64(hash) && is_lower_hex(attempt, 32)).then_some((hash, attempt))
 }
@@ -518,8 +537,32 @@ pub(crate) fn commit(store: &KVStore, token: &Token) -> Result<CommitOutcome> {
     }
 }
 
-/// Compare-and-swap clear. Fails closed when the record changed since the
-/// snapshot, so a record is never cleared at a generation it was not read at.
+/// Copy a verified `Cleared` record to `CLEARED_PREFIX` before removing its
+/// active queue key so durable evidence is preserved without accumulating under
+/// `PREFIX`.
+fn archive_cleared(store: &KVStore, snapshot: &Snapshot, cleared: &Record) -> Result<()> {
+    let archive_key = cleared_key(&snapshot.hash, &snapshot.record.attempt)
+        .ok_or_else(|| BlossomError::Internal("Invalid cleared archive key".into()))?;
+    crate::metadata::retry_throttled_write(|| {
+        store
+            .build_insert()
+            .mode(InsertMode::Overwrite)
+            .execute(&archive_key, encode(cleared))
+    })
+    .map_err(|_| BlossomError::MetadataError("B2 CDN purge archive unavailable".into()))?;
+    match crate::metadata::retry_throttled_write(|| store.build_delete().execute(&snapshot.key)) {
+        Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
+        Err(_) => Err(BlossomError::MetadataError(
+            "B2 CDN purge cleanup unavailable".into(),
+        )),
+    }
+}
+
+/// Compare-and-swap clear, then archive out of the active queue prefix. Fails
+/// closed when the record changed since the snapshot, so a record is never
+/// cleared at a generation it was not read at. If archiving fails transiently
+/// after the CAS clear lands, the `Cleared` record stays in place for a later
+/// drain pass to finish archiving without losing durable evidence.
 fn complete_observed(store: &KVStore, snapshot: &Snapshot) -> Result<bool> {
     let cleared = Record {
         cleared_at: Some(requested_at()),
@@ -534,7 +577,10 @@ fn complete_observed(store: &KVStore, snapshot: &Snapshot) -> Result<bool> {
             .execute(&snapshot.key, encode(&cleared))
     })
     {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            let _ = archive_cleared(store, snapshot, &cleared);
+            Ok(true)
+        }
         Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
         Err(_) => Err(BlossomError::MetadataError(
             "B2 CDN purge completion unavailable".into(),
@@ -736,8 +782,9 @@ fn save_cursor(store: &KVStore, value: Option<&str>) -> Result<()> {
 /// foreign, unknown and cleared records are skipped but never deleted, and they
 /// advance the cursor so they cannot starve records that sort after them.
 ///
-/// Cleared records are retained as durable evidence. Pruning them is an
-/// explicit operator action, not an automatic expiry.
+/// Cleared records are archived under `CLEARED_PREFIX` as durable evidence so
+/// they stay outside the active queue scan prefix; any legacy cleared records
+/// still under `PREFIX` are archived in bounded batches while scanning.
 fn drain(
     store: &KVStore,
     limit: usize,
@@ -745,17 +792,21 @@ fn drain(
 ) -> Result<DrainOutcome> {
     let mut outcome = DrainOutcome::default();
     // Resume at the persisted provider page and within-page key. This is what
-    // lets a drain skip retained cleared history without rescanning it from the
-    // start on every pass. A missing or malformed cursor fails closed rather
-    // than silently restarting.
+    // lets a drain skip retained history without rescanning it from the start
+    // on every pass. A missing or malformed cursor fails closed rather than
+    // silently restarting.
     let start = cursor(store)?;
     let mut page_token = start.page.clone();
     let after = start.after.clone();
     let mut processed = 0usize;
+    let mut archived = 0usize;
     let mut scanned = 0usize;
     let mut last_key: Option<String> = None;
-    // Bounded so one call cannot walk unbounded retained history.
-    const MAX_SCAN: usize = MAX_LIST_LIMIT as usize * 16;
+    // Bounded so one call cannot walk unbounded retained or foreign history
+    // and exceed the drain worker's HTTP timeout.
+    const MAX_SCAN: usize = MAX_LIST_LIMIT as usize * 4;
+    // Bounded so archiving legacy cleared records stays within one pass budget.
+    const MAX_ARCHIVE_PER_PASS: usize = 8;
 
     loop {
         let mut builder = store.build_list().limit(MAX_LIST_LIMIT).prefix(PREFIX);
@@ -801,7 +852,14 @@ fn drain(
                 continue;
             };
             match snapshot.record.state {
-                RecordState::Cleared => continue,
+                RecordState::Cleared => {
+                    if archived < MAX_ARCHIVE_PER_PASS
+                        && archive_cleared(store, &snapshot, &snapshot.record).is_ok()
+                    {
+                        archived += 1;
+                    }
+                    continue;
+                }
                 RecordState::Prepared => {
                     // Safe to purge, never safe to clear: the mutation may not
                     // have landed. Retain and report for operator attention.
@@ -1001,6 +1059,15 @@ mod tests {
         assert_eq!(queue_parts(&format!("b2-cdn-purge:v1:{HASH}")), None);
         assert_eq!(queue_parts("b2-cdn-drain-cursor"), None);
         assert_eq!(queue_parts(&format!("b2-cdn-purge:v2:{HASH}:{ATTEMPT}")), None);
+        let archived = cleared_key(HASH, ATTEMPT).unwrap();
+        assert_eq!(archived, format!("b2-cdn-cleared:v1:{HASH}:{ATTEMPT}"));
+        assert!(
+            !archived.starts_with(PREFIX),
+            "cleared archive {archived} must not match active queue prefix {PREFIX}"
+        );
+        assert_eq!(cleared_parts(&archived), Some((HASH, ATTEMPT)));
+        assert_eq!(cleared_parts(&format!("b2-cdn-purge:v1:{HASH}:{ATTEMPT}")), None);
+        assert_eq!(cleared_parts(&format!("b2-cdn-cleared:v2:{HASH}:{ATTEMPT}")), None);
     }
 
     #[test]
@@ -1212,6 +1279,21 @@ mod tests {
             lookup(store, &token.key).expect("lookup").expect("record present")
         }
 
+        fn archived_for(store: &KVStore, token: &Token) -> Record {
+            let key = cleared_key(&token.hash, &token.attempt).expect("cleared key");
+            let mut response = store
+                .build_lookup()
+                .execute(&key)
+                .expect("archived cleared record present");
+            let body = response.take_body_bytes();
+            let value = std::str::from_utf8(&body).expect("utf8 archived record");
+            let Parsed::Intent(record) = parse(value) else {
+                panic!("archived record failed to parse: {value}");
+            };
+            assert_eq!(record.attempt, token.attempt);
+            record
+        }
+
         /// Every outbox test shares one local KV file, so a pass must start
         /// from an empty queue. Drain counters are global, not per hash.
         fn reset_all(store: &KVStore) {
@@ -1274,11 +1356,13 @@ mod tests {
             let outcome = drain(&store, 2, purge_ok).unwrap();
             assert_eq!(outcome.result, 1);
             assert_eq!(outcome.errors, 0);
-            // Cleared records are retained as evidence, not deleted.
-            assert_eq!(
-                snapshot_for(&store, &token).record.state,
-                RecordState::Cleared
+            // Cleared records are archived outside the active queue prefix so
+            // durable evidence is retained without growing the scan prefix.
+            assert!(
+                lookup(&store, &token.key).unwrap().is_none(),
+                "cleared record must leave the active queue prefix"
             );
+            assert_eq!(archived_for(&store, &token).state, RecordState::Cleared);
             reset_all(&store);
         }
 
@@ -1303,10 +1387,8 @@ mod tests {
             // A later successful pass clears it. No age-based clearing.
             let outcome = drain(&store, 2, purge_ok).unwrap();
             assert_eq!(outcome.result, 1);
-            assert_eq!(
-                snapshot_for(&store, &token).record.state,
-                RecordState::Cleared
-            );
+            assert!(lookup(&store, &token.key).unwrap().is_none());
+            assert_eq!(archived_for(&store, &token).state, RecordState::Cleared);
             reset_all(&store);
         }
 
@@ -1335,14 +1417,10 @@ mod tests {
             assert_eq!(commit(&store, &second).unwrap(), CommitOutcome::Committed);
             let outcome = drain(&store, 2, purge_ok).unwrap();
             assert_eq!(outcome.result, 2);
-            assert_eq!(
-                snapshot_for(&store, &first).record.state,
-                RecordState::Cleared
-            );
-            assert_eq!(
-                snapshot_for(&store, &second).record.state,
-                RecordState::Cleared
-            );
+            assert!(lookup(&store, &first.key).unwrap().is_none());
+            assert!(lookup(&store, &second.key).unwrap().is_none());
+            assert_eq!(archived_for(&store, &first).state, RecordState::Cleared);
+            assert_eq!(archived_for(&store, &second).state, RecordState::Cleared);
             reset_all(&store);
         }
 
@@ -1447,10 +1525,8 @@ mod tests {
                 outcome.result >= 1,
                 "healthy record after foreign must drain"
             );
-            assert_eq!(
-                snapshot_for(&store, &token).record.state,
-                RecordState::Cleared
-            );
+            assert!(lookup(&store, &token.key).unwrap().is_none());
+            assert_eq!(archived_for(&store, &token).state, RecordState::Cleared);
             let mut response = store.build_lookup().execute(&foreign_key).unwrap();
             assert_eq!(
                 String::from_utf8(response.take_body_bytes()).unwrap(),
@@ -2006,10 +2082,8 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(drain(&store, 2, purge_ok).unwrap().result, 2);
-            assert_eq!(
-                snapshot_for(&store, &token).record.state,
-                RecordState::Cleared
-            );
+            assert!(lookup(&store, &token.key).unwrap().is_none());
+            assert_eq!(archived_for(&store, &token).state, RecordState::Cleared);
             assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
 
             let _ = store.build_delete().execute(&phase_key);
@@ -2070,13 +2144,51 @@ mod tests {
                 let extra = enqueue(&hash, Phase::Final).unwrap();
                 let outcome = drain(&store, 2, purge_ok).unwrap();
                 assert_eq!((outcome.result, outcome.pending, outcome.errors), (1, 0, 0));
-                assert_eq!(
-                    snapshot_for(&store, &extra).record.state,
-                    RecordState::Cleared
-                );
+                assert!(lookup(&store, &extra.key).unwrap().is_none());
+                assert_eq!(archived_for(&store, &extra).state, RecordState::Cleared);
                 assert!(b2_cdn_phase::final_acked(&hash).unwrap());
                 let _ = store.build_delete().execute(&phase_key);
             }
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn legacy_cleared_records_are_archived_out_of_active_queue_prefix() {
+            let store = store();
+            reset_all(&store);
+            let hash = "c5".repeat(32);
+            let attempt = "0123456789abcdef0123456789abcdef";
+            let active_key = queue_key(&hash, attempt).unwrap();
+            let legacy = Record {
+                attempt: attempt.into(),
+                phase: Phase::Single,
+                requested_at: 100,
+                committed_at: Some(101),
+                cleared_at: Some(102),
+                attempts: 0,
+                state: RecordState::Cleared,
+            };
+            store
+                .build_insert()
+                .mode(InsertMode::Overwrite)
+                .execute(&active_key, encode(&legacy))
+                .unwrap();
+
+            let outcome = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(outcome, DrainOutcome::default());
+            assert!(
+                lookup(&store, &active_key).unwrap().is_none(),
+                "legacy cleared record must be removed from active queue prefix"
+            );
+            let token = Token {
+                key: active_key,
+                hash,
+                attempt: attempt.into(),
+                generation: 0,
+            };
+            let archived = archived_for(&store, &token);
+            assert_eq!(archived, legacy);
             reset_all(&store);
         }
 
