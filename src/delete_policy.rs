@@ -377,17 +377,21 @@ fn handle_phased_creator_delete(
             physical.push(candidate.clone());
         }
     }
+    let mut final_intent_ensured: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     if !physical.is_empty() {
         match crate::storage::vanish_physical_secret_budget() {
             crate::storage::VanishPhysicalSecretBudget::Ready => {
                 let result = crate::storage::erase_vanish_batch(&physical);
                 for candidate in &physical {
-                    crate::storage::finish_vanish_phase(
+                    if crate::storage::finish_vanish_phase(
                         candidate,
                         &epochs[candidate],
                         &result.failed_hashes,
                         &result.remaining_hashes,
-                    )?;
+                    )? {
+                        final_intent_ensured.insert(candidate.to_lowercase());
+                    }
                 }
             }
             crate::storage::VanishPhysicalSecretBudget::DeferForKvOriginRetry => {
@@ -405,7 +409,9 @@ fn handle_phased_creator_delete(
     }
     // A crash after recording absence but before enqueue must remain retryable.
     for candidate in &hashes {
-        crate::b2_cdn_phase::ensure_final_intent(candidate)?;
+        if !final_intent_ensured.contains(&candidate.to_lowercase()) {
+            crate::b2_cdn_phase::ensure_final_intent(candidate)?;
+        }
     }
     if hashes.iter().any(|candidate| !crate::storage::vanish_complete(candidate)) {
         return Err(BlossomError::Conflict(

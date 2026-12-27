@@ -434,6 +434,7 @@ pub(crate) fn begin_phase(hash: &str, phase: Phase) -> Result<Token> {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_ENQUEUE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COMMIT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make every [`enqueue`] on this thread fail until reset, so fixtures can
@@ -441,6 +442,13 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) fn fail_enqueue_for_test(fail: bool) {
     FAIL_ENQUEUE_FOR_TEST.with(|flag| flag.set(fail));
+}
+
+/// Make [`commit`] on this thread fail until reset, so tests can exercise a
+/// commit failure after `begin_phase` succeeded.
+#[cfg(test)]
+pub(crate) fn fail_commit_for_test(fail: bool) {
+    FAIL_COMMIT_FOR_TEST.with(|flag| flag.set(fail));
 }
 
 /// Begin and commit an intent in one step for a caller that already persisted
@@ -471,6 +479,12 @@ pub(crate) fn enqueue(hash: &str, phase: Phase) -> Result<Token> {
 /// Returns [`CommitOutcome::Superseded`] when the record is gone or is no longer
 /// this attempt. A later writer's intent is never touched.
 pub(crate) fn commit(store: &KVStore, token: &Token) -> Result<CommitOutcome> {
+    #[cfg(test)]
+    if FAIL_COMMIT_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(BlossomError::MetadataError(
+            "B2 CDN purge commit unavailable".into(),
+        ));
+    }
     let Some(snapshot) = lookup(store, &token.key)? else {
         return Ok(CommitOutcome::Superseded);
     };
@@ -714,11 +728,13 @@ fn save_cursor(store: &KVStore, value: Option<&str>) -> Result<()> {
 
 /// Process at most `limit` outstanding intents starting after the saved cursor.
 ///
-/// Committed intents are purged then cleared. Prepared intents are purged as a
-/// precaution and retained: the mutation is unproven, so clearing them could
-/// hide a crash between intent and commit. Malformed, foreign, unknown and
-/// cleared records are skipped but never deleted, and they advance the cursor
-/// so they cannot starve records that sort after them.
+/// Committed intents are purged then cleared, except a final intent whose
+/// physical outcome is not visible yet: it is purged and kept, because clearing
+/// it would leave that outcome with no purge to acknowledge it. Prepared intents
+/// are purged as a precaution and retained: the mutation is unproven, so
+/// clearing them could hide a crash between intent and commit. Malformed,
+/// foreign, unknown and cleared records are skipped but never deleted, and they
+/// advance the cursor so they cannot starve records that sort after them.
 ///
 /// Cleared records are retained as durable evidence. Pruning them is an
 /// explicit operator action, not an automatic expiry.
@@ -809,7 +825,23 @@ fn drain(
                     // row after it. Contain it to this row.
                     let phase_token = if snapshot.record.phase == Phase::Final {
                         match crate::b2_cdn_phase::purge_token(&snapshot.hash) {
-                            Ok(token) => token,
+                            Ok(crate::b2_cdn_phase::PurgeTokenState::Ready(token)) => Some(token),
+                            Ok(crate::b2_cdn_phase::PurgeTokenState::Pending) => {
+                                // The phase record is not visible yet or still
+                                // reads Pending (for example, edge KV lag while
+                                // a physical wave's Absent/Failed transition
+                                // propagates, or a retry wave after Failed with
+                                // remaining versions). Evict cached bytes now so
+                                // warm outer-CDN copies do not keep serving, and
+                                // retain the intent until a non-Pending phase
+                                // state can be acknowledged.
+                                if purge(&[snapshot.hash.clone()]).is_err() {
+                                    outcome.errors += 1;
+                                }
+                                outcome.pending += 1;
+                                continue;
+                            }
+                            Ok(crate::b2_cdn_phase::PurgeTokenState::Acked) => None,
                             Err(_) => {
                                 // A malformed phase still owes a cache eviction:
                                 // cached bytes must leave even when the physical
@@ -1847,6 +1879,203 @@ mod tests {
             for phase in ["", "EARLY", "unknown"] {
                 assert!(ack(&token, phase).is_err(), "{phase}");
                 assert!(acknowledged(&store, &token, phase).is_err(), "{phase}");
+            }
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn record_physical_with_final_intent_drains_on_first_pass_without_ensure() {
+            use crate::b2_cdn_phase::{self, Physical};
+            let store = store();
+            reset_all(&store);
+            let hash = "bc".repeat(32);
+            let _ = store
+                .build_delete()
+                .execute(&format!("b2-cdn-phase:v1:{hash}"));
+
+            let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+            assert!(
+                b2_cdn_phase::record_physical_with_final_intent(&hash, &epoch, Physical::Absent)
+                    .unwrap()
+            );
+            assert!(b2_cdn_phase::final_queued(&hash).unwrap());
+            assert_eq!(plan_keys(&store).len(), 1);
+
+            // Without calling ensure_final_intent (simulating a stale edge KV
+            // read right after the physical wave), the first drain pass must
+            // acknowledge and clear the intent rather than returning saturated.
+            let outcome = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(outcome.result, 1);
+            assert_eq!(outcome.pending, 0);
+            assert_eq!(outcome.errors, 0);
+            assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store
+                .build_delete()
+                .execute(&format!("b2-cdn-phase:v1:{hash}"));
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn final_drain_keeps_intent_pending_while_phase_reads_pending() {
+            use crate::b2_cdn_phase::{self, Physical};
+            use std::cell::Cell;
+            let store = store();
+            reset_all(&store);
+            let hash = "bb".repeat(32);
+            let _ = store
+                .build_delete()
+                .execute(&format!("b2-cdn-phase:v1:{hash}"));
+
+            // Phase is still Pending (e.g. cross-POP KV propagation lag, or a
+            // Failed wave whose retry wave returned Pending) while a Committed
+            // Phase::Final intent is already visible. Drain must still evict
+            // cached bytes, count purge errors, and retain the intent rather
+            // than clearing it without acknowledging.
+            let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+            let token = begin_phase(&hash, Phase::Final).unwrap();
+            commit(&store, &token).unwrap();
+
+            let purge_calls = Cell::new(0u32);
+            let counting_purge = |_: &[String]| -> Result<()> {
+                purge_calls.set(purge_calls.get() + 1);
+                Ok(())
+            };
+            let first = drain(&store, 2, counting_purge).unwrap();
+            assert_eq!(purge_calls.get(), 1, "Pending phase must still evict cached bytes");
+            assert_eq!(first.result, 0);
+            assert_eq!(first.pending, 1);
+            assert_eq!(first.errors, 0);
+            assert!(!b2_cdn_phase::final_acked(&hash).unwrap());
+
+            // A failing purge under Pending counts the error and retains the intent.
+            let failed = drain(&store, 2, purge_fail).unwrap();
+            assert_eq!(failed.result, 0);
+            assert_eq!(failed.pending, 1);
+            assert_eq!(failed.errors, 1);
+
+            // Once the phase record propagates to Absent + final_queued, drain
+            // acknowledges and clears on the next pass.
+            b2_cdn_phase::record_physical(&hash, &epoch, Physical::Absent).unwrap();
+            b2_cdn_phase::ensure_final_intent(&hash).unwrap();
+            let second = drain(&store, 4, purge_ok).unwrap();
+            assert!(second.result >= 1);
+            assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store
+                .build_delete()
+                .execute(&format!("b2-cdn-phase:v1:{hash}"));
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn final_drain_keeps_the_intent_when_no_phase_record_is_visible() {
+            use crate::b2_cdn_phase::{self, Physical};
+            use std::cell::Cell;
+            let store = store();
+            reset_all(&store);
+            let hash = "ba".repeat(32);
+            let phase_key = format!("b2-cdn-phase:v1:{hash}");
+            let _ = store.build_delete().execute(&phase_key);
+
+            // A Final intent is only queued for a hash that has a phase record,
+            // so a drain that finds none is reading behind the write.
+            let token = enqueue(&hash, Phase::Final).unwrap();
+            let purge_calls = Cell::new(0u32);
+            let outcome = drain(&store, 2, |_: &[String]| {
+                purge_calls.set(purge_calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(purge_calls.get(), 1, "cached bytes must still be evicted");
+            assert_eq!((outcome.result, outcome.pending, outcome.errors), (0, 1, 0));
+            assert_eq!(
+                snapshot_for(&store, &token).record.state,
+                RecordState::Committed,
+                "clearing here would leave a queued phase no drain can finish"
+            );
+
+            // Once the record is visible, the kept intent clears and the phase
+            // can finish.
+            let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+            assert!(
+                b2_cdn_phase::record_physical_with_final_intent(&hash, &epoch, Physical::Absent)
+                    .unwrap()
+            );
+            assert_eq!(drain(&store, 2, purge_ok).unwrap().result, 2);
+            assert_eq!(
+                snapshot_for(&store, &token).record.state,
+                RecordState::Cleared
+            );
+            assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store.build_delete().execute(&phase_key);
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn a_retry_after_an_acknowledged_failure_gets_its_own_final_purge() {
+            use crate::b2_cdn_phase::{self, Physical};
+            let store = store();
+            reset_all(&store);
+            let hash = "b9".repeat(32);
+            let phase_key = format!("b2-cdn-phase:v1:{hash}");
+            let _ = store.build_delete().execute(&phase_key);
+
+            let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+            assert!(
+                b2_cdn_phase::record_physical_with_final_intent(&hash, &epoch, Physical::Failed)
+                    .unwrap()
+            );
+            assert_eq!(drain(&store, 2, purge_ok).unwrap().result, 1);
+            assert!(b2_cdn_phase::final_acked(&hash).unwrap());
+
+            // The old acknowledgement does not cover the new outcome, so the
+            // retry reports nothing queued and the repair path queues it.
+            assert!(
+                !b2_cdn_phase::record_physical_with_final_intent(&hash, &epoch, Physical::Absent)
+                    .unwrap()
+            );
+            assert!(!b2_cdn_phase::final_acked(&hash).unwrap());
+            assert!(!b2_cdn_phase::final_queued(&hash).unwrap());
+            assert!(b2_cdn_phase::ensure_final_intent(&hash).unwrap());
+            assert_eq!(drain(&store, 2, purge_ok).unwrap().result, 1);
+            assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store.build_delete().execute(&phase_key);
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn an_extra_intent_for_an_acknowledged_phase_still_clears() {
+            use crate::b2_cdn_phase::{self, Physical};
+            let store = store();
+            for (byte, physical) in [("b6", Physical::Failed), ("b7", Physical::Absent)] {
+                reset_all(&store);
+                let hash = byte.repeat(32);
+                let phase_key = format!("b2-cdn-phase:v1:{hash}");
+                let _ = store.build_delete().execute(&phase_key);
+                let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+                assert!(
+                    b2_cdn_phase::record_physical_with_final_intent(&hash, &epoch, physical)
+                        .unwrap()
+                );
+                assert_eq!(drain(&store, 2, purge_ok).unwrap().result, 1);
+
+                let extra = enqueue(&hash, Phase::Final).unwrap();
+                let outcome = drain(&store, 2, purge_ok).unwrap();
+                assert_eq!((outcome.result, outcome.pending, outcome.errors), (1, 0, 0));
+                assert_eq!(
+                    snapshot_for(&store, &extra).record.state,
+                    RecordState::Cleared
+                );
+                assert!(b2_cdn_phase::final_acked(&hash).unwrap());
+                let _ = store.build_delete().execute(&phase_key);
             }
             reset_all(&store);
         }

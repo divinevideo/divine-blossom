@@ -4174,14 +4174,7 @@ pub(crate) fn finish_vanish_phase_by_stage(
     }
     let replica_satisfied = b2_replica_enabled() || !b2_replica_required_for_cdn();
     let outcome = vanish_physical_outcome(hash, failed, remaining, replica_satisfied);
-    let record = |error| (VanishFinishStage::PhaseRecord, error);
-    crate::b2_cdn_phase::record_physical(hash, epoch, outcome).map_err(record)?;
-    if !crate::b2_cdn_phase::final_purge_pending(hash).map_err(record)? {
-        return Ok(false);
-    }
-    crate::b2_cdn_purge::enqueue(hash, crate::b2_cdn_purge::Phase::Final)
-        .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
-    Ok(true)
+    crate::b2_cdn_phase::record_physical_with_final_intent(hash, epoch, outcome)
 }
 
 /// Whether erasure for this hash may be reported complete: bytes proven absent
