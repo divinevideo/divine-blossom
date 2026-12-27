@@ -421,9 +421,10 @@ fn canonical_upload_routing_contract() {
                 auth.clone(),
                 "https://media.divine.video".into(),
                 upload,
+                UploadServiceRoute::DirectPut {
+                    preserve_inline_dedupe: true,
+                },
                 true,
-                true,
-                StatusCode::CREATED,
             );
             if let Some(message) = expected_message {
                 let error = result.expect_err("hidden or deleted media must refuse attach");

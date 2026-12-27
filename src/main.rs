@@ -4747,19 +4747,23 @@ fn publish_upload_service_upload(
         auth,
         base_url,
         upload,
-        false,
+        UploadServiceRoute::ResumableComplete,
         encoding_requested,
-        StatusCode::OK,
     )
+}
+
+#[derive(Clone, Copy)]
+enum UploadServiceRoute {
+    ResumableComplete,
+    DirectPut { preserve_inline_dedupe: bool },
 }
 
 fn publish_upload_service_upload_with_policy(
     auth: crate::blossom::BlossomAuthEvent,
     base_url: String,
     upload: UploadServicePublishedUpload,
-    preserve_inline_dedupe: bool,
+    route: UploadServiceRoute,
     encoding_requested: bool,
-    new_blob_status: StatusCode,
 ) -> Result<Response> {
     let hash = upload.sha256;
     let size = upload.size;
@@ -4770,7 +4774,10 @@ fn publish_upload_service_upload_with_policy(
     // Last check before refs and derivative work. A completion that carried no
     // hash reaches here without the pre-proxy check if no session hash was recorded.
     let existing_metadata = require_upload_eligible(&hash, &auth.pubkey)?;
-    let from_compiler = compiler_output::is_signed_for(&auth, &hash);
+    // Direct video PUTs also use the upload service. Only the compiler's
+    // resumable completion flow can opt out of automatic transcription.
+    let from_compiler = matches!(route, UploadServiceRoute::ResumableComplete)
+        && compiler_output::is_signed_for(&auth, &hash);
 
     let auth_event_json = serde_json::to_string(&auth).unwrap_or_default();
 
@@ -4803,7 +4810,10 @@ fn publish_upload_service_upload_with_policy(
 
         // Newly proxied small requests retain inline dedupe semantics. Do not
         // insert a stale full metadata snapshot over a concurrent deletion.
-        if preserve_inline_dedupe {
+        if let UploadServiceRoute::DirectPut {
+            preserve_inline_dedupe: true,
+        } = route
+        {
             eagerly_trigger_transcription_if_needed(
                 &hash,
                 &auth.pubkey,
@@ -5009,6 +5019,10 @@ fn publish_upload_service_upload_with_policy(
     }
 
     let descriptor = metadata.to_descriptor(&base_url);
+    let new_blob_status = match route {
+        UploadServiceRoute::ResumableComplete => StatusCode::OK,
+        UploadServiceRoute::DirectPut { .. } => StatusCode::CREATED,
+    };
     let mut resp = json_response(new_blob_status, &descriptor);
     add_cors_headers(&mut resp);
 
@@ -5619,9 +5633,10 @@ fn handle_upload_service_proxy(
         auth,
         base_url,
         upload,
-        expected_hash.is_some(),
+        UploadServiceRoute::DirectPut {
+            preserve_inline_dedupe: expected_hash.is_some(),
+        },
         encoding_requested,
-        StatusCode::CREATED,
     )
 }
 

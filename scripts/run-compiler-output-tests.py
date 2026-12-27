@@ -2,6 +2,7 @@
 """Check that finished compilations register without starting derivative jobs."""
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,8 +41,13 @@ class Backend(BaseHTTPRequestHandler):
         self.reply(404)
 
     def do_PUT(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/upload":
+            return self.reply(200, json.dumps({
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "size": len(body), "content_type": self.headers["Content-Type"],
+            }).encode())
         # Object storage accepts an inline upload.
-        self.rfile.read(int(self.headers["Content-Length"]))
         self.reply(200)
 
     def do_POST(self):
@@ -104,16 +110,16 @@ def main():
         with tempfile.TemporaryDirectory(prefix="compiler-output-") as directory:
             config = write_manifest(
                 Path(directory), server.server_port, [*backends, "cloud_run_transcoder"])
-            run(config, 8, "compiler_output_tests", "--", "--skip", "unreachable_transcoder")
+            run(config, 9, "compiler_output_tests", "--", "--skip", "unreachable_transcoder")
         jobs = {path: Counter(digest[0] for sent, digest in server.jobs if sent == path)
                 for path, _ in server.jobs}
         # Hashes 1-4 are compiler outputs nobody else uploaded, and f and 0 are
         # ordinary media whose upload stopped at init. The others were
         # uploaded by someone else, or under a signature for a different file, and
-        # are transcribed exactly once.
+        # are transcribed exactly once. The direct video PUT (d) is ordinary too.
         assert jobs == {
-            "/transcribe": Counter("5789abc"),
-            "/api/v1/scan": Counter("1234578a"),
+            "/transcribe": Counter("5789abcd"),
+            "/api/v1/scan": Counter("1234578ad"),
         }, jobs
         with tempfile.TemporaryDirectory(prefix="compiler-output-") as directory:
             config = write_manifest(Path(directory), server.server_port, backends)

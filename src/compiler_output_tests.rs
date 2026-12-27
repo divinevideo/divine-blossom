@@ -204,6 +204,31 @@ fn compiler_output_check_at_init_starts_nothing_for_ordinary_media() {
 
 #[test]
 #[ignore = "loopback fixtures; scripts/run-compiler-output-tests.py"]
+fn direct_video_put_keeps_automatic_transcription_for_a_listed_signer() {
+    // All direct video uploads go through the same upload service as resumable
+    // completion. Only resumable completion registers compiler output.
+    let body = b"direct video";
+    let hash = hex::encode(Sha256::digest(body));
+    let uploaded = response(
+        Request::put("https://media.divine.video/upload")
+            .with_header(header::CONTENT_TYPE, "video/mp4")
+            .with_header(header::CONTENT_LENGTH, body.len().to_string())
+            .with_header(
+                header::AUTHORIZATION,
+                signed_authorization_by(&COMPILER, "upload", Some(&hash)),
+            )
+            .with_body(body.as_slice()),
+    );
+    assert_eq!(uploaded.get_status(), StatusCode::CREATED);
+    assert_eq!(
+        stored(&hash).transcript_status,
+        Some(TranscriptStatus::Processing)
+    );
+    assert_eq!(transcript_status_code(&hash), StatusCode::ACCEPTED);
+}
+
+#[test]
+#[ignore = "loopback fixtures; scripts/run-compiler-output-tests.py"]
 fn compiler_output_exemption_covers_only_the_signed_hash() {
     // The compiler's authorization names one file. Other bytes stored under it
     // follow the ordinary rules on every route.
