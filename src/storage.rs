@@ -6076,11 +6076,7 @@ pub fn trigger_audio_extraction(hash: &str, owner: &str) -> Result<AudioExtracti
         "owner": owner
     });
 
-    let (host, backend) = if crate::use_hetzner_transcoder_origin() {
-        crate::transcoder_origin()
-    } else {
-        (CLOUD_RUN_TRANSCODER_HOST, CLOUD_RUN_BACKEND)
-    };
+    let (host, backend) = crate::transcoder_origin();
     let url = format!("https://{}/audio/extract", host);
     let mut req = Request::new(Method::POST, &url);
     req.set_header("Host", host);

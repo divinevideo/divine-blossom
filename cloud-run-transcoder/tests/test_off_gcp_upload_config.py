@@ -328,7 +328,7 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         self.assertIn("no-new-privileges:true", preload_block)
         self.assertIn("condition: service_healthy", preload_block)
         self.assertIn(
-            "http://whisper:8000/v1/models/${WHISPER_PRELOAD_MODEL:-Systran/faster-whisper-small}",
+            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}",
             preload_block,
         )
 
@@ -341,6 +341,24 @@ class OffGcpUploadConfigTest(unittest.TestCase):
             'TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}',
             base_text,
         )
+
+        env_example = (BASE_COMPOSE.parent / ".env.example").read_text(encoding="utf-8")
+        self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_MODE=log$")
+        self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_SECRET=")
+        self.assertRegex(env_example, r"(?m)^AUDIO_ANALYZER_URL=https://")
+
+        gpu_dockerfile = (REPO_ROOT / "cloud-run-transcoder" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        cpu_dockerfile = (REPO_ROOT / "cloud-run-transcoder" / "Dockerfile.cpu").read_text(
+            encoding="utf-8"
+        )
+        gpu_ver = re.search(r"cargo install c2patool --version ([0-9.]+) --locked", gpu_dockerfile)
+        cpu_ver = re.search(r"cargo install c2patool --version ([0-9.]+) --locked", cpu_dockerfile)
+        self.assertIsNotNone(gpu_ver, "Expected pinned c2patool version in Dockerfile")
+        self.assertIsNotNone(cpu_ver, "Expected pinned c2patool version in Dockerfile.cpu")
+        self.assertEqual(cpu_ver.group(1), gpu_ver.group(1))
+        self.assertIn("RUN c2patool --version", cpu_dockerfile)
 
     def test_gitignore_covers_populated_off_gcp_deployment_files(self) -> None:
         text = GITIGNORE.read_text(encoding="utf-8")
@@ -734,7 +752,17 @@ class OffGcpUploadConfigTest(unittest.TestCase):
                     self.assertEqual(
                         send("transcoder-worker.example.test", "POST", path),
                         401,
-                        f"Expected 401 without {auth_header} on {path}",
+                        f"Expected 401 without {auth_header} on POST {path}",
+                    )
+                    self.assertEqual(recorded, [])
+
+                    # Secret-gated worker routes are server-to-server; header-free
+                    # OPTIONS preflights are rejected at Caddy with 401 as well.
+                    recorded.clear()
+                    self.assertEqual(
+                        send("transcoder-worker.example.test", "OPTIONS", path),
+                        401,
+                        f"Expected 401 without {auth_header} on OPTIONS {path}",
                     )
                     self.assertEqual(recorded, [])
 

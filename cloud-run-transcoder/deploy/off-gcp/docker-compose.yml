@@ -100,7 +100,7 @@ services:
       - -fsS
       - -X
       - POST
-      - http://whisper:8000/v1/models/${WHISPER_PRELOAD_MODEL:-Systran/faster-whisper-small}
+      - http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
 
 volumes:
   caddy_data:

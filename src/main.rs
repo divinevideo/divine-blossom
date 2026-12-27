@@ -3738,28 +3738,15 @@ fn resolve_transcoder_origin(flag: Option<&str>) -> (&'static str, &'static str)
     }
 }
 
-/// True when `blossom_config["hetzner_transcoder_origin"] == "true"`.
-/// Defaults to false (Cloud Run) when unset or when the config store is unavailable
-/// so edge deploys can ship safely ahead of the Hetzner cutover.
-pub(crate) fn use_hetzner_transcoder_origin() -> bool {
-    matches!(
-        crate::request_bindings::config("hetzner_transcoder_origin")
-            .ok()
-            .flatten()
-            .as_deref()
-            .map(str::trim),
-        Some("true")
-    )
-}
-
 /// Return the `(host, backend)` pair for non-admission transcoder routes
 /// (`/transcribe`, `/translate`, `/backfill-fmp4`, `/camera-proof`, `/audio/extract`).
+/// Defaults to Cloud Run when `blossom_config["hetzner_transcoder_origin"]` is
+/// unset or unavailable so edge deploys can ship safely ahead of Hetzner cutover.
 pub(crate) fn transcoder_origin() -> (&'static str, &'static str) {
-    if use_hetzner_transcoder_origin() {
-        resolve_transcoder_origin(Some("true"))
-    } else {
-        resolve_transcoder_origin(None)
-    }
+    let flag = crate::request_bindings::config("hetzner_transcoder_origin")
+        .ok()
+        .flatten();
+    resolve_transcoder_origin(flag.as_deref())
 }
 
 /// Secret-store key for the token divine-upload-server can require on
@@ -4057,7 +4044,7 @@ fn complete_transcode_admission_metadata(
     Ok(())
 }
 
-fn transcode_dispatch_request(host: &str, path: &str, hash: &str, owner: &str) -> Request {
+pub(crate) fn transcode_dispatch_request(host: &str, path: &str, hash: &str, owner: &str) -> Request {
     let mut request = Request::new(Method::POST, format!("https://{host}{path}"));
     request.set_header("Host", host);
     request.set_header("Content-Type", "application/json");
@@ -4074,7 +4061,7 @@ fn transcode_admission_unavailable() -> BlossomError {
 
 /// `Ok(true)` requires durable admission. `Ok(false)` identifies a legacy
 /// transcoder that does not implement the queue-only route.
-fn queue_transcode(hash: &str, owner: &str) -> Result<bool> {
+pub(crate) fn queue_transcode(hash: &str, owner: &str) -> Result<bool> {
     const ADMISSION_SECRET: &str = "transcode_admission_secret";
     let hetzner_enabled = match crate::request_bindings::config("hetzner_transcode_admission")
         .map_err(|_| transcode_admission_unavailable())?

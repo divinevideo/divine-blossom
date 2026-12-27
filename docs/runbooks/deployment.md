@@ -166,7 +166,9 @@ Rotate forward in this order:
    converged.
 4. Create fresh revisions of both Cloud Run services with a config-only
    `gcloud run services update` that reapplies
-   `WEBHOOK_SECRET=webhook_secret:latest` and uses a unique revision suffix.
+   `WEBHOOK_SECRET=webhook_secret:latest` and uses a unique revision suffix,
+   and update `WEBHOOK_SECRET` in `/opt/divine-transcoder/.env` on any active
+   off-GCP worker (`docker compose up -d transcoder`).
    Do not run the source deploy scripts for this step. This preserves the
    current images and other configuration while making each new instance
    resolve the new value. Follow [Check live configuration before running a
@@ -178,7 +180,8 @@ Rotate forward in this order:
    `/admin/api/blob/{sha256}/content` route successfully; run the
    authenticated [`/delete-blob/health` parity check](#deploy-cleanup-dependencies-before-the-edge)
    with `X-Expected-GCS-Bucket`; exercise a controlled audio extraction through
-   the edge as a reachability check, not a secret-parity check; and confirm new
+   the edge (which now verifies `WEBHOOK_SECRET` bearer parity as well as
+   reachability); and confirm new
    transcode and transcript jobs on the fresh revision callback to Fastly
    without `401` or `403`. Also verify the funnelcake janitor's separate
    `admin_token` still authenticates an admin read route. Inspect the edge,
