@@ -739,19 +739,32 @@ fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
                 Stage::ProcessTranscript
             };
             with_stage(stage, || {
+                let (host, backend) = crate::transcoder_origin();
+                let use_hetzner = host == crate::HETZNER_TRANSCODE_ADMISSION_HOST;
                 let path = if phase == "transcode" {
-                    "transcode"
+                    if use_hetzner {
+                        "transcode/queue"
+                    } else {
+                        "transcode"
+                    }
                 } else {
                     "transcribe"
                 };
-                let host = crate::CLOUD_RUN_TRANSCODER_HOST;
                 let mut req = Request::post(format!("https://{host}/{path}"));
                 req.set_header("Host", host);
                 req.set_header("Content-Type", "application/json");
+                if phase == "transcode" && use_hetzner {
+                    let credential = crate::storage::get_secret("transcode_admission_secret")
+                        .ok()
+                        .filter(|secret| !secret.trim().is_empty())
+                        .and_then(|secret| {
+                            secret.trim().parse::<fastly::http::HeaderValue>().ok()
+                        })
+                        .ok_or_else(unavailable)?;
+                    req.set_header("x-divine-transcode-admission", credential);
+                }
                 req.set_body(serde_json::json!({"hash":i.sha256,"owner":i.owner}).to_string());
-                let response = req
-                    .send(crate::TRANSCODER_BACKEND)
-                    .map_err(|_| unavailable())?;
+                let response = req.send(backend).map_err(|_| unavailable())?;
                 if !response.get_status().is_success() {
                     return Err(unavailable());
                 }

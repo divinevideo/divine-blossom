@@ -115,9 +115,10 @@ pub(crate) fn finish() {
         report(&upload, "camera_proof_secret is not configured");
         return;
     };
+    let (host, backend) = crate::transcoder_origin();
     let mut outcome = String::new();
     for _ in 0..ATTEMPTS {
-        outcome = match request(&upload, &secret).send(crate::TRANSCODER_BACKEND) {
+        outcome = match request_for_host(&upload, &secret, host).send(backend) {
             Ok(response) if response.get_status() == StatusCode::ACCEPTED => return,
             Ok(response) if !response.get_status().is_server_error() => {
                 report(&upload, &format!("HTTP {}", response.get_status()));
@@ -131,8 +132,7 @@ pub(crate) fn finish() {
 }
 
 /// Carries no uploader identity, so none can reach the log.
-fn request(upload: &StoredUpload, secret: &HeaderValue) -> Request {
-    let host = crate::CLOUD_RUN_TRANSCODER_HOST;
+fn request_for_host(upload: &StoredUpload, secret: &HeaderValue, host: &str) -> Request {
     let claimed_proof = upload.claimed_proof.map(|claimed| {
         PROOF_HEADERS
             .iter()
@@ -160,4 +160,31 @@ fn report(upload: &StoredUpload, reason: &str) {
         "[CAMERA-PROOF] Check not sent for {}: {reason}",
         upload.hash
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_for_host_targets_selected_transcoder_host() {
+        let upload = StoredUpload {
+            hash: "a".repeat(64),
+            declared_type: "video/mp4".to_string(),
+            route: Route::DirectPut,
+            claimed_proof: Some([true, false, false, false, false]),
+            secret_readable: true,
+        };
+        let secret = HeaderValue::from_static("test-secret");
+        let req = request_for_host(&upload, &secret, crate::HETZNER_TRANSCODE_ADMISSION_HOST);
+        assert_eq!(
+            req.get_url_str(),
+            "https://transcoder-worker.divine.video/camera-proof"
+        );
+        assert_eq!(
+            req.get_header_str("Host"),
+            Some(crate::HETZNER_TRANSCODE_ADMISSION_HOST)
+        );
+        assert_eq!(req.get_header_str(SECRET_HEADER), Some("test-secret"));
+    }
 }

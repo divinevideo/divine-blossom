@@ -39,6 +39,10 @@ services:
       MEDIA_GCS_BACKUP_ENABLED: ${MEDIA_GCS_BACKUP_ENABLED:-false}
       TRANSCODE_WRITES_PAUSED: ${TRANSCODE_WRITES_PAUSED:-false}
       TRANSCODE_ADMISSION_AUTH_REQUIRED: ${TRANSCODE_ADMISSION_AUTH_REQUIRED-false}
+      TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-openai}
+      TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-http://whisper:8000/v1/audio/transcriptions}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
+      TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}
     volumes:
       - ${GCP_SA_KEY_PATH:-/etc/divine-transcoder/gcp-sa.json}:/run/secrets/gcp-sa.json:ro
     tmpfs:
@@ -49,6 +53,56 @@ services:
       timeout: 5s
       retries: 3
 
+  # Local CPU Whisper sidecar (OpenAI-compatible /v1/audio/transcriptions with
+  # native WebVTT output and built-in VAD silence filtering). Internal Docker
+  # network only; bounded so transcription never starves ffmpeg transcoding.
+  whisper:
+    image: ghcr.io/speaches-ai/speaches:0.8.3-cpu
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: "1.5"
+    mem_limit: 2g
+    environment:
+      ENABLE_UI: "false"
+      LOG_LEVEL: "info"
+      ALLOW_ORIGINS: "[]"
+      WHISPER__INFERENCE_DEVICE: "cpu"
+      WHISPER__COMPUTE_TYPE: "int8"
+      WHISPER__CPU_THREADS: "2"
+      WHISPER__TTL: "-1"
+    volumes:
+      - whisper_cache:/home/ubuntu/.cache/huggingface/hub
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Pre-downloads the configured Faster-Whisper model into whisper_cache on boot.
+  # speaches 0.8.3 returns 404 on /v1/audio/transcriptions until POST /v1/models/<id>
+  # installs the model locally (idempotent: returns 201 immediately when cached).
+  whisper-preload:
+    image: ghcr.io/speaches-ai/speaches:0.8.3-cpu
+    restart: on-failure
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      whisper:
+        condition: service_healthy
+    command:
+      - curl
+      - -fsS
+      - -X
+      - POST
+      - http://whisper:8000/v1/models/${WHISPER_PRELOAD_MODEL:-Systran/faster-whisper-small}
+
 volumes:
   caddy_data:
   caddy_config:
+  whisper_cache:

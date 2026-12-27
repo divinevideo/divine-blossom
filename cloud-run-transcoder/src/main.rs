@@ -209,9 +209,17 @@ impl Config {
             transcription_api_url: lookup("TRANSCRIPTION_API_URL")
                 .or_else(|| lookup("OPENAI_API_URL"))
                 .or_else(|| Some("https://api.openai.com/v1/audio/transcriptions".to_string())),
-            // Provider auth token
+            // Provider auth token (treat blank/whitespace values as unset so
+            // local OpenAI-compatible servers like Whisper sidecars receive no
+            // malformed `Authorization: Bearer ` header).
             transcription_api_key: lookup("TRANSCRIPTION_API_KEY")
-                .or_else(|| lookup("OPENAI_API_KEY")),
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    lookup("OPENAI_API_KEY")
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                }),
             // Provider model
             transcription_model: lookup("TRANSCRIPTION_MODEL")
                 .or_else(|| lookup("OPENAI_MODEL"))
@@ -909,7 +917,13 @@ async fn main() -> Result<()> {
         )
         .route("/transcribe/audio", options(handle_cors_preflight))
         .route("/backfill-fmp4", post(handle_backfill_fmp4))
-        .route("/audio/extract", post(handle_audio_extract))
+        .route(
+            "/audio/extract",
+            post(handle_audio_extract).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_audio_extract_secret,
+            )),
+        )
         .route("/audio/extract", options(handle_cors_preflight))
         .merge(camera_proof::router(state.clone()))
         .route("/health", get(handle_health))
@@ -1489,6 +1503,47 @@ where
         ));
     }
     Ok("ok")
+}
+
+/// Guards `/audio/extract` with `Authorization: Bearer <WEBHOOK_SECRET>`.
+/// Fails closed: 503 when `WEBHOOK_SECRET` is unset/blank, 401 when missing/wrong.
+fn authorize_audio_extract(
+    config: &Config,
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<(), Response> {
+    let Some(expected) = config
+        .webhook_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audio-extract secret not configured",
+        )
+            .into_response());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "invalid audio-extract secret").into_response())
+    }
+}
+
+async fn require_audio_extract_secret(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(rejection) = authorize_audio_extract(&state.config, request.headers()) {
+        return rejection;
+    }
+    next.run(request).await
 }
 
 async fn handle_audio_extract(
@@ -5376,7 +5431,8 @@ mod tests {
     }
 
     use super::{
-        access_token_cache, attach_generation, build_cloud_tasks_task_body, build_gemini_prompt,
+        access_token_cache, attach_generation, authorize_audio_extract,
+        build_cloud_tasks_task_body, build_gemini_prompt,
         build_transcode_status_webhook_payload, classify_audio_extract_error, constant_time_eq,
         contains_instruction_echo, decide_transcript_lock_action, enqueue_status_task_request,
         enqueue_status_task_request_with_retry, ensure_transcribe_audio_size,
@@ -6726,6 +6782,72 @@ mod tests {
                 "unexpected parse result for TRANSCRIPTION_THINKING_BUDGET={raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn config_treats_blank_transcription_api_key_as_none() {
+        for raw in ["", "   "] {
+            let cfg = Config::from_lookup(|k| {
+                if k == "TRANSCRIPTION_API_KEY" {
+                    Some(raw.to_string())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(cfg.transcription_api_key, None);
+        }
+
+        let cfg = Config::from_lookup(|k| match k {
+            "TRANSCRIPTION_API_KEY" => Some("  ".to_string()),
+            "OPENAI_API_KEY" => Some(" sk-test ".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.transcription_api_key.as_deref(), Some("sk-test"));
+    }
+
+    #[test]
+    fn authorize_audio_extract_enforces_webhook_bearer_secret() {
+        use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+        let mut cfg = Config::from_lookup(|_| None);
+        let mut headers = HeaderMap::new();
+
+        // Fail closed with 503 when WEBHOOK_SECRET is unset or blank.
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        cfg.webhook_secret = Some("   ".to_string());
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        cfg.webhook_secret = Some("expected-secret".to_string());
+
+        // Missing header -> 401
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong scheme -> 401
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic expected-secret"),
+        );
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong secret -> 401
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-secret"),
+        );
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Exact Bearer secret -> Ok
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer expected-secret"),
+        );
+        assert!(authorize_audio_extract(&cfg, &headers).is_ok());
     }
 
     // ---- loop-hallucination guard tests ----

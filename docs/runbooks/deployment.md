@@ -123,10 +123,9 @@ The rotated value crosses every one of these directions:
 - transcoder -> Fastly `/admin/transcode-status`
 - transcoder -> Fastly `/admin/transcript-status`
 
-Fastly sends the value as a bearer token to `/audio/extract`, but that handler
-does not currently validate the header. An extraction probe verifies that the
-direction still works after the Fastly update; it does not prove secret parity
-with the transcoder. The value is also admin-equivalent at the edge on routes
+Fastly sends the value as a bearer token to `/audio/extract`, which validates it
+against `WEBHOOK_SECRET` in constant time (returning `503` if unset or `401` on
+mismatch). The value is also admin-equivalent at the edge on routes
 protected by `validate_admin_auth`: those bearer clients may use either
 `webhook_secret` or `admin_token`. Inventory and move every client that uses
 `webhook_secret`, not only the moderation Worker.

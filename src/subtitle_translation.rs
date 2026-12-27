@@ -188,16 +188,17 @@ fn trigger_subtitle_translation(
     lang: &str,
     secret_value: &str,
 ) -> Result<()> {
-    let url = format!("https://{}/translate", CLOUD_RUN_TRANSCODER_HOST);
+    let (host, backend) = crate::transcoder_origin();
+    let url = format!("https://{host}/translate");
     let mut proxy_req = Request::new(Method::POST, &url);
-    proxy_req.set_header("Host", CLOUD_RUN_TRANSCODER_HOST);
+    proxy_req.set_header("Host", host);
     proxy_req.set_header("Content-Type", "application/json");
     proxy_req.set_header("X-Divine-Translate-Secret", secret_value);
     proxy_req.set_body(
         serde_json::json!({ "hash": hash, "source_digest": source_digest, "lang": lang })
             .to_string(),
     );
-    let pending = proxy_req.send_async(TRANSCODER_BACKEND).map_err(|error| {
+    let pending = proxy_req.send_async(backend).map_err(|error| {
         eprintln!("[VTT] Translation dispatch failed: {}", error);
         BlossomError::Internal("Translation dispatch unavailable".into())
     })?;
