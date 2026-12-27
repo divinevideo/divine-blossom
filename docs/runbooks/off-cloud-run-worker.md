@@ -57,7 +57,7 @@ gcloud services enable iamcredentials.googleapis.com \
 
 Create a dedicated service account (for example `divine-transcoder-worker@rich-compiler-479518-d2.iam.gserviceaccount.com`) with least-privilege roles:
 
-- `roles/storage.objectViewer` on `gs://divine-blossom-media` plus `roles/storage.objectAdmin` scoped to the `.internal/hls-claims/` prefix — and, when by-hash transcription and subtitle translation run on the off-GCP worker, write/delete access for `{hash}/vtt/.lock` and `{hash}/vtt/translations/` (or bucket-scoped `roles/storage.objectAdmin` when IAM prefix conditions cannot express hash-prefixed VTT lock/translation paths or when legacy GCS writes are needed — note the broader blast radius of a static key on an off-GCP VM).
+- `roles/storage.objectViewer` on `gs://divine-blossom-media` plus `roles/storage.objectAdmin` scoped to the `.internal/hls-claims/` and `.internal/sound-claims/` prefixes — and, when by-hash transcription and subtitle translation run on the off-GCP worker, write/delete access for `{hash}/vtt/.lock` and `{hash}/vtt/translations/` (or bucket-scoped `roles/storage.objectAdmin` when IAM prefix conditions cannot express hash-prefixed VTT lock/translation paths or when legacy GCS writes are needed — note the broader blast radius of a static key on an off-GCP VM).
 - `roles/cloudtranslate.user` (required when `/translate` runs on the off-GCP worker via Google Cloud Translation v3).
 - `roles/aiplatform.user` (only if Vertex AI Gemini transcription is configured; not needed when using the local `whisper` sidecar).
 - `roles/cloudtasks.enqueuer` (only if `STATUS_QUEUE_ENABLED=true` or the worker enqueues follow-up tasks).
@@ -218,10 +218,15 @@ external API if `.env` still defines the old keys.
      and `/analyze-sound`; leave `PARAKEET_ASR_URL` unset.
    - Confirm the worker service account has the GCS lock/translation write grants and
      `roles/cloudtranslate.user` listed in section 1.
-2. **Deploy the updated CPU image (with `c2patool`), `Caddyfile`, and Compose stack:**
-   `docker compose up -d` starts `whisper`, `whisper-preload`, `transcoder`, and `caddy`.
-   Verify non-secret effective config without printing credentials:
+2. **Deploy the updated CPU image (with `c2patool`), `Caddyfile`, and Compose stack (preserving in-flight worker drain):**
+   Drain in-flight HLS jobs (or use `TRANSCODE_WRITES_PAUSED=true` per section 3) before
+   recreating `transcoder`. Run `docker compose up -d` to start `whisper`, `whisper-preload`,
+   and the updated `transcoder`, then explicitly validate and reload `caddy` (a bind-mounted
+   `Caddyfile` update does not recreate an already-running `caddy` container):
    ```sh
+   docker compose up -d
+   docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
+   docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
    docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
    ```
 3. **Wait for Whisper readiness before shifting transcription traffic:**
@@ -241,8 +246,11 @@ external API if `.env` still defines the old keys.
      `X-Divine-Transcribe-Secret`, verify `200 text/vtt` with intelligible non-empty timed
      cues, and confirm `docker compose logs whisper` served the request.
    - **By-hash transcription & sound classification:** POST `/transcribe` with `{hash, owner}`
-     for a spoken clip; verify persisted `main.vtt`, lock cleanup, status webhook delivery,
-     and a stored sound-classification verdict.
+     for a spoken clip and verify persisted `main.vtt`, lock cleanup, and status webhook
+     delivery; also exercise a previously unclassified **audio** object (video objects are
+     intentionally skipped by sound classification) via `/transcribe` or `/analyze-sound`
+     and verify its persisted sound-classification verdict (confirming `.internal/sound-claims/`
+     write access and `divine-audio-analyzer` OIDC invocation).
    - **Translation, camera-proof & audio extraction:** verify `/translate` succeeds with
      `X-Divine-Translate-Secret`, `/camera-proof` produces a real `c2patool` verdict (not
      `reader_failed`), and `/audio/extract` succeeds with `Authorization: Bearer <WEBHOOK_SECRET>`.

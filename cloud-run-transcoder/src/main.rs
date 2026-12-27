@@ -3498,9 +3498,11 @@ async fn write_transcript_cooldown(
     Ok(())
 }
 
-/// Supported Whisper language codes in `faster-whisper` 1.1.1 (`speaches` 0.8.3).
-/// Regional BCP-47 tags like `en-US`, `de-CH`, or `pt-BR` are rejected by
-/// `faster-whisper`'s tokenizer unless normalized to their base Whisper code.
+/// Universal 99 Whisper language codes present in the `Systran/faster-whisper-small`
+/// (Whisper v1/v2) tokenizer as well as `faster-whisper` 1.1.1 (`speaches` 0.8.3).
+/// Excludes `yue` (large-v3 only) so Cantonese hints fall back to auto-detection
+/// instead of suppressing detection without a matching language token. Regional
+/// BCP-47 tags like `en-US`, `de-CH`, or `pt-BR` are normalized to their base code.
 const WHISPER_LANGUAGE_CODES: &[&str] = &[
     "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
     "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he",
@@ -3508,7 +3510,7 @@ const WHISPER_LANGUAGE_CODES: &[&str] = &[
     "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl",
     "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so",
     "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz",
-    "vi", "yi", "yo", "yue", "zh",
+    "vi", "yi", "yo", "zh",
 ];
 
 /// Normalize a BCP-47 / locale language hint (e.g. `en-US`, `de-CH`, `pt_BR`,
@@ -6901,8 +6903,11 @@ mod tests {
         assert_eq!(normalize_whisper_language_hint("de-CH"), Some("de"));
         assert_eq!(normalize_whisper_language_hint("pt_BR"), Some("pt"));
         assert_eq!(normalize_whisper_language_hint("zh-Hant-TW"), Some("zh"));
-        assert_eq!(normalize_whisper_language_hint("yue-HK"), Some("yue"));
         assert_eq!(normalize_whisper_language_hint("  FR  "), Some("fr"));
+        // Cantonese (`yue`) is large-v3-only and absent from faster-whisper-small's
+        // 99-language tokenizer, so omit it and let Whisper auto-detect.
+        assert_eq!(normalize_whisper_language_hint("yue-HK"), None);
+        assert_eq!(normalize_whisper_language_hint("yue"), None);
         // Legacy / macro aliases
         assert_eq!(normalize_whisper_language_hint("iw-IL"), Some("he"));
         assert_eq!(normalize_whisper_language_hint("in-ID"), Some("id"));
