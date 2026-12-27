@@ -540,7 +540,17 @@ pub(crate) fn commit(store: &KVStore, token: &Token) -> Result<CommitOutcome> {
 /// Copy a verified `Cleared` record to `CLEARED_PREFIX` before removing its
 /// active queue key so durable evidence is preserved without accumulating under
 /// `PREFIX`.
-fn archive_cleared(store: &KVStore, snapshot: &Snapshot, cleared: &Record) -> Result<()> {
+///
+/// When `retry_delete` is `false`, deletion is attempted once without sleeping
+/// on per-key KV write throttling (e.g. immediately after the CAS clear write
+/// on the same key); if throttled, the archive copy is already durable and a
+/// later drain pass removes the remaining `Cleared` key without sleeping.
+fn archive_cleared(
+    store: &KVStore,
+    snapshot: &Snapshot,
+    cleared: &Record,
+    retry_delete: bool,
+) -> Result<()> {
     let archive_key = cleared_key(&snapshot.hash, &snapshot.record.attempt)
         .ok_or_else(|| BlossomError::Internal("Invalid cleared archive key".into()))?;
     crate::metadata::retry_throttled_write(|| {
@@ -550,7 +560,12 @@ fn archive_cleared(store: &KVStore, snapshot: &Snapshot, cleared: &Record) -> Re
             .execute(&archive_key, encode(cleared))
     })
     .map_err(|_| BlossomError::MetadataError("B2 CDN purge archive unavailable".into()))?;
-    match crate::metadata::retry_throttled_write(|| store.build_delete().execute(&snapshot.key)) {
+    let delete_result = if retry_delete {
+        crate::metadata::retry_throttled_write(|| store.build_delete().execute(&snapshot.key))
+    } else {
+        store.build_delete().execute(&snapshot.key)
+    };
+    match delete_result {
         Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
         Err(_) => Err(BlossomError::MetadataError(
             "B2 CDN purge cleanup unavailable".into(),
@@ -560,9 +575,10 @@ fn archive_cleared(store: &KVStore, snapshot: &Snapshot, cleared: &Record) -> Re
 
 /// Compare-and-swap clear, then archive out of the active queue prefix. Fails
 /// closed when the record changed since the snapshot, so a record is never
-/// cleared at a generation it was not read at. If archiving fails transiently
+/// cleared at a generation it was not read at. If archiving or immediate delete
+/// fails transiently (for example under Fastly's 1 write/s per-key rate limit)
 /// after the CAS clear lands, the `Cleared` record stays in place for a later
-/// drain pass to finish archiving without losing durable evidence.
+/// drain pass to finish archiving without losing durable evidence or sleeping.
 fn complete_observed(store: &KVStore, snapshot: &Snapshot) -> Result<bool> {
     let cleared = Record {
         cleared_at: Some(requested_at()),
@@ -578,7 +594,7 @@ fn complete_observed(store: &KVStore, snapshot: &Snapshot) -> Result<bool> {
     })
     {
         Ok(()) => {
-            let _ = archive_cleared(store, snapshot, &cleared);
+            let _ = archive_cleared(store, snapshot, &cleared, false);
             Ok(true)
         }
         Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
@@ -779,8 +795,8 @@ fn save_cursor(store: &KVStore, value: Option<&str>) -> Result<()> {
 /// it would leave that outcome with no purge to acknowledge it. Prepared intents
 /// are purged as a precaution and retained: the mutation is unproven, so
 /// clearing them could hide a crash between intent and commit. Malformed,
-/// foreign, unknown and cleared records are skipped but never deleted, and they
-/// advance the cursor so they cannot starve records that sort after them.
+/// foreign and unknown records are skipped and never deleted, and they advance
+/// the cursor so they cannot starve records that sort after them.
 ///
 /// Cleared records are archived under `CLEARED_PREFIX` as durable evidence so
 /// they stay outside the active queue scan prefix; any legacy cleared records
@@ -853,10 +869,13 @@ fn drain(
             };
             match snapshot.record.state {
                 RecordState::Cleared => {
-                    if archived < MAX_ARCHIVE_PER_PASS
-                        && archive_cleared(store, &snapshot, &snapshot.record).is_ok()
-                    {
+                    if archived < MAX_ARCHIVE_PER_PASS {
                         archived += 1;
+                        if archive_cleared(store, &snapshot, &snapshot.record, false).is_err() {
+                            // Stop attempting legacy archival for the rest of
+                            // this pass on write errors or throttling.
+                            archived = MAX_ARCHIVE_PER_PASS;
+                        }
                     }
                     continue;
                 }
@@ -2158,37 +2177,50 @@ mod tests {
             let store = store();
             reset_all(&store);
             let hash = "c5".repeat(32);
-            let attempt = "0123456789abcdef0123456789abcdef";
-            let active_key = queue_key(&hash, attempt).unwrap();
-            let legacy = Record {
-                attempt: attempt.into(),
-                phase: Phase::Single,
-                requested_at: 100,
-                committed_at: Some(101),
-                cleared_at: Some(102),
-                attempts: 0,
-                state: RecordState::Cleared,
-            };
-            store
-                .build_insert()
-                .mode(InsertMode::Overwrite)
-                .execute(&active_key, encode(&legacy))
-                .unwrap();
+            let mut records = Vec::new();
+            for i in 0..10u32 {
+                let attempt = format!("{i:032x}");
+                let active_key = queue_key(&hash, &attempt).unwrap();
+                let legacy = Record {
+                    attempt: attempt.clone(),
+                    phase: Phase::Single,
+                    requested_at: 100 + u64::from(i),
+                    committed_at: Some(101 + u64::from(i)),
+                    cleared_at: Some(102 + u64::from(i)),
+                    attempts: 0,
+                    state: RecordState::Cleared,
+                };
+                store
+                    .build_insert()
+                    .mode(InsertMode::Overwrite)
+                    .execute(&active_key, encode(&legacy))
+                    .unwrap();
+                records.push((active_key, attempt, legacy));
+            }
 
-            let outcome = drain(&store, 2, purge_ok).unwrap();
-            assert_eq!(outcome, DrainOutcome::default());
-            assert!(
-                lookup(&store, &active_key).unwrap().is_none(),
-                "legacy cleared record must be removed from active queue prefix"
-            );
-            let token = Token {
-                key: active_key,
-                hash,
-                attempt: attempt.into(),
-                generation: 0,
-            };
-            let archived = archived_for(&store, &token);
-            assert_eq!(archived, legacy);
+            // Pass 1 archives at most MAX_ARCHIVE_PER_PASS (8) legacy records,
+            // preserving exact record fields and leaving the remaining 2 for pass 2.
+            let first = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(first, DrainOutcome::default());
+            assert_eq!(plan_keys(&store).len(), 2);
+
+            let second = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(second, DrainOutcome::default());
+            assert_eq!(plan_keys(&store).len(), 0);
+
+            for (active_key, attempt, legacy) in records {
+                assert!(
+                    lookup(&store, &active_key).unwrap().is_none(),
+                    "legacy cleared record must be removed from active queue prefix"
+                );
+                let token = Token {
+                    key: active_key,
+                    hash: hash.clone(),
+                    attempt,
+                    generation: 0,
+                };
+                assert_eq!(archived_for(&store, &token), legacy);
+            }
             reset_all(&store);
         }
 
