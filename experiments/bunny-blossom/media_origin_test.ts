@@ -6,13 +6,26 @@ const request = (suffix = "", init?: RequestInit) =>
 function eq(got: unknown, want: unknown) {
   if (got !== want) throw Error(String(got) + " != " + String(want));
 }
-function fixture(statuses = [200, 200], body = "abc", missing = false) {
+function fixture(
+  statuses = [200, 200],
+  body = "abc",
+  missing: boolean | 200 | 416 = false,
+  cache = "public, max-age=86400",
+) {
   const keys: string[] = [];
   let checks = 0;
   const serve = mediaOrigin(base, {
     read(key, req) {
       keys.push(key);
       if (key === hash) eq(req.headers.has("range"), false);
+      if (key !== hash && missing === 200) {
+        return Promise.resolve(new Response(null, { headers: { "content-length": "0" } }));
+      }
+      if (key !== hash && missing === 416) {
+        return Promise.resolve(
+          new Response(null, { status: 416, headers: { "content-range": "bytes */0" } }),
+        );
+      }
       if (missing && key !== hash) return Promise.resolve(new Response(null, { status: 404 }));
       return Promise.resolve(
         new Response(body, { headers: { "content-length": String(body.length) } }),
@@ -30,7 +43,7 @@ function fixture(statuses = [200, 200], body = "abc", missing = false) {
           "x-sha256": hash,
           "content-type": "video/mp4",
           "x-content-length": "3",
-          "cache-control": "public, max-age=86400",
+          "cache-control": cache,
         },
       }),
     );
@@ -93,5 +106,28 @@ Deno.test("quality paths keep transport formats, no shared fallback, auth or que
   ) {
     eq(r.status, 200);
     eq(r.headers.get("cache-control"), "private, no-store");
+  }
+});
+Deno.test("empty renditions cannot be cached, MP4 falls back to verified original", async () => {
+  for (const status of [200, 416] as const) {
+    const r = await fixture(undefined, "abc", status).serve(request("/720p.mp4"));
+    eq(await r.text(), "abc");
+    eq(r.headers.get("x-content-length"), "3");
+    eq(r.headers.get("cache-control"), "private, no-store");
+    const ts = await fixture(undefined, "abc", status).serve(request("/720p"));
+    eq(ts.status, 404);
+    eq(ts.headers.get("cache-control"), "private, no-store");
+  }
+});
+Deno.test("writer cache policies and original HEAD length", async () => {
+  for (
+    const [cache, expected] of [["public, max-age=31536000, immutable", "public, max-age=15"], [
+      "public, max-age=86400",
+      "public, max-age=15",
+    ], ["private, no-store", "private, no-store"]]
+  ) {
+    const r = await fixture(undefined, "abc", false, cache).serve(request("", { method: "HEAD" }));
+    eq(r.headers.get("x-content-length"), "3");
+    eq(r.headers.get("cache-control"), expected);
   }
 });

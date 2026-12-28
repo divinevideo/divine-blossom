@@ -5,7 +5,8 @@ import type { Blobs } from "./types.ts";
 const MAX_ORIGINAL = 24 * 1024 * 1024;
 const common = {
   "access-control-allow-origin": "*",
-  "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges, X-Sha256",
+  "access-control-expose-headers":
+    "Content-Length, Content-Range, Accept-Ranges, X-Sha256, X-Content-Length",
   "cache-control": "private, no-store",
   "cdn-cache-control": "no-store",
   "x-content-type-options": "nosniff",
@@ -110,6 +111,13 @@ export function mediaOrigin(
       const size = Number(policy.headers.get("x-content-length"));
       if (key !== hash) {
         source = await blobs.read(key, req);
+        const empty = (source.status === 200 && source.headers.get("content-length") === "0") ||
+          (source.status === 416 &&
+            source.headers.get("content-range")?.toLowerCase() === "bytes */0");
+        if (empty) {
+          await source.body?.cancel();
+          source = deny(404);
+        }
         if (media.fallback && type === "video/mp4" && source.status === 404) {
           await source.body?.cancel();
           source = undefined;
@@ -152,11 +160,14 @@ export function mediaOrigin(
             ? type
             : "application/octet-stream"),
       );
+      if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
       if (
         !url.search && !req.headers.has("authorization") && !fallback &&
         [policy, latest].every((r) =>
-          /^public, max-age=[1-9]\d*$/.test(r.headers.get("cache-control") ?? "")
+          /^public, max-age=(?:86400|31536000, immutable)$/.test(
+            r.headers.get("cache-control") ?? "",
+          )
         )
       ) {
         headers.set("cache-control", "public, max-age=15");
