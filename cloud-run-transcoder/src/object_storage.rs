@@ -1421,7 +1421,7 @@ impl MediaStorage {
                     cache: cache_control.as_deref(),
                     custom: &custom,
                 })?;
-                let response = send_b2_request(request).await?;
+                let response = send_b2_put_request(request).await?;
                 if !response.status().is_success() && !write_rejected(response.status().as_u16()) {
                     return Err(anyhow::Error::new(AmbiguousMediaWrite(format!(
                         "B2 media storage returned HTTP {}; write outcome may be unconfirmed",
@@ -1641,8 +1641,32 @@ impl MediaStorage {
     }
 }
 
-async fn send_b2_request(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    match send_b2_request_classified(request, CONTROL_TIMEOUT).await {
+async fn send_b2_put_request(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    send_b2_put_request_with_timeout(request, CONTROL_TIMEOUT).await
+}
+
+pub(crate) async fn send_b2_put_request_with_timeout(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    match send_b2_request_classified(request, timeout).await {
+        Ok(response) => Ok(response),
+        Err(B2SendError::Connect(err)) => Err(err),
+        Err(B2SendError::Transport(_)) => Err(anyhow::Error::new(AmbiguousMediaWrite(
+            "B2 media transport failed; write outcome may be unconfirmed".into(),
+        ))),
+        Err(B2SendError::Timeout(_)) => Err(anyhow::Error::new(AmbiguousMediaWrite(
+            "B2 media headers timed out; write outcome may be unconfirmed".into(),
+        ))),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn send_b2_read_request_with_timeout(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    match send_b2_request_classified(request, timeout).await {
         Ok(response) => Ok(response),
         Err(
             B2SendError::Connect(err) | B2SendError::Transport(err) | B2SendError::Timeout(err),
@@ -1659,15 +1683,11 @@ async fn send_b2_request_classified(
         Ok(Err(error)) if error.is_connect() => Err(B2SendError::Connect(anyhow!(
             "B2 media connection failed before request dispatch"
         ))),
-        Ok(Err(_)) => Err(B2SendError::Transport(anyhow::Error::new(
-            AmbiguousMediaWrite(
-                "B2 media transport failed; write outcome may be unconfirmed".into(),
-            ),
+        Ok(Err(_)) => Err(B2SendError::Transport(anyhow!(
+            "B2 media transport failed"
         ))),
-        Err(_) => Err(B2SendError::Timeout(anyhow::Error::new(
-            AmbiguousMediaWrite(
-                "B2 media headers timed out; write outcome may be unconfirmed".into(),
-            ),
+        Err(_) => Err(B2SendError::Timeout(anyhow!(
+            "B2 media headers timed out"
         ))),
     }
 }

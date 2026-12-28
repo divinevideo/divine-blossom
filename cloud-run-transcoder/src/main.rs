@@ -8342,6 +8342,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn b2_head_timeout_releases_lock_while_b2_put_timeout_preserves_lock() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_clone = Arc::clone(&release_server);
+
+        // Accept two TCP connections (one HEAD, one PUT) and stall without sending headers.
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_clone.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/object");
+
+        // Timed-out B2 HEAD read is operation-neutral (NOT AmbiguousMediaWrite) -> releases lock.
+        let head_err = crate::object_storage::send_b2_read_request_with_timeout(
+            client.head(&url),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled B2 HEAD must time out");
+        assert!(
+            !crate::object_storage::is_ambiguous_media_write(&head_err),
+            "B2 HEAD timeout must not be classified as AmbiguousMediaWrite: {head_err:#}"
+        );
+        assert!(
+            super::should_release_transcript_lock_after_publish(&Err(head_err)),
+            "timed-out B2 HEAD must release the transcript lock"
+        );
+
+        // Timed-out B2 PUT write IS AmbiguousMediaWrite -> preserves lock.
+        let put_err = crate::object_storage::send_b2_put_request_with_timeout(
+            client.put(&url).body("WEBVTT\n\n"),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled B2 PUT must time out");
+        assert!(
+            crate::object_storage::is_ambiguous_media_write(&put_err),
+            "B2 PUT timeout must be classified as AmbiguousMediaWrite: {put_err:#}"
+        );
+        assert!(
+            !super::should_release_transcript_lock_after_publish(&Err(put_err)),
+            "timed-out B2 PUT must preserve the transcript lock"
+        );
+
+        release_server.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
     // ---- loop-hallucination guard tests ----
 
     /// Sanity: short transcripts (under the safe length cutoff) never trip

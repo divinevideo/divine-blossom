@@ -2678,8 +2678,13 @@ fn claim_subtitle_job_for_redispatch_step(
     now_epoch_secs: u64,
     now_iso: &str,
     dispatch_token: &str,
+    active_blob_retry_after: Option<u64>,
     last_observed: &mut Option<SubtitleJob>,
 ) -> Option<SubtitleJob> {
+    if active_blob_retry_after.is_some_and(|retry_at| retry_at > now_epoch_secs) {
+        *last_observed = Some(job.clone());
+        return None;
+    }
     let mut candidate = job.clone();
     let _ = reconcile_stale_processing_subtitle_job(&mut candidate, now_epoch_secs);
     if !subtitle_job_should_redispatch(&candidate, now_epoch_secs) {
@@ -2695,6 +2700,88 @@ fn claim_subtitle_job_for_redispatch_step(
     job.error_message = None;
     job.dispatch_token = Some(dispatch_token.to_string());
     Some(job.clone())
+}
+
+fn active_blob_transcript_retry_after(metadata: &BlobMetadata, now_epoch_secs: u64) -> Option<u64> {
+    (metadata.transcript_status == Some(TranscriptStatus::Failed))
+        .then_some(metadata.transcript_retry_after)
+        .flatten()
+        .filter(|&retry_at| retry_at > now_epoch_secs)
+}
+
+fn build_deferred_subtitle_job_from_blob(
+    hash: &str,
+    text_track_url: String,
+    language: Option<String>,
+    metadata: &BlobMetadata,
+    retry_after_epoch_secs: u64,
+    now_iso: String,
+) -> SubtitleJob {
+    SubtitleJob {
+        job_id: generate_subtitle_job_id(hash),
+        video_sha256: hash.to_string(),
+        status: SubtitleJobStatus::Failed,
+        text_track_url: Some(text_track_url),
+        language,
+        duration_ms: None,
+        cue_count: None,
+        sha256: hash.to_string(),
+        attempt_count: 0,
+        max_attempts: SUBTITLE_MAX_ATTEMPTS,
+        next_retry_at_unix: Some(retry_after_epoch_secs),
+        error_code: metadata
+            .transcript_error_code
+            .clone()
+            .or_else(|| Some("lock_lease_expired".to_string())),
+        error_message: metadata
+            .transcript_error_message
+            .clone()
+            .or_else(|| Some("Transcription retry deferred until active lock expires".to_string())),
+        dispatch_token: None,
+        last_webhook_generation: metadata.transcript_generation,
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+    }
+}
+
+/// Atomically claim the initial hash-to-job mapping for an ordinary (non-force)
+/// subtitle job creation. Returns `(job, won_claim)`. If another concurrent
+/// creator won the add-only mapping first, reloads and returns the winning job
+/// with `won_claim = false` so the loser never dispatches a duplicate attempt.
+fn claim_initial_subtitle_job_with_io<PutJob, AddMapping, LoadWinner>(
+    candidate: SubtitleJob,
+    mut put_job: PutJob,
+    mut add_hash_mapping: AddMapping,
+    mut load_winner: LoadWinner,
+) -> Result<(SubtitleJob, bool)>
+where
+    PutJob: FnMut(&SubtitleJob) -> Result<()>,
+    AddMapping: FnMut(&str) -> Result<bool>,
+    LoadWinner: FnMut() -> Result<Option<SubtitleJob>>,
+{
+    put_job(&candidate)?;
+    if add_hash_mapping(&candidate.job_id)? {
+        return Ok((candidate, true));
+    }
+    if let Some(winner) = load_winner()? {
+        return Ok((winner, false));
+    }
+    Ok((candidate, false))
+}
+
+fn should_reconcile_duplicate_completion_subtitle_job(
+    outcome: StatusUpdateOutcome,
+    parsed_status: TranscriptStatus,
+    parsed_generation: Option<u64>,
+    committed_blob: Option<&BlobMetadata>,
+) -> bool {
+    matches!(outcome, StatusUpdateOutcome::DuplicateGeneration { .. })
+        && parsed_status == TranscriptStatus::Complete
+        && parsed_generation.is_some()
+        && committed_blob.is_some_and(|blob| {
+            blob.transcript_status == Some(TranscriptStatus::Complete)
+                && blob.transcript_generation == parsed_generation
+        })
 }
 
 fn record_subtitle_job_dispatch_failure_step(
@@ -2785,9 +2872,11 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         ));
     }
 
+    let now = unix_timestamp_secs();
+    let active_blob_retry = active_blob_transcript_retry_after(&metadata, now);
+
     if !create_req.force {
         if let Some(existing_job_id) = get_subtitle_job_id_by_hash(&hash)? {
-            let now = unix_timestamp_secs();
             let now_iso = current_timestamp();
             let dispatch_token = next_dispatch_token(0);
             let mut last_observed: Option<SubtitleJob> = None;
@@ -2797,6 +2886,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                     now,
                     &now_iso,
                     &dispatch_token,
+                    active_blob_retry,
                     &mut last_observed,
                 )
             })?;
@@ -2814,17 +2904,20 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         }
     }
 
+    let text_track_url = format!("{}/{}.vtt", get_base_url(&req), hash);
+    let language = create_req
+        .lang
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .or_else(|| Some("auto".to_string()));
+
     if !create_req.force && metadata.transcript_status == Some(TranscriptStatus::Complete) {
         let ready_job = SubtitleJob {
             job_id: generate_subtitle_job_id(&hash),
             video_sha256: hash.clone(),
             status: SubtitleJobStatus::Ready,
-            text_track_url: Some(format!("{}/{}.vtt", get_base_url(&req), hash)),
-            language: create_req
-                .lang
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .or_else(|| Some("auto".to_string())),
+            text_track_url: Some(text_track_url),
+            language,
             duration_ms: None,
             cue_count: None,
             sha256: hash.clone(),
@@ -2838,20 +2931,44 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
-        put_subtitle_job(&ready_job)?;
-        set_subtitle_job_id_for_hash(&hash, &ready_job.job_id)?;
+        let (canonical_job, _) = claim_initial_subtitle_job_with_io(
+            ready_job,
+            put_subtitle_job,
+            |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
+            || get_subtitle_job_by_hash(&hash),
+        )?;
 
-        let mut resp = json_response(StatusCode::OK, &ready_job);
+        let mut resp = json_response(StatusCode::OK, &canonical_job);
         add_cors_headers(&mut resp);
         return Ok(resp);
     }
 
-    let text_track_url = format!("{}/{}.vtt", get_base_url(&req), hash);
-    let language = create_req
-        .lang
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .or_else(|| Some("auto".to_string()));
+    if !create_req.force {
+        if let Some(retry_at) = active_blob_retry {
+            // Blob is currently fenced behind an active retry_after (e.g. a
+            // preserved GCS lock from a jobless ambiguous upload). Persist a
+            // deferred retryable job without overwriting blob state or
+            // dispatching a doomed attempt that would return already_processing.
+            let deferred_job = build_deferred_subtitle_job_from_blob(
+                &hash,
+                text_track_url,
+                language,
+                &metadata,
+                retry_at,
+                current_timestamp(),
+            );
+            let (canonical_job, _) = claim_initial_subtitle_job_with_io(
+                deferred_job,
+                put_subtitle_job,
+                |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
+                || get_subtitle_job_by_hash(&hash),
+            )?;
+            let mut resp = json_response(StatusCode::OK, &canonical_job);
+            add_cors_headers(&mut resp);
+            return Ok(resp);
+        }
+    }
+
     let mut job = SubtitleJob {
         job_id: generate_subtitle_job_id(&hash),
         video_sha256: hash.clone(),
@@ -2872,8 +2989,23 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         updated_at: current_timestamp(),
     };
 
-    put_subtitle_job(&job)?;
-    set_subtitle_job_id_for_hash(&hash, &job.job_id)?;
+    if create_req.force {
+        put_subtitle_job(&job)?;
+        set_subtitle_job_id_for_hash(&hash, &job.job_id)?;
+    } else {
+        let (canonical_job, won_claim) = claim_initial_subtitle_job_with_io(
+            job,
+            put_subtitle_job,
+            |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
+            || get_subtitle_job_by_hash(&hash),
+        )?;
+        if !won_claim {
+            let mut resp = json_response(StatusCode::OK, &canonical_job);
+            add_cors_headers(&mut resp);
+            return Ok(resp);
+        }
+        job = canonical_job;
+    }
 
     let dispatch_result = dispatch_subtitle_job(&mut job, &metadata.owner);
     if let Err(e) = dispatch_result {
@@ -8802,13 +8934,37 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
         },
     ) {
         Ok(outcome) => {
-            if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
-                return Ok(resp);
+            let duplicate_complete_reconcile = if matches!(
+                outcome,
+                StatusUpdateOutcome::DuplicateGeneration { .. }
+            ) && parsed.status == TranscriptStatus::Complete
+            {
+                let committed = get_blob_metadata_uncached(sha256)?;
+                should_reconcile_duplicate_completion_subtitle_job(
+                    outcome,
+                    parsed.status,
+                    parsed.generation,
+                    committed.as_ref(),
+                )
+            } else {
+                false
+            };
+            if !duplicate_complete_reconcile {
+                if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
+                    return Ok(resp);
+                }
             }
-            eprintln!(
-                "[TRANSCRIPT] Updated blob {} to transcript status {:?}",
-                sha256, parsed.status
-            );
+            if duplicate_complete_reconcile {
+                eprintln!(
+                    "[TRANSCRIPT] Reconciling subtitle job for duplicate Complete webhook {} (gen {:?})",
+                    sha256, parsed.generation
+                );
+            } else {
+                eprintln!(
+                    "[TRANSCRIPT] Updated blob {} to transcript status {:?}",
+                    sha256, parsed.status
+                );
+            }
 
             // If a subtitle job exists, keep it in sync with webhook status and
             // metadata via generation-checked KV CAS so a delayed rejection or
@@ -8839,6 +8995,12 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                         // job_id never overwrite a newer hash-to-job mapping.
                         let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
                     }
+                }
+            }
+
+            if duplicate_complete_reconcile {
+                if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
+                    return Ok(resp);
                 }
             }
 
@@ -12371,6 +12533,7 @@ mod transcoder_origin_tests {
                     now_epoch,
                     "2026-12-28T00:15:05Z",
                     "disp_new",
+                    None,
                     &mut last_observed,
                 )
             },
@@ -12708,6 +12871,295 @@ mod transcoder_origin_tests {
             &job,
             job.next_retry_at_unix.unwrap()
         ));
+    }
+
+    #[test]
+    fn concurrent_initial_subtitle_creation_uses_add_only_claim_and_avoids_duplicate_dispatch() {
+        let hash = "1".repeat(64);
+        let make_job = |job_id: &str| SubtitleJob {
+            job_id: job_id.to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Queued,
+            text_track_url: Some(format!("https://media.divine.video/{hash}.vtt")),
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 0,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: None,
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        // Shared in-memory KV: both Creator A and Creator B observe no mapping.
+        let stored_jobs: std::cell::RefCell<std::collections::HashMap<String, SubtitleJob>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        let hash_mapping: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+
+        let (winner_job, won_a) = super::claim_initial_subtitle_job_with_io(
+            make_job("sub_A"),
+            |job| {
+                stored_jobs
+                    .borrow_mut()
+                    .insert(job.job_id.clone(), job.clone());
+                Ok(())
+            },
+            |job_id| {
+                let mut mapping = hash_mapping.borrow_mut();
+                if mapping.is_none() {
+                    *mapping = Some(job_id.to_string());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+            || {
+                Ok(hash_mapping
+                    .borrow()
+                    .as_ref()
+                    .and_then(|id| stored_jobs.borrow().get(id).cloned()))
+            },
+        )
+        .unwrap();
+        assert!(won_a);
+        assert_eq!(winner_job.job_id, "sub_A");
+
+        // Creator B loses the add-only mapping, reloads Creator A's winning job,
+        // and does NOT win claim (so it never dispatches a duplicate attempt).
+        let (returned_to_b, won_b) = super::claim_initial_subtitle_job_with_io(
+            make_job("sub_B"),
+            |job| {
+                stored_jobs
+                    .borrow_mut()
+                    .insert(job.job_id.clone(), job.clone());
+                Ok(())
+            },
+            |job_id| {
+                let mut mapping = hash_mapping.borrow_mut();
+                if mapping.is_none() {
+                    *mapping = Some(job_id.to_string());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+            || {
+                Ok(hash_mapping
+                    .borrow()
+                    .as_ref()
+                    .and_then(|id| stored_jobs.borrow().get(id).cloned()))
+            },
+        )
+        .unwrap();
+        assert!(!won_b, "losing concurrent creator must not dispatch");
+        assert_eq!(returned_to_b.job_id, "sub_A");
+        assert_eq!(hash_mapping.borrow().as_deref(), Some("sub_A"));
+    }
+
+    #[test]
+    fn initial_subtitle_creation_and_redispatch_honor_blob_active_retry_after_fence() {
+        let hash = "2".repeat(64);
+        let now = 1_800_000_000u64;
+        let fenced_until = now + 185;
+        let mut blob: crate::blossom::BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": hash,
+            "size": 100,
+            "type": "video/mp4",
+            "uploaded": "2026-12-28T00:00:00Z",
+            "owner": "a".repeat(64),
+            "status": "active",
+            "transcript_status": "failed",
+            "transcript_error_code": "lock_lease_expired",
+            "transcript_error_message": "publication budget expired",
+            "transcript_retry_after": fenced_until,
+            "transcript_generation": 77,
+            "video_encoding_allowed": true
+        }))
+        .unwrap();
+
+        // Active blob retry_after is detected when Failed and retry_after > now.
+        assert_eq!(
+            super::active_blob_transcript_retry_after(&blob, now),
+            Some(fenced_until)
+        );
+        assert_eq!(
+            super::active_blob_transcript_retry_after(&blob, fenced_until),
+            None
+        );
+
+        // No subtitle mapping existed yet: initial ordinary POST creates a
+        // deferred retryable Failed job without dispatching while fenced.
+        let deferred = super::build_deferred_subtitle_job_from_blob(
+            &hash,
+            format!("https://media.divine.video/{hash}.vtt"),
+            Some("en".to_string()),
+            &blob,
+            fenced_until,
+            "2026-12-28T00:00:00Z".to_string(),
+        );
+        assert_eq!(deferred.status, SubtitleJobStatus::Failed);
+        assert_eq!(deferred.attempt_count, 0);
+        assert_eq!(deferred.next_retry_at_unix, Some(fenced_until));
+        assert_eq!(deferred.last_webhook_generation, Some(77));
+        assert!(!subtitle_job_should_redispatch(&deferred, now + 5));
+        assert!(!subtitle_job_should_redispatch(&deferred, fenced_until - 1));
+        assert!(subtitle_job_should_redispatch(&deferred, fenced_until));
+
+        // Even an existing Failed job with an earlier next_retry_at_unix must
+        // not redispatch while the blob itself is fenced.
+        let mut earlier_failed = deferred.clone();
+        earlier_failed.next_retry_at_unix = Some(now - 10);
+        let mut observed = None;
+        let claimed = super::claim_subtitle_job_for_redispatch_step(
+            &mut earlier_failed,
+            now,
+            "2026-12-28T00:00:00Z",
+            "disp_blocked",
+            Some(fenced_until),
+            &mut observed,
+        );
+        assert!(claimed.is_none());
+        assert!(observed.is_some());
+
+        // Non-Failed blob never blocks creation.
+        blob.transcript_status = Some(TranscriptStatus::Processing);
+        assert_eq!(super::active_blob_transcript_retry_after(&blob, now), None);
+    }
+
+    #[test]
+    fn duplicate_completion_webhook_reconciles_subtitle_job_after_partial_failure() {
+        let hash = "3".repeat(64);
+        let committed_blob: crate::blossom::BlobMetadata =
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 100,
+                "type": "video/mp4",
+                "uploaded": "2026-12-28T00:00:00Z",
+                "owner": "a".repeat(64),
+                "status": "active",
+                "transcript_status": "complete",
+                "transcript_generation": 101,
+                "video_encoding_allowed": true
+            }))
+            .unwrap();
+
+        // Duplicate Complete (gen 101) matching committed Complete blob (gen 101)
+        // is eligible for idempotent subtitle-job reconciliation.
+        assert!(super::should_reconcile_duplicate_completion_subtitle_job(
+            crate::metadata::StatusUpdateOutcome::DuplicateGeneration {
+                incoming: Some(101),
+                stored: Some(101),
+            },
+            TranscriptStatus::Complete,
+            Some(101),
+            Some(&committed_blob),
+        ));
+        // Stale Complete (gen 100) and duplicate Failed (gen 101) are NOT eligible.
+        assert!(!super::should_reconcile_duplicate_completion_subtitle_job(
+            crate::metadata::StatusUpdateOutcome::StaleGeneration {
+                incoming: Some(100),
+                stored: Some(101),
+            },
+            TranscriptStatus::Complete,
+            Some(100),
+            Some(&committed_blob),
+        ));
+        assert!(!super::should_reconcile_duplicate_completion_subtitle_job(
+            crate::metadata::StatusUpdateOutcome::DuplicateGeneration {
+                incoming: Some(101),
+                stored: Some(101),
+            },
+            TranscriptStatus::Failed,
+            Some(101),
+            Some(&committed_blob),
+        ));
+
+        // Simulate partial delivery: blob committed gen 101, first subtitle-job
+        // KV write failed, job stayed Processing. Redelivery reconciles to Ready,
+        // and a subsequent redelivery is a zero-write idempotent no-op.
+        let stored_job = SubtitleJob {
+            job_id: "sub_reconcile".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_1".to_string()),
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let complete = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Complete,
+            job_id: Some("sub_reconcile".to_string()),
+            dispatch_token: Some("disp_1".to_string()),
+            language: Some("en".to_string()),
+            duration_ms: Some(6000),
+            cue_count: Some(2),
+            retry_after_epoch_secs: None,
+            error_code: None,
+            error_message: None,
+            terminal: false,
+            generation: Some(101),
+            malformed_generation: false,
+        };
+
+        // Delivery 1: subtitle-job KV write errors transiently -> job remains Processing.
+        let mut seen = false;
+        let err = crate::metadata::update_subtitle_job_with_io(
+            |job| super::apply_transcript_webhook_to_subtitle_job_cas(job, &hash, &complete, &mut seen),
+            &mut || Ok(Some((serde_json::to_string(&stored_job).unwrap(), 1u64))),
+            &mut |_, _, _| Err("transient KV error".into()),
+        );
+        assert!(err.is_err());
+        assert_eq!(stored_job.status, SubtitleJobStatus::Processing);
+
+        // Delivery 2 (redelivery after DuplicateGeneration on blob): reconciles job to Ready!
+        let mut seen = false;
+        let mut writes = 0usize;
+        let state = std::cell::RefCell::new(stored_job);
+        let updated = crate::metadata::update_subtitle_job_with_io(
+            |job| super::apply_transcript_webhook_to_subtitle_job_cas(job, &hash, &complete, &mut seen),
+            &mut || Ok(Some((serde_json::to_string(&*state.borrow()).unwrap(), 1u64))),
+            &mut |json, _, _| {
+                writes += 1;
+                *state.borrow_mut() = serde_json::from_str(&json).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.as_deref(), Some("sub_reconcile"));
+        assert_eq!(writes, 1);
+        assert_eq!(state.borrow().status, SubtitleJobStatus::Ready);
+        assert_eq!(state.borrow().last_webhook_generation, Some(101));
+
+        // Delivery 3 (already Ready at gen 101): zero-write idempotent no-op.
+        let mut seen = false;
+        let mut third_writes = 0usize;
+        let updated_again = crate::metadata::update_subtitle_job_with_io(
+            |job| super::apply_transcript_webhook_to_subtitle_job_cas(job, &hash, &complete, &mut seen),
+            &mut || Ok(Some((serde_json::to_string(&*state.borrow()).unwrap(), 2u64))),
+            &mut |_, _, _| {
+                third_writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_again, None);
+        assert_eq!(third_writes, 0);
     }
 
     #[test]
