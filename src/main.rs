@@ -1710,20 +1710,34 @@ fn edge_transcript_metadata_update_now(status: TranscriptStatus) -> TranscriptMe
 }
 
 fn needs_readable_vtt_worker_verification(metadata: &BlobMetadata, now_epoch_secs: u64) -> bool {
-    matches!(
+    needs_readable_vtt_worker_verification_with_mode(metadata, now_epoch_secs, false)
+}
+
+fn needs_readable_vtt_worker_verification_with_mode(
+    metadata: &BlobMetadata,
+    now_epoch_secs: u64,
+    require_verified_replica: bool,
+) -> bool {
+    let eligible_status = matches!(
         metadata.transcript_status,
         Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Failed)
-    ) && matches!(
-        decide_transcript_fetch_action(
+    ) || (require_verified_replica
+        && matches!(
             metadata.transcript_status,
-            metadata.transcript_last_attempt_at.as_deref(),
-            metadata.transcript_retry_after,
-            metadata.transcript_attempt_count,
-            metadata.transcript_terminal,
-            now_epoch_secs,
-        ),
-        TranscriptFetchAction::Trigger { .. }
-    )
+            None | Some(TranscriptStatus::Pending)
+        ));
+    eligible_status
+        && matches!(
+            decide_transcript_fetch_action(
+                metadata.transcript_status,
+                metadata.transcript_last_attempt_at.as_deref(),
+                metadata.transcript_retry_after,
+                metadata.transcript_attempt_count,
+                metadata.transcript_terminal,
+                now_epoch_secs,
+            ),
+            TranscriptFetchAction::Trigger { .. }
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1775,22 +1789,15 @@ fn playback_dispatch_failed_restore_update(
     TranscriptMetadataUpdate {
         error_code: Some("dispatch_failed".to_string()),
         error_message: Some("Failed to dispatch transcription worker from playback path".to_string()),
-        last_attempt_at: None,
         retry_after: Some(now_epoch_secs + 5),
         terminal: Some(false),
-        increment_attempt_count: false,
-        generation: None,
-        require_generation_after_versioned: false,
-        malformed_generation: false,
         now_epoch_secs: Some(now_epoch_secs),
-        preserve_completed_status: false,
-        passive_playback_observation: false,
-        playback_admission: None,
-        dispatch_claim_id: None,
         expected_processing_claim_id: Some(expected_processing_claim_id),
+        ..TranscriptMetadataUpdate::default()
     }
 }
 
+#[cfg(test)]
 fn reconcile_readable_vtt_playback_with_io<
     PreflightDispatch,
     PassiveBackfill,
@@ -1800,6 +1807,42 @@ fn reconcile_readable_vtt_playback_with_io<
 >(
     metadata: &BlobMetadata,
     now_epoch_secs: u64,
+    preflight_dispatch: PreflightDispatch,
+    passive_backfill: PassiveBackfill,
+    refresh_for_verification: RefreshExpired,
+    trigger_worker_verification: TriggerWorker,
+    restore_dispatch_failed: RestoreDispatchFailed,
+) -> ReadableVttReconciliation
+where
+    PreflightDispatch: FnMut() -> bool,
+    PassiveBackfill: FnMut() -> bool,
+    RefreshExpired: FnMut() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+    TriggerWorker: FnMut() -> Result<()>,
+    RestoreDispatchFailed: FnMut(&str),
+{
+    reconcile_readable_vtt_playback_with_mode_io(
+        metadata,
+        now_epoch_secs,
+        false,
+        preflight_dispatch,
+        passive_backfill,
+        refresh_for_verification,
+        trigger_worker_verification,
+        restore_dispatch_failed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_readable_vtt_playback_with_mode_io<
+    PreflightDispatch,
+    PassiveBackfill,
+    RefreshExpired,
+    TriggerWorker,
+    RestoreDispatchFailed,
+>(
+    metadata: &BlobMetadata,
+    now_epoch_secs: u64,
+    require_verified_replica: bool,
     mut preflight_dispatch: PreflightDispatch,
     mut passive_backfill: PassiveBackfill,
     mut refresh_for_verification: RefreshExpired,
@@ -1813,18 +1856,23 @@ where
     TriggerWorker: FnMut() -> Result<()>,
     RestoreDispatchFailed: FnMut(&str),
 {
-    if needs_readable_vtt_worker_verification(metadata, now_epoch_secs) {
+    if needs_readable_vtt_worker_verification_with_mode(
+        metadata,
+        now_epoch_secs,
+        require_verified_replica,
+    ) {
         // Preflight secret-budget / credential availability BEFORE committing
         // `Processing` so an exhausted Fastly 5-secret budget never strands the
         // blob in `Processing` for 900s without dispatching a worker.
         if !preflight_dispatch() {
             return ReadableVttReconciliation::Noop;
         }
-        // Never promote an expired Processing or retryable Failed record
-        // directly to Complete on a playback read (the primary VTT may be
-        // cached or lack its required GCS backup). Conditionally revalidate
-        // eligibility inside origin-preferred CAS and route only winning
-        // refreshes through the worker's locked cache-validation and
+        // Never promote an expired Processing, retryable Failed, or (in
+        // replicated-storage mode) unverified idle None/Pending record directly
+        // to Complete on a playback read (the primary VTT may be a GCS-only
+        // fallback, cached copy, or lack its required backup). Conditionally
+        // revalidate eligibility inside origin-preferred CAS and route only
+        // winning refreshes through the worker's locked cache-validation and
         // backup-repair path.
         if let Ok((StatusUpdateOutcome::Applied, observed)) = refresh_for_verification() {
             if observed.transcript_status == Some(TranscriptStatus::Processing) {
@@ -1841,7 +1889,7 @@ where
         }
         return ReadableVttReconciliation::Noop;
     }
-    if metadata.transcript_status != Some(TranscriptStatus::Complete) {
+    if !require_verified_replica && metadata.transcript_status != Some(TranscriptStatus::Complete) {
         return if passive_backfill() {
             ReadableVttReconciliation::PassiveBackfillApplied
         } else {
@@ -1866,9 +1914,11 @@ fn preflight_authenticated_transcription_dispatch() -> bool {
 
 fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> ReadableVttReconciliation {
     let now = unix_timestamp_secs();
-    reconcile_readable_vtt_playback_with_io(
+    let require_verified_replica = crate::storage::derived_media_uses_replicated_storage();
+    reconcile_readable_vtt_playback_with_mode_io(
         metadata,
         now,
+        require_verified_replica,
         preflight_authenticated_transcription_dispatch,
         || {
             use crate::metadata::update_transcript_status_with_observed;
@@ -1887,6 +1937,7 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
             blob_update.now_epoch_secs = Some(now);
             blob_update.playback_admission =
                 Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
+            blob_update.allow_idle_verification = require_verified_replica;
             blob_update.dispatch_claim_id = Some(next_dispatch_token(0));
             update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
         },
@@ -3633,14 +3684,19 @@ fn trigger_claimed_subtitle_job_dispatch(
             let claim_id = next_dispatch_token(0);
             blob_update.now_epoch_secs = Some(now);
             blob_update.preserve_completed_status = true;
+            blob_update.preserve_active_processing = true;
             blob_update.dispatch_claim_id = Some(claim_id.clone());
             let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                 &video_sha256,
                 TranscriptStatus::Processing,
                 blob_update,
             )?;
+            // Record blob-compensation ownership ONLY when our claim actually
+            // transitioned the blob (not when an active worker's Processing or
+            // Complete state was preserved).
             if outcome == StatusUpdateOutcome::Applied
                 && observed.transcript_status == Some(TranscriptStatus::Processing)
+                && observed.transcript_dispatch_claim_id.as_deref() == Some(claim_id.as_str())
             {
                 *claimed_blob_id.borrow_mut() = Some(claim_id);
             }
@@ -3822,6 +3878,37 @@ fn authorize_subtitle_force_create(
     )
 }
 
+fn authorize_create_subtitle_job_request(
+    metadata: &BlobMetadata,
+    viewer_pk: Option<&str>,
+    raw_auth_header: Option<&str>,
+    is_admin: bool,
+    force: bool,
+    now_epoch_secs: u64,
+) -> Result<()> {
+    // When `force: true` is requested by the media owner with a hash-bound
+    // mutation credential (`t=media`, `x=<hash>`, valid `expiration`), use
+    // that verified signer identity for `BlobAccess` too so owners can force-
+    // regenerate Restricted / AgeRestricted media without needing a separate
+    // read-only `t=list` token, while Banned / Deleted / quarantine gates
+    // remain strictly enforced.
+    let verified_force_pk = if force && !is_admin {
+        crate::viewer_auth::verified_subtitle_force_signer(
+            raw_auth_header,
+            &metadata.sha256,
+            now_epoch_secs,
+        )
+    } else {
+        None
+    };
+    let effective_requester = viewer_pk.or(verified_force_pk.as_deref());
+    authorize_subtitle_media_access(metadata, effective_requester, is_admin)?;
+    if force {
+        authorize_subtitle_force_create(metadata, raw_auth_header, is_admin, now_epoch_secs)?;
+    }
+    Ok(())
+}
+
 /// POST /v1/subtitles/jobs
 fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let is_admin = admin::validate_bearer_token(&req).is_ok();
@@ -3845,7 +3932,15 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let mut metadata = get_blob_metadata(&hash)?
         .ok_or_else(|| BlossomError::NotFound("Video hash not found".into()))?;
 
-    match authorize_subtitle_media_access(&metadata, requester_pk.as_deref(), is_admin) {
+    let now = unix_timestamp_secs();
+    match authorize_create_subtitle_job_request(
+        &metadata,
+        requester_pk.as_deref(),
+        raw_auth_header.as_deref(),
+        is_admin,
+        create_req.force,
+        now,
+    ) {
         Ok(()) => log_media_outcome("subtitle_create", &auth_diagnostics, "allowed"),
         Err(e @ BlossomError::NotFound(_)) => {
             log_media_outcome("subtitle_create", &auth_diagnostics, "not_found");
@@ -3856,11 +3951,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             return Err(e);
         }
         Err(e) => return Err(e),
-    }
-
-    let now = unix_timestamp_secs();
-    if create_req.force {
-        authorize_subtitle_force_create(&metadata, raw_auth_header.as_deref(), is_admin, now)?;
     }
 
     if !is_transcribable_mime_type(&metadata.mime_type) {
@@ -4069,6 +4159,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 let claim_id = next_dispatch_token(0);
                 blob_update.now_epoch_secs = Some(now);
                 blob_update.preserve_completed_status = true;
+                blob_update.preserve_active_processing = true;
                 blob_update.dispatch_claim_id = Some(claim_id.clone());
                 let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                     &hash,
@@ -4077,6 +4168,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 )?;
                 if outcome == StatusUpdateOutcome::Applied
                     && observed.transcript_status == Some(TranscriptStatus::Processing)
+                    && observed.transcript_dispatch_claim_id.as_deref() == Some(claim_id.as_str())
                 {
                     *claimed_blob_id.borrow_mut() = Some(claim_id);
                 }
@@ -4245,6 +4337,9 @@ fn reconcile_contention_failed_job_with_completed_blob(
         }
     }
     job.status = SubtitleJobStatus::Ready;
+    // Blob metadata carries no verified transcript language; clear any
+    // unverified legacy/requested hint when promoting via blob metadata.
+    job.language = None;
     if job.text_track_url.is_none() {
         job.text_track_url = Some(format!("{}/{}.vtt", base_url, hash));
     }
@@ -17147,6 +17242,10 @@ mod transcoder_origin_tests {
         ));
         assert_eq!(canonical_b.status, SubtitleJobStatus::Ready);
         assert_eq!(
+            canonical_b.language, None,
+            "polling reconciliation via blob metadata must clear unverified language hints"
+        );
+        assert_eq!(
             canonical_b.text_track_url.as_deref(),
             Some(format!("https://media.divine.video/{}.vtt", hash).as_str())
         );
@@ -17612,6 +17711,193 @@ mod transcoder_origin_tests {
             Err(crate::error::BlossomError::Forbidden(_))
         ));
         assert!(super::authorize_subtitle_force_create(&blob, None, true, 1_800_000_000).is_ok());
+
+        // 4. Replicated-storage playback verification: idle None/Pending blobs
+        //    must NEVER be passively certified Complete (even when VTT was
+        //    served from GCS fallback or cache); they route through locked
+        //    worker verification and emit no-store until confirmed Complete.
+        let idle_blob = crate::blossom::BlobMetadata {
+            transcript_status: None,
+            ..blob.clone()
+        };
+        let mut verified_triggers = 0usize;
+        let rec_replicated = super::reconcile_readable_vtt_playback_with_mode_io(
+            &idle_blob,
+            1_800_000_000,
+            true,
+            || true,
+            || panic!("replicated storage must never passively certify idle blob Complete"),
+            || {
+                let mut claimed = idle_blob.clone();
+                claimed.transcript_status = Some(TranscriptStatus::Processing);
+                claimed.transcript_dispatch_claim_id = Some("claim_idle_verify".to_string());
+                Ok((crate::metadata::StatusUpdateOutcome::Applied, claimed))
+            },
+            || {
+                verified_triggers += 1;
+                Ok(())
+            },
+            |_| panic!("dispatch succeeded"),
+        );
+        assert_eq!(
+            rec_replicated,
+            super::ReadableVttReconciliation::TriggeredWorkerVerification
+        );
+        assert_eq!(verified_triggers, 1);
+        let mut resp_replicated = fastly::Response::from_status(fastly::http::StatusCode::OK);
+        super::apply_readable_vtt_cache_headers(
+            &mut resp_replicated,
+            &hash,
+            &idle_blob,
+            false,
+            rec_replicated,
+        );
+        assert_eq!(
+            resp_replicated.get_header_str("Surrogate-Control"),
+            Some("no-store"),
+            "unverified replicated VTT must not receive long-lived cache headers"
+        );
+
+        // 5. Tracked admission preserves an active fresh worker Processing
+        //    claim untouched (so failed tracked compensation never overwrites
+        //    a live worker holding the GCS lock).
+        let now_ts = super::current_timestamp();
+        let now = super::transcript_attempt_epoch_secs(&now_ts).unwrap();
+        let active_worker_blob = crate::blossom::BlobMetadata {
+            transcript_status: Some(TranscriptStatus::Processing),
+            transcript_last_attempt_at: Some(now_ts),
+            transcript_generation: Some(500),
+            transcript_dispatch_claim_id: None,
+            ..blob.clone()
+        };
+        let mut tracked_update =
+            super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        tracked_update.now_epoch_secs = Some(now);
+        tracked_update.preserve_completed_status = true;
+        tracked_update.preserve_active_processing = true;
+        tracked_update.dispatch_claim_id = Some("claim_tracked_B".to_string());
+        let (tracked_outcome, observed_after_tracked) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &tracked_update,
+                &mut || Ok(Some((serde_json::to_string(&active_worker_blob).unwrap(), 5))),
+                &mut |_, _, _| {
+                    panic!("tracked admission must not overwrite fresh worker-owned Processing")
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tracked_outcome,
+            crate::metadata::StatusUpdateOutcome::Applied
+        );
+        assert_eq!(
+            observed_after_tracked.transcript_dispatch_claim_id, None,
+            "tracked caller must not obtain blob compensation ownership over live worker"
+        );
+
+        // 6. Owner-signed mutation credential (`t=media`, matching `x`, valid
+        //    `expiration`) succeeds on Restricted and AgeRestricted media while
+        //    preserving Banned, Deleted, and quarantine restrictions.
+        use k256::schnorr::signature::hazmat::PrehashSigner;
+        use k256::schnorr::{Signature, SigningKey};
+        use sha2::{Digest, Sha256};
+        let sk = SigningKey::from_bytes(&[9u8; 32]).unwrap();
+        let owner_hex = hex::encode(sk.verifying_key().to_bytes());
+        let make_signed_header = |action: &str, x_hash: &str| {
+            let mut ev = crate::blossom::BlossomAuthEvent {
+                id: String::new(),
+                pubkey: owner_hex.clone(),
+                created_at: 1_000,
+                kind: 24242,
+                tags: vec![
+                    vec!["t".into(), action.into()],
+                    vec!["x".into(), x_hash.into()],
+                    vec!["expiration".into(), "2000".into()],
+                ],
+                content: String::new(),
+                sig: String::new(),
+            };
+            let canonical = serde_json::json!([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content]).to_string();
+            let id_bytes = Sha256::digest(canonical.as_bytes());
+            ev.id = hex::encode(id_bytes);
+            let sig: Signature = sk.sign_prehash(&id_bytes).unwrap();
+            ev.sig = hex::encode(sig.to_bytes());
+            format!(
+                "Nostr {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    serde_json::to_vec(&ev).unwrap()
+                )
+            )
+        };
+        let owner_media_hdr = make_signed_header("media", &hash);
+        let owner_list_hdr = make_signed_header("list", &hash);
+
+        let mut restricted_blob = blob.clone();
+        restricted_blob.owner = owner_hex.clone();
+        restricted_blob.status = crate::blossom::BlobStatus::Restricted;
+        assert!(super::authorize_create_subtitle_job_request(
+            &restricted_blob,
+            None, // Generic viewer_auth degraded t=media to anonymous
+            Some(&owner_media_hdr),
+            false,
+            true,
+            1_100,
+        )
+        .is_ok());
+        assert!(matches!(
+            super::authorize_create_subtitle_job_request(
+                &restricted_blob,
+                Some(&owner_hex),
+                Some(&owner_list_hdr),
+                false,
+                true,
+                1_100,
+            ),
+            Err(crate::error::BlossomError::Forbidden(_))
+        ));
+
+        let mut age_blob = restricted_blob.clone();
+        age_blob.status = crate::blossom::BlobStatus::AgeRestricted;
+        assert!(super::authorize_create_subtitle_job_request(
+            &age_blob,
+            None,
+            Some(&owner_media_hdr),
+            false,
+            true,
+            1_100,
+        )
+        .is_ok());
+
+        let mut banned_blob = restricted_blob.clone();
+        banned_blob.status = crate::blossom::BlobStatus::Banned;
+        assert!(matches!(
+            super::authorize_create_subtitle_job_request(
+                &banned_blob,
+                None,
+                Some(&owner_media_hdr),
+                false,
+                true,
+                1_100,
+            ),
+            Err(crate::error::BlossomError::NotFound(_))
+        ));
+
+        let mut quarantined_blob = restricted_blob;
+        quarantined_blob.status = crate::blossom::BlobStatus::Active;
+        quarantined_blob.quarantine_hold_ids = vec!["hold_1".to_string()];
+        assert!(matches!(
+            super::authorize_create_subtitle_job_request(
+                &quarantined_blob,
+                None,
+                Some(&owner_media_hdr),
+                false,
+                true,
+                1_100,
+            ),
+            Err(crate::error::BlossomError::NotFound(_))
+        ));
     }
 
     #[test]

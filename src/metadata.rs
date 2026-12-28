@@ -5007,6 +5007,17 @@ pub struct TranscriptMetadataUpdate {
     /// active retry deadline on any status, processing freshness, and mode)
     /// inside every CAS iteration before transitioning to `Processing`.
     pub playback_admission: Option<PlaybackTranscriptAdmissionMode>,
+    /// When `true` alongside `PlaybackTranscriptAdmissionMode::ReadableVttVerification`,
+    /// also admits idle `None` / `Pending` blobs into locked worker verification
+    /// (required in replicated-storage mode so GCS fallback or unverified B2
+    /// copies cannot passively certify `Complete`).
+    pub allow_idle_verification: bool,
+    /// When `true` on a tracked subtitle dispatch `Processing` write, preserve
+    /// an already-fresh active `Processing` blob without replacing its owner
+    /// claim or timestamp, returning `Applied` so tracked dispatch proceeds to
+    /// worker deduplication while ensuring failed tracked compensation never
+    /// overwrites the active worker's `Processing` state.
+    pub preserve_active_processing: bool,
     /// Unique per-dispatch claim identifier stored on `Processing` admissions
     /// and cleared (`None`) on every worker callback so compensation can fence
     /// strictly to its own undispatched claim even within the same second.
@@ -5127,17 +5138,22 @@ fn apply_transcript_status_mutation(
         {
             return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
         }
-        if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification
-            && !matches!(
+        if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification {
+            let allowed_status = matches!(
                 metadata.transcript_status,
                 Some(crate::blossom::TranscriptStatus::Processing)
                     | Some(crate::blossom::TranscriptStatus::Failed)
-            )
-        {
-            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            });
+            ) || (update.allow_idle_verification
+                && matches!(
+                    metadata.transcript_status,
+                    None | Some(crate::blossom::TranscriptStatus::Pending)
+                ));
+            if !allowed_status {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
         }
     }
 
@@ -5214,6 +5230,23 @@ fn apply_transcript_status_mutation(
             // tracked job to be dispatched (and avoiding blob downgrade if the
             // ordinary worker queue rejects it).
             return Some(StatusUpdateOutcome::Applied);
+        }
+        if update.preserve_active_processing
+            && status == crate::blossom::TranscriptStatus::Processing
+            && metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+        {
+            let processing_fresh = metadata
+                .transcript_last_attempt_at
+                .as_deref()
+                .and_then(crate::transcript_attempt_epoch_secs)
+                .is_some_and(|started| now_epoch_secs.saturating_sub(started) < 900);
+            if processing_fresh {
+                // Preserve an already-active fresh Processing claim (e.g. a
+                // live worker holding the GCS lock) untouched so a failing
+                // concurrent tracked dispatch never acquires ownership of the
+                // blob transition or overwrites the active worker on rollback.
+                return Some(StatusUpdateOutcome::Applied);
+            }
         }
     }
 

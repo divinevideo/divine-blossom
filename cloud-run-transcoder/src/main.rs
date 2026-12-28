@@ -1181,6 +1181,57 @@ const TRANSCRIPT_LOCK_WORK_BUDGET_SECS: u64 = 600;
 /// reclaimable so even an ambiguous in-flight PUT settles well before reclaim.
 const TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS: u64 = 720;
 
+/// Minimum remaining lease work budget required before submitting an inference
+/// request to a transcription provider. Prevents doomed near-expiry dispatches
+/// (e.g. acquiring a permit with 1 second left before `lock_work_deadline`)
+/// from starting sidecar inference that would immediately time out locally.
+const TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS: u64 = 60;
+
+async fn run_within_lock_work_budget<T, Fut>(
+    work_deadline: Instant,
+    operation: &'static str,
+    future: Fut,
+) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let Some(remaining) = work_deadline.checked_duration_since(Instant::now()) else {
+        return Err(anyhow!(
+            "Transcript lock work budget expired before {operation}"
+        ));
+    };
+    if remaining.is_zero() {
+        return Err(anyhow!(
+            "Transcript lock work budget expired before {operation}"
+        ));
+    }
+    match tokio::time::timeout(remaining, future).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(
+            "Transcript lock work budget expired during {operation}"
+        )),
+    }
+}
+
+fn ensure_min_work_budget_for_provider(
+    work_deadline: Instant,
+    min_budget: Duration,
+) -> Result<Duration> {
+    let Some(remaining) = work_deadline.checked_duration_since(Instant::now()) else {
+        return Err(anyhow!(
+            "Transcript lock work budget expired before provider dispatch"
+        ));
+    };
+    if remaining < min_budget {
+        return Err(anyhow!(
+            "Insufficient remaining transcript lock work budget ({}s < {}s) before provider dispatch",
+            remaining.as_secs(),
+            min_budget.as_secs()
+        ));
+    }
+    Ok(remaining)
+}
+
 /// Hard per-operation timeout bounding GCS transcript lock metadata reads,
 /// payload downloads, conditional creates, and conditional deletes so stalled
 /// GCS responses cannot permanently pin detached queue or rejection permits.
@@ -3345,7 +3396,18 @@ async fn process_transcribe(
     let temp_path = temp_dir.path();
 
     let input_path = temp_path.join("input_media");
-    if let Err(e) = download_media_original(&state.media_storage, &hash, &input_path).await {
+    if let Err(e) = run_within_lock_work_budget(
+        lock_work_deadline,
+        "original media download",
+        download_media_original(&state.media_storage, &hash, &input_path),
+    )
+    .await
+    {
+        let error_code = if Instant::now() >= lock_work_deadline {
+            "lock_lease_expired"
+        } else {
+            "download_failed"
+        };
         fail_locked_transcript_setup(
             &state,
             &hash,
@@ -3354,14 +3416,38 @@ async fn process_transcribe(
             dispatch_token.as_deref(),
             requested_lang.as_deref(),
             attempt_generation,
-            "download_failed",
+            error_code,
             &e.to_string(),
         )
         .await;
         return Err(e);
     }
 
-    if !check_has_audio(&input_path).await {
+    let has_audio = match run_within_lock_work_budget(
+        lock_work_deadline,
+        "audio stream probe",
+        async { Ok(check_has_audio(&input_path).await) },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            fail_locked_transcript_setup(
+                &state,
+                &hash,
+                &transcript_lock,
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                attempt_generation,
+                "lock_lease_expired",
+                &e.to_string(),
+            )
+            .await;
+            return Err(e);
+        }
+    };
+    if !has_audio {
         info!(
             "Skipping provider call for {} because the source has no audio stream",
             hash
@@ -3402,10 +3488,19 @@ async fn process_transcribe(
     }
 
     let audio_path = temp_path.join("transcribe.wav");
-    if let Err(e) = extract_audio_for_transcription(&input_path, &audio_path).await {
+    if let Err(e) = run_within_lock_work_budget(
+        lock_work_deadline,
+        "audio extraction",
+        extract_audio_for_transcription(&input_path, &audio_path),
+    )
+    .await
+    {
         let error_message = e.to_string();
-        let (error_code, terminal) =
-            classify_invalid_media_error(&error_message, "audio_extract_failed");
+        let (error_code, terminal) = if Instant::now() >= lock_work_deadline {
+            ("lock_lease_expired", false)
+        } else {
+            classify_invalid_media_error(&error_message, "audio_extract_failed")
+        };
         if terminal {
             report_derivative_failure_to_sentry(
                 "divine-transcoder",
@@ -3451,15 +3546,43 @@ async fn process_transcribe(
         return Err(e);
     }
 
-    let audio_analysis = match analyze_audio_signal(&audio_path).await {
+    let audio_analysis = match run_within_lock_work_budget(
+        lock_work_deadline,
+        "audio signal analysis",
+        analyze_audio_signal(&audio_path),
+    )
+    .await
+    {
         Ok(analysis) => analysis,
+        Err(e) if Instant::now() >= lock_work_deadline => {
+            fail_locked_transcript_setup(
+                &state,
+                &hash,
+                &transcript_lock,
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                attempt_generation,
+                "lock_lease_expired",
+                &e.to_string(),
+            )
+            .await;
+            return Err(e);
+        }
         Err(e) => {
             warn!(
                 "Audio analysis failed for {}; continuing without silence guardrails: {}",
                 hash, e
             );
+            let duration_ms = run_within_lock_work_budget(
+                lock_work_deadline,
+                "audio duration probe",
+                async { Ok(audio_duration_ms(&audio_path).await.unwrap_or(0)) },
+            )
+            .await
+            .unwrap_or(0);
             AudioAnalysis {
-                duration_ms: audio_duration_ms(&audio_path).await.unwrap_or(0),
+                duration_ms,
                 ..AudioAnalysis::default()
             }
         }
@@ -3565,10 +3688,55 @@ async fn process_transcribe(
         in_flight, provider_wait_ms, "Acquired transcription provider permit"
     );
 
-    let wav_bytes = tokio::fs::metadata(&audio_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let min_provider_budget = Duration::from_secs(
+        state
+            .config
+            .transcription_request_timeout_secs
+            .min(TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS),
+    );
+    if let Err(error) = ensure_min_work_budget_for_provider(lock_work_deadline, min_provider_budget)
+    {
+        drop(provider_permit);
+        fail_locked_transcript_setup(
+            &state,
+            &hash,
+            &transcript_lock,
+            job_id.as_deref(),
+            dispatch_token.as_deref(),
+            requested_lang.as_deref(),
+            attempt_generation,
+            "lock_lease_expired",
+            &error.to_string(),
+        )
+        .await;
+        return Err(error);
+    }
+
+    let wav_bytes = match run_within_lock_work_budget(
+        lock_work_deadline,
+        "extracted audio metadata stat",
+        async { Ok(tokio::fs::metadata(&audio_path).await.map(|m| m.len()).unwrap_or(0)) },
+    )
+    .await
+    {
+        Ok(len) => len,
+        Err(error) => {
+            drop(provider_permit);
+            fail_locked_transcript_setup(
+                &state,
+                &hash,
+                &transcript_lock,
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                attempt_generation,
+                "lock_lease_expired",
+                &error.to_string(),
+            )
+            .await;
+            return Err(error);
+        }
+    };
     info!(
         hash,
         provider = %state.config.transcription_provider,
@@ -5102,21 +5270,20 @@ async fn transcribe_audio_via_openai_once(
     }
 }
 
-/// Try the configured provider; on a non-silence ProviderError, fall back
-/// to `transcription_fallback_provider` once if configured. Returns
-/// `(raw_output, used_provider_name)` so the caller can pick the right
-/// downstream parser (STT V2 needs the structured parser, others go
-/// through normalize_transcript_to_vtt).
 /// Run a transcription provider call while binding `provider_permit` to the
-/// **actual completion lifetime** of the underlying provider request rather
-/// than the caller's timeout deadline.
+/// underlying provider task rather than the caller's wait deadline.
 ///
-/// When a local Whisper sidecar (e.g. Speaches) is slow and hits either the
-/// per-request timeout or the outer lock work deadline, the caller receives a
-/// prompt timeout error while the spawned task continues holding
-/// `provider_permit` until the sidecar finishes responding. Queued jobs waiting
-/// on `provider_semaphore` therefore never overlap sidecar inference beyond
-/// `TRANSCRIPTION_MAX_IN_FLIGHT`.
+/// When a local Whisper sidecar (e.g. Speaches) is slow and the caller hits
+/// `caller_deadline` (for example the editor HTTP timeout), the caller receives
+/// `Err(())` promptly while the spawned task continues holding `provider_permit`
+/// until the provider responds or `hard_deadline` fires (preventing a wedged
+/// socket from leaking a permit indefinitely).
+///
+/// Callers pair this with `ensure_min_work_budget_for_provider` (so near-expiry
+/// by-hash jobs do not launch doomed inference right before `lock_work_deadline`)
+/// and sidecar-side `WHISPER__NUM_WORKERS` / `UVICORN_LIMIT_CONCURRENCY` limits
+/// in `deploy/off-gcp/docker-compose.yml` to bound actual sidecar inference
+/// concurrency even across hard timeouts.
 async fn run_transcription_with_completion_aware_permit_bounded<F, Fut, T>(
     provider_permit: tokio::sync::OwnedSemaphorePermit,
     caller_deadline: tokio::time::Instant,
@@ -10171,6 +10338,48 @@ mod tests {
         assert_eq!(
             super::completed_transcript_webhook_language(Some("en")),
             Some("en")
+        );
+
+        // 5. Minimum remaining work budget refuses near-expiry dispatch (e.g.
+        //    1s left before lock_work_deadline) before submitting Whisper work,
+        //    and run_within_lock_work_budget bounds slow/trickling preparation
+        //    streams and stalled filesystem calls cleanly.
+        let near_expiry = Instant::now() + Duration::from_secs(1);
+        assert!(
+            super::ensure_min_work_budget_for_provider(
+                near_expiry,
+                Duration::from_secs(super::TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS),
+            )
+            .is_err(),
+            "near-expiry dispatch with 1s left must be refused before invoking Whisper"
+        );
+        let ample_budget = Instant::now() + Duration::from_secs(120);
+        assert!(
+            super::ensure_min_work_budget_for_provider(
+                ample_budget,
+                Duration::from_secs(super::TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS),
+            )
+            .is_ok()
+        );
+
+        let short_work_deadline = Instant::now() + Duration::from_millis(80);
+        let prep_started = Instant::now();
+        let slow_prep = super::run_within_lock_work_budget(
+            short_work_deadline,
+            "trickling download",
+            async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            },
+        )
+        .await;
+        assert!(slow_prep.is_err(), "trickling preparation must time out at work deadline");
+        assert!(
+            prep_started.elapsed() < Duration::from_millis(250),
+            "trickling preparation must release promptly at work deadline"
         );
     }
 

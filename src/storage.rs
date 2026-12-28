@@ -1265,6 +1265,18 @@ pub fn b2_replica_enabled() -> bool {
     config_flag(B2_REPLICA_FLAG)
 }
 
+/// Returns `true` whenever derived media (including transcripts) runs under
+/// replicated or non-GCS primary storage, so a readable VTT from fallback or
+/// cache cannot passively certify `Complete` without locked worker verification
+/// of both primary and required backup copies. Fails closed (`true`) if the
+/// storage policy cannot be read.
+pub fn derived_media_uses_replicated_storage() -> bool {
+    b2_replica_enabled()
+        || derived_media_read_policy()
+            .map(|policy| policy.primary != StorageProvider::Gcs)
+            .unwrap_or(true)
+}
+
 /// Fallible FOS GET. Private: callers must go through `try_download_blob_from_fos`.
 fn download_blob_from_fos(hash: &str, range: Option<&str>) -> Result<Response> {
     let config = S3Config::load_fos()?;

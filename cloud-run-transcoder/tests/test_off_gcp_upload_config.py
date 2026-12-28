@@ -311,6 +311,8 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         self.assertIn("no-new-privileges:true", whisper_block)
         self.assertIn("mem_limit:", whisper_block)
         self.assertIn('WHISPER__INFERENCE_DEVICE: "cpu"', whisper_block)
+        self.assertIn('WHISPER__NUM_WORKERS: "${TRANSCRIPTION_MAX_IN_FLIGHT:-2}"', whisper_block)
+        self.assertIn('UVICORN_LIMIT_CONCURRENCY: "4"', whisper_block)
 
         preload_match = re.search(
             r"(?ms)^  whisper-preload:\n(.*?)(?:^  [a-z0-9_-]+:|^\S|\Z)", base_text

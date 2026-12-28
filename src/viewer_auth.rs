@@ -143,6 +143,23 @@ pub fn validate_subtitle_force_event(
     Ok(())
 }
 
+/// If `auth_header` carries a valid, hash-bound mutation event (`t=media`,
+/// matching `x`, unexpired `expiration`, valid signature), returns its
+/// canonical lowercase signer pubkey so `POST /v1/subtitles/jobs` with
+/// `force: true` can evaluate `BlobAccess` (e.g. `Restricted` / `AgeRestricted`
+/// media owned by the signer) without requiring a separate read-only `t=list`
+/// token, while still preserving `Banned`, `Deleted`, and quarantine gates.
+pub fn verified_subtitle_force_signer(
+    auth_header: Option<&str>,
+    expected_hash: &str,
+    now: u64,
+) -> Option<String> {
+    let header = auth_header?;
+    let event = parse_auth_header(header).ok()?;
+    validate_subtitle_force_event(&event, expected_hash, now).ok()?;
+    Some(event.pubkey.to_lowercase())
+}
+
 /// Authorizes owner-initiated `force: true` subtitle creation from the raw
 /// `Authorization` header (admin Bearer tokens are checked separately by the
 /// caller). Rejects missing, read-only (`list`/`get`), expired, wrong-hash,

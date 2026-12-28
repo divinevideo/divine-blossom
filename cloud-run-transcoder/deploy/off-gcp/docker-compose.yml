@@ -80,6 +80,8 @@ services:
       WHISPER__INFERENCE_DEVICE: "cpu"
       WHISPER__COMPUTE_TYPE: "int8"
       WHISPER__CPU_THREADS: "2"
+      WHISPER__NUM_WORKERS: "${TRANSCRIPTION_MAX_IN_FLIGHT:-2}"
+      UVICORN_LIMIT_CONCURRENCY: "4"
       WHISPER__TTL: "-1"
     volumes:
       - whisper_cache:/home/ubuntu/.cache/huggingface/hub
