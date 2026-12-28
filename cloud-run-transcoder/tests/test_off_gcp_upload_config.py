@@ -351,6 +351,8 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         )
 
         env_example = (BASE_COMPOSE.parent / ".env.example").read_text(encoding="utf-8")
+        self.assertRegex(env_example, r"(?m)^TRANSCRIPTION_MODEL=Systran/faster-whisper-base$")
+        self.assertRegex(env_example, r"(?m)^TRANSCRIPTION_MAX_IN_FLIGHT=2$")
         self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_MODE=log$")
         self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_SECRET=")
         self.assertRegex(env_example, r"(?m)^AUDIO_ANALYZER_URL=https://")

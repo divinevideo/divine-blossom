@@ -231,7 +231,7 @@ external API if `.env` still defines the old keys.
    docker compose up -d
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
    docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
-   docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
+   docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_MAX_IN_FLIGHT|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
    ```
 3. **Wait for Whisper readiness before shifting transcription traffic:**
    `transcoder` and `caddy` start independently of `whisper-preload` so HLS transcoding is

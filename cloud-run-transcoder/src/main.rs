@@ -96,6 +96,10 @@ struct Config {
     transcription_retry_base_ms: u64,
     transcription_retry_max_ms: u64,
     transcription_retry_total_ms: u64,
+    /// Per-attempt HTTP request timeout (seconds) for OpenAI-compatible
+    /// transcription providers (including the local Whisper sidecar). Prevents a
+    /// stalled connection from holding a detached `provider_semaphore` permit forever.
+    transcription_request_timeout_secs: u64,
     /// GCP location for STT V2 (default "global"). Distinct from `gcp_region`,
     /// which Vertex AI uses.
     google_stt_location: String,
@@ -268,6 +272,12 @@ impl Config {
                 180_000,
             )
             .max(1_000),
+            transcription_request_timeout_secs: parse_value(
+                &mut lookup,
+                "TRANSCRIPTION_REQUEST_TIMEOUT_SECS",
+                90,
+            )
+            .max(1),
             google_stt_location: lookup("GOOGLE_CLOUD_LOCATION")
                 .filter(|v| !v.trim().is_empty())
                 // Chirp 3 is served by `us` and `eu` multi-regions only;
@@ -1132,10 +1142,128 @@ fn repair_outcome<T>(result: Result<T>, release: Result<()>) -> Result<(T, Optio
 /// memory at once. Bounds memory under bursty fire-and-forget traffic (e.g.
 /// Fastly `send_async`) while allowing jobs to finish after caller disconnect.
 const MAX_DETACHED_TRANSCRIBE_JOBS: usize = 32;
+/// Maximum concurrent detached webhook-recovery tasks emitted when the ordinary
+/// `/transcribe` queue rejects a request with 503.
+const MAX_DETACHED_TRANSCRIBE_REJECTION_NOTIFICATIONS: usize = 16;
 
 fn detached_transcribe_queue_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_DETACHED_TRANSCRIBE_JOBS)))
+}
+
+fn detached_transcribe_rejection_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        Arc::new(Semaphore::new(
+            MAX_DETACHED_TRANSCRIBE_REJECTION_NOTIFICATIONS,
+        ))
+    })
+}
+
+/// Notify the edge that a queue-rejected `/transcribe` request should transition
+/// to retryable `failed` (so tracked subtitle jobs do not strand in `Processing`
+/// when fire-and-forget callers discard the 503 response), **only** when neither
+/// an existing transcript nor an active concurrent lock/cooldown owns the hash.
+/// `attempt_generation` is captured at rejection time so any later concurrent
+/// attempt strictly supersedes this callback via Fastly's generation guard.
+async fn notify_queue_rejection_if_unclaimed(
+    config: &Config,
+    hash: &str,
+    job_id: Option<&str>,
+    lang: Option<&str>,
+    attempt_generation: u64,
+    has_existing_transcript: bool,
+    active_lock_or_cooldown: bool,
+) -> bool {
+    if has_existing_transcript || active_lock_or_cooldown {
+        return false;
+    }
+    send_transcript_status_webhook(
+        config,
+        hash,
+        "failed",
+        job_id,
+        lang,
+        None,
+        None,
+        None,
+        Some(5),
+        Some("transcription_queue_full"),
+        Some("transcription queue full"),
+        status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+        false,
+    )
+    .await;
+    true
+}
+
+fn spawn_queue_rejection_recovery(
+    state: Arc<AppState>,
+    request: &TranscodeRequest,
+    attempt_generation: u64,
+) {
+    let hash = request.hash.to_lowercase();
+    if !valid_transcode_hash(&hash) {
+        return;
+    }
+    let Ok(notify_permit) = detached_transcribe_rejection_semaphore()
+        .clone()
+        .try_acquire_owned()
+    else {
+        warn!(
+            "Skipping queue-rejection status callback for {}: notification slots full",
+            hash
+        );
+        return;
+    };
+    let job_id = request.job_id.clone();
+    let lang = request.lang.clone();
+    tokio::spawn(async move {
+        let _notify_permit = notify_permit;
+        let vtt_path = format!("{hash}/vtt/main.vtt");
+        let has_existing_transcript = match state.media_storage.stat(&vtt_path).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                // Fail safe: if we cannot verify the transcript is absent, do
+                // not risk overwriting a completed status with `failed`.
+                warn!(
+                    "Skipping queue-rejection status callback for {}: stat failed: {error:#}",
+                    hash
+                );
+                return;
+            }
+        };
+        let now_epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let active_lock_or_cooldown =
+            match fetch_transcript_lock(&state.gcs_client, &state.config.gcs_bucket, &hash).await {
+                Ok(Some((lock_state, _))) => matches!(
+                    decide_transcript_lock_action(now_epoch_secs, Some(&lock_state), 900),
+                    TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
+                ),
+                Ok(None) => false,
+                Err(error) => {
+                    warn!(
+                        "Skipping queue-rejection status callback for {}: lock read failed: {error:#}",
+                        hash
+                    );
+                    return;
+                }
+            };
+        let _ = notify_queue_rejection_if_unclaimed(
+            &state.config,
+            &hash,
+            job_id.as_deref(),
+            lang.as_deref(),
+            attempt_generation,
+            has_existing_transcript,
+            active_lock_or_cooldown,
+        )
+        .await;
+    });
 }
 
 async fn run_detached_transcribe<T, F, Fut>(
@@ -1188,18 +1316,38 @@ async fn handle_transcribe(
     if let Err(rejection) = authorize_transcode_repair(&state.config, &headers, request.force) {
         return rejection;
     }
-    // Every audio upload reaches /transcribe, so sound classification starts
-    // here; it checks the content type itself and skips videos.
-    sound_classification::spawn_classification(state.clone(), request.hash.to_lowercase());
+    let attempt_generation = next_status_generation();
+    let rejection_state = state.clone();
+    let rejection_snapshot = TranscodeRequest {
+        hash: request.hash.clone(),
+        owner: request.owner.clone(),
+        force: request.force,
+        job_id: request.job_id.clone(),
+        lang: request.lang.clone(),
+    };
+    let hash_for_sound = request.hash.to_lowercase();
+    let sound_state = state.clone();
     let result = match run_detached_transcribe(
         request.force,
         detached_transcribe_queue_semaphore(),
-        || process_transcribe(state, request),
+        || {
+            // Start sound classification only after admission succeeds so shed
+            // requests do not launch unbounded background audio downloads.
+            sound_classification::spawn_classification(sound_state, hash_for_sound);
+            process_transcribe(state, request)
+        },
     )
     .await
     {
         Ok(result) => result,
-        Err(rejection) => return rejection,
+        Err(rejection) => {
+            spawn_queue_rejection_recovery(
+                rejection_state,
+                &rejection_snapshot,
+                attempt_generation,
+            );
+            return rejection;
+        }
     };
     match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -3617,7 +3765,22 @@ async fn transcribe_audio_via_provider_once(
         _ => {} // fall through to OpenAI multipart path below
     }
 
-    // --- OpenAI path (original) ---
+    // --- OpenAI / local Whisper path ---
+    transcribe_audio_via_openai_once(
+        config,
+        audio_path,
+        language,
+        Duration::from_secs(config.transcription_request_timeout_secs),
+    )
+    .await
+}
+
+async fn transcribe_audio_via_openai_once(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    request_timeout: Duration,
+) -> std::result::Result<String, ProviderFailure> {
     let api_url = config.transcription_api_url.as_ref().ok_or_else(|| {
         parse_provider_status(None, None, "TRANSCRIPTION_API_URL is not configured", false)
     })?;
@@ -3660,7 +3823,18 @@ async fn transcribe_audio_via_provider_once(
         form = form.text("language", lang.to_string());
     }
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10).min(request_timeout))
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| {
+            parse_provider_status(
+                None,
+                None,
+                &format!("Failed to build transcription HTTP client: {}", e),
+                false,
+            )
+        })?;
     let mut request = client.post(api_url).multipart(form);
 
     if let Some(api_key) = &config.transcription_api_key {
@@ -5540,11 +5714,13 @@ mod tests {
         gcp_provider_response_outcome, identity_token_cache_for_audience,
         is_empty_transcript_normalize_error, is_implausible_text_density, is_loop_hallucination,
         is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
-        normalize_transcript_to_vtt, normalize_whisper_language_hint, parakeet_request_url,
+        normalize_transcript_to_vtt, normalize_whisper_language_hint,
+        notify_queue_rejection_if_unclaimed, parakeet_request_url,
         parse_audio_analysis_output, parse_metadata_access_token, parse_provider_status,
         retry_delay_for_attempt, run_detached_transcribe, should_drop_low_signal_transcript,
         should_preserve_source_timing, status_event_generation, status_task_id,
-        token_fetch_retry_delay, transcribe_audio_via_provider_once, transcript_drop_reason,
+        token_fetch_retry_delay, transcribe_audio_via_openai_once,
+        transcribe_audio_via_provider_once, transcript_drop_reason,
         transcription_response_format, AccessTokenCache, AudioAnalysis, AudioExtractErrorKind,
         AudioRemux, Config, ParsedVtt, StatusTaskRequest, TranscriptConfidence,
         TranscriptDropReason, TranscriptLockAction, TranscriptLockState, TranscriptLockStatus,
@@ -7147,6 +7323,138 @@ mod tests {
             .unwrap();
         assert_eq!(forced, "completed");
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_notifies_unclaimed_subtitle_job_and_skips_completed_or_locked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_server = Arc::clone(&received);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(cl)) = (header_end, content_length) {
+                    if buf.len() >= hend + cl {
+                        let body = &buf[hend..hend + cl];
+                        received_server
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(body).unwrap());
+                        break;
+                    }
+                }
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let mut cfg = Config::from_lookup(|_| None);
+        cfg.transcript_webhook_url = Some(format!("http://{addr}/admin/transcript-status"));
+        cfg.webhook_secret = Some("test-webhook".to_string());
+        let hash = "c".repeat(64);
+
+        // Concurrent completed transcript -> must NOT emit failed callback.
+        assert!(
+            !notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, true, false)
+                .await
+        );
+        // Concurrent active lock/cooldown -> must NOT emit failed callback.
+        assert!(
+            !notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, false, true)
+                .await
+        );
+        // Unclaimed job -> emits retryable failed webhook carrying job_id and retry_after.
+        assert!(
+            notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, false, false)
+                .await
+        );
+
+        server.join().unwrap();
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["sha256"], hash);
+        assert_eq!(payloads[0]["status"], "failed");
+        assert_eq!(payloads[0]["job_id"], "sub_1");
+        assert_eq!(payloads[0]["error_code"], "transcription_queue_full");
+        assert_eq!(payloads[0]["retry_after"], 5);
+        assert!(payloads[0].get("terminal").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_provider_times_out_stalled_connection_and_returns_retryable_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_clone = Arc::clone(&release_server);
+
+        // Accept TCP connection and deliberately never send a response.
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_clone.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wav_path = temp_dir.path().join("stalled.wav");
+        tokio::fs::write(&wav_path, b"RIFFfakewav").await.unwrap();
+
+        let mut cfg = Config::from_lookup(|_| None);
+        cfg.transcription_provider = "openai".to_string();
+        cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+        cfg.transcription_api_url = Some(format!("http://{addr}/v1/audio/transcriptions"));
+
+        let started = Instant::now();
+        let err = transcribe_audio_via_openai_once(
+            &cfg,
+            &wav_path,
+            Some("en"),
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("stalled provider must time out");
+        let elapsed = started.elapsed();
+
+        release_server.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt timeout, waited {:?}",
+            elapsed
+        );
+        assert!(
+            is_retryable_provider_failure(&err),
+            "timeout must be classified as retryable, got: {:?}",
+            err
+        );
     }
 
     // ---- loop-hallucination guard tests ----
