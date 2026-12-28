@@ -96,7 +96,7 @@ Deno.test("quality paths keep transport formats, no shared fallback, auth or que
     const r = await f.serve(request(suffix));
     eq(r.status, 200);
     eq(f.keys[0], hash + key);
-    eq(r.headers.get("cache-control"), "public, max-age=15, s-maxage=3600");
+    eq(r.headers.get("cache-control"), "public, max-age=300, s-maxage=604800");
   }
   for (
     const r of [
@@ -124,10 +124,10 @@ Deno.test("writer cache policies and original HEAD length", async () => {
   for (
     const [cache, expected] of [[
       "public, max-age=31536000, immutable",
-      "public, max-age=15, s-maxage=3600",
+      "public, max-age=300, s-maxage=2592000",
     ], [
       "public, max-age=86400",
-      "public, max-age=15, s-maxage=3600",
+      "public, max-age=300, s-maxage=2592000",
     ], ["private, no-store", "private, no-store"]]
   ) {
     const r = await fixture(undefined, "abc", false, cache).serve(request("", { method: "HEAD" }));
@@ -188,6 +188,7 @@ Deno.test("jpg is the verified original for native JPEG uploads and a poster for
     const f = fixture(undefined, "abc", true, undefined, "image/jpeg");
     const r = await f.serve(request(suffix));
     eq(f.keys.join(), hash);
+    eq(r.headers.get("cdn-cache-control"), "public, max-age=2592000");
     eq(r.status, 200);
     eq(r.headers.get("content-type"), "image/jpeg");
     eq(await r.text(), "abc");
@@ -200,13 +201,27 @@ Deno.test("jpg is the verified original for native JPEG uploads and a poster for
   eq((await fixture(undefined, "abc", true).serve(request(".jpg"))).status, 404);
 });
 
-Deno.test("public originals and derivatives share a purge tag and a short browser lifetime", async () => {
-  for (const suffix of ["", ".mp4", ".jpg", "/thumbnail", "/480p.mp4", "/hls/segment_1.ts"]) {
-    for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=0-1" } }]) {
-      const r = await fixture().serve(request(suffix, init));
-      eq(r.headers.get("cache-control"), "public, max-age=15, s-maxage=3600");
-      eq(r.headers.get("cdn-cache-control"), "public, max-age=3600");
-      eq(r.headers.get("cdn-tag"), hash);
+Deno.test("verified originals outlive replaceable derivatives under the same purge tag", async () => {
+  for (
+    const [seconds, suffixes] of [
+      [2592000, ["", ".mp4", ".png", ".m4a", ".webm"]],
+      [604800, [
+        ".jpg",
+        "/thumbnail",
+        "/480p.mp4",
+        "/720p",
+        "/hls/segment_1.ts",
+        "/hls/stream_480p.mp4",
+      ]],
+    ] as const
+  ) {
+    for (const suffix of suffixes) {
+      for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=0-1" } }]) {
+        const r = await fixture().serve(request(suffix, init));
+        eq(r.headers.get("cache-control"), `public, max-age=300, s-maxage=${seconds}`);
+        eq(r.headers.get("cdn-cache-control"), `public, max-age=${seconds}`);
+        eq(r.headers.get("cdn-tag"), hash);
+      }
     }
   }
 });

@@ -43,9 +43,11 @@ function route(path: string) {
   }
 }
 
-// Public playback can reuse a fill across nearby viewers. Keep client copies short
-// and rely on hash-wide purges for early revocation at the edge and shield.
-const EDGE_SECONDS = 3600;
+// Only verified originals are content-addressed. A new transcode or poster
+// can replace bytes under the same parent hash. Purge both on revocation.
+const ORIGINAL_SECONDS = 30 * 86400;
+const DERIVATIVE_SECONDS = 7 * 86400;
+const BROWSER_SECONDS = 300;
 function publicPolicy(r: Response) {
   return /^public, max-age=(?:86400|31536000, immutable)$/.test(
     r.headers.get("cache-control") ?? "",
@@ -268,8 +270,9 @@ export function mediaOrigin(
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
       if (canShare && publicPolicy(latest)) {
-        headers.set("cache-control", `public, max-age=15, s-maxage=${EDGE_SECONDS}`);
-        headers.set("cdn-cache-control", `public, max-age=${EDGE_SECONDS}`);
+        const seconds = key === hash ? ORIGINAL_SECONDS : DERIVATIVE_SECONDS;
+        headers.set("cache-control", `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`);
+        headers.set("cdn-cache-control", `public, max-age=${seconds}`);
         headers.set("cdn-tag", hash);
       }
       if (req.method === "HEAD") await source.body?.cancel();
