@@ -6044,6 +6044,44 @@ fn update_transcript_status_with_read_mode(
     Ok((outcome, observed))
 }
 
+/// Update transcript status using origin-preferred reads, also recording the
+/// exact KV generation attempted on the CAS write (`attempted_kv_generation`)
+/// so uncertain write failures can safely fence that exact pre-claim KV
+/// generation across retries without relying on any preliminary read.
+pub fn update_transcript_status_with_observed_and_attempted_generation(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+    attempted_kv_generation: &std::cell::Cell<Option<u64>>,
+) -> Result<(StatusUpdateOutcome, BlobMetadata)> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let (outcome, observed) = with_json_store_io(
+        &key,
+        "blob metadata",
+        JsonRead::OriginPreferred,
+        Some("transcript_status"),
+        None,
+        |lookup, write, _| {
+            let mut recording_write =
+                |value: String, generation: Option<u64>, ttl: Option<Duration>| {
+                    attempted_kv_generation.set(generation);
+                    write(value, generation, ttl)
+                };
+            update_transcript_status_with_io_and_observed(
+                status,
+                &update,
+                lookup,
+                &mut recording_write,
+            )
+        },
+    )?
+    .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    if outcome == StatusUpdateOutcome::Applied {
+        invalidate_metadata_cache(hash);
+    }
+    Ok((outcome, observed))
+}
+
 /// Update transcript status using origin-preferred reads (when KV origin is
 /// configured) and return the authoritative `BlobMetadata` observed by the CAS
 /// decision. Used by webhook handlers so a stale edge replica cannot produce a
@@ -6235,7 +6273,7 @@ pub(crate) fn recover_transcript_claim_with_io<Lookup, Write, Sleep>(
     status: crate::blossom::TranscriptStatus,
     update: &TranscriptMetadataUpdate,
     pre_claim: Option<&PreClaimRecoveryFingerprint>,
-    fence_uncommitted_pre_claim: bool,
+    fence_uncommitted_kv_generation: Option<u64>,
     mut lookup: Lookup,
     mut write: Write,
     mut sleep: Sleep,
@@ -6248,6 +6286,7 @@ where
     let mut edge_only_attempt = 0usize;
     loop {
         let last_source = std::cell::Cell::new(RecoveryReadSource::EdgeOnly);
+        let last_kv_generation = std::cell::Cell::new(None::<u64>);
         let decision = update_json_conditionally_with_io(
             8,
             "blob metadata",
@@ -6277,26 +6316,27 @@ where
                             })
                         }
                         TranscriptMutationDecision::Complete(_) => {
-                            // For an uncertain initial claim write, prove via
+                            // For an uncertain initial claim write targeting a
+                            // known KV generation `target_kv_gen`, prove via
                             // generation-conditional CAS whether KV is still at
-                            // the exact pre-claim generation (meaning the claim
-                            // never committed). If the claim actually committed,
-                            // KV rejects `if_generation_match` with a conflict
-                            // and the loop reloads the live record instead.
-                            if fence_uncommitted_pre_claim
-                                && pre_claim.is_some_and(|fp| fp.matches(&metadata))
-                            {
-                                if let Some(expected_claim_id) =
-                                    &update.expected_processing_claim_id
-                                {
-                                    metadata.transcript_compensated_claim_id =
-                                        Some(expected_claim_id.clone());
-                                    let committed = metadata.clone();
-                                    return Ok(ConditionalJsonMutation::Write {
-                                        value: Some(metadata),
-                                        result: RawRecoveryDecision::Relinquished(committed),
-                                        time_to_live: None,
-                                    });
+                            // that exact pre-claim generation (meaning the claim
+                            // never committed). If the claim or any other writer
+                            // committed, KV rejects `if_generation_match` with a
+                            // conflict and the loop reloads the live record.
+                            if let Some(target_kv_gen) = fence_uncommitted_kv_generation {
+                                if last_kv_generation.get() == Some(target_kv_gen) {
+                                    if let Some(expected_claim_id) =
+                                        &update.expected_processing_claim_id
+                                    {
+                                        metadata.transcript_compensated_claim_id =
+                                            Some(expected_claim_id.clone());
+                                        let committed = metadata.clone();
+                                        return Ok(ConditionalJsonMutation::Write {
+                                            value: Some(metadata),
+                                            result: RawRecoveryDecision::Relinquished(committed),
+                                            time_to_live: None,
+                                        });
+                                    }
                                 }
                             }
                             Ok(ConditionalJsonMutation::Complete(
@@ -6309,6 +6349,7 @@ where
             &mut || {
                 let (source, entry) = lookup()?;
                 last_source.set(source);
+                last_kv_generation.set(entry.as_ref().map(|(_, gen)| *gen));
                 Ok(entry)
             },
             &mut write,
@@ -6394,7 +6435,7 @@ pub fn recover_transcript_claim_authoritatively(
     status: crate::blossom::TranscriptStatus,
     update: TranscriptMetadataUpdate,
     pre_claim: Option<&PreClaimRecoveryFingerprint>,
-    fence_uncommitted_pre_claim: bool,
+    fence_uncommitted_kv_generation: Option<u64>,
 ) -> Result<TranscriptClaimRecoveryResult> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
     let store = open_store()?;
@@ -6402,7 +6443,7 @@ pub fn recover_transcript_claim_authoritatively(
         status,
         &update,
         pre_claim,
-        fence_uncommitted_pre_claim,
+        fence_uncommitted_kv_generation,
         || match crate::kv_origin::lookup(&key) {
             Ok(Some(Some(entry))) => {
                 let body = String::from_utf8(entry.body)
@@ -15700,7 +15741,7 @@ mod archive_list_tests {
                     TranscriptStatus::Pending,
                     &restore,
                     None,
-                    false,
+                    None,
                     || Ok((source, Some((merged_json.clone(), 42)))),
                     |_, _, _| panic!("{intent:?}/{source:?}: recognized marker B must not rewrite"),
                     |_| {},

@@ -2513,7 +2513,17 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 const data = await resp.json().catch(() => ({}));
                 if (!resp.ok) throw new Error(data.error || data.message || 'Failed to regenerate transcript');
 
-                setTranscriptBackfillStatus(`Queued transcript regeneration for ${hash.substring(0, 12)}...`);
+                if (resp.status === 202) {
+                    setTranscriptBackfillStatus(`Queued transcript regeneration for ${hash.substring(0, 12)}...`);
+                } else {
+                    const statusLabel = data.status || 'deferred';
+                    const retrySuffix = data.retry_after_epoch_secs
+                        ? ` (retry after ${new Date(data.retry_after_epoch_secs * 1000).toLocaleString()})`
+                        : '';
+                    setTranscriptBackfillStatus(
+                        `Transcript regeneration deferred for ${hash.substring(0, 12)}...: status=${statusLabel}${retrySuffix}`
+                    );
+                }
                 await showBlobDetail(hash);
             } catch (e) {
                 showError(e.message);
