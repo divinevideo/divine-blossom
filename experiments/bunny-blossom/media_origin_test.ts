@@ -11,6 +11,7 @@ function fixture(
   body = "abc",
   missing: boolean | 200 | 416 = false,
   cache = "public, max-age=86400",
+  mime = "video/mp4",
 ) {
   const keys: string[] = [];
   let checks = 0;
@@ -41,7 +42,7 @@ function fixture(
         status: statuses[checks++],
         headers: {
           "x-sha256": hash,
-          "content-type": "video/mp4",
+          "content-type": mime,
           "x-content-length": "3",
           "cache-control": cache,
         },
@@ -177,4 +178,21 @@ Deno.test("thumbnail misses use only the generator credential and recheck policy
     eq(await r.text(), expected === 200 ? "thumbnail" : "");
     eq(checks, status === 200 ? 2 : 1);
   }
+});
+
+Deno.test("jpg is the verified original for native JPEG uploads and a poster for video", async () => {
+  for (const suffix of [".jpg", ".jpeg"]) {
+    const f = fixture(undefined, "abc", true, undefined, "image/jpeg");
+    const r = await f.serve(request(suffix));
+    eq(f.keys.join(), hash);
+    eq(r.status, 200);
+    eq(r.headers.get("content-type"), "image/jpeg");
+    eq(await r.text(), "abc");
+    eq(
+      (await fixture(undefined, "xyz", false, undefined, "image/jpeg").serve(request(suffix)))
+        .status,
+      502,
+    );
+  }
+  eq((await fixture(undefined, "abc", true).serve(request(".jpg"))).status, 404);
 });

@@ -97,7 +97,7 @@ export function mediaOrigin(
     const url = new URL(req.url);
     const media = route(url.pathname);
     if (!media) return deny(404);
-    const { hash, key } = media;
+    const { hash } = media;
     const check = async () => {
       const res = await fetcher(base.origin + "/" + hash, {
         method: "HEAD",
@@ -113,6 +113,8 @@ export function mediaOrigin(
       const policy = await check();
       if (!policy.ok) return policy;
       const type = policy.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+      // A native JPEG uses the same object and digest for both extensions.
+      const key = type === "image/jpeg" && url.pathname.endsWith(".jpg") ? hash : media.key;
       const size = Number(policy.headers.get("x-content-length"));
       if (key !== hash) {
         source = await blobs.read(key, req);

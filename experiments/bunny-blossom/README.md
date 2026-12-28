@@ -495,3 +495,7 @@ To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct H
 stored video derivatives. Missing MP4 renditions can use the verified MP4 original without caching
 the fallback. Originals, including range reads, are verified in memory up to 24 MiB. Larger
 originals return 503. Prefer renditions for large videos.
+
+A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
+origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
+provenance endpoint on the writer.
