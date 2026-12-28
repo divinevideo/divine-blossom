@@ -206,10 +206,10 @@ updating `docker-compose.yml` alone does **not** switch an existing host off Gem
 external API if `.env` still defines the old keys.
 
 1. **Update `/opt/divine-transcoder/.env`** on the worker host:
-   - Set `TRANSCRIPTION_PROVIDER=openai`, `TRANSCRIPTION_MODEL=Systran/faster-whisper-small`,
+   - Set `TRANSCRIPTION_PROVIDER=openai`, `TRANSCRIPTION_MODEL=Systran/faster-whisper-base`,
      `TRANSCRIPTION_API_URL=http://whisper:8000/v1/audio/transcriptions`,
-     `TRANSCRIPTION_API_KEY=`, and `TRANSCRIPTION_FALLBACK_PROVIDER=` (empty so errors do
-     not silently bill Vertex AI).
+     `TRANSCRIPTION_MAX_IN_FLIGHT=2`, `TRANSCRIPTION_API_KEY=`, and
+     `TRANSCRIPTION_FALLBACK_PROVIDER=` (empty so errors do not silently bill Vertex AI).
    - Remove or blank any obsolete `OPENAI_API_KEY` (the worker falls back from blank
      `TRANSCRIPTION_API_KEY` to a non-empty `OPENAI_API_KEY`).
    - Set `TRANSCRIBE_SHARED_SECRET`, `TRANSLATE_SHARED_SECRET`, `CAMERA_PROOF_MODE=log`,
@@ -231,7 +231,7 @@ external API if `.env` still defines the old keys.
    docker compose up -d
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
    docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
-   docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
+   docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_MAX_IN_FLIGHT|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
    ```
 3. **Wait for Whisper readiness before shifting transcription traffic:**
    `transcoder` and `caddy` start independently of `whisper-preload` so HLS transcoding is

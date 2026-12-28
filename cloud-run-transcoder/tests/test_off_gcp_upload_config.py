@@ -311,6 +311,8 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         self.assertIn("no-new-privileges:true", whisper_block)
         self.assertIn("mem_limit:", whisper_block)
         self.assertIn('WHISPER__INFERENCE_DEVICE: "cpu"', whisper_block)
+        self.assertIn('WHISPER__NUM_WORKERS: "${TRANSCRIPTION_MAX_IN_FLIGHT:-2}"', whisper_block)
+        self.assertIn('UVICORN_LIMIT_CONCURRENCY: "4"', whisper_block)
 
         preload_match = re.search(
             r"(?ms)^  whisper-preload:\n(.*?)(?:^  [a-z0-9_-]+:|^\S|\Z)", base_text
@@ -328,7 +330,7 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         self.assertIn("no-new-privileges:true", preload_block)
         self.assertIn("condition: service_healthy", preload_block)
         self.assertIn(
-            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}",
+            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}",
             preload_block,
         )
 
@@ -338,11 +340,21 @@ class OffGcpUploadConfigTest(unittest.TestCase):
             base_text,
         )
         self.assertIn(
+            'TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}',
+            base_text,
+        )
+        self.assertIn(
+            'TRANSCRIPTION_MAX_IN_FLIGHT: ${TRANSCRIPTION_MAX_IN_FLIGHT:-2}',
+            base_text,
+        )
+        self.assertIn(
             'TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}',
             base_text,
         )
 
         env_example = (BASE_COMPOSE.parent / ".env.example").read_text(encoding="utf-8")
+        self.assertRegex(env_example, r"(?m)^TRANSCRIPTION_MODEL=Systran/faster-whisper-base$")
+        self.assertRegex(env_example, r"(?m)^TRANSCRIPTION_MAX_IN_FLIGHT=2$")
         self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_MODE=log$")
         self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_SECRET=")
         self.assertRegex(env_example, r"(?m)^AUDIO_ANALYZER_URL=https://")

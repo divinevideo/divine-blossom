@@ -48,7 +48,8 @@ services:
       LOCAL_TRANSLATION_MODEL: ${LOCAL_TRANSLATION_MODEL:-}
       TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-openai}
       TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-http://whisper:8000/v1/audio/transcriptions}
-      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}
+      TRANSCRIPTION_MAX_IN_FLIGHT: ${TRANSCRIPTION_MAX_IN_FLIGHT:-2}
       TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}
     volumes:
       - ${GCP_SA_KEY_PATH:-/etc/divine-transcoder/gcp-sa.json}:/run/secrets/gcp-sa.json:ro
@@ -79,6 +80,8 @@ services:
       WHISPER__INFERENCE_DEVICE: "cpu"
       WHISPER__COMPUTE_TYPE: "int8"
       WHISPER__CPU_THREADS: "2"
+      WHISPER__NUM_WORKERS: "${TRANSCRIPTION_MAX_IN_FLIGHT:-2}"
+      UVICORN_LIMIT_CONCURRENCY: "4"
       WHISPER__TTL: "-1"
     volumes:
       - whisper_cache:/home/ubuntu/.cache/huggingface/hub
@@ -107,7 +110,7 @@ services:
       - -fsS
       - -X
       - POST
-      - http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
+      - http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}
 
 volumes:
   caddy_data:

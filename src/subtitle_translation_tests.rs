@@ -273,6 +273,48 @@ fn subtitle_translation_b2_visible_output_retries_failed_backup() {
     assert_eq!(missing_result.get_status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(missing_result.take_body_str().contains("no_speech"));
 
+    // Missing source VTT on a Pending video with B2 primary + GCS fallback +
+    // KV origin configured + translation enabled already spends 5 secrets
+    // (`translate_shared_secret`, B2 key/secret, GCS key/secret). Playback
+    // admission MUST stay within the 5-secret budget, initiate transcription
+    // exactly once on the first request, and respect the Processing claim on
+    // subsequent translated retries.
+    let hash_missing_pending = seed('0', "pending", false);
+    let mut first_missing = {
+        let _scope = crate::request_bindings::begin();
+        translated_request_with_bearer(&hash_missing_pending, false, None).unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "translated missing-VTT initiation exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(first_missing.get_status(), StatusCode::ACCEPTED);
+    let first_body = first_missing.take_body_str();
+    assert!(
+        first_body.contains("\"processing\""),
+        "expected first translated missing-VTT request to initiate transcription, got: {first_body}"
+    );
+    let claimed = get_blob_metadata(&hash_missing_pending).unwrap().unwrap();
+    assert_eq!(claimed.transcript_status, Some(TranscriptStatus::Processing));
+    assert!(claimed.transcript_dispatch_claim_id.is_some());
+
+    let mut second_missing = {
+        let _scope = crate::request_bindings::begin();
+        translated_request_with_bearer(&hash_missing_pending, false, None).unwrap()
+    };
+    let [_, secrets, plaintext] = crate::request_bindings::last_reads();
+    assert!(
+        secrets <= 5 && plaintext <= 5,
+        "translated missing-VTT retry exceeded 5-secret budget: secrets={secrets} plaintext={plaintext}"
+    );
+    assert_eq!(second_missing.get_status(), StatusCode::ACCEPTED);
+    let second_body = second_missing.take_body_str();
+    assert!(
+        second_body.contains("\"in_progress\""),
+        "expected second translated missing-VTT request to respect Processing claim, got: {second_body}"
+    );
+
     // Webhook-secret admin on an unverified B2 output fails closed within 5 secrets.
     let mut banned_verifying = get_blob_metadata(&hash_verifying).unwrap().unwrap();
     banned_verifying.status = BlobStatus::Banned;

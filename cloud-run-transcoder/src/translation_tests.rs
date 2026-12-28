@@ -111,6 +111,9 @@ async fn storage_request(State(objects): State<Objects>, request: Request) -> Re
         return error(503);
     }
     if method == Method::DELETE {
+        if objects.contains_key("__fail_lock_delete") {
+            return error(503);
+        }
         if query
             .get("ifGenerationMatch")
             .is_some_and(|v| Some(v.parse::<i64>().unwrap()) != existing.as_ref().map(|(_, g)| *g))
@@ -218,6 +221,9 @@ fn transcribe_request() -> TranscodeRequest {
         owner: None,
         job_id: None,
         lang: None,
+        dispatch_token: None,
+        dispatch_claim_id: None,
+        verify_existing_vtt: false,
     }
 }
 
@@ -806,9 +812,11 @@ async fn review360_failed_output_status_retains_sanitized_cause_chain() {
         &"a".repeat(64),
         None,
         None,
+        None,
         ParsedVtt::empty(1),
         &format!("{}/vtt/main.vtt", "a".repeat(64)),
-        1
+        1,
+        None
     )
     .await
     .is_err());
@@ -819,6 +827,422 @@ async fn review360_failed_output_status_retains_sanitized_cause_chain() {
         status["error_message"].as_str().unwrap().contains("403"),
         "status must preserve the adapter's sanitized provider status cause"
     );
+}
+
+#[tokio::test]
+async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_preserves_lock() {
+    let hash = "a".repeat(64);
+    let lock_key = format!("{hash}/vtt/.lock");
+    let vtt_path = format!("{hash}/vtt/main.vtt");
+
+    // 1. Definitive publication failure (403 Forbidden) MUST release the
+    //    generation-owned lock BEFORE delivering the `upload_failed` webhook
+    //    so a concurrent jobless playback verification arriving while webhook
+    //    delivery is still open/retrying acquires the lock immediately instead
+    //    of hitting AlreadyProcessing and stranding for 900s.
+    let storage = StorageDouble::new().await;
+    let failing_origin = object_storage::tests::Origin::start().await;
+    failing_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let (hook_entered_tx, hook_entered_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+    let (hook_release_tx, hook_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hook_entered = Arc::new(tokio::sync::Mutex::new(Some(hook_entered_tx)));
+    let hook_release = Arc::new(tokio::sync::Mutex::new(Some(hook_release_rx)));
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_entered_srv = Arc::clone(&hook_entered);
+    let hook_release_srv = Arc::clone(&hook_release);
+    let hook_app = Router::new().route(
+        "/admin/transcript-status",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let entered = Arc::clone(&hook_entered_srv);
+            let release = Arc::clone(&hook_release_srv);
+            async move {
+                if let Some(tx) = entered.lock().await.take() {
+                    let _ = tx.send(payload);
+                }
+                if let Some(rx) = release.lock().await.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    let _hook_task = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    }));
+
+    let mut state = with_media(&storage, failing_origin.store());
+    Arc::get_mut(&mut state).unwrap().config.transcript_webhook_url =
+        Some(format!("http://{hook_addr}/admin/transcript-status"));
+    Arc::get_mut(&mut state).unwrap().config.webhook_secret = Some("synthetic-secret".into());
+
+    let lock_handle = acquire_transcript_lock(
+        &state.gcs_client,
+        &state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire initial lock");
+    assert!(storage.objects.lock().await.contains_key(&lock_key));
+
+    struct AbortHandleOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortHandleOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let state_for_finalize = Arc::clone(&state);
+    let hash_for_finalize = hash.clone();
+    let vtt_for_finalize = vtt_path.clone();
+    let mut finalize_task = tokio::spawn(async move {
+        finalize_transcript_with_lock(
+            &state_for_finalize,
+            &hash_for_finalize,
+            Some("sub_orig"),
+            Some("tok_orig"),
+            None,
+            ParsedVtt::empty(1),
+            &vtt_for_finalize,
+            10,
+            Some(&lock_handle),
+        )
+        .await
+    });
+    let _finalize_guard = AbortHandleOnDrop(finalize_task.abort_handle());
+
+    // Race callback arrival against premature finalizer completion and a hard
+    // 5-second bound so a missing callback or early error never hangs the test.
+    let webhook_payload = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(5), hook_entered_rx) => {
+            res.expect("timed out waiting for upload_failed webhook")
+                .expect("upload_failed webhook sender dropped before delivery")
+        }
+        fin = &mut finalize_task => {
+            let summary = fin.map(|r| r.map(|resp| resp.status));
+            panic!("finalize_transcript_with_lock ended before delivering upload_failed webhook: {summary:?}");
+        }
+    };
+    assert_eq!(webhook_payload["status"], "failed");
+    assert_eq!(webhook_payload["error_code"], "upload_failed");
+    assert!(webhook_payload["retry_after"].is_null());
+
+    // Lock MUST ALREADY be released while the upload_failed webhook is still held open!
+    assert!(
+        !storage.objects.lock().await.contains_key(&lock_key),
+        "definitive upload_failed must release the transcript lock before sending the webhook"
+    );
+
+    // Concurrent jobless playback verification arrives DURING the held webhook
+    // window against a healthy origin carrying the primary VTT: MUST acquire
+    // the lock and complete cleanly (never suppressed as AlreadyProcessing).
+    let healthy_origin = object_storage::tests::Origin::start().await;
+    let healthy_media = healthy_origin.store();
+    upload_transcript_to_storage(
+        &healthy_media,
+        &hash,
+        std::str::from_utf8(SOURCE).unwrap(),
+    )
+    .await
+    .unwrap();
+    let (verify_state, mut verify_rx, verify_hook_task) =
+        review360_status_state(&storage, healthy_media).await;
+    let _verify_hook_guard = AbortOnDrop(verify_hook_task);
+    let mut verify_req = transcribe_request();
+    verify_req.job_id = None;
+    verify_req.dispatch_token = None;
+    verify_req.verify_existing_vtt = true;
+    let verify_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        process_transcribe(verify_state, verify_req),
+    )
+    .await
+    .expect("concurrent playback verification must finish within bound")
+    .expect("concurrent playback verification must succeed while original upload_failed webhook is open");
+    assert_eq!(verify_res.status, "already_exists");
+    let verify_status = verify_rx.try_recv().unwrap();
+    assert_eq!(verify_status["status"], "complete");
+    drop(_verify_hook_guard);
+
+    let _ = hook_release_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), finalize_task)
+            .await
+            .expect("finalize_transcript_with_lock must complete after releasing webhook")
+            .unwrap()
+            .is_err()
+    );
+    drop(_hook_task);
+
+    // 2. Ambiguous publication lease expiry MUST keep the GCS lock in place
+    //    while delivering `lock_lease_expired` with a retry_after fence.
+    let ambig_storage = StorageDouble::new().await;
+    let ambig_origin = object_storage::tests::Origin::start().await;
+    let (ambig_state, mut ambig_rx, ambig_hook_task) =
+        review360_status_state(&ambig_storage, ambig_origin.store()).await;
+    let mut ambig_lock = acquire_transcript_lock(
+        &ambig_state.gcs_client,
+        &ambig_state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for ambiguous lease expiry test");
+    ambig_lock.lease_started_at =
+        Instant::now() - Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS + 5);
+    assert!(finalize_transcript_with_lock(
+        &ambig_state,
+        &hash,
+        None,
+        None,
+        None,
+        ParsedVtt::empty(1),
+        &vtt_path,
+        11,
+        Some(&ambig_lock),
+    )
+    .await
+    .is_err());
+    ambig_hook_task.abort();
+    assert!(
+        ambig_storage.objects.lock().await.contains_key(&lock_key),
+        "ambiguous publication lease timeout must preserve the transcript lock"
+    );
+    let ambig_status = ambig_rx.try_recv().unwrap();
+    assert_eq!(ambig_status["status"], "failed");
+    assert_eq!(ambig_status["error_code"], "lock_lease_expired");
+    assert!(ambig_status["retry_after"].as_u64().is_some_and(|s| s >= 1));
+
+    // 3. Definitive upload_failed whose conditional lock DELETE fails (leaving
+    //    the processing lock alive in GCS) MUST propagate the remaining lock
+    //    lease as a retry_after fence so playback cannot immediately dispatch
+    //    and strand in Processing for 900s.
+    let del_fail_storage = StorageDouble::new().await;
+    let del_fail_origin = object_storage::tests::Origin::start().await;
+    del_fail_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+    let (del_fail_state, mut del_fail_rx, del_fail_hook_task) =
+        review360_status_state(&del_fail_storage, del_fail_origin.store()).await;
+    let del_fail_lock = acquire_transcript_lock(
+        &del_fail_state.gcs_client,
+        &del_fail_state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for failed-DELETE fence test");
+    del_fail_storage
+        .objects
+        .lock()
+        .await
+        .insert("__fail_lock_delete".into(), (vec![], 1));
+    assert!(finalize_transcript_with_lock(
+        &del_fail_state,
+        &hash,
+        None,
+        None,
+        None,
+        ParsedVtt::empty(1),
+        &vtt_path,
+        12,
+        Some(&del_fail_lock),
+    )
+    .await
+    .is_err());
+    del_fail_hook_task.abort();
+    assert!(
+        del_fail_storage.objects.lock().await.contains_key(&lock_key),
+        "failed DELETE leaves lock surviving in GCS"
+    );
+    let del_fail_status = del_fail_rx.try_recv().unwrap();
+    assert_eq!(del_fail_status["status"], "failed");
+    assert_eq!(del_fail_status["error_code"], "upload_failed");
+    assert!(
+        del_fail_status["retry_after"]
+            .as_u64()
+            .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock deletion must advertise remaining lease as retry_after fence, got: {:?}",
+        del_fail_status
+    );
+
+    // 3b. Publication-level confirmed 4xx refusals (405, 415, 422) MUST
+    //     release the transcript lock definitively (no lease fence), while
+    //     HTTP 408 and 503 MUST classify as AmbiguousMediaWrite and keep the
+    //     lock fenced for the remaining lease.
+    for (status, expect_ambiguous) in [
+        (StatusCode::METHOD_NOT_ALLOWED, false),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, false),
+        (StatusCode::UNPROCESSABLE_ENTITY, false),
+        (StatusCode::REQUEST_TIMEOUT, true),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+    ] {
+        let pub_storage = StorageDouble::new().await;
+        let pub_origin = object_storage::tests::Origin::start().await;
+        pub_origin.objects.lock().await.fail = Some(status);
+        let (pub_state, mut pub_rx, pub_hook_task) =
+            review360_status_state(&pub_storage, pub_origin.store()).await;
+        let pub_lock = acquire_transcript_lock(
+            &pub_state.gcs_client,
+            &pub_state.config.gcs_bucket,
+            &hash,
+            TRANSCRIPT_LOCK_LEASE_SECS,
+        )
+        .await
+        .unwrap()
+        .expect("must acquire lock for publication refusal classification test");
+        assert!(finalize_transcript_with_lock(
+            &pub_state,
+            &hash,
+            None,
+            None,
+            None,
+            ParsedVtt::empty(1),
+            &vtt_path,
+            13,
+            Some(&pub_lock),
+        )
+        .await
+        .is_err());
+        pub_hook_task.abort();
+        let lock_kept = pub_storage.objects.lock().await.contains_key(&lock_key);
+        assert_eq!(
+            lock_kept, expect_ambiguous,
+            "HTTP {status} publication failure: lock_kept={lock_kept}, expected {expect_ambiguous}"
+        );
+        let pub_status = pub_rx.try_recv().unwrap();
+        assert_eq!(pub_status["status"], "failed");
+        assert_eq!(pub_status["error_code"], "upload_failed");
+        if expect_ambiguous {
+            assert!(
+                pub_status["retry_after"]
+                    .as_u64()
+                    .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+                "ambiguous HTTP {status} publication must advertise remaining lease fence, got {pub_status:?}"
+            );
+        } else {
+            assert!(
+                pub_status.get("retry_after").is_none(),
+                "confirmed 4xx HTTP {status} publication refusal must release lock without lease fence, got {pub_status:?}"
+            );
+        }
+    }
+
+    // 4. Consistent remaining-lease fencing across semaphore exhaustion,
+    //    cache validation failure, and provider failure (both failed DELETE
+    //    and failed cooldown replacement): whenever lock cleanup cannot be
+    //    confirmed, `release_transcript_lock_or_lease_fence` / cache validation /
+    //    exhausted-provider cooldown replacement advertises >= remaining lease.
+    let fence_fail_storage = StorageDouble::new().await;
+    let fence_fail_lock = acquire_transcript_lock(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for cleanup-failure fence tests");
+    fence_fail_storage
+        .objects
+        .lock()
+        .await
+        .insert("__fail_lock_delete".into(), (vec![], 1));
+
+    // 4a. Semaphore exhaustion (base_retry_after = Some(5)) upgrades to >= remaining lease.
+    let sem_retry = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        &fence_fail_lock,
+        Some(5),
+        "provider semaphore lease expiry",
+    )
+    .await;
+    assert!(
+        sem_retry.is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock DELETE after semaphore exhaustion must fence for remaining lease, got: {sem_retry:?}"
+    );
+
+    // 4b. Non-retryable provider failure (base_retry_after = None) upgrades to >= remaining lease.
+    let prov_retry = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        &fence_fail_lock,
+        None,
+        "provider failure",
+    )
+    .await;
+    assert!(
+        prov_retry.is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock DELETE after provider failure must fence for remaining lease, got: {prov_retry:?}"
+    );
+
+    // 4c. Cache validation failure (non-ambiguous 403 on VTT stat) with failed
+    //     lock DELETE advertises `cache_validation_failed` with >= remaining lease.
+    let cache_origin = object_storage::tests::Origin::start().await;
+    cache_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+    let (cache_state, mut cache_rx, cache_hook_task) =
+        review360_status_state(&fence_fail_storage, cache_origin.store()).await;
+    // Remove previous lock so process_transcribe can acquire its own lock, then
+    // keep __fail_lock_delete armed so cleanup fails after 403 cache validation!
+    fence_fail_storage.objects.lock().await.remove(&lock_key);
+    let mut cache_req = transcribe_request();
+    cache_req.job_id = None;
+    cache_req.dispatch_token = None;
+    assert!(process_transcribe(cache_state, cache_req).await.is_err());
+    cache_hook_task.abort();
+    assert!(
+        fence_fail_storage.objects.lock().await.contains_key(&lock_key),
+        "lock must survive failed DELETE on cache_validation_failed"
+    );
+    let cache_status = cache_rx.try_recv().unwrap();
+    assert_eq!(cache_status["status"], "failed");
+    assert_eq!(cache_status["error_code"], "cache_validation_failed");
+    assert!(
+        cache_status["retry_after"]
+            .as_u64()
+            .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "cache_validation_failed with failed lock DELETE must fence for remaining lease, got: {:?}",
+        cache_status
+    );
+
+    // 4d. When lock DELETE succeeds, normal short retry_after (Some(5) / None) is preserved.
+    fence_fail_storage
+        .objects
+        .lock()
+        .await
+        .remove("__fail_lock_delete");
+    let clean_lock = acquire_transcript_lock(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &"b".repeat(64),
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire clean lock");
+    let clean_sem = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &"b".repeat(64),
+        &clean_lock,
+        Some(5),
+        "clean semaphore expiry",
+    )
+    .await;
+    assert_eq!(clean_sem, Some(5));
 }
 
 #[tokio::test]
@@ -886,6 +1310,7 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
     let mut request = transcribe_request();
     request.job_id = Some("synthetic-subtitle-job".into());
     request.lang = Some("de-CH".into());
+    request.dispatch_claim_id = Some("edge-claim-review360".into());
     let before_attempt = next_status_generation();
     let error = process_transcribe(state, request)
         .await
@@ -898,6 +1323,20 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
         .expect("a failed mandatory lock must not leave the edge job processing forever");
     assert_eq!(status["status"], "failed");
     assert_eq!(status["error_code"], "lock_failed");
+    assert_eq!(status["dispatch_claim_id"], "edge-claim-review360");
+    assert!(
+        status["retry_after"]
+            .as_u64()
+            .is_some_and(|secs| secs >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "ambiguous HTTP 503 lock create must fence retries for the remaining lock lease (~900s), got {:?}",
+        status["retry_after"]
+    );
+    assert!(
+        status["retry_after_epoch_secs"]
+            .as_u64()
+            .is_some_and(|ts| ts > 1_700_000_000),
+        "lock_failed webhook must carry an absolute retry_after_epoch_secs so redeliveries cannot extend cooldowns"
+    );
     assert_eq!(status["job_id"], "synthetic-subtitle-job");
     assert_eq!(status["language"], "de-CH");
     assert_eq!(status["sha256"], "a".repeat(64));

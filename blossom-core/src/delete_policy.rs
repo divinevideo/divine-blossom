@@ -554,6 +554,9 @@ mod tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         }
     }
 

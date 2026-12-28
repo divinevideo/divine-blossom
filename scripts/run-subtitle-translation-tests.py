@@ -30,7 +30,7 @@ class Backend(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         marker = path.split("/")[2][0]
         self.server.reads.append(path)
-        if marker in "ab":
+        if marker in "ab0":
             return self.reply(404)
         if marker == "f":
             return self.reply(503)
@@ -108,7 +108,7 @@ format = "json"
 file = "{root / 'config.json'}"
 format = "json"
 [local_server.secret_stores]
-blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key = "gcs_secret_key", data = "synthetic-secret" }}, {{ key = "translate_shared_secret", data = "{SECRET}" }}, {{ key = "b2_media_access_key", data = "test-b2-key" }}, {{ key = "b2_media_secret_key", data = "test-b2-secret" }}, {{ key = "admin_token", data = "synthetic-admin-token" }}, {{ key = "webhook_secret", data = "synthetic-webhook-secret" }}]
+blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key = "gcs_secret_key", data = "synthetic-secret" }}, {{ key = "translate_shared_secret", data = "{SECRET}" }}, {{ key = "b2_media_access_key", data = "test-b2-key" }}, {{ key = "b2_media_secret_key", data = "test-b2-secret" }}, {{ key = "admin_token", data = "synthetic-admin-token" }}, {{ key = "webhook_secret", data = "synthetic-webhook-secret" }}, {{ key = "kv_origin_read_token", data = "synthetic-kv-origin-token" }}]
 ''')
                 env = os.environ.copy()
                 env["CARGO_TARGET_WASM32_WASIP1_RUNNER"] = shlex.join([env.get("VICEROY", "viceroy"), "run", "-C", str(config), "--"])
@@ -117,12 +117,18 @@ blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key 
                 if not re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout):
                     raise RuntimeError("expected the subtitle routing test to execute")
                 storage_config["derived_media_read_primary"] = "b2"
+                storage_config["metadata_kv_store_id"] = "synthetic-kv-store"
                 (root / "config.json").write_text(json.dumps(storage_config))
                 repair = subprocess.run(["cargo", "test", "--locked", "--target", "wasm32-wasip1", "--bin", "fastly-blossom", "subtitle_translation_b2_visible_output", "--", "--ignored", "--nocapture"], cwd=repo, env=env, check=True, timeout=180, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(repair.stdout, end="")
                 assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in repair.stdout
                 repair_posts = [body for path, body, _ in server.posts if path == "/translate" and body["hash"][0] in "6789"]
                 assert repair_posts == [{"hash": "6" * 64, "source_digest": hashlib.sha256(SOURCE).hexdigest(), "lang": "pt-BR"}], repair_posts
+                missing_b2_gcs_transcribe = [body for path, body, _ in server.posts if path == "/transcribe" and body["hash"] == "0" * 64]
+                assert len(missing_b2_gcs_transcribe) == 1, missing_b2_gcs_transcribe
+                missing_b2_gcs_reads = [path for path in server.reads if path.split("/")[2] == "0" * 64]
+                assert any(path.startswith("/test-b2/") for path in missing_b2_gcs_reads), missing_b2_gcs_reads
+                assert any(path.startswith("/test/") for path in missing_b2_gcs_reads), missing_b2_gcs_reads
                 config.write_text(config.read_text().replace(f', {{ key = "translate_shared_secret", data = "{SECRET}" }}', ""))
                 reads_before = len(server.reads)
                 posts_before = len(server.posts)
@@ -131,7 +137,7 @@ blossom_secrets = [{{ key = "gcs_access_key", data = "synthetic-key" }}, {{ key 
                 assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in disabled.stdout
                 assert len(server.reads) == reads_before, server.reads[reads_before:]
                 assert len(server.posts) == posts_before, server.posts[posts_before:]
-                transcription = [body for path, body, _ in server.posts if path == "/transcribe"]
+                transcription = [body for path, body, _ in server.posts if path == "/transcribe" and body["hash"] != "0" * 64]
                 translation = [(body, secret) for path, body, secret in server.posts if path == "/translate" and body["hash"][0] == "1"]
                 rejected = [body for path, body, _ in server.posts if path == "/translate" and body["hash"][0] == "2"]
                 assert len(rejected) == 1, server.posts

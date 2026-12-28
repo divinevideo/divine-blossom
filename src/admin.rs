@@ -283,6 +283,9 @@ mod tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
         let mut resp = Response::from_status(StatusCode::OK);
 
@@ -2092,8 +2095,14 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
             status.style.color = isError ? '#ff8a80' : '#888';
         }
 
+        let transcriptBackfillCursor = null;
+
         async function backfillPendingTranscripts() {
-            if (!confirm('Queue transcript generation for pending media across all users?')) {
+            const resuming = transcriptBackfillCursor !== null;
+            const confirmMsg = resuming
+                ? `Resume transcript backfill from offset ${transcriptBackfillCursor.offset} (hash ${transcriptBackfillCursor.hashOffset})?`
+                : 'Queue transcript generation for pending media across all users?';
+            if (!confirm(confirmMsg)) {
                 return;
             }
 
@@ -2106,8 +2115,12 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 cooling_down: 0,
                 errors: 0
             };
-            let offset = 0;
+            let offset = resuming ? transcriptBackfillCursor.offset : 0;
+            let hashOffset = resuming ? transcriptBackfillCursor.hashOffset : 0;
+            let recoverHash = resuming ? transcriptBackfillCursor.recoverHash : '';
+            let recoverClaimId = resuming ? transcriptBackfillCursor.recoverClaimId : '';
             let batchCount = 0;
+            let stalledRecoveryCount = 0;
 
             button.disabled = true;
             button.style.opacity = '0.6';
@@ -2117,15 +2130,63 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 while (batchCount < 250) {
                     setTranscriptBackfillStatus(`Scanning transcript backlog... batch ${batchCount + 1}`);
 
-                    const resp = await fetch(`/admin/api/backfill-vtt?offset=${offset}&limit=50&scope=users&max_triggers=10`, {
+                    const params = new URLSearchParams({
+                        offset: String(offset),
+                        hash_offset: String(hashOffset),
+                        limit: '50',
+                        scope: 'users',
+                        max_triggers: '10',
+                    });
+                    if (recoverHash && recoverClaimId) {
+                        params.set('recover_hash', recoverHash);
+                        params.set('recover_claim_id', recoverClaimId);
+                    }
+                    const resp = await fetch(`/admin/api/backfill-vtt?${params.toString()}`, {
                         method: 'POST',
                         headers: authHeaders()
                     });
-                    const data = await resp.json().catch(() => ({}));
-                    if (!resp.ok) throw new Error(data.error || 'Failed to backfill transcripts');
+                    if (!resp.ok) {
+                        const errData = await resp.json().catch(() => ({}));
+                        throw new Error(errData.error || `Failed to backfill transcripts (HTTP ${resp.status})`);
+                    }
+                    const data = await resp.json();
+                    if (
+                        !data ||
+                        typeof data !== 'object' ||
+                        data.success !== true ||
+                        !data.batch ||
+                        typeof data.batch !== 'object' ||
+                        typeof data.batch.has_more !== 'boolean' ||
+                        !data.results ||
+                        typeof data.results !== 'object'
+                    ) {
+                        throw new Error('Malformed backfill response');
+                    }
 
-                    const results = data.results || {};
-                    const batch = data.batch || {};
+                    const results = data.results;
+                    const batch = data.batch;
+                    const hasRecHash = typeof batch.recover_hash === 'string' && batch.recover_hash.length > 0;
+                    const hasRecClaim = typeof batch.recover_claim_id === 'string' && batch.recover_claim_id.length > 0;
+                    if (hasRecHash !== hasRecClaim) {
+                        throw new Error('Incomplete recovery continuation in backfill response');
+                    }
+                    if (
+                        batch.has_more &&
+                        (batch.next_offset === null ||
+                            batch.next_offset === undefined ||
+                            !Number.isInteger(batch.next_offset) ||
+                            batch.next_offset < 0)
+                    ) {
+                        throw new Error('Missing or invalid next_offset in backfill response');
+                    }
+                    if (
+                        batch.next_hash_offset !== null &&
+                        batch.next_hash_offset !== undefined &&
+                        (!Number.isInteger(batch.next_hash_offset) || batch.next_hash_offset < 0)
+                    ) {
+                        throw new Error('Invalid next_hash_offset in backfill response');
+                    }
+
                     totals.triggered += results.triggered || 0;
                     totals.already_processing += results.already_processing || 0;
                     totals.already_complete += results.already_complete || 0;
@@ -2137,25 +2198,65 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                         `Queued ${totals.triggered}, processing ${totals.already_processing}, complete ${totals.already_complete}, cooldown ${totals.cooling_down}, errors ${totals.errors}`
                     );
 
-                    if (!batch.has_more || batch.next_offset === null || batch.next_offset === undefined) {
+                    if (!batch.has_more) {
+                        transcriptBackfillCursor = null;
                         break;
                     }
 
-                    offset = Number(batch.next_offset);
+                    const nextOffset = batch.next_offset;
+                    const nextHashOffset =
+                        batch.next_hash_offset === null || batch.next_hash_offset === undefined
+                            ? 0
+                            : batch.next_hash_offset;
+                    const nextRecoverHash = hasRecHash ? batch.recover_hash : '';
+                    const nextRecoverClaimId = hasRecClaim ? batch.recover_claim_id : '';
+                    const stalledRecovery =
+                        Boolean(nextRecoverHash) &&
+                        nextRecoverHash === recoverHash &&
+                        nextRecoverClaimId === recoverClaimId &&
+                        nextOffset === offset &&
+                        nextHashOffset === hashOffset;
+                    offset = nextOffset;
+                    hashOffset = nextHashOffset;
+                    recoverHash = nextRecoverHash;
+                    recoverClaimId = nextRecoverClaimId;
+                    transcriptBackfillCursor = {
+                        offset,
+                        hashOffset,
+                        recoverHash,
+                        recoverClaimId,
+                    };
+                    if (stalledRecovery) {
+                        stalledRecoveryCount += 1;
+                        if (stalledRecoveryCount >= 3) {
+                            throw new Error(
+                                `Recovery did not complete after ${stalledRecoveryCount} attempts at offset ${offset} (hash ${hashOffset}). Retry to resume.`
+                            );
+                        }
+                    } else {
+                        stalledRecoveryCount = 0;
+                    }
                     await new Promise(resolve => setTimeout(resolve, 250));
                 }
 
-                if (batchCount >= 250) {
+                if (batchCount >= 250 && transcriptBackfillCursor !== null) {
                     setTranscriptBackfillStatus(
-                        'Transcript backfill paused after 250 batches. Run it again to continue.',
+                        `Transcript backfill paused after 250 batches at offset ${transcriptBackfillCursor.offset} (hash ${transcriptBackfillCursor.hashOffset}). Run it again to continue.`,
                         true
                     );
                 } else {
+                    transcriptBackfillCursor = null;
                     setTranscriptBackfillStatus(
                         `Transcript backfill queued ${totals.triggered} blobs. Processing ${totals.already_processing}, complete ${totals.already_complete}, cooldown ${totals.cooling_down}, errors ${totals.errors}.`
                     );
                 }
             } catch (e) {
+                transcriptBackfillCursor = {
+                    offset,
+                    hashOffset,
+                    recoverHash,
+                    recoverClaimId,
+                };
                 setTranscriptBackfillStatus('', false);
                 showError(e.message);
             } finally {
@@ -2404,7 +2505,7 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
 
         async function retriggerTranscript(hash) {
             try {
-                const resp = await fetch('/v1/subtitles/jobs', {
+                const resp = await fetch('/admin/api/subtitles/jobs', {
                     method: 'POST',
                     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
                     body: JSON.stringify({ video_sha256: hash, force: true })
@@ -2412,7 +2513,18 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 const data = await resp.json().catch(() => ({}));
                 if (!resp.ok) throw new Error(data.error || data.message || 'Failed to regenerate transcript');
 
-                setTranscriptBackfillStatus(`Queued transcript regeneration for ${hash.substring(0, 12)}...`);
+                if (resp.status === 202) {
+                    setTranscriptBackfillStatus(`Queued transcript regeneration for ${hash.substring(0, 12)}...`);
+                } else {
+                    const statusLabel = data.status || 'deferred';
+                    const retryEpoch = data.next_retry_at_unix;
+                    const retrySuffix = retryEpoch
+                        ? ` (retry after ${new Date(retryEpoch * 1000).toLocaleString()})`
+                        : '';
+                    setTranscriptBackfillStatus(
+                        `Transcript regeneration deferred for ${hash.substring(0, 12)}...: status=${statusLabel}${retrySuffix}`
+                    );
+                }
                 await showBlobDetail(hash);
             } catch (e) {
                 showError(e.message);

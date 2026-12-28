@@ -120,6 +120,81 @@ pub fn validate_transcribe_event(event: &BlossomAuthEvent, now: u64) -> Result<(
     validate_event_integrity(event)
 }
 
+/// Verifies a mutation-specific Nostr authorization event for owner-initiated
+/// forced subtitle regeneration (`POST /v1/subtitles/jobs` with `force: true`).
+///
+/// Requires kind 24242, exact `t=media` action (rejecting read-only `list` and
+/// `get` viewer tokens), mandatory unexpired `expiration`, optional allowed
+/// `server` scope, valid signature/ID, AND an `x` tag bound to `expected_hash`.
+pub fn validate_subtitle_force_event(
+    event: &BlossomAuthEvent,
+    expected_hash: &str,
+    now: u64,
+) -> Result<()> {
+    validate_transcribe_event(event, now)?;
+    let has_matching_x = event.tags.iter().any(|tag| {
+        tag.len() >= 2 && tag[0] == "x" && tag[1].eq_ignore_ascii_case(expected_hash)
+    });
+    if !has_matching_x {
+        return Err(BlossomError::AuthInvalid(
+            "Missing or mismatched x tag for forced subtitle regeneration".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// If `auth_header` carries a valid, hash-bound mutation event (`t=media`,
+/// matching `x`, unexpired `expiration`, valid signature), returns its
+/// canonical lowercase signer pubkey so `POST /v1/subtitles/jobs` with
+/// `force: true` can evaluate `BlobAccess` (e.g. `Restricted` / `AgeRestricted`
+/// media owned by the signer) without requiring a separate read-only `t=list`
+/// token, while still preserving `Banned`, `Deleted`, and quarantine gates.
+pub fn verified_subtitle_force_signer(
+    auth_header: Option<&str>,
+    expected_hash: &str,
+    now: u64,
+) -> Option<String> {
+    let header = auth_header?;
+    let event = parse_auth_header(header).ok()?;
+    validate_subtitle_force_event(&event, expected_hash, now).ok()?;
+    Some(event.pubkey.to_lowercase())
+}
+
+/// Authorizes owner-initiated `force: true` subtitle creation from the raw
+/// `Authorization` header (admin Bearer tokens are checked separately by the
+/// caller). Rejects missing, read-only (`list`/`get`), expired, wrong-hash,
+/// or non-owner credentials with `403 Forbidden`.
+pub fn validate_subtitle_force_auth_header(
+    auth_header: Option<&str>,
+    expected_hash: &str,
+    owner_pubkey: &str,
+    now: u64,
+) -> Result<()> {
+    let header = auth_header.ok_or_else(|| {
+        BlossomError::Forbidden(
+            "Forced subtitle regeneration requires media owner mutation auth or admin authorization"
+                .into(),
+        )
+    })?;
+    let event = parse_auth_header(header).map_err(|_| {
+        BlossomError::Forbidden(
+            "Forced subtitle regeneration requires a valid signed Nostr mutation credential".into(),
+        )
+    })?;
+    validate_subtitle_force_event(&event, expected_hash, now).map_err(|e| {
+        BlossomError::Forbidden(format!(
+            "Forced subtitle regeneration credential rejected: {}",
+            e.message()
+        ))
+    })?;
+    if !event.pubkey.eq_ignore_ascii_case(owner_pubkey) {
+        return Err(BlossomError::Forbidden(
+            "Forced subtitle regeneration requires media owner or admin authorization".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The pubkey a transcription request should be charged against, or `None` when
 /// the auth header fails the transcription contract ([`validate_transcribe_event`]).
 ///
@@ -1455,5 +1530,115 @@ mod tests {
     fn encoded_event(event: BlossomAuthEvent) -> String {
         let json = serde_json::to_vec(&event).expect("event should serialize");
         format!("Nostr {}", BASE64.encode(json))
+    }
+
+    #[test]
+    fn subtitle_force_auth_requires_owner_signed_media_event_bound_to_hash() {
+        let now = 1_100u64;
+        let target_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+
+        let valid_owner_event = signed_event(
+            BLOSSOM_AUTH_KIND,
+            vec![
+                vec!["t".into(), "media".into()],
+                vec!["x".into(), target_hash.clone()],
+                vec!["expiration".into(), "1300".into()],
+            ],
+            1_000,
+        );
+        let owner_pk = valid_owner_event.pubkey.clone();
+        let valid_header = encoded_event(valid_owner_event);
+
+        // 1. Valid owner-signed t=media + matching x + future expiration succeeds.
+        assert!(validate_subtitle_force_auth_header(
+            Some(&valid_header),
+            &target_hash,
+            &owner_pk,
+            now
+        )
+        .is_ok());
+
+        // 2. Read-only owner t=list credential MUST be rejected (403 Forbidden).
+        let list_header = encoded_event(signed_event(
+            BLOSSOM_AUTH_KIND,
+            vec![
+                vec!["t".into(), "list".into()],
+                vec!["x".into(), target_hash.clone()],
+                vec!["expiration".into(), "1300".into()],
+            ],
+            1_000,
+        ));
+        assert!(matches!(
+            validate_subtitle_force_auth_header(Some(&list_header), &target_hash, &owner_pk, now),
+            Err(BlossomError::Forbidden(_))
+        ));
+
+        // 3. Read-only owner t=get credential MUST be rejected.
+        let get_header = encoded_event(signed_event(
+            BLOSSOM_AUTH_KIND,
+            vec![
+                vec!["t".into(), "get".into()],
+                vec!["x".into(), target_hash.clone()],
+                vec!["expiration".into(), "1300".into()],
+            ],
+            1_000,
+        ));
+        assert!(matches!(
+            validate_subtitle_force_auth_header(Some(&get_header), &target_hash, &owner_pk, now),
+            Err(BlossomError::Forbidden(_))
+        ));
+
+        // 4. Wrong x tag, missing x tag, missing expiration, expired, or non-owner -> 403.
+        let wrong_hash_header = encoded_event(signed_event(
+            BLOSSOM_AUTH_KIND,
+            vec![
+                vec!["t".into(), "media".into()],
+                vec!["x".into(), other_hash],
+                vec!["expiration".into(), "1300".into()],
+            ],
+            1_000,
+        ));
+        assert!(matches!(
+            validate_subtitle_force_auth_header(
+                Some(&wrong_hash_header),
+                &target_hash,
+                &owner_pk,
+                now
+            ),
+            Err(BlossomError::Forbidden(_))
+        ));
+
+        let no_exp_header = encoded_event(signed_event(
+            BLOSSOM_AUTH_KIND,
+            vec![
+                vec!["t".into(), "media".into()],
+                vec!["x".into(), target_hash.clone()],
+            ],
+            1_000,
+        ));
+        assert!(matches!(
+            validate_subtitle_force_auth_header(
+                Some(&no_exp_header),
+                &target_hash,
+                &owner_pk,
+                now
+            ),
+            Err(BlossomError::Forbidden(_))
+        ));
+
+        assert!(matches!(
+            validate_subtitle_force_auth_header(
+                Some(&valid_header),
+                &target_hash,
+                &"f".repeat(64),
+                now
+            ),
+            Err(BlossomError::Forbidden(_))
+        ));
+        assert!(matches!(
+            validate_subtitle_force_auth_header(None, &target_hash, &owner_pk, now),
+            Err(BlossomError::Forbidden(_))
+        ));
     }
 }
