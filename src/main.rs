@@ -3157,16 +3157,47 @@ where
 ///   and return retryable `503 ServiceUnavailable` without replacing the mapping.
 fn claim_initial_subtitle_job_with_io<PutJob, AddMapping, LoadMappingState, DeleteLoser>(
     candidate: SubtitleJob,
-    mut put_job: PutJob,
-    mut add_hash_mapping: AddMapping,
-    mut load_mapping_state: LoadMappingState,
-    mut delete_loser: DeleteLoser,
+    put_job: PutJob,
+    add_hash_mapping: AddMapping,
+    load_mapping_state: LoadMappingState,
+    delete_loser: DeleteLoser,
 ) -> Result<(SubtitleJob, bool)>
 where
     PutJob: FnMut(&SubtitleJob) -> Result<()>,
     AddMapping: FnMut(&str) -> Result<bool>,
     LoadMappingState: FnMut() -> Result<AuthoritativeSubtitleMapping>,
     DeleteLoser: FnMut(&str) -> Result<()>,
+{
+    claim_initial_subtitle_job_with_compensation_io(
+        candidate,
+        put_job,
+        add_hash_mapping,
+        load_mapping_state,
+        delete_loser,
+        |_, _, _| Ok(None),
+    )
+}
+
+fn claim_initial_subtitle_job_with_compensation_io<
+    PutJob,
+    AddMapping,
+    LoadMappingState,
+    DeleteLoser,
+    CompensateUnsubmitted,
+>(
+    candidate: SubtitleJob,
+    mut put_job: PutJob,
+    mut add_hash_mapping: AddMapping,
+    mut load_mapping_state: LoadMappingState,
+    mut delete_loser: DeleteLoser,
+    mut compensate_unsubmitted: CompensateUnsubmitted,
+) -> Result<(SubtitleJob, bool)>
+where
+    PutJob: FnMut(&SubtitleJob) -> Result<()>,
+    AddMapping: FnMut(&str) -> Result<bool>,
+    LoadMappingState: FnMut() -> Result<AuthoritativeSubtitleMapping>,
+    DeleteLoser: FnMut(&str) -> Result<()>,
+    CompensateUnsubmitted: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
 {
     put_job(&candidate)?;
     match add_hash_mapping(&candidate.job_id) {
@@ -3175,7 +3206,12 @@ where
         Err(e) => {
             // Ambiguous write outcome: preserve `candidate` so a delayed commit
             // can never become a dangling mapping. Confirm ownership by mapping
-            // ID independently of job-record propagation.
+            // ID independently of job-record propagation. If ownership is not
+            // confirmed, attempt a dispatch-token-conditional transition of the
+            // preserved undispatched `Processing` candidate to retryable
+            // `Failed` (refunding the unsubmitted attempt) so a delayed mapping
+            // commit is immediately eligible for prompt redispatch instead of
+            // stalling for 900s.
             match load_mapping_state() {
                 Ok(AuthoritativeSubtitleMapping::Present(winner))
                     if winner.job_id == candidate.job_id =>
@@ -3187,7 +3223,16 @@ where
                 {
                     return Ok((candidate, true));
                 }
-                _ => return Err(e),
+                _ => {
+                    if candidate.status == SubtitleJobStatus::Processing {
+                        if let Some(expected_token) = candidate.dispatch_token.as_deref() {
+                            let err_msg = e.to_string();
+                            let _ =
+                                compensate_unsubmitted(&candidate.job_id, expected_token, &err_msg);
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -3357,7 +3402,30 @@ fn should_reconcile_addressed_stale_complete_subtitle_job(
             .is_some_and(|blob| blob.transcript_status == Some(TranscriptStatus::Complete))
 }
 
-fn apply_addressed_stale_complete_to_subtitle_job_cas(
+/// Authorize narrowly scoped authoritative-failure reconciliation for an
+/// explicitly addressed tracked subtitle job (`job_id` + `dispatch_token`
+/// present) when an authoritative `Failed` redelivery hits `StaleGeneration` on
+/// `blob:<hash>` (e.g. a jobless playback retry acquired the released lock and
+/// advanced the blob's generation while the tracked job's earlier KV update had
+/// failed transiently).
+///
+/// Only the explicitly addressed still-active `Processing` job with matching
+/// `job_id`, `video_sha256`, `dispatch_token`, and strictly newer job-level
+/// generation is reconciled; the newer blob generation and canonical mapping
+/// stay untouched, and `Ready` or superseding dispatches can never be regressed.
+fn should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+    outcome: StatusUpdateOutcome,
+    parsed: &ParsedTranscriptStatusWebhook,
+) -> bool {
+    matches!(outcome, StatusUpdateOutcome::StaleGeneration { .. })
+        && parsed.status == TranscriptStatus::Failed
+        && !crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref())
+        && parsed.generation.is_some()
+        && parsed.job_id.is_some()
+        && parsed.dispatch_token.is_some()
+}
+
+fn apply_addressed_stale_terminal_to_subtitle_job_cas(
     job: &mut SubtitleJob,
     sha256: &str,
     parsed: &ParsedTranscriptStatusWebhook,
@@ -3366,11 +3434,25 @@ fn apply_addressed_stale_complete_to_subtitle_job_cas(
     if job.status != SubtitleJobStatus::Processing {
         return None;
     }
+    let incoming_job_id = parsed.job_id.as_deref()?;
+    if job.job_id != incoming_job_id {
+        return None;
+    }
     let incoming_token = parsed.dispatch_token.as_deref()?;
     if job.dispatch_token.as_deref() != Some(incoming_token) {
         return None;
     }
     apply_transcript_webhook_to_subtitle_job_cas(job, sha256, parsed, seen_tokenless_attempt)
+}
+
+#[cfg(test)]
+fn apply_addressed_stale_complete_to_subtitle_job_cas(
+    job: &mut SubtitleJob,
+    sha256: &str,
+    parsed: &ParsedTranscriptStatusWebhook,
+    seen_tokenless_attempt: &mut bool,
+) -> Option<String> {
+    apply_addressed_stale_terminal_to_subtitle_job_cas(job, sha256, parsed, seen_tokenless_attempt)
 }
 
 /// Authorize token-scoped subtitle-job refund when a tracked non-authoritative
@@ -3410,6 +3492,26 @@ fn record_subtitle_job_dispatch_failure_step(
         Some(error_message.to_string()),
         None,
     );
+    job.dispatch_token = None;
+    Some(job.clone())
+}
+
+fn restore_subtitle_job_unsubmitted_mapping_failed_step(
+    job: &mut SubtitleJob,
+    expected_dispatch_token: &str,
+    error_message: &str,
+) -> Option<SubtitleJob> {
+    if job.status != SubtitleJobStatus::Processing
+        || job.dispatch_token.as_deref() != Some(expected_dispatch_token)
+    {
+        return None;
+    }
+    job.status = SubtitleJobStatus::Failed;
+    job.updated_at = current_timestamp();
+    job.attempt_count = job.attempt_count.saturating_sub(1);
+    job.next_retry_at_unix = None;
+    job.error_code = Some("mapping_publish_failed".to_string());
+    job.error_message = Some(error_message.to_string());
     job.dispatch_token = None;
     Some(job.clone())
 }
@@ -3604,6 +3706,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn execute_forced_subtitle_job_dispatch_with_io<
     UpdateBlob,
     ResolveDeferred,
@@ -3611,6 +3714,7 @@ fn execute_forced_subtitle_job_dispatch_with_io<
     SetMapping,
     TriggerWorker,
     RecordDispatchError,
+    RestoreUnsubmittedJob,
 >(
     job: SubtitleJob,
     update_blob: UpdateBlob,
@@ -3619,6 +3723,7 @@ fn execute_forced_subtitle_job_dispatch_with_io<
     set_hash_mapping: SetMapping,
     trigger_worker: TriggerWorker,
     record_dispatch_error: RecordDispatchError,
+    restore_unsubmitted_job: RestoreUnsubmittedJob,
 ) -> std::result::Result<(SubtitleJob, bool), (Option<SubtitleJob>, BlossomError)>
 where
     UpdateBlob: FnMut() -> Result<StatusUpdateOutcome>,
@@ -3627,6 +3732,7 @@ where
     SetMapping: FnMut(&str) -> Result<()>,
     TriggerWorker: FnMut(&SubtitleJob) -> Result<()>,
     RecordDispatchError: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
+    RestoreUnsubmittedJob: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
 {
     execute_forced_subtitle_job_dispatch_with_blob_compensation_io(
         job,
@@ -3637,6 +3743,7 @@ where
         set_hash_mapping,
         trigger_worker,
         record_dispatch_error,
+        restore_unsubmitted_job,
         || {},
     )
 }
@@ -3650,6 +3757,7 @@ fn execute_forced_subtitle_job_dispatch_with_blob_compensation_io<
     SetMapping,
     TriggerWorker,
     RecordDispatchError,
+    RestoreUnsubmittedJob,
     RestoreBlobDispatchFailed,
 >(
     mut job: SubtitleJob,
@@ -3660,6 +3768,7 @@ fn execute_forced_subtitle_job_dispatch_with_blob_compensation_io<
     mut set_hash_mapping: SetMapping,
     mut trigger_worker: TriggerWorker,
     mut record_dispatch_error: RecordDispatchError,
+    mut restore_unsubmitted_job: RestoreUnsubmittedJob,
     mut restore_blob_dispatch_failed: RestoreBlobDispatchFailed,
 ) -> std::result::Result<(SubtitleJob, bool), (Option<SubtitleJob>, BlossomError)>
 where
@@ -3670,6 +3779,7 @@ where
     SetMapping: FnMut(&str) -> Result<()>,
     TriggerWorker: FnMut(&SubtitleJob) -> Result<()>,
     RecordDispatchError: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
+    RestoreUnsubmittedJob: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
     RestoreBlobDispatchFailed: FnMut(),
 {
     if !preflight_dispatch() {
@@ -3708,9 +3818,15 @@ where
     if let Err(e) = set_hash_mapping(&job.job_id) {
         // Ambiguous mapping write outcome (e.g. timeout): NEVER delete `job`
         // because the delayed mapping commit may still land at origin, while
-        // conditionally restoring our undispatched blob Processing claim so
-        // playback does not stall for 900s.
+        // conditionally restoring both our undispatched blob Processing claim
+        // and our preserved undispatched Processing job (refunding the
+        // unsubmitted attempt so a delayed mapping commit becomes immediately
+        // eligible for prompt redispatch instead of stalling for 900s).
         restore_blob_dispatch_failed();
+        let err_msg = e.to_string();
+        if let Some(expected_token) = job.dispatch_token.as_deref() {
+            let _ = restore_unsubmitted_job(&job.job_id, expected_token, &err_msg);
+        }
         return Err((None, e));
     }
 
@@ -4279,6 +4395,15 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                     record_subtitle_job_dispatch_failure_step(current, expected_token, err_msg)
                 })
             },
+            |job_id, expected_token, err_msg| {
+                update_subtitle_job_conditionally_origin_preferred(job_id, |current| {
+                    restore_subtitle_job_unsubmitted_mapping_failed_step(
+                        current,
+                        expected_token,
+                        err_msg,
+                    )
+                })
+            },
             || {
                 if let Some(claim_id) = claimed_blob_id.borrow_mut().take() {
                     let _ = crate::metadata::update_transcript_status_with_observed(
@@ -4310,12 +4435,21 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         }
     }
 
-    let (canonical_job, won_claim) = claim_initial_subtitle_job_with_io(
+    let (canonical_job, won_claim) = claim_initial_subtitle_job_with_compensation_io(
         job,
         put_subtitle_job_if_absent,
         |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
         || get_subtitle_job_mapping_and_state_authoritative(&hash),
         delete_subtitle_job,
+        |job_id, expected_token, err_msg| {
+            update_subtitle_job_conditionally_origin_preferred(job_id, |current| {
+                restore_subtitle_job_unsubmitted_mapping_failed_step(
+                    current,
+                    expected_token,
+                    err_msg,
+                )
+            })
+        },
     )?;
     if !won_claim {
         let mut resp = subtitle_job_json_response(StatusCode::OK, &canonical_job);
@@ -10756,9 +10890,15 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                     &parsed,
                     Some(&authoritative_blob),
                 );
+            let addressed_stale_authoritative_failure_reconcile =
+                should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+                    outcome, &parsed,
+                );
+            let addressed_stale_terminal_reconcile = addressed_stale_complete_reconcile
+                || addressed_stale_authoritative_failure_reconcile;
             if !duplicate_terminal_reconcile
                 && !tracked_non_authoritative_reconcile
-                && !addressed_stale_complete_reconcile
+                && !addressed_stale_terminal_reconcile
             {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
@@ -10772,6 +10912,11 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             } else if addressed_stale_complete_reconcile {
                 eprintln!(
                     "[TRANSCRIPT] Reconciling explicitly addressed subtitle job {:?} for stale Complete {} (gen {:?})",
+                    parsed.job_id, sha256, parsed.generation
+                );
+            } else if addressed_stale_authoritative_failure_reconcile {
+                eprintln!(
+                    "[TRANSCRIPT] Reconciling explicitly addressed subtitle job {:?} for stale authoritative Failed {} (gen {:?})",
                     parsed.job_id, sha256, parsed.generation
                 );
             } else if tracked_non_authoritative_reconcile {
@@ -10815,8 +10960,8 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 let cas_outcome = update_subtitle_job_conditionally_origin_preferred_status(
                     job_id,
                     |job| {
-                        if addressed_stale_complete_reconcile {
-                            apply_addressed_stale_complete_to_subtitle_job_cas(
+                        if addressed_stale_terminal_reconcile {
+                            apply_addressed_stale_terminal_to_subtitle_job_cas(
                                 job,
                                 sha256,
                                 &parsed,
@@ -10839,7 +10984,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                         && crate::metadata::is_non_authoritative_transcript_failure(
                             parsed.error_code.as_deref(),
                         );
-                    if !is_non_authoritative && !addressed_stale_complete_reconcile {
+                    if !is_non_authoritative && !addressed_stale_terminal_reconcile {
                         // Add-only backfill so delayed callbacks for a superseded
                         // job_id never overwrite a newer hash-to-job mapping.
                         let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
@@ -10854,7 +10999,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             // addressed recovery so newer canonical jobs/mappings stay untouched.
             if matches!(parsed.status, TranscriptStatus::Complete)
                 && parsed.job_id.is_some()
-                && !addressed_stale_complete_reconcile
+                && !addressed_stale_terminal_reconcile
             {
                 if let Some(canonical_job_id) = get_subtitle_job_id_by_hash_authoritative(sha256)? {
                     if parsed.job_id.as_deref() != Some(canonical_job_id.as_str()) {
@@ -10878,7 +11023,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
 
             if duplicate_terminal_reconcile
                 || tracked_non_authoritative_reconcile
-                || addressed_stale_complete_reconcile
+                || addressed_stale_terminal_reconcile
             {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
@@ -14928,12 +15073,19 @@ mod transcoder_origin_tests {
 
         // Ambiguous mapping-write timeout: immediate read-back returns Absent,
         // then the timed-out mapping commits later! Candidate MUST NOT be
-        // deleted so the delayed commit never dangles.
+        // deleted (so the delayed commit never dangles) AND must be
+        // dispatch-token-conditionally compensated to retryable Failed with
+        // refunded attempt_count so the delayed canonical job is immediately
+        // eligible for prompt redispatch instead of stalling for 900s.
         let ambig_jobs: std::cell::RefCell<std::collections::HashMap<String, SubtitleJob>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
         let ambig_mapping: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
-        let ambig_err = super::claim_initial_subtitle_job_with_io(
-            make_job("sub_timed_out"),
+        let mut timed_out_candidate = make_job("sub_timed_out");
+        timed_out_candidate.status = SubtitleJobStatus::Processing;
+        timed_out_candidate.attempt_count = 1;
+        timed_out_candidate.dispatch_token = Some("disp_timed_out".to_string());
+        let ambig_err = super::claim_initial_subtitle_job_with_compensation_io(
+            timed_out_candidate,
             |job| {
                 ambig_jobs
                     .borrow_mut()
@@ -14946,15 +15098,34 @@ mod transcoder_origin_tests {
                 ambig_jobs.borrow_mut().remove(id);
                 Ok(())
             },
+            |job_id, expected_token, err_msg| {
+                let mut jobs = ambig_jobs.borrow_mut();
+                let updated = jobs.get_mut(job_id).and_then(|current| {
+                    super::restore_subtitle_job_unsubmitted_mapping_failed_step(
+                        current,
+                        expected_token,
+                        err_msg,
+                    )
+                });
+                Ok(updated)
+            },
         )
         .expect_err("timed-out mapping write must propagate error");
         assert!(matches!(ambig_err, crate::error::BlossomError::MetadataError(_)));
-        assert!(
-            ambig_jobs.borrow().contains_key("sub_timed_out"),
-            "candidate must be preserved when mapping write outcome is ambiguous"
-        );
+        let preserved = ambig_jobs
+            .borrow()
+            .get("sub_timed_out")
+            .cloned()
+            .expect("candidate must be preserved when mapping write outcome is ambiguous");
+        assert_eq!(preserved.status, SubtitleJobStatus::Failed);
+        assert_eq!(preserved.attempt_count, 0, "unsubmitted attempt must be refunded");
+        assert_eq!(preserved.dispatch_token, None);
+        assert_eq!(preserved.next_retry_at_unix, None);
+        assert_eq!(preserved.error_code.as_deref(), Some("mapping_publish_failed"));
+
         // Delayed mapping commit arrives after read-back: next creator sees a
-        // live job (never dangling 503!).
+        // live job that is IMMEDIATELY eligible for redispatch (never stranded
+        // in Processing for 900s, never dangling 503!).
         *ambig_mapping.borrow_mut() = Some("sub_timed_out".to_string());
         let (reloaded_after_timeout, won_after_timeout) =
             super::claim_initial_subtitle_job_with_io(
@@ -14983,6 +15154,29 @@ mod transcoder_origin_tests {
             .unwrap();
         assert!(!won_after_timeout);
         assert_eq!(reloaded_after_timeout.job_id, "sub_timed_out");
+        assert!(
+            super::subtitle_job_should_redispatch(&reloaded_after_timeout, 1_766_900_000),
+            "compensated timed-out candidate must be immediately eligible for redispatch once delayed mapping commits"
+        );
+
+        // Compensation step must NOT regress Ready or overwrite a superseding dispatch token.
+        let mut concurrent_ready = make_job("sub_ready");
+        concurrent_ready.status = SubtitleJobStatus::Ready;
+        assert!(super::restore_subtitle_job_unsubmitted_mapping_failed_step(
+            &mut concurrent_ready,
+            "disp_timed_out",
+            "kv write timed out",
+        )
+        .is_none());
+        let mut superseding = make_job("sub_superseded");
+        superseding.status = SubtitleJobStatus::Processing;
+        superseding.dispatch_token = Some("disp_newer".to_string());
+        assert!(super::restore_subtitle_job_unsubmitted_mapping_failed_step(
+            &mut superseding,
+            "disp_timed_out",
+            "kv write timed out",
+        )
+        .is_none());
 
         // Repeated fenced requests against an existing authoritative mapping
         // must return the existing canonical job with ZERO candidate KV writes.
@@ -15282,6 +15476,186 @@ mod transcoder_origin_tests {
             stale_outcome,
             &stale_complete,
             Some(&failed_blob),
+        ));
+
+        // Stale authoritative Failed redelivery: tracked job A failed at gen 101
+        // (blob committed Failed(101), job KV update failed transiently), then a
+        // jobless playback retry acquired the released lock and advanced blob
+        // generation to Processing(102). A's failure redelivery hits
+        // StaleGeneration but reconciles addressed active job A cleanly without
+        // touching newer blob gen 102, canonical mapping, or refunding the
+        // genuine provider attempt.
+        let stale_auth_failed = super::ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: Some("sub_stale_fail".to_string()),
+            dispatch_token: Some("disp_fail_a".to_string()),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            error_code: Some("provider_error".to_string()),
+            error_message: Some("upstream 500".to_string()),
+            retry_after_epoch_secs: None,
+            terminal: false,
+            generation: Some(101),
+            malformed_generation: false,
+        };
+        let stale_fail_outcome = crate::metadata::StatusUpdateOutcome::StaleGeneration {
+            incoming: Some(101),
+            stored: Some(102),
+        };
+        assert!(super::should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+            stale_fail_outcome,
+            &stale_auth_failed,
+        ));
+        assert!(!super::should_purge_transcript_caches_for_webhook(
+            stale_fail_outcome,
+            TranscriptStatus::Failed,
+            stale_auth_failed.error_code.as_deref(),
+            false,
+        ));
+
+        let mut active_fail_job = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            sha256: hash.clone(),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            error_code: None,
+            error_message: None,
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            dispatch_token: Some("disp_fail_a".to_string()),
+            last_webhook_generation: Some(100),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let mut seen_fail = false;
+        assert_eq!(
+            super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+                &mut active_fail_job,
+                &hash,
+                &stale_auth_failed,
+                &mut seen_fail,
+            )
+            .as_deref(),
+            Some("sub_stale_fail")
+        );
+        assert_eq!(active_fail_job.status, SubtitleJobStatus::Failed);
+        assert_eq!(
+            active_fail_job.attempt_count, 1,
+            "genuine provider failure must NOT be refunded"
+        );
+        assert_eq!(active_fail_job.dispatch_token, None);
+        assert_eq!(active_fail_job.last_webhook_generation, Some(101));
+        assert_eq!(active_fail_job.error_code.as_deref(), Some("provider_error"));
+
+        // Second redelivery is an idempotent no-op.
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut active_fail_job,
+            &hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+
+        // Guards: reject Ready job, superseding dispatch token, mismatched job_id,
+        // cross-hash mismatch, equal/newer job generation, tokenless failure,
+        // and non-authoritative failure.
+        let mut ready_guard = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            status: SubtitleJobStatus::Ready,
+            dispatch_token: None,
+            last_webhook_generation: Some(100),
+            ..active_fail_job.clone()
+        };
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut ready_guard,
+            &hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+        assert_eq!(ready_guard.status, SubtitleJobStatus::Ready);
+
+        let mut superseded_guard = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_fail_b".to_string()),
+            last_webhook_generation: Some(100),
+            ..active_fail_job.clone()
+        };
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut superseded_guard,
+            &hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+        assert_eq!(superseded_guard.status, SubtitleJobStatus::Processing);
+
+        let mut newer_job_gen = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_fail_a".to_string()),
+            last_webhook_generation: Some(101),
+            ..active_fail_job.clone()
+        };
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut newer_job_gen,
+            &hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+
+        let mut other_id_guard = SubtitleJob {
+            job_id: "sub_other_id".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_fail_a".to_string()),
+            last_webhook_generation: Some(100),
+            ..active_fail_job.clone()
+        };
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut other_id_guard,
+            &hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+
+        let other_hash = "9".repeat(64);
+        let mut cross_hash_guard = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_fail_a".to_string()),
+            last_webhook_generation: Some(100),
+            ..active_fail_job.clone()
+        };
+        assert!(super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+            &mut cross_hash_guard,
+            &other_hash,
+            &stale_auth_failed,
+            &mut seen_fail,
+        )
+        .is_none());
+
+        let mut tokenless_fail = stale_auth_failed.clone();
+        tokenless_fail.dispatch_token = None;
+        assert!(!super::should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+            stale_fail_outcome,
+            &tokenless_fail,
+        ));
+
+        let mut non_auth_fail = stale_auth_failed.clone();
+        non_auth_fail.error_code = Some("transcription_queue_full".to_string());
+        assert!(!super::should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+            stale_fail_outcome,
+            &non_auth_fail,
         ));
         assert!(!super::should_reconcile_duplicate_terminal_subtitle_job(
             crate::metadata::StatusUpdateOutcome::StaleGeneration {
@@ -15793,6 +16167,7 @@ mod transcoder_origin_tests {
                 Ok(())
             },
             |_, _, _| Ok(None),
+            |_, _, _| Ok(None),
         )
         .unwrap();
 
@@ -15872,6 +16247,7 @@ mod transcoder_origin_tests {
                     forced_worker_calls += 1;
                     Ok(())
                 },
+                |_, _, _| Ok(None),
                 |_, _, _| Ok(None),
             )
             .unwrap();
@@ -16036,9 +16412,11 @@ mod transcoder_origin_tests {
         assert_eq!(retried_job.status, SubtitleJobStatus::Failed);
         assert_eq!(retried_job.attempt_count, 0);
 
-        // Ambiguous forced mapping-write timeout (Finding 1): candidate job
-        // MUST be preserved (not deleted) so a delayed mapping commit never
-        // points at a deleted job.
+        // Ambiguous forced mapping-write timeout: candidate job MUST be
+        // preserved (not deleted, so a delayed mapping commit never dangles)
+        // AND dispatch-token-conditionally compensated to retryable Failed with
+        // refunded attempt_count so it is immediately eligible for prompt
+        // redispatch once the delayed mapping commits.
         let unmapped_candidate = SubtitleJob {
             job_id: "sub_unmapped_err".to_string(),
             video_sha256: hash.clone(),
@@ -16071,12 +16449,39 @@ mod transcoder_origin_tests {
             |_| Err(crate::error::BlossomError::MetadataError("kv timeout".into())),
             |_| panic!("worker must not run after mapping error"),
             |_, _, _| Ok(None),
+            |job_id, expected_token, err_msg| {
+                let mut jobs = stored_jobs.borrow_mut();
+                let updated = jobs.get_mut(job_id).and_then(|current| {
+                    super::restore_subtitle_job_unsubmitted_mapping_failed_step(
+                        current,
+                        expected_token,
+                        err_msg,
+                    )
+                });
+                Ok(updated)
+            },
         )
         .expect_err("mapping error must propagate");
         assert!(err.0.is_none());
+        let preserved_forced = stored_jobs
+            .borrow()
+            .get("sub_unmapped_err")
+            .cloned()
+            .expect("candidate must remain preserved after ambiguous forced mapping timeout");
+        assert_eq!(preserved_forced.status, SubtitleJobStatus::Failed);
+        assert_eq!(
+            preserved_forced.attempt_count, 0,
+            "unsubmitted forced attempt must be refunded"
+        );
+        assert_eq!(preserved_forced.dispatch_token, None);
+        assert_eq!(preserved_forced.next_retry_at_unix, None);
+        assert_eq!(
+            preserved_forced.error_code.as_deref(),
+            Some("mapping_publish_failed")
+        );
         assert!(
-            stored_jobs.borrow().contains_key("sub_unmapped_err"),
-            "candidate must remain preserved after ambiguous forced mapping timeout"
+            super::subtitle_job_should_redispatch(&preserved_forced, now),
+            "compensated forced candidate must be immediately eligible for redispatch once delayed mapping becomes visible"
         );
     }
 
@@ -17963,7 +18368,7 @@ mod transcoder_origin_tests {
         assert_eq!(job_dispatch_errors, 1);
 
         // 3. Forced path: put_job failure restores blob; set_hash_mapping failure
-        //    restores blob while leaving job preserved; preflight failure skips blob.
+        //    restores blob and compensates preserved job; preflight failure skips blob.
         let mut forced_blob_restores = 0usize;
         let _ = super::execute_forced_subtitle_job_dispatch_with_blob_compensation_io(
             make_job(),
@@ -17974,6 +18379,7 @@ mod transcoder_origin_tests {
             |_| panic!("must not set mapping"),
             |_| panic!("must not dispatch"),
             |_, _, _| Ok(None),
+            |_, _, _| Ok(None),
             || {
                 forced_blob_restores += 1;
             },
@@ -17982,6 +18388,7 @@ mod transcoder_origin_tests {
         assert_eq!(forced_blob_restores, 1);
 
         let mut mapping_blob_restores = 0usize;
+        let mut mapping_job_restores = 0usize;
         let _ = super::execute_forced_subtitle_job_dispatch_with_blob_compensation_io(
             make_job(),
             || true,
@@ -17991,12 +18398,17 @@ mod transcoder_origin_tests {
             |_| Err(crate::error::BlossomError::MetadataError("mapping timeout".into())),
             |_| panic!("must not dispatch"),
             |_, _, _| Ok(None),
+            |_, _, _| {
+                mapping_job_restores += 1;
+                Ok(None)
+            },
             || {
                 mapping_blob_restores += 1;
             },
         )
         .unwrap_err();
         assert_eq!(mapping_blob_restores, 1);
+        assert_eq!(mapping_job_restores, 1);
     }
 
     #[test]
