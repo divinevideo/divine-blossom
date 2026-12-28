@@ -5130,10 +5130,16 @@ fn update_transcode_status_with_io_tracked(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackTranscriptAdmissionMode {
     /// Missing-VTT playback dispatch (`GET /{sha256}.vtt` on 404): rejects
-    /// terminal, attempt-capped, fresh Processing (< 900s), and active
-    /// `retry_after > now`; permits `None`, `Pending`, expired `Processing`,
-    /// retryable `Failed` after cooldown, and `Complete` repair when VTT is absent.
-    MissingVtt,
+    /// terminal, attempt-capped, fresh Processing (< 900s), active
+    /// `retry_after > now`, and any concurrent `Complete` that superseded the
+    /// caller's `(observed_status, observed_generation)` observation; permits
+    /// `None`, `Pending`, expired `Processing`, retryable `Failed` after
+    /// cooldown, and legitimate repair of an unchanged `Complete` record whose
+    /// VTT is genuinely absent.
+    MissingVtt {
+        observed_status: Option<crate::blossom::TranscriptStatus>,
+        observed_generation: Option<u64>,
+    },
     /// Readable-VTT verification dispatch (expired `Processing` or retryable
     /// `Failed` after cooldown): enforces the same full eligibility rules AND
     /// permits ONLY expired `Processing` or retryable `Failed` after cooldown,
@@ -5387,6 +5393,23 @@ fn apply_transcript_status_mutation(
                 return TranscriptMutationDecision::Complete(
                     StatusUpdateOutcome::DeferredActiveRetryFence { retry_after },
                 );
+            }
+            if let PlaybackTranscriptAdmissionMode::MissingVtt {
+                observed_status,
+                observed_generation,
+            } = mode
+            {
+                if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+                    && (observed_status != Some(crate::blossom::TranscriptStatus::Complete)
+                        || metadata.transcript_generation != observed_generation)
+                {
+                    return TranscriptMutationDecision::Complete(
+                        StatusUpdateOutcome::IgnoredNonAuthoritative {
+                            incoming: update.generation,
+                            stored: metadata.transcript_generation,
+                        },
+                    );
+                }
             }
             if mode == PlaybackTranscriptAdmissionMode::EagerUpload
                 && !matches!(
@@ -8107,12 +8130,17 @@ mod tests {
         assert_eq!(repaired_trigger, 1);
 
         // 5g. Missing-VTT playback dispatch (`MissingVtt`): conflict against
-        //     competing terminal Failed or fresh Processing aborts with 0 writes
-        //     and preserves terminal flag.
+        //     competing terminal Failed, fresh Processing, or a concurrent
+        //     newer Complete aborts with no successful write and preserves the
+        //     live state/watermark; legitimate repair of an unchanged Complete
+        //     whose VTT is genuinely absent still succeeds.
         let missing_vtt_update = super::TranscriptMetadataUpdate {
             last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
             now_epoch_secs: Some(started_ts + 900),
-            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt),
+            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                observed_status: expired_processing.transcript_status,
+                observed_generation: expired_processing.transcript_generation,
+            }),
             ..Default::default()
         };
         let mut competing_terminal = expired_processing.clone();
@@ -8120,7 +8148,7 @@ mod tests {
         competing_terminal.transcript_terminal = true;
         let mut reads = vec![
             Some((
-                serde_json::to_string(&Some(expired_processing)).unwrap(),
+                serde_json::to_string(&Some(expired_processing.clone())).unwrap(),
                 1u64,
             )),
             Some((
@@ -8147,6 +8175,88 @@ mod tests {
             StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
         ));
         assert!(observed.transcript_terminal);
+
+        // Concurrent newer Complete between Pending observation and MissingVtt
+        // CAS (and Complete(50) -> Complete(51)): declines with zero writes and
+        // preserves the completion watermark.
+        for (obs_status, obs_gen) in [
+            (Some(TranscriptStatus::Pending), None),
+            (Some(TranscriptStatus::Complete), Some(50)),
+        ] {
+            let mut newer_complete = status_fixture();
+            newer_complete.transcript_status = Some(TranscriptStatus::Complete);
+            newer_complete.transcript_generation = Some(51);
+            let stale_missing = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
+                now_epoch_secs: Some(started_ts + 900),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                    observed_status: obs_status,
+                    observed_generation: obs_gen,
+                }),
+                dispatch_claim_id: Some("stale-missing-claim".to_string()),
+                ..Default::default()
+            };
+            let (stale_out, stale_obs) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &stale_missing,
+                &mut || Ok(Some((serde_json::to_string(&Some(newer_complete.clone())).unwrap(), 2))),
+                &mut |_, _, _| {
+                    panic!("stale missing-VTT playback must not overwrite concurrent newer Complete")
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                stale_out,
+                StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: None,
+                    stored: Some(51),
+                }
+            );
+            assert_eq!(stale_obs.transcript_status, Some(TranscriptStatus::Complete));
+            assert_eq!(stale_obs.transcript_generation, Some(51));
+            assert_eq!(stale_obs.transcript_dispatch_claim_id, None);
+        }
+
+        // Positive case: unchanged Complete(50) whose VTT is genuinely absent
+        // is still admitted for missing-object repair.
+        let mut unchanged_complete = status_fixture();
+        unchanged_complete.transcript_status = Some(TranscriptStatus::Complete);
+        unchanged_complete.transcript_generation = Some(50);
+        let repair_missing = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
+            now_epoch_secs: Some(started_ts + 900),
+            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                observed_status: Some(TranscriptStatus::Complete),
+                observed_generation: Some(50),
+            }),
+            dispatch_claim_id: Some("repair-missing-claim".to_string()),
+            ..Default::default()
+        };
+        let mut repair_writes = 0usize;
+        let (repair_out, repair_obs) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &repair_missing,
+            &mut || {
+                Ok(Some((
+                    serde_json::to_string(&Some(unchanged_complete.clone())).unwrap(),
+                    3,
+                )))
+            },
+            &mut |_, _, _| {
+                repair_writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repair_out, StatusUpdateOutcome::Applied);
+        assert_eq!(repair_writes, 1);
+        assert_eq!(repair_obs.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            repair_obs.transcript_dispatch_claim_id.as_deref(),
+            Some("repair-missing-claim")
+        );
     }
 
     // Run the production status transaction against a real generation-fenced

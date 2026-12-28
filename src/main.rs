@@ -2478,7 +2478,10 @@ fn serve_transcript_by_hash(
                     let claim_id = next_dispatch_token(0);
                     blob_update.now_epoch_secs = Some(now);
                     blob_update.playback_admission =
-                        Some(PlaybackTranscriptAdmissionMode::MissingVtt);
+                        Some(PlaybackTranscriptAdmissionMode::MissingVtt {
+                            observed_status: metadata.transcript_status,
+                            observed_generation: metadata.transcript_generation,
+                        });
                     blob_update.dispatch_claim_id = Some(claim_id.clone());
                     let dispatched_retry_after = dispatch_playback_transcription_with_io(
                         now,
