@@ -4975,9 +4975,6 @@ pub struct TranscriptMetadataUpdate {
     /// `transcript_retry_after` fences inside the CAS loop; defaults to current
     /// system clock seconds when `None`.
     pub now_epoch_secs: Option<u64>,
-    /// Explicitly bypass an active `transcript_retry_after` fence (for
-    /// authorized `force: true` repairs).
-    pub bypass_active_retry_fence: bool,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5041,12 +5038,12 @@ fn apply_transcript_status_mutation(
     if matches!(
         status,
         crate::blossom::TranscriptStatus::Pending | crate::blossom::TranscriptStatus::Processing
-    ) && !update.bypass_active_retry_fence
-    {
+    ) {
         if let Some(retry_after) = active_retry_fence {
             // Preserve active retry fences (such as a preserved GCS lock lease)
             // against delayed Processing/Pending webhooks and concurrent
-            // ordinary dispatches.
+            // ordinary dispatches (including public subtitle creation requests
+            // that carry `force: true` without worker repair authority).
             return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
         }
     }
@@ -5139,16 +5136,17 @@ pub(crate) fn update_transcript_status_with_io_and_observed(
     )
 }
 
-pub fn update_transcript_status_with_observed(
+fn update_transcript_status_with_read_mode(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
     update: TranscriptMetadataUpdate,
+    read_mode: JsonRead,
 ) -> Result<(StatusUpdateOutcome, BlobMetadata)> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
     let (outcome, observed) = with_json_store_io(
         &key,
         "blob metadata",
-        JsonRead::EdgeFirst,
+        read_mode,
         Some("transcript_status"),
         None,
         |lookup, write, _| {
@@ -5162,12 +5160,25 @@ pub fn update_transcript_status_with_observed(
     Ok((outcome, observed))
 }
 
+/// Update transcript status using origin-preferred reads (when KV origin is
+/// configured) and return the authoritative `BlobMetadata` observed by the CAS
+/// decision. Used by webhook handlers so a stale edge replica cannot produce a
+/// false `DuplicateGeneration` after origin has already advanced.
+pub fn update_transcript_status_with_observed(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+) -> Result<(StatusUpdateOutcome, BlobMetadata)> {
+    update_transcript_status_with_read_mode(hash, status, update, JsonRead::OriginPreferred)
+}
+
 pub fn update_transcript_status(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
     update: TranscriptMetadataUpdate,
 ) -> Result<StatusUpdateOutcome> {
-    update_transcript_status_with_observed(hash, status, update).map(|(outcome, _)| outcome)
+    update_transcript_status_with_read_mode(hash, status, update, JsonRead::EdgeFirst)
+        .map(|(outcome, _)| outcome)
 }
 
 /// Conditionally mutate a persisted subtitle job using KV generation CAS so
@@ -5318,38 +5329,59 @@ pub fn get_subtitle_job_by_hash(hash: &str) -> Result<Option<SubtitleJob>> {
     Ok(None)
 }
 
+pub(crate) fn resolve_origin_preferred_subtitle_hash_lookup<OriginF, EdgeF>(
+    origin_lookup: OriginF,
+    edge_lookup: EdgeF,
+) -> Result<Option<String>>
+where
+    OriginF: FnOnce() -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
+    EdgeF: FnOnce() -> Result<Option<String>>,
+{
+    match origin_lookup()? {
+        Some(Some(entry)) => {
+            let id = String::from_utf8(entry.body).map_err(|_| {
+                BlossomError::MetadataError("Invalid UTF-8 for subtitle hash mapping".into())
+            })?;
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(None) => Ok(None),
+        None => edge_lookup(),
+    }
+}
+
+/// Resolve the canonical subtitle job ID for `hash`, preferring KV origin when
+/// configured and propagating configured origin lookup failures so jobless
+/// completion webhooks retry instead of missing an unpropagated mapping.
+pub fn get_subtitle_job_id_by_hash_authoritative(hash: &str) -> Result<Option<String>> {
+    let hash_key = subtitle_hash_key(hash);
+    resolve_origin_preferred_subtitle_hash_lookup(
+        || crate::kv_origin::lookup(&hash_key),
+        || get_subtitle_job_id_by_hash(hash),
+    )
+}
+
 /// Read the canonical subtitle job for `hash`, preferring KV origin when
 /// configured so a losing concurrent creator can immediately observe the
 /// winning mapping and job record even before edge propagation settles.
 pub fn get_subtitle_job_by_hash_authoritative(hash: &str) -> Result<Option<SubtitleJob>> {
-    let hash_key = subtitle_hash_key(hash);
-    let job_id = match crate::kv_origin::lookup(&hash_key) {
-        Ok(Some(Some(entry))) => {
-            let id = String::from_utf8(entry.body)
-                .map_err(|_| BlossomError::MetadataError("Invalid UTF-8 for subtitle hash mapping".into()))?;
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        Ok(Some(None)) => None,
-        Ok(None) | Err(_) => get_subtitle_job_id_by_hash(hash)?,
-    };
-    let Some(job_id) = job_id else {
+    let Some(job_id) = get_subtitle_job_id_by_hash_authoritative(hash)? else {
         return Ok(None);
     };
     let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
-    match crate::kv_origin::lookup(&job_key) {
-        Ok(Some(Some(entry))) => {
+    match crate::kv_origin::lookup(&job_key)? {
+        Some(Some(entry)) => {
             let job: SubtitleJob = serde_json::from_slice(&entry.body).map_err(|e| {
                 BlossomError::MetadataError(format!("Failed to parse subtitle job: {}", e))
             })?;
             Ok(Some(job))
         }
-        Ok(Some(None)) => Ok(None),
-        Ok(None) | Err(_) => get_subtitle_job(&job_id),
+        Some(None) => Ok(None),
+        None => get_subtitle_job(&job_id),
     }
 }
 
@@ -6768,6 +6800,95 @@ mod tests {
         );
         assert_eq!(observed.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(observed.transcript_generation, Some(101));
+    }
+
+    #[test]
+    fn origin_preferred_duplicate_completion_rejects_stale_edge_when_origin_advanced() {
+        use crate::blossom::TranscriptStatus;
+
+        // Edge still has Complete(101), while KV origin has already advanced to
+        // Processing(102). With OriginPreferred, the CAS reads origin (102) on
+        // the very first lookup and returns StaleGeneration instead of a false
+        // DuplicateGeneration against the stale edge copy.
+        let mut stale_edge = status_fixture();
+        stale_edge.transcript_status = Some(TranscriptStatus::Complete);
+        stale_edge.transcript_generation = Some(101);
+
+        let mut origin_advanced = stale_edge.clone();
+        origin_advanced.transcript_status = Some(TranscriptStatus::Processing);
+        origin_advanced.transcript_generation = Some(102);
+
+        let origin_reads = std::cell::Cell::new(0u32);
+        let origin_unconfigured = std::cell::Cell::new(0u32);
+        let origin_errors = std::cell::Cell::new(0u32);
+        let origin_body = serde_json::to_vec(&Some(origin_advanced)).unwrap();
+        let edge_body = serde_json::to_string(&Some(stale_edge)).unwrap();
+
+        let resolved = super::resolve_origin_preferred_lookup(
+            "blob metadata",
+            || {
+                Ok(Some(Some(blossom_core::kv_origin::OriginEntry {
+                    generation: 2,
+                    body: origin_body.clone(),
+                })))
+            },
+            || Ok(Some((edge_body.clone(), 1))),
+            &origin_reads,
+            &origin_unconfigured,
+            &origin_errors,
+        )
+        .unwrap();
+        assert_eq!(origin_reads.get(), 1);
+
+        let mut reads = vec![resolved].into_iter();
+        let mut writes = 0usize;
+        let redelivered_complete = super::TranscriptMetadataUpdate {
+            generation: Some(101),
+            require_generation_after_versioned: true,
+            ..Default::default()
+        };
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &redelivered_complete,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .expect("must return StaleGeneration from origin");
+
+        assert_eq!(writes, 0);
+        assert_eq!(
+            outcome,
+            StatusUpdateOutcome::StaleGeneration {
+                incoming: Some(101),
+                stored: Some(102),
+            }
+        );
+        assert_eq!(observed.transcript_generation, Some(102));
+
+        // Origin-preferred subtitle hash lookup: resolves visible origin mapping
+        // even when edge misses, and propagates transient origin errors.
+        let resolved_id = super::resolve_origin_preferred_subtitle_hash_lookup(
+            || {
+                Ok(Some(Some(blossom_core::kv_origin::OriginEntry {
+                    generation: 1,
+                    body: b"sub_origin_winner".to_vec(),
+                })))
+            },
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(resolved_id.as_deref(), Some("sub_origin_winner"));
+
+        let err = super::resolve_origin_preferred_subtitle_hash_lookup(
+            || Err(crate::error::BlossomError::MetadataError("origin 503".into())),
+            || Ok(None),
+        )
+        .expect_err("transient KV origin error must propagate so webhook retries");
+        assert!(matches!(err, crate::error::BlossomError::MetadataError(_)));
     }
 
     // Run the production status transaction against a real generation-fenced
