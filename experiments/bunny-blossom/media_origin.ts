@@ -82,11 +82,16 @@ export function mediaOrigin(
   policyOrigin: string,
   blobs: Pick<Blobs, "read">,
   fetcher: typeof fetch = fetch,
+  thumbnail?: { origin: string; token: string },
 ) {
   const base = new URL(policyOrigin);
   if (base.protocol !== "https:" || base.origin !== policyOrigin) {
     throw new Error("Invalid policy origin");
   }
+  if (
+    thumbnail && (new URL(thumbnail.origin).origin !== thumbnail.origin ||
+      !thumbnail.origin.startsWith("https://") || !/^[!-~]+$/.test(thumbnail.token))
+  ) throw new Error("Invalid thumbnail configuration");
   return async (req: Request): Promise<Response> => {
     if (req.method !== "GET" && req.method !== "HEAD") return deny(405);
     const url = new URL(req.url);
@@ -117,6 +122,37 @@ export function mediaOrigin(
         if (empty) {
           await source.body?.cancel();
           source = deny(404);
+        }
+        if (
+          source.status === 404 && media.type === "image/jpeg" && type.startsWith("video/") &&
+          thumbnail
+        ) {
+          await source.body?.cancel();
+          // Use only the service credential, never viewer headers. Treat the
+          // generator's response as storage, including the final policy check.
+          source = await fetcher(thumbnail.origin + "/thumbnail/" + hash, {
+            method: "GET",
+            headers: {
+              "x-divine-thumbnail-token": thumbnail.token,
+              "x-request-id": "blossom-thumbnail-" + crypto.randomUUID(),
+            },
+            redirect: "error",
+            signal: AbortSignal.timeout(25000),
+          });
+          if (
+            source.status !== 200 || !source.body ||
+            source.headers.get("content-type")?.split(";")[0] !== "image/jpeg" ||
+            source.headers.get("content-length") === "0"
+          ) {
+            await source.body?.cancel();
+            if (source.status === 503) {
+              return new Response(null, {
+                status: 503,
+                headers: { ...common, "retry-after": "5" },
+              });
+            }
+            return deny([404, 422].includes(source.status) ? source.status : 502);
+          }
         }
         if (media.fallback && type === "video/mp4" && source.status === 404) {
           await source.body?.cancel();

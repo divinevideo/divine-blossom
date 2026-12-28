@@ -19,4 +19,13 @@ const blobs = new B2Blobs({
     ? { bucket, id: binding("GCS_ACCESS_KEY"), key: binding("GCS_SECRET_KEY") }
     : undefined,
 });
-BunnySDK.net.http.serve(mediaOrigin(binding("POLICY_ORIGIN"), blobs));
+const upload = Deno.env.get("BLOSSOM_UPLOAD_SERVICE_URL")?.trim().replace(/\/+$/, "");
+const token = Deno.env.get("BLOSSOM_THUMBNAIL_TOKEN")?.trim();
+BunnySDK.net.http.serve(
+  mediaOrigin(
+    binding("POLICY_ORIGIN"),
+    blobs,
+    fetch,
+    upload && token ? { origin: upload, token } : undefined,
+  ),
+);

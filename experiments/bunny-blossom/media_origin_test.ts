@@ -131,3 +131,50 @@ Deno.test("writer cache policies and original HEAD length", async () => {
     eq(r.headers.get("cache-control"), expected);
   }
 });
+Deno.test("thumbnail misses use only the generator credential and recheck policy", async () => {
+  for (
+    const [status, revoked, expected] of [[200, false, 200], [200, true, 404], [503, false, 503], [
+      401,
+      false,
+      502,
+    ], [404, false, 404]] as const
+  ) {
+    let checks = 0;
+    let generated = 0;
+    const serve = mediaOrigin(base, {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+    }, (url, init) => {
+      if (init?.method === "HEAD") {
+        checks++;
+        return Promise.resolve(
+          new Response(null, {
+            status: checks === 2 && revoked ? 404 : 200,
+            headers: { "x-sha256": hash, "content-type": "video/mp4" },
+          }),
+        );
+      }
+      eq(url, "https://upload.example/thumbnail/" + hash);
+      eq(checks, 1);
+      generated++;
+      const headers = new Headers(init?.headers);
+      eq(init?.redirect, "error");
+      eq(headers.get("x-divine-thumbnail-token"), "fixture");
+      eq(headers.has("authorization"), false);
+      eq(headers.has("cookie"), false);
+      return Promise.resolve(
+        new Response("thumbnail", {
+          status,
+          headers: { "content-type": "image/jpeg", "set-cookie": "private" },
+        }),
+      );
+    }, { origin: "https://upload.example", token: "fixture" });
+    const r = await serve(
+      request(".jpg", { headers: { authorization: "viewer", cookie: "viewer" } }),
+    );
+    eq(generated, 1);
+    eq(r.status, expected);
+    eq(r.headers.get("set-cookie"), null);
+    eq(await r.text(), expected === 200 ? "thumbnail" : "");
+    eq(checks, status === 200 ? 2 : 1);
+  }
+});

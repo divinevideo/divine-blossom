@@ -490,6 +490,8 @@ cache lifetime stays under the takedown deadline. Check `X-Blossom-Origin` for `
 a complete original to its hash, seek in a rendition, and check a denied hash and the upload
 capability endpoint. Remove the rule to roll back. There is no writer migration or catalog replay.
 
-This path requires stored derivatives. Missing MP4 renditions can use the verified MP4 original
-without caching the fallback. Originals, including range reads, are verified in memory up to 24 MiB.
-Larger originals return 503. Prefer renditions for large videos.
+To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct HTTPS origin) and
+`BLOSSOM_THUMBNAIL_TOKEN`. Without both bindings missing thumbnails return 404. This path requires
+stored video derivatives. Missing MP4 renditions can use the verified MP4 original without caching
+the fallback. Originals, including range reads, are verified in memory up to 24 MiB. Larger
+originals return 503. Prefer renditions for large videos.
