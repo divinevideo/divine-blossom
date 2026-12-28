@@ -3711,6 +3711,7 @@ fn trigger_claimed_subtitle_job_dispatch(
             blob_update.now_epoch_secs = Some(now);
             blob_update.preserve_completed_status = true;
             blob_update.preserve_active_processing = true;
+            blob_update.preserve_terminal_failed = true;
             blob_update.dispatch_claim_id = Some(claim_id.clone());
             let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                 &video_sha256,
@@ -4186,6 +4187,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 blob_update.now_epoch_secs = Some(now);
                 blob_update.preserve_completed_status = true;
                 blob_update.preserve_active_processing = true;
+                blob_update.preserve_terminal_failed = true;
                 blob_update.dispatch_claim_id = Some(claim_id.clone());
                 let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                     &hash,
@@ -9883,7 +9885,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let mut processed_hashes = 0usize;
 
     let mut process_hash = |hash: &str| -> bool {
-        let Ok(Some(mut metadata)) = crate::metadata::get_blob_metadata_uncached(hash) else {
+        let Ok(Some(metadata)) = crate::metadata::get_blob_metadata_uncached(hash) else {
             return false;
         };
 
@@ -9943,13 +9945,30 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             return true;
         }
 
-        // Update status to Processing and trigger transcription (async/fire-and-forget)
-        metadata.transcript_status = Some(TranscriptStatus::Processing);
-        let _ = put_blob_metadata(&metadata);
+        // Claim Processing with a unique dispatch claim ID via KV CAS so
+        // pre-publication backpressure/lock-failure callbacks can recover
+        // without stranding the blob for 900s, and dispatch failures compensate
+        // strictly against this claim.
+        let claim_id = next_dispatch_token(0);
+        let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        blob_update.now_epoch_secs = Some(now_epoch_secs);
+        blob_update.dispatch_claim_id = Some(claim_id.clone());
+        let _ = crate::metadata::update_transcript_status_with_observed(
+            hash,
+            TranscriptStatus::Processing,
+            blob_update,
+        );
 
         match trigger_on_demand_transcription(hash, &metadata.owner, None, None, None) {
             Ok(_) => triggered += 1,
-            Err(_) => errors += 1,
+            Err(_) => {
+                let _ = crate::metadata::update_transcript_status_with_observed(
+                    hash,
+                    TranscriptStatus::Failed,
+                    playback_dispatch_failed_restore_update(now_epoch_secs, claim_id),
+                );
+                errors += 1;
+            }
         }
         false
     };
@@ -18623,6 +18642,90 @@ mod transcoder_origin_tests {
             StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
         ));
         assert_eq!(after_wo.transcript_status, Some(TranscriptStatus::Processing));
+
+        // 5. Tracked ordinary & forced dispatches preserve an existing terminal
+        //    Failed blob (including when terminal failure arrives between the
+        //    initial read and a CAS retry), so neither dispatch failure
+        //    compensation nor queue rejection can clear `transcript_terminal`.
+        for mode in ["ordinary", "forced"] {
+            let mut terminal_blob = make_blob(Some(TranscriptStatus::Failed), Some(600));
+            terminal_blob.transcript_terminal = true;
+            terminal_blob.transcript_error_code = Some("no_audio".to_string());
+            terminal_blob.transcript_error_message = Some("No audio stream".to_string());
+            terminal_blob.transcript_attempt_count = 1;
+            let stored_term =
+                std::cell::RefCell::new(serde_json::to_string(&terminal_blob).unwrap());
+            let mut tracked_upd =
+                super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+            tracked_upd.now_epoch_secs = Some(now + 10);
+            tracked_upd.preserve_completed_status = true;
+            tracked_upd.preserve_active_processing = true;
+            tracked_upd.preserve_terminal_failed = true;
+            let claim_id = format!("tracked-term-{mode}");
+            tracked_upd.dispatch_claim_id = Some(claim_id.clone());
+
+            let (adm_outcome, adm_obs) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &tracked_upd,
+                    &mut || Ok(Some((stored_term.borrow().clone(), 1))),
+                    &mut |_, _, _| {
+                        panic!("tracked {mode} admission must not mutate terminal Failed blob")
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(adm_outcome, StatusUpdateOutcome::Applied);
+            assert_eq!(adm_obs.transcript_status, Some(TranscriptStatus::Failed));
+            assert!(adm_obs.transcript_terminal);
+            assert_eq!(adm_obs.transcript_dispatch_claim_id, None);
+            assert_eq!(adm_obs.transcript_error_code.as_deref(), Some("no_audio"));
+
+            // Dispatch-failure compensation fenced to `claim_id` is a no-op
+            // (and in production isn't even called because claimed_blob_id is None).
+            let (comp_outcome, comp_obs) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &super::playback_dispatch_failed_restore_update(now + 10, claim_id),
+                    &mut || Ok(Some((stored_term.borrow().clone(), 1))),
+                    &mut |_, _, _| {
+                        panic!("compensation must not overwrite preserved terminal Failed blob")
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                comp_outcome,
+                StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert!(comp_obs.transcript_terminal);
+            assert_eq!(comp_obs.transcript_error_code.as_deref(), Some("no_audio"));
+
+            // Queue rejection also leaves the terminal Failed blob intact.
+            let qf_upd = TranscriptMetadataUpdate {
+                error_code: Some("transcription_queue_full".to_string()),
+                error_message: Some("queue full".to_string()),
+                retry_after: Some(now + 15),
+                terminal: Some(false),
+                generation: Some(605),
+                now_epoch_secs: Some(now + 10),
+                ..TranscriptMetadataUpdate::default()
+            };
+            let (qf_outcome, qf_obs) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &qf_upd,
+                    &mut || Ok(Some((stored_term.borrow().clone(), 1))),
+                    &mut |_, _, _| panic!("queue_full must not clear terminal Failed blob"),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                qf_outcome,
+                StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert!(qf_obs.transcript_terminal);
+        }
     }
 
     #[test]

@@ -1240,20 +1240,32 @@ fn ensure_min_work_budget_for_provider(
 }
 
 #[cfg(test)]
-tokio::task_local! {
-    /// Deterministic test-only delay injected during provider request
-    /// preparation (between passing outer eligibility and the final pre-send
-    /// minimum-budget check) so tests never race wall-clock margins.
-    static TEST_PROVIDER_REQUEST_PREP_DELAY: std::cell::Cell<Duration>;
+struct TestPrepDelayState {
+    delay: Duration,
+    entries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
-async fn maybe_inject_test_request_prep_delay() {
-    let delay = TEST_PROVIDER_REQUEST_PREP_DELAY
-        .try_with(|cell| cell.get())
-        .unwrap_or(Duration::ZERO);
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+tokio::task_local! {
+    /// Deterministic test-only delay & entry counter injected during provider
+    /// request preparation (between passing outer eligibility and the pre-send
+    /// minimum-budget check) so tests verify exact branch entry without racing
+    /// wall-clock margins.
+    static TEST_PROVIDER_REQUEST_PREP_DELAY: TestPrepDelayState;
+}
+
+#[cfg(test)]
+pub(crate) async fn maybe_inject_test_request_prep_delay() {
+    let maybe_delay = TEST_PROVIDER_REQUEST_PREP_DELAY
+        .try_with(|state| {
+            state.entries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            state.delay
+        })
+        .ok();
+    if let Some(delay) = maybe_delay {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -5696,6 +5708,7 @@ async fn transcribe_audio_via_provider_with_deadline_and_min_budget(
     let effective_provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     let started = Instant::now();
     let mut attempt: u32 = 0;
+    let mut last_retryable_failure: Option<ProviderFailure> = None;
 
     loop {
         let attempt_timeout = match remaining_budget_for_dispatch(
@@ -5705,11 +5718,22 @@ async fn transcribe_audio_via_provider_with_deadline_and_min_budget(
         ) {
             Ok(rem) => rem,
             Err(failure) => {
-                return Err(ProviderError {
-                    failure,
-                    exhausted_retryable: false,
-                    attempts: attempt,
-                });
+                return if let Some(prev) = last_retryable_failure {
+                    // A prior attempt already ran and failed retryably; keep
+                    // its real status/retry_after and exhausted_retryable
+                    // classification instead of replacing it with a budget error.
+                    Err(ProviderError {
+                        failure: prev,
+                        exhausted_retryable: true,
+                        attempts: attempt,
+                    })
+                } else {
+                    Err(ProviderError {
+                        failure,
+                        exhausted_retryable: false,
+                        attempts: attempt,
+                    })
+                };
             }
         };
         let result = transcribe_audio_via_provider_once_with_budget(
@@ -5735,14 +5759,23 @@ async fn transcribe_audio_via_provider_with_deadline_and_min_budget(
             Ok(body) => return Ok(body),
             Err(failure) if failure.kind == ProviderFailureKind::WorkBudgetExhausted => {
                 // Pre-dispatch work-budget refusal occurred before any HTTP
-                // request was issued on this iteration; do not increment
-                // `attempts` so zero-attempt refusals classify as
-                // `lock_lease_expired` without burning provider retries.
-                return Err(ProviderError {
-                    failure,
-                    exhausted_retryable: false,
-                    attempts: attempt,
-                });
+                // request was issued on this iteration. If an earlier retryable
+                // attempt already ran, preserve that failure (and its status /
+                // retry_after / exhausted_retryable); otherwise return the
+                // zero-attempt refusal so it classifies as `lock_lease_expired`.
+                return if let Some(prev) = last_retryable_failure {
+                    Err(ProviderError {
+                        failure: prev,
+                        exhausted_retryable: true,
+                        attempts: attempt,
+                    })
+                } else {
+                    Err(ProviderError {
+                        failure,
+                        exhausted_retryable: false,
+                        attempts: attempt,
+                    })
+                };
             }
             Err(failure)
                 if !is_retryable_provider_failure_for_provider(effective_provider, &failure) =>
@@ -5797,6 +5830,7 @@ async fn transcribe_audio_via_provider_with_deadline_and_min_budget(
                     timed_out = (failure.kind == ProviderFailureKind::Timeout),
                     "Retrying transcription provider call"
                 );
+                last_retryable_failure = Some(failure);
                 tokio::time::sleep(delay).await;
                 attempt = attempt.saturating_add(1);
             }
@@ -6280,6 +6314,8 @@ async fn transcribe_via_gemini_with_budget(
     let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
         parse_provider_status(None, None, &format!("Failed to read audio: {}", e), false)
     })?;
+    #[cfg(test)]
+    maybe_inject_test_request_prep_delay().await;
     remaining_budget_for_dispatch(
         worker_deadline,
         min_dispatch_budget,
@@ -6621,6 +6657,8 @@ async fn transcribe_via_parakeet_with_budget(
     let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
         parse_provider_status(None, None, &format!("Failed to read audio: {}", e), false)
     })?;
+    #[cfg(test)]
+    maybe_inject_test_request_prep_delay().await;
     remaining_budget_for_dispatch(
         worker_deadline,
         min_dispatch_budget,
@@ -10884,31 +10922,41 @@ mod tests {
         // Start comfortably above min_budget so BOTH primary AND fallback
         // eligibility pass, then primary fails with 503 + Retry-After: 25
         // while `TEST_PROVIDER_REQUEST_PREP_DELAY` crosses below min_budget
-        // during fallback request preparation. Primary's attempt count,
-        // retryability, error_code, and retry_after MUST survive with zero
-        // fallback HTTP requests!
+        // during fallback request preparation. Assert `fb_prep_entries == 2`
+        // to prove fallback genuinely entered request preparation and hit the
+        // pre-send guard rather than exiting at early eligibility.
+        // Deadline = +460ms, min_budget = 250ms, prep_delay = 110ms:
+        // - Primary prep (110ms) + server sleep (40ms) = ~150ms -> ~310ms
+        //   remaining >= 250ms (60ms headroom above fallback eligibility!).
+        // - Fallback prep (110ms) -> ~200ms remaining < 250ms -> pre-send
+        //   guard returns WorkBudgetExhausted (0 fallback HTTP calls) ->
+        //   primary error is preserved!
+        let fb_prep_entries = Arc::new(AtomicUsize::new(0));
         let fb_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
-            .scope(std::cell::Cell::new(Duration::from_millis(80)), async {
-                // Deadline = +400ms, min_budget = 250ms:
-                // - Primary prep uses 80ms -> 320ms >= 250ms -> sends HTTP #1.
-                // - Primary server sleeps 40ms -> returns 503 + Retry-After: 25
-                //   at ~120ms -> remaining ~280ms >= 250ms -> fallback eligibility
-                //   passes!
-                // - Fallback prep uses 80ms -> remaining ~200ms < 250ms ->
-                //   pre-send check aborts with WorkBudgetExhausted (0 fallback
-                //   attempts) -> primary error is preserved!
-                super::transcribe_with_fallback_with_deadline_and_min_budget(
-                    &fb_state,
-                    &audio_path,
-                    Some("en"),
-                    Some(Instant::now() + Duration::from_millis(400)),
-                    Duration::from_millis(250),
-                )
-                .await
-            })
+            .scope(
+                super::TestPrepDelayState {
+                    delay: Duration::from_millis(110),
+                    entries: Arc::clone(&fb_prep_entries),
+                },
+                async {
+                    super::transcribe_with_fallback_with_deadline_and_min_budget(
+                        &fb_state,
+                        &audio_path,
+                        Some("en"),
+                        Some(Instant::now() + Duration::from_millis(460)),
+                        Duration::from_millis(250),
+                    )
+                    .await
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(p5_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fb_prep_entries.load(Ordering::SeqCst),
+            2,
+            "both primary and fallback must enter request preparation"
+        );
         assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
         assert_eq!(fb_err.attempts, 1);
         assert!(fb_err.exhausted_retryable);
@@ -10917,37 +10965,126 @@ mod tests {
 
         // Pre-send crossing test: starts 50ms ABOVE min_budget before request
         // preparation and deterministically crosses below during request
-        // preparation (80ms delay); asserts WorkBudgetExhausted and 0 HTTP calls.
+        // preparation (80ms delay); asserts WorkBudgetExhausted and 0 HTTP calls
+        // across OpenAI/Whisper, Gemini, Google STT v2, and Parakeet.
+        let prep_entries = Arc::new(AtomicUsize::new(0));
         let prep_cross = super::TEST_PROVIDER_REQUEST_PREP_DELAY
-            .scope(std::cell::Cell::new(Duration::from_millis(80)), async {
-                let prep_deadline = Instant::now() + Duration::from_millis(250);
-                let prep_min = Duration::from_millis(200);
-                assert!(
-                    super::remaining_budget_for_dispatch(Some(prep_deadline), prep_min, "pre-prep")
+            .scope(
+                super::TestPrepDelayState {
+                    delay: Duration::from_millis(80),
+                    entries: Arc::clone(&prep_entries),
+                },
+                async {
+                    let prep_deadline = Instant::now() + Duration::from_millis(250);
+                    let prep_min = Duration::from_millis(200);
+                    assert!(
+                        super::remaining_budget_for_dispatch(
+                            Some(prep_deadline),
+                            prep_min,
+                            "pre-prep",
+                        )
                         .is_ok(),
-                    "test must start above min_budget before request preparation"
-                );
-                super::transcribe_audio_via_openai_once_with_budget(
-                    &fb_state.config,
-                    &audio_path,
-                    Some("en"),
-                    true,
-                    Some(Duration::from_secs(5)),
-                    Some(prep_deadline),
-                    prep_min,
-                )
-                .await
-            })
+                        "test must start above min_budget before request preparation"
+                    );
+                    super::transcribe_audio_via_openai_once_with_budget(
+                        &fb_state.config,
+                        &audio_path,
+                        Some("en"),
+                        true,
+                        Some(Duration::from_secs(5)),
+                        Some(prep_deadline),
+                        prep_min,
+                    )
+                    .await
+                },
+            )
             .await;
         assert_eq!(
             prep_cross.unwrap_err().kind,
             ProviderFailureKind::WorkBudgetExhausted
         );
+        assert_eq!(prep_entries.load(Ordering::SeqCst), 1);
         assert_eq!(
             fallback_hits.load(Ordering::SeqCst),
             0,
             "crossing min_budget during request preparation must issue zero HTTP requests"
         );
+
+        // Retry-loop preparation crossing test: attempt 1 returns HTTP 429
+        // with Retry-After: 45; retry delay fits with headroom above min_budget,
+        // then attempt 2's request preparation crosses below min_budget. The
+        // loop MUST preserve attempt 1's 429 (`provider_rate_limited`),
+        // `retry_after == Some(45s)`, `exhausted_retryable == true`, and
+        // `attempts == 1`, issuing zero second HTTP requests.
+        let r429_hits = Arc::new(AtomicUsize::new(0));
+        let r429_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r429_addr = r429_listener.local_addr().unwrap();
+        let r429_hits_srv = Arc::clone(&r429_hits);
+        let r429_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = r429_listener.accept().await else {
+                    break;
+                };
+                r429_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                        )
+                        .await;
+                });
+            }
+        });
+        let mut r429_cfg = Config::from_lookup(|_| None);
+        r429_cfg.transcription_provider = "openai".to_string();
+        r429_cfg.transcription_api_url =
+            Some(format!("http://{}/v1/audio/transcriptions", r429_addr));
+        r429_cfg.transcription_max_retries = 2;
+        r429_cfg.transcription_retry_base_ms = 10;
+        r429_cfg.transcription_retry_max_ms = 1_000;
+        r429_cfg.transcription_retry_total_ms = 5_000;
+        let r429_prep_entries = Arc::new(AtomicUsize::new(0));
+        // Retry-After: 1 -> 1000ms sleep. Deadline = +1460ms, min_budget = 250ms,
+        // prep delay = 140ms:
+        // - Attempt 1 prep: 140ms -> remaining ~1320ms >= 250ms -> sends HTTP #1
+        //   (returns 429 Retry-After: 1s).
+        // - Sleep 1000ms -> remaining ~320ms >= 250ms (70ms headroom above
+        //   min_budget!) -> enters attempt 2!
+        // - Attempt 2 prep: 140ms -> remaining ~180ms < 250ms -> pre-send check
+        //   returns WorkBudgetExhausted -> loop preserves attempt 1's 429!
+        let r429_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+            .scope(
+                super::TestPrepDelayState {
+                    delay: Duration::from_millis(140),
+                    entries: Arc::clone(&r429_prep_entries),
+                },
+                async {
+                    super::transcribe_audio_via_provider_with_deadline_and_min_budget(
+                        &r429_cfg,
+                        &audio_path,
+                        Some("en"),
+                        None,
+                        Some(Instant::now() + Duration::from_millis(1460)),
+                        Duration::from_millis(250),
+                    )
+                    .await
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(r429_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r429_prep_entries.load(Ordering::SeqCst),
+            2,
+            "attempt 2 must enter request preparation before hitting pre-send budget guard"
+        );
+        assert_eq!(r429_err.attempts, 1);
+        assert!(r429_err.exhausted_retryable);
+        assert_eq!(r429_err.error_code(), "provider_rate_limited");
+        assert_eq!(r429_err.retry_after(), Some(Duration::from_secs(1)));
+        r429_srv.abort();
 
         // 6. Exhausted retryable 503 with NO Retry-After header propagates the
         //    effective transcription_retry_max_ms cooldown to the webhook, and

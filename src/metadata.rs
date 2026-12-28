@@ -2173,6 +2173,20 @@ fn preserve_concurrent_transcript_state(next: &mut BlobMetadata, existing: &Blob
         return;
     }
 
+    // Whole-record upload metadata writes never intentionally transition an
+    // existing blob into `Processing` or `Complete`. If `next` still carries
+    // a stale `Processing` claim (or `Complete`) read before a same-generation
+    // recovery transition moved `existing` to `Failed` (retry fence /
+    // cooling_down / queue_full) or `Pending` (eager dispatch rollback), keep
+    // the live record's transcript state intact.
+    if matches!(
+        next.transcript_status,
+        Some(TranscriptStatus::Complete) | Some(TranscriptStatus::Processing)
+    ) {
+        copy_transcript_fields(next, existing);
+        return;
+    }
+
     if existing.transcript_status == Some(TranscriptStatus::Failed) && existing.transcript_terminal
     {
         copy_transcript_fields(next, existing);
@@ -5119,6 +5133,12 @@ pub struct TranscriptMetadataUpdate {
     /// worker deduplication while ensuring failed tracked compensation never
     /// overwrites the active worker's `Processing` state.
     pub preserve_active_processing: bool,
+    /// When `true` on a tracked subtitle dispatch `Processing` write, preserve
+    /// an existing terminal `Failed` blob (`transcript_terminal == true`)
+    /// without clearing its terminal flag or error metadata, returning
+    /// `Applied` so failed dispatch compensation or queue rejection can never
+    /// reopen a terminal failure into retryable `Failed`.
+    pub preserve_terminal_failed: bool,
     /// Unique per-dispatch claim identifier stored on `Processing` admissions
     /// and cleared (`None`) on every worker callback so compensation can fence
     /// strictly to its own undispatched claim even within the same second.
@@ -5355,6 +5375,16 @@ fn apply_transcript_status_mutation(
             // preserves an already-Complete blob while still allowing a new
             // tracked job to be dispatched (and avoiding blob downgrade if the
             // ordinary worker queue rejects it).
+            return Some(StatusUpdateOutcome::Applied);
+        }
+        if update.preserve_terminal_failed
+            && status == crate::blossom::TranscriptStatus::Processing
+            && metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Failed)
+            && metadata.transcript_terminal
+        {
+            // Preserve an existing terminal failure on tracked admission so
+            // failed dispatch compensation or queue rejection cannot clear
+            // `transcript_terminal` unless an authoritative worker supersedes it.
             return Some(StatusUpdateOutcome::Applied);
         }
         if update.preserve_active_processing
@@ -12740,5 +12770,47 @@ mod archive_list_tests {
         super::preserve_concurrent_transcript_state(&mut stale_failed, &worker_complete);
         assert_eq!(stale_failed.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(stale_failed.transcript_generation, Some(888));
+
+        // Same-generation transitions from Processing -> retryable Failed
+        // (e.g. queue_full / cooling_down) AND Processing -> Pending (eager
+        // dispatch rollback) MUST NOT be resurrected by a stale whole-record
+        // upload snapshot carrying the old Processing claim.
+        for recovered_status in [TranscriptStatus::Failed, TranscriptStatus::Pending] {
+            let mut stale_processing = super::tests::status_fixture();
+            stale_processing.dim = Some("1080x1920".to_string());
+            stale_processing.transcript_status = Some(TranscriptStatus::Processing);
+            stale_processing.transcript_generation = Some(500);
+            stale_processing.transcript_last_attempt_at =
+                Some("2026-12-28T00:00:01Z".to_string());
+            stale_processing.transcript_dispatch_claim_id = Some("stale-claim-1".to_string());
+
+            let mut recovered_live = super::tests::status_fixture();
+            recovered_live.transcript_status = Some(recovered_status);
+            recovered_live.transcript_generation = Some(500);
+            recovered_live.transcript_dispatch_claim_id = None;
+            if recovered_status == TranscriptStatus::Failed {
+                recovered_live.transcript_error_code = Some("cooling_down".to_string());
+                recovered_live.transcript_retry_after = Some(1_800_000_015);
+            }
+
+            let stored = std::cell::RefCell::new(
+                serde_json::to_string(&Some(recovered_live.clone())).unwrap(),
+            );
+            let committed = super::put_blob_metadata_with_io(
+                &stale_processing,
+                &mut || Ok(Some((stored.borrow().clone(), 4))),
+                &mut |json, generation, _| {
+                    assert_eq!(generation, Some(4));
+                    *stored.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(committed.dim.as_deref(), Some("1080x1920"));
+            assert_eq!(committed.transcript_status, Some(recovered_status));
+            assert_eq!(committed.transcript_dispatch_claim_id, None);
+            assert_eq!(committed.transcript_retry_after, recovered_live.transcript_retry_after);
+            assert_eq!(committed.transcript_error_code, recovered_live.transcript_error_code);
+        }
     }
 }

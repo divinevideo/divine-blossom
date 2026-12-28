@@ -614,6 +614,9 @@ pub(crate) async fn transcribe_with_budget(
         parse_provider_status(None, None, &format!("Failed to read audio: {}", e), false)
     })?;
 
+    #[cfg(test)]
+    crate::maybe_inject_test_request_prep_delay().await;
+
     crate::remaining_budget_for_dispatch(
         worker_deadline,
         min_dispatch_budget,
