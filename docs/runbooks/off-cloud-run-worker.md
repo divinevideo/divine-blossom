@@ -219,10 +219,14 @@ external API if `.env` still defines the old keys.
    - Confirm the worker service account has the GCS lock/translation write grants and
      `roles/cloudtranslate.user` listed in section 1.
 2. **Deploy the updated CPU image (with `c2patool`), `Caddyfile`, and Compose stack (preserving in-flight worker drain):**
-   Drain in-flight HLS jobs (or use `TRANSCODE_WRITES_PAUSED=true` per section 3) before
-   recreating `transcoder`. Run `docker compose up -d` to start `whisper`, `whisper-preload`,
-   and the updated `transcoder`, then explicitly validate and reload `caddy` (a bind-mounted
-   `Caddyfile` update does not recreate an already-running `caddy` container):
+   Because `TRANSCODE_WRITES_PAUSED` is read only at container startup (it does not
+   drain an already-running container), pause `divine-transcode` and wait for
+   in-flight HLS jobs on the running `transcoder` to reach **0** before recreating
+   `transcoder` (per section 3 rollback steps 1–2). Once drained, run
+   `docker compose up -d` to start `whisper`, `whisper-preload`, and the updated
+   `transcoder`, resume `divine-transcode`, and explicitly validate and reload
+   `caddy` (a bind-mounted `Caddyfile` update does not recreate an already-running
+   `caddy` container):
    ```sh
    docker compose up -d
    docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
