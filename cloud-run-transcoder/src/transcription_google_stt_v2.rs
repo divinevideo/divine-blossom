@@ -660,6 +660,7 @@ pub(crate) async fn transcribe_with_budget(
         .map(|rem| std::time::Duration::from_secs(120).min(rem))
         .unwrap_or(std::time::Duration::from_secs(120));
 
+    crate::mark_provider_inference_dispatched();
     let response = request
         .timeout(request_timeout)
         .send()

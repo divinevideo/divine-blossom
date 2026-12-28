@@ -111,6 +111,9 @@ async fn storage_request(State(objects): State<Objects>, request: Request) -> Re
         return error(503);
     }
     if method == Method::DELETE {
+        if objects.contains_key("__fail_lock_delete") {
+            return error(503);
+        }
         if query
             .get("ifGenerationMatch")
             .is_some_and(|v| Some(v.parse::<i64>().unwrap()) != existing.as_ref().map(|(_, g)| *g))
@@ -984,6 +987,58 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
     assert_eq!(ambig_status["status"], "failed");
     assert_eq!(ambig_status["error_code"], "lock_lease_expired");
     assert!(ambig_status["retry_after"].as_u64().is_some_and(|s| s >= 1));
+
+    // 3. Definitive upload_failed whose conditional lock DELETE fails (leaving
+    //    the processing lock alive in GCS) MUST propagate the remaining lock
+    //    lease as a retry_after fence so playback cannot immediately dispatch
+    //    and strand in Processing for 900s.
+    let del_fail_storage = StorageDouble::new().await;
+    let del_fail_origin = object_storage::tests::Origin::start().await;
+    del_fail_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+    let (del_fail_state, mut del_fail_rx, del_fail_hook_task) =
+        review360_status_state(&del_fail_storage, del_fail_origin.store()).await;
+    let del_fail_lock = acquire_transcript_lock(
+        &del_fail_state.gcs_client,
+        &del_fail_state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for failed-DELETE fence test");
+    del_fail_storage
+        .objects
+        .lock()
+        .await
+        .insert("__fail_lock_delete".into(), (vec![], 1));
+    assert!(finalize_transcript_with_lock(
+        &del_fail_state,
+        &hash,
+        None,
+        None,
+        None,
+        ParsedVtt::empty(1),
+        &vtt_path,
+        12,
+        Some(&del_fail_lock),
+    )
+    .await
+    .is_err());
+    del_fail_hook_task.abort();
+    assert!(
+        del_fail_storage.objects.lock().await.contains_key(&lock_key),
+        "failed DELETE leaves lock surviving in GCS"
+    );
+    let del_fail_status = del_fail_rx.try_recv().unwrap();
+    assert_eq!(del_fail_status["status"], "failed");
+    assert_eq!(del_fail_status["error_code"], "upload_failed");
+    assert!(
+        del_fail_status["retry_after"]
+            .as_u64()
+            .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock deletion must advertise remaining lease as retry_after fence, got: {:?}",
+        del_fail_status
+    );
 }
 
 #[tokio::test]
