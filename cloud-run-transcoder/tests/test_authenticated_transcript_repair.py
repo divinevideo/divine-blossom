@@ -168,3 +168,35 @@ class AuthenticatedTranscriptRepairTests(unittest.TestCase):
             self.assertFalse(marker.exists(), 'missing explicit auth config must not issue a GCS-only delete')
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(captured,[])
+
+    def test_unauthenticated_force_repair_fails_closed_before_deleting_vtt(self):
+        import importlib
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder, server() as (endpoint, captured):
+            marker = Path(folder) / 'gsutil-called'
+            fake = Path(folder) / 'gsutil'
+            fake.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\nexit 99\n')
+            fake.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in ('TRANSCODER_URL', 'TRANSCODE_REPAIR_SECRET_FILE')}
+            env['MEDIA_URL'] = endpoint
+            env['PATH'] = folder + os.pathsep + os.environ['PATH']
+            result = subprocess.run(
+                ['bash', str(SCRIPT.parent / 'repair-media-artifacts.sh'), '--transcript-only', '--delete-vtt-first', 'a' * 64],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertFalse(marker.exists(), 'unauthenticated repair must fail closed before deleting VTT')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(captured, [])
+
+            with patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+                repair_mod = importlib.import_module('repair_recent_bad_vtts')
+                scan_mod = importlib.import_module('scan_and_repair_vtts')
+                with self.assertRaises(ValueError):
+                    repair_mod.trigger_retranscription(endpoint, 'a' * 64, 2)
+                with self.assertRaises(ValueError):
+                    scan_mod.trigger_retranscription(endpoint, 'a' * 64, 2)
+            self.assertEqual(captured, [])

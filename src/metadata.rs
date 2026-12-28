@@ -5007,11 +5007,15 @@ pub struct TranscriptMetadataUpdate {
     /// active retry deadline on any status, processing freshness, and mode)
     /// inside every CAS iteration before transitioning to `Processing`.
     pub playback_admission: Option<PlaybackTranscriptAdmissionMode>,
+    /// Unique per-dispatch claim identifier stored on `Processing` admissions
+    /// and cleared (`None`) on every worker callback so compensation can fence
+    /// strictly to its own undispatched claim even within the same second.
+    pub dispatch_claim_id: Option<String>,
     /// When set on a non-authoritative `dispatch_failed` compensation write,
     /// apply ONLY if the live blob is still in `Processing` with this exact
-    /// `transcript_last_attempt_at` timestamp (so a delayed undo can never
-    /// overwrite a concurrent completion, failure, or newer dispatch).
-    pub expected_processing_last_attempt_at: Option<String>,
+    /// `transcript_dispatch_claim_id` (preventing any overwrite of a concurrent
+    /// worker `Processing` webhook or another dispatch sharing the same second).
+    pub expected_processing_claim_id: Option<String>,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5073,9 +5077,9 @@ fn apply_transcript_status_mutation(
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
 
-    if let Some(expected_ts) = &update.expected_processing_last_attempt_at {
+    if let Some(expected_claim_id) = &update.expected_processing_claim_id {
         if metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
-            || metadata.transcript_last_attempt_at.as_deref() != Some(expected_ts.as_str())
+            || metadata.transcript_dispatch_claim_id.as_deref() != Some(expected_claim_id.as_str())
         {
             return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
                 incoming: update.generation,
@@ -5237,6 +5241,7 @@ fn apply_transcript_status_mutation(
                 update.retry_after
             };
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
+            metadata.transcript_dispatch_claim_id = None;
         }
         crate::blossom::TranscriptStatus::Complete => {
             metadata.transcript_error_code = None;
@@ -5245,6 +5250,7 @@ fn apply_transcript_status_mutation(
             metadata.transcript_retry_after = None;
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
+            metadata.transcript_dispatch_claim_id = None;
         }
         crate::blossom::TranscriptStatus::Processing
         | crate::blossom::TranscriptStatus::Pending => {
@@ -5253,6 +5259,7 @@ fn apply_transcript_status_mutation(
             metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
             metadata.transcript_retry_after = update.retry_after;
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
+            metadata.transcript_dispatch_claim_id = update.dispatch_claim_id.clone();
         }
     }
     if advance_generation {
@@ -5614,15 +5621,24 @@ pub fn get_subtitle_job_authoritative(job_id: &str) -> Result<Option<SubtitleJob
     }
 }
 
-/// Inspect the authoritative hash-to-subtitle-job mapping AND its referenced
-/// job record. Checks edge visibility whenever an origin job lookup returns
-/// 404 so transient KV origin read-after-write lag never misclassifies a live
-/// winning job as absent.
-pub fn get_subtitle_job_mapping_and_state_authoritative(
-    hash: &str,
-) -> Result<AuthoritativeSubtitleMapping> {
-    let hash_key = subtitle_hash_key(hash);
-    match crate::kv_origin::lookup(&hash_key)? {
+pub(crate) fn resolve_subtitle_job_mapping_and_state_with_io<
+    OriginHashF,
+    EdgeHashF,
+    OriginJobF,
+    EdgeJobF,
+>(
+    origin_hash_lookup: OriginHashF,
+    edge_hash_lookup: EdgeHashF,
+    mut origin_job_lookup: OriginJobF,
+    mut edge_job_lookup: EdgeJobF,
+) -> Result<AuthoritativeSubtitleMapping>
+where
+    OriginHashF: FnOnce() -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
+    EdgeHashF: FnOnce() -> Result<Option<String>>,
+    OriginJobF: FnMut(&str) -> Result<Option<Option<blossom_core::kv_origin::OriginEntry>>>,
+    EdgeJobF: FnMut(&str) -> Result<Option<SubtitleJob>>,
+{
+    match origin_hash_lookup()? {
         Some(Some(mapping_entry)) => {
             let id = String::from_utf8(mapping_entry.body).map_err(|_| {
                 BlossomError::MetadataError("Invalid UTF-8 for subtitle hash mapping".into())
@@ -5631,8 +5647,7 @@ pub fn get_subtitle_job_mapping_and_state_authoritative(
             if trimmed.is_empty() {
                 return Ok(AuthoritativeSubtitleMapping::Absent);
             }
-            let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, trimmed);
-            match crate::kv_origin::lookup(&job_key)? {
+            match origin_job_lookup(trimmed)? {
                 Some(Some(job_entry)) => {
                     let job: SubtitleJob =
                         serde_json::from_slice(&job_entry.body).map_err(|e| {
@@ -5643,7 +5658,7 @@ pub fn get_subtitle_job_mapping_and_state_authoritative(
                         })?;
                     Ok(AuthoritativeSubtitleMapping::Present(job))
                 }
-                Some(None) | None => match get_subtitle_job(trimmed)? {
+                Some(None) | None => match edge_job_lookup(trimmed)? {
                     Some(job) => Ok(AuthoritativeSubtitleMapping::Present(job)),
                     None => Ok(AuthoritativeSubtitleMapping::Unresolved {
                         job_id: trimmed.to_string(),
@@ -5651,15 +5666,43 @@ pub fn get_subtitle_job_mapping_and_state_authoritative(
                 },
             }
         }
-        Some(None) => Ok(AuthoritativeSubtitleMapping::Absent),
-        None => match get_subtitle_job_id_by_hash(hash)? {
-            Some(job_id) => match get_subtitle_job(&job_id)? {
+        Some(None) => {
+            // Mirror `resolve_origin_preferred_subtitle_hash_lookup`: if KV
+            // origin returns 404 while edge KV already exposes a mapping (origin
+            // read-after-write lag), return `Unresolved` so by-hash polling
+            // returns retryable 503 instead of a false 404.
+            match edge_hash_lookup()? {
+                Some(job_id) => Ok(AuthoritativeSubtitleMapping::Unresolved { job_id }),
+                None => Ok(AuthoritativeSubtitleMapping::Absent),
+            }
+        }
+        None => match edge_hash_lookup()? {
+            Some(job_id) => match edge_job_lookup(&job_id)? {
                 Some(job) => Ok(AuthoritativeSubtitleMapping::Present(job)),
                 None => Ok(AuthoritativeSubtitleMapping::Unresolved { job_id }),
             },
             None => Ok(AuthoritativeSubtitleMapping::Absent),
         },
     }
+}
+
+/// Inspect the authoritative hash-to-subtitle-job mapping AND its referenced
+/// job record. Checks edge visibility whenever an origin mapping or job lookup
+/// returns 404 so transient KV origin read-after-write lag never misclassifies a
+/// live winning job as absent.
+pub fn get_subtitle_job_mapping_and_state_authoritative(
+    hash: &str,
+) -> Result<AuthoritativeSubtitleMapping> {
+    let hash_key = subtitle_hash_key(hash);
+    resolve_subtitle_job_mapping_and_state_with_io(
+        || crate::kv_origin::lookup(&hash_key),
+        || get_subtitle_job_id_by_hash(hash),
+        |job_id| {
+            let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
+            crate::kv_origin::lookup(&job_key)
+        },
+        get_subtitle_job,
+    )
 }
 
 /// Get subtitle job by media hash

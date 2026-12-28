@@ -35,13 +35,14 @@ python3 cloud-run-transcoder/repair_recent_bad_vtts.py \
   --timeout 300
 ```
 
-Both Python scanning tools accept `--transcoder-url` and `--repair-secret-file`.
-The shell tool accepts `TRANSCODER_URL` and `TRANSCODE_REPAIR_SECRET_FILE` with
-`--transcript-only`. In that mode it skips `--delete-vtt-first`: regeneration
-writes through the selected adapter, requiring both copies in `b2_primary`.
-Legacy public-job mode remains available for existing GCS workflows but does
-not bypass a selected-provider cache. Deleting only a GCS VTT cannot force
-regeneration of a surviving B2 transcript.
+Both Python scanning tools require `--transcoder-url` and `--repair-secret-file`
+when triggering forced regeneration. The shell tool requires `TRANSCODER_URL`
+and `TRANSCODE_REPAIR_SECRET_FILE` with `--transcript-only` and skips
+`--delete-vtt-first`: regeneration writes through the selected adapter,
+requiring both copies in `b2_primary`. Unauthenticated `POST /v1/subtitles/jobs`
+with `force: true` is rejected (`403 Forbidden`), and repair tooling fails
+closed before deleting any existing VTT when authenticated repair credentials
+are absent.
 
 The existing `--dry-run` flag also applies to `--repair-hash`: it reads no repair
 credential and makes no worker request. An explicitly empty single-hash target

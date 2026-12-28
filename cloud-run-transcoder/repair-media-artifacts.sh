@@ -171,38 +171,12 @@ poll_subtitle_job() {
 force_retranscribe() {
     local hash="$1"
 
-    if [[ "$AUTHENTICATED_REPAIR_REQUESTED" == "true" ]]; then
-        if [[ -z "$TRANSCODER_URL" || -z "$TRANSCODE_REPAIR_SECRET_FILE" ]]; then
-            echo "ERROR: authenticated repair requires worker URL and existing credential file" >&2
-            return 1
-        fi
-        python3 "$(dirname "$0")/repair_recent_bad_vtts.py" --repair-hash "$hash" \
-            --transcoder-url "$TRANSCODER_URL" --repair-secret-file "$TRANSCODE_REPAIR_SECRET_FILE" --timeout 900
-        return
+    if [[ -z "$TRANSCODER_URL" || -z "$TRANSCODE_REPAIR_SECRET_FILE" ]]; then
+        echo "ERROR: forced retranscription requires TRANSCODER_URL and TRANSCODE_REPAIR_SECRET_FILE (authenticated worker repair); refusing to delete or submit unauthenticated force requests" >&2
+        return 1
     fi
-
-    if [[ "$DELETE_VTT_FIRST" == "true" ]]; then
-        gsutil -q rm "gs://${BUCKET}/${hash}/vtt/main.vtt" 2>/dev/null || true
-    fi
-
-    local payload
-    payload="$(printf '{"video_sha256":"%s","force":true}' "$hash")"
-    local response
-    response="$(curl -fsS \
-        -H "Content-Type: application/json" \
-        -X POST \
-        -d "$payload" \
-        "${MEDIA_URL}/v1/subtitles/jobs")"
-
-    local job_id
-    local status
-    job_id="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')"
-    status="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
-    echo "  transcript job ${job_id}: ${status}"
-
-    if [[ "$WAIT_FOR_TRANSCRIPT" == "true" ]]; then
-        poll_subtitle_job "$job_id" "$hash"
-    fi
+    python3 "$(dirname "$0")/repair_recent_bad_vtts.py" --repair-hash "$hash" \
+        --transcoder-url "$TRANSCODER_URL" --repair-secret-file "$TRANSCODE_REPAIR_SECRET_FILE" --timeout 900
 }
 
 validate_upload_url() {

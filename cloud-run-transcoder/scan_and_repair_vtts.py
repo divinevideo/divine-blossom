@@ -653,27 +653,11 @@ def llm_judge_transcript(
 def trigger_retranscription(
     media_url: str, sha: str, timeout: int, *, transcoder_url: str | None = None, repair_secret_file: str | None = None
 ) -> tuple[int, dict[str, Any]]:
-    if transcoder_url is not None or repair_secret_file is not None:
-        if not transcoder_url or not repair_secret_file:
-            raise ValueError("authenticated repair requires both worker URL and existing credential file")
-        from repair_recent_bad_vtts import trigger_authenticated_retranscription
-        return trigger_authenticated_retranscription(transcoder_url, sha, timeout, repair_secret_file)
-    status, body = http_request(
-        f"{media_url.rstrip('/')}/v1/subtitles/jobs",
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-        data=json.dumps({"video_sha256": sha, "force": True}).encode("utf-8"),
-        timeout=timeout,
-    )
-    try:
-        payload = json.loads(body) if body else {}
-    except json.JSONDecodeError:
-        payload = {"raw_body": body[:300]}
-    return status, payload
+    del media_url
+    if not transcoder_url or not repair_secret_file:
+        raise ValueError("authenticated repair requires both worker URL and existing credential file")
+    from repair_recent_bad_vtts import trigger_authenticated_retranscription
+    return trigger_authenticated_retranscription(transcoder_url, sha, timeout, repair_secret_file)
 
 
 def parse_args() -> argparse.Namespace:

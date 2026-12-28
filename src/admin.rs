@@ -283,6 +283,7 @@ mod tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
         };
         let mut resp = Response::from_status(StatusCode::OK);
 

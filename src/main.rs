@@ -1755,10 +1755,14 @@ fn apply_readable_vtt_cache_headers(
     is_admin: bool,
     reconciliation: ReadableVttReconciliation,
 ) {
-    if !should_cache_readable_vtt_response(metadata, reconciliation) {
-        add_no_cache_headers(resp);
-    } else if is_admin || status_requires_private_response(metadata.status) {
+    // Apply private no-store headers FIRST for admin/restricted responses so
+    // `with_quarantine_response_guard` recognizes authorized admin reviewers
+    // even while backup verification is still pending (`private, no-store` is
+    // both uncached and satisfies the quarantine guard).
+    if is_admin || status_requires_private_response(metadata.status) {
         add_private_cache_headers(resp, hash);
+    } else if !should_cache_readable_vtt_response(metadata, reconciliation) {
+        add_no_cache_headers(resp);
     } else {
         add_derivative_cache_headers(resp, hash);
     }
@@ -1766,12 +1770,12 @@ fn apply_readable_vtt_cache_headers(
 
 fn playback_dispatch_failed_restore_update(
     now_epoch_secs: u64,
-    expected_processing_last_attempt_at: String,
+    expected_processing_claim_id: String,
 ) -> TranscriptMetadataUpdate {
     TranscriptMetadataUpdate {
         error_code: Some("dispatch_failed".to_string()),
         error_message: Some("Failed to dispatch transcription worker from playback path".to_string()),
-        last_attempt_at: Some(expected_processing_last_attempt_at.clone()),
+        last_attempt_at: None,
         retry_after: Some(now_epoch_secs + 5),
         terminal: Some(false),
         increment_attempt_count: false,
@@ -1782,7 +1786,8 @@ fn playback_dispatch_failed_restore_update(
         preserve_completed_status: false,
         passive_playback_observation: false,
         playback_admission: None,
-        expected_processing_last_attempt_at: Some(expected_processing_last_attempt_at),
+        dispatch_claim_id: None,
+        expected_processing_claim_id: Some(expected_processing_claim_id),
     }
 }
 
@@ -1826,8 +1831,8 @@ where
                 match trigger_worker_verification() {
                     Ok(()) => return ReadableVttReconciliation::TriggeredWorkerVerification,
                     Err(_) => {
-                        if let Some(ts) = observed.transcript_last_attempt_at.as_deref() {
-                            restore_dispatch_failed(ts);
+                        if let Some(claim_id) = observed.transcript_dispatch_claim_id.as_deref() {
+                            restore_dispatch_failed(claim_id);
                         }
                         return ReadableVttReconciliation::DispatchFailed;
                     }
@@ -1882,15 +1887,16 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
             blob_update.now_epoch_secs = Some(now);
             blob_update.playback_admission =
                 Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
+            blob_update.dispatch_claim_id = Some(next_dispatch_token(0));
             update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
         },
         || trigger_on_demand_transcription_with_options(hash, &metadata.owner, None, None, None, true),
-        |claimed_ts| {
+        |claim_id| {
             use crate::metadata::update_transcript_status_with_observed;
             let _ = update_transcript_status_with_observed(
                 hash,
                 TranscriptStatus::Failed,
-                playback_dispatch_failed_restore_update(now, claimed_ts.to_string()),
+                playback_dispatch_failed_restore_update(now, claim_id.to_string()),
             );
         },
     )
@@ -2407,10 +2413,11 @@ fn serve_transcript_by_hash(
                     let now = unix_timestamp_secs();
                     let mut blob_update =
                         edge_transcript_metadata_update_now(TranscriptStatus::Processing);
-                    let claimed_ts = blob_update.last_attempt_at.clone().unwrap_or_default();
+                    let claim_id = next_dispatch_token(0);
                     blob_update.now_epoch_secs = Some(now);
                     blob_update.playback_admission =
                         Some(PlaybackTranscriptAdmissionMode::MissingVtt);
+                    blob_update.dispatch_claim_id = Some(claim_id.clone());
                     let dispatched_retry_after = dispatch_playback_transcription_with_io(
                         now,
                         retry_after_secs,
@@ -2435,7 +2442,7 @@ fn serve_transcript_by_hash(
                             let _ = crate::metadata::update_transcript_status_with_observed(
                                 hash,
                                 TranscriptStatus::Failed,
-                                playback_dispatch_failed_restore_update(now, claimed_ts),
+                                playback_dispatch_failed_restore_update(now, claim_id),
                             );
                         },
                     );
@@ -3615,7 +3622,7 @@ fn trigger_claimed_subtitle_job_dispatch(
         .or(job.language.as_deref())
         .filter(|lang| !lang.eq_ignore_ascii_case("auto") && !lang.eq_ignore_ascii_case("und"))
         .map(str::to_string);
-    let claimed_blob_ts = std::cell::RefCell::new(None::<String>);
+    let claimed_blob_id = std::cell::RefCell::new(None::<String>);
 
     execute_claimed_subtitle_job_dispatch_with_blob_compensation_io(
         job,
@@ -3623,9 +3630,10 @@ fn trigger_claimed_subtitle_job_dispatch(
         preflight_authenticated_transcription_dispatch,
         || {
             let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
-            let ts = blob_update.last_attempt_at.clone().unwrap_or_default();
+            let claim_id = next_dispatch_token(0);
             blob_update.now_epoch_secs = Some(now);
             blob_update.preserve_completed_status = true;
+            blob_update.dispatch_claim_id = Some(claim_id.clone());
             let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                 &video_sha256,
                 TranscriptStatus::Processing,
@@ -3634,7 +3642,7 @@ fn trigger_claimed_subtitle_job_dispatch(
             if outcome == StatusUpdateOutcome::Applied
                 && observed.transcript_status == Some(TranscriptStatus::Processing)
             {
-                *claimed_blob_ts.borrow_mut() = Some(ts);
+                *claimed_blob_id.borrow_mut() = Some(claim_id);
             }
             Ok(outcome)
         },
@@ -3664,11 +3672,11 @@ fn trigger_claimed_subtitle_job_dispatch(
             })
         },
         || {
-            if let Some(ts) = claimed_blob_ts.borrow_mut().take() {
+            if let Some(claim_id) = claimed_blob_id.borrow_mut().take() {
                 let _ = crate::metadata::update_transcript_status_with_observed(
                     &video_sha256,
                     TranscriptStatus::Failed,
-                    playback_dispatch_failed_restore_update(now, ts),
+                    playback_dispatch_failed_restore_update(now, claim_id),
                 );
             }
         },
@@ -3799,23 +3807,28 @@ fn authorize_subtitle_media_access(
 
 fn authorize_subtitle_force_create(
     metadata: &BlobMetadata,
-    requester_pk: Option<&str>,
+    auth_header: Option<&str>,
     is_admin: bool,
+    now_epoch_secs: u64,
 ) -> Result<()> {
-    if is_admin
-        || requester_pk.is_some_and(|pk| pk.eq_ignore_ascii_case(metadata.owner.as_str()))
-    {
-        Ok(())
-    } else {
-        Err(BlossomError::Forbidden(
-            "Forced subtitle regeneration requires media owner or admin authorization".into(),
-        ))
+    if is_admin {
+        return Ok(());
     }
+    crate::viewer_auth::validate_subtitle_force_auth_header(
+        auth_header,
+        &metadata.sha256,
+        &metadata.owner,
+        now_epoch_secs,
+    )
 }
 
 /// POST /v1/subtitles/jobs
 fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let is_admin = admin::validate_bearer_token(&req).is_ok();
+    let raw_auth_header = req
+        .get_header(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string);
     let (requester_pk, auth_diagnostics) = media_viewer_context(&req, "subtitle_create")?;
     let base_url = get_base_url(&req);
     let body = req.take_body().into_string();
@@ -3845,8 +3858,9 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         Err(e) => return Err(e),
     }
 
+    let now = unix_timestamp_secs();
     if create_req.force {
-        authorize_subtitle_force_create(&metadata, requester_pk.as_deref(), is_admin)?;
+        authorize_subtitle_force_create(&metadata, raw_auth_header.as_deref(), is_admin, now)?;
     }
 
     if !is_transcribable_mime_type(&metadata.mime_type) {
@@ -3860,7 +3874,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty());
 
-    let now = unix_timestamp_secs();
     let mut active_blob_retry = active_blob_transcript_retry_after(&metadata, now);
 
     if !create_req.force {
@@ -4046,16 +4059,17 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             .as_deref()
             .filter(|lang| !lang.eq_ignore_ascii_case("auto") && !lang.eq_ignore_ascii_case("und"))
             .map(str::to_string);
-        let claimed_blob_ts = std::cell::RefCell::new(None::<String>);
+        let claimed_blob_id = std::cell::RefCell::new(None::<String>);
         match execute_forced_subtitle_job_dispatch_with_blob_compensation_io(
             job,
             preflight_authenticated_transcription_dispatch,
             || {
                 let mut blob_update =
                     edge_transcript_metadata_update_now(TranscriptStatus::Processing);
-                let ts = blob_update.last_attempt_at.clone().unwrap_or_default();
+                let claim_id = next_dispatch_token(0);
                 blob_update.now_epoch_secs = Some(now);
                 blob_update.preserve_completed_status = true;
+                blob_update.dispatch_claim_id = Some(claim_id.clone());
                 let (outcome, observed) = crate::metadata::update_transcript_status_with_observed(
                     &hash,
                     TranscriptStatus::Processing,
@@ -4064,7 +4078,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 if outcome == StatusUpdateOutcome::Applied
                     && observed.transcript_status == Some(TranscriptStatus::Processing)
                 {
-                    *claimed_blob_ts.borrow_mut() = Some(ts);
+                    *claimed_blob_id.borrow_mut() = Some(claim_id);
                 }
                 Ok(outcome)
             },
@@ -4103,11 +4117,11 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 })
             },
             || {
-                if let Some(ts) = claimed_blob_ts.borrow_mut().take() {
+                if let Some(claim_id) = claimed_blob_id.borrow_mut().take() {
                     let _ = crate::metadata::update_transcript_status_with_observed(
                         &hash,
                         TranscriptStatus::Failed,
-                        playback_dispatch_failed_restore_update(now, ts),
+                        playback_dispatch_failed_restore_update(now, claim_id),
                     );
                 }
             },
@@ -4615,6 +4629,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
         transcript_attempt_count: 0,
         transcript_terminal: false,
         transcript_generation: None,
+        transcript_dispatch_claim_id: None,
     };
     let _ = put_blob_metadata(&audio_metadata);
 
@@ -6297,6 +6312,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         transcript_attempt_count: 0,
         transcript_terminal: false,
         transcript_generation: None,
+        transcript_dispatch_claim_id: None,
     };
 
     // A record can appear after the eligibility check, for example from a
@@ -6820,6 +6836,7 @@ fn publish_upload_service_upload_with_policy(
         },
         transcript_terminal,
         transcript_generation: None,
+        transcript_dispatch_claim_id: None,
     };
 
     put_blob_metadata(&metadata)?;
@@ -9516,6 +9533,7 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         transcript_attempt_count: 0,
         transcript_terminal: false,
         transcript_generation: None,
+        transcript_dispatch_claim_id: None,
     };
 
     put_blob_metadata(&metadata)?;
@@ -16757,6 +16775,7 @@ mod transcoder_origin_tests {
             transcript_attempt_count: 1,
             transcript_terminal: false,
             transcript_generation: Some(10),
+            transcript_dispatch_claim_id: None,
         };
 
         // Step 1: Readable-VTT playback CAS transitions blob -> Processing.
@@ -16876,6 +16895,7 @@ mod transcoder_origin_tests {
             transcript_attempt_count: 1,
             transcript_terminal: false,
             transcript_generation: Some(12),
+            transcript_dispatch_claim_id: None,
         };
 
         // 1. Secret-budget exhaustion fails preflight BEFORE committing Processing.
@@ -16899,11 +16919,13 @@ mod transcoder_origin_tests {
         assert_eq!(refresh_calls, 0);
 
         // 2. Synchronous send_async failure after CAS commit restores retryability
-        //    conditionally via expected_processing_last_attempt_at (5s cooldown,
-        //    NOT 900s stall) while ignoring concurrent Complete transitions.
+        //    conditionally via unique expected_processing_claim_id (5s cooldown,
+        //    NOT 900s stall) while ignoring concurrent same-second worker
+        //    Processing webhooks and Complete transitions.
         let mut claimed_blob = failed_blob.clone();
         claimed_blob.transcript_status = Some(TranscriptStatus::Processing);
         claimed_blob.transcript_last_attempt_at = Some(now_ts.clone());
+        claimed_blob.transcript_dispatch_claim_id = Some("claim_edge_1".to_string());
         let stored = std::cell::RefCell::new(serde_json::to_string(&claimed_blob).unwrap());
         let rec_err = super::reconcile_readable_vtt_playback_with_io(
             &failed_blob,
@@ -16917,8 +16939,9 @@ mod transcoder_origin_tests {
                 ))
             },
             || Err(crate::error::BlossomError::Internal("send_async failed".into())),
-            |ts| {
-                let restore = super::playback_dispatch_failed_restore_update(now, ts.to_string());
+            |claim_id| {
+                let restore =
+                    super::playback_dispatch_failed_restore_update(now, claim_id.to_string());
                 let (outcome, _) =
                     crate::metadata::update_transcript_status_with_io_and_observed(
                         TranscriptStatus::Failed,
@@ -16941,12 +16964,43 @@ mod transcoder_origin_tests {
         assert_eq!(restored.transcript_error_code.as_deref(), Some("dispatch_failed"));
         assert_eq!(restored.transcript_attempt_count, 1);
         assert_eq!(restored.transcript_retry_after, Some(now + 5));
+        assert_eq!(restored.transcript_dispatch_claim_id, None);
+
+        // Same-second concurrent worker Processing webhook clears
+        // transcript_dispatch_claim_id to None while sharing the exact same
+        // whole-second transcript_last_attempt_at -> failed edge compensation
+        // MUST return IgnoredNonAuthoritative and leave worker Processing intact!
+        let mut worker_processing_same_second = claimed_blob.clone();
+        worker_processing_same_second.transcript_dispatch_claim_id = None;
+        let restore_vs_same_second_worker =
+            super::playback_dispatch_failed_restore_update(now, "claim_edge_1".to_string());
+        let (worker_cmp_outcome, _) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &restore_vs_same_second_worker,
+                &mut || {
+                    Ok(Some((
+                        serde_json::to_string(&worker_processing_same_second).unwrap(),
+                        3,
+                    )))
+                },
+                &mut |_, _, _| {
+                    panic!("dispatch_failed restore must never overwrite same-second worker Processing")
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            worker_cmp_outcome,
+            crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
 
         // Concurrent Complete is never overwritten by the dispatch_failed restore.
         let mut concurrent_complete = claimed_blob.clone();
         concurrent_complete.transcript_status = Some(TranscriptStatus::Complete);
+        concurrent_complete.transcript_dispatch_claim_id = None;
         let restore_vs_complete =
-            super::playback_dispatch_failed_restore_update(now, now_ts.clone());
+            super::playback_dispatch_failed_restore_update(now, "claim_edge_1".to_string());
         let (cmp_outcome, _) = crate::metadata::update_transcript_status_with_io_and_observed(
             TranscriptStatus::Failed,
             &restore_vs_complete,
@@ -17083,6 +17137,7 @@ mod transcoder_origin_tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: Some(250),
+            transcript_dispatch_claim_id: None,
         };
         assert!(super::reconcile_contention_failed_job_with_completed_blob(
             &mut canonical_b,
@@ -17203,6 +17258,7 @@ mod transcoder_origin_tests {
             transcript_attempt_count: 1,
             transcript_terminal: false,
             transcript_generation: Some(10),
+            transcript_dispatch_claim_id: None,
         };
 
         // 1. Retryable failure during cooldown (passive backfill refused): must emit no-store.
@@ -17257,7 +17313,7 @@ mod transcoder_origin_tests {
         );
 
         // 4. Verified Complete blob: normal long-lived derivative cache headers apply.
-        let mut complete_blob = base_blob;
+        let mut complete_blob = base_blob.clone();
         complete_blob.transcript_status = Some(TranscriptStatus::Complete);
         let mut resp_complete = fastly::Response::from_status(fastly::http::StatusCode::OK);
         super::apply_readable_vtt_cache_headers(
@@ -17271,6 +17327,28 @@ mod transcoder_origin_tests {
             resp_complete.get_header_str("Surrogate-Control"),
             Some("no-store")
         );
+
+        // 5. Admin reviewing a quarantined/pending-verification transcript MUST
+        //    always receive `Cache-Control: private, no-store` AND
+        //    `Surrogate-Control: no-store` so `with_quarantine_response_guard`
+        //    recognizes the authorized admin review response.
+        for rec in [
+            super::ReadableVttReconciliation::Noop,
+            super::ReadableVttReconciliation::TriggeredWorkerVerification,
+            super::ReadableVttReconciliation::DispatchFailed,
+        ] {
+            let mut admin_resp = fastly::Response::from_status(fastly::http::StatusCode::OK);
+            super::apply_readable_vtt_cache_headers(&mut admin_resp, &hash, &base_blob, true, rec);
+            assert_eq!(
+                admin_resp.get_header_str("Cache-Control"),
+                Some("private, no-store"),
+                "admin response with {rec:?} must emit private, no-store for quarantine guard"
+            );
+            assert_eq!(
+                admin_resp.get_header_str("Surrogate-Control"),
+                Some("no-store")
+            );
+        }
     }
 
     #[test]
@@ -17406,6 +17484,26 @@ mod transcoder_origin_tests {
         .unwrap();
         assert_eq!(absent, None);
 
+        // By-hash polling mapping-and-state resolver ALSO treats origin 404 +
+        // edge-visible mapping as Unresolved -> retryable 503 (never false 404).
+        let by_hash_mapping = crate::metadata::resolve_subtitle_job_mapping_and_state_with_io(
+            || Ok(Some(None)),
+            || Ok(Some("sub_lagging_by_hash".to_string())),
+            |_| panic!("origin job lookup must not run on origin mapping 404"),
+            |_| panic!("edge job lookup must not run when mapping is unresolved"),
+        )
+        .unwrap();
+        assert!(matches!(
+            by_hash_mapping,
+            crate::metadata::AuthoritativeSubtitleMapping::Unresolved { ref job_id }
+                if job_id == "sub_lagging_by_hash"
+        ));
+        let poll_res = super::resolve_by_hash_subtitle_poll_state(by_hash_mapping, 1_800_000_000);
+        assert!(matches!(
+            poll_res,
+            Err(crate::error::BlossomError::ServiceUnavailable { .. })
+        ));
+
         // 2. Cache-hit completion (language: None) clears any unverified hint on
         //    a Processing job transitioning into Ready, then allows a later
         //    verified completion language to populate Ready.
@@ -17488,6 +17586,7 @@ mod transcoder_origin_tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
         };
         assert!(matches!(
             super::authorize_subtitle_media_access(&blob, None, false),
@@ -17502,17 +17601,17 @@ mod transcoder_origin_tests {
         blob.status = crate::blossom::BlobStatus::Active;
         assert!(super::authorize_subtitle_media_access(&blob, None, false).is_ok());
 
-        // Forced creation requires owner or admin.
+        // Forced creation requires admin OR owner-signed mutation credential
+        // (verified end-to-end with signed events in viewer_auth tests).
         assert!(matches!(
-            super::authorize_subtitle_force_create(&blob, None, false),
+            super::authorize_subtitle_force_create(&blob, None, false, 1_800_000_000),
             Err(crate::error::BlossomError::Forbidden(_))
         ));
         assert!(matches!(
-            super::authorize_subtitle_force_create(&blob, Some("other_pk"), false),
+            super::authorize_subtitle_force_create(&blob, Some("Bearer not-nostr"), false, 1_800_000_000),
             Err(crate::error::BlossomError::Forbidden(_))
         ));
-        assert!(super::authorize_subtitle_force_create(&blob, Some("owner_pk"), false).is_ok());
-        assert!(super::authorize_subtitle_force_create(&blob, None, true).is_ok());
+        assert!(super::authorize_subtitle_force_create(&blob, None, true, 1_800_000_000).is_ok());
     }
 
     #[test]

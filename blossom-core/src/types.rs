@@ -119,6 +119,12 @@ pub struct BlobMetadata {
     /// Ordering token from the last applied transcript status callback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_generation: Option<u64>,
+    /// Internal per-dispatch claim identifier for edge-initiated `Processing`
+    /// transitions. Cleared on every worker status write so failed-dispatch
+    /// compensation cannot overwrite a concurrent worker's `Processing` state
+    /// even when both share the same whole-second timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_dispatch_claim_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1090,7 @@ mod tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
         }
     }
 
@@ -1285,6 +1292,7 @@ mod tests {
             transcript_attempt_count: 0,
             transcript_terminal: false,
             transcript_generation: None,
+            transcript_dispatch_claim_id: None,
         }
     }
 

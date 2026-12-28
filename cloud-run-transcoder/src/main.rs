@@ -2823,23 +2823,39 @@ async fn run_editor_provider_call_with_timeouts(
     };
 
     if config_may_use_openai_compatible_provider(&state.config) {
+        let hard_deadline = Instant::now() + openai_hard_timeout;
         let owned_dir = TempDir::new().map_err(|e| TranscribeError::Normalize(e.into()))?;
         let owned_audio = owned_dir.path().join("audio.wav");
-        tokio::fs::copy(audio_path, &owned_audio)
+        match tokio::time::timeout_at(caller_deadline, tokio::fs::copy(audio_path, &owned_audio))
             .await
-            .map_err(|e| TranscribeError::Normalize(e.into()))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(TranscribeError::Normalize(e.into())),
+            Err(_) => {
+                return Err(TranscribeError::Provider(ProviderError {
+                    failure: parse_provider_status(
+                        None,
+                        None,
+                        "Transcription audio preparation timed out before provider call",
+                        true,
+                    ),
+                    exhausted_retryable: false,
+                    attempts: 0,
+                }));
+            }
+        }
         let state_clone = Arc::clone(state);
         let lang_clone = language.map(str::to_string);
-        let hard_deadline = Instant::now() + openai_hard_timeout;
-        match run_transcription_with_completion_aware_permit(
+        match run_transcription_with_completion_aware_permit_bounded(
             permit,
             caller_deadline,
+            Some(tokio::time::Instant::from_std(hard_deadline)),
             move || async move {
                 let _keep_dir = owned_dir;
                 // Propagate a single absolute `hard_deadline` across retries,
-                // backoff, and fallback so slow inference holds `permit` until
-                // completion while retries/fallback can never outlive the
-                // advertised maximum occupancy ceiling.
+                // backoff, filesystem preparation, and fallback so slow
+                // inference holds `permit` until completion while never
+                // outliving the advertised maximum occupancy ceiling.
                 transcribe_with_fallback_with_deadline(
                     &state_clone,
                     &owned_audio,
@@ -3579,9 +3595,10 @@ async fn process_transcribe(
     let audio_path_for_provider = audio_path.clone();
     let lang_for_provider = requested_lang.clone();
 
-    let (raw_output, used_provider) = match run_transcription_with_completion_aware_permit(
+    let (raw_output, used_provider) = match run_transcription_with_completion_aware_permit_bounded(
         provider_permit,
         tokio::time::Instant::from_std(provider_caller_deadline),
+        Some(tokio::time::Instant::from_std(lock_work_deadline)),
         move || async move {
             let _keep_temp_dir = temp_dir_for_provider;
             transcribe_with_fallback_with_deadline(
@@ -4929,126 +4946,160 @@ async fn transcribe_audio_via_openai_once(
     local: bool,
     request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderFailure> {
-    let api_url = if local {
-        &config.local_asr_url
-    } else {
-        &config.transcription_api_url
-    }
-    .as_ref()
-    .ok_or_else(|| parse_provider_status(None, None, "Missing transcription endpoint", false))?;
+    let attempt_deadline = request_timeout.map(|d| Instant::now() + d);
+    let inner = async move {
+        let api_url = if local {
+            &config.local_asr_url
+        } else {
+            &config.transcription_api_url
+        }
+        .as_ref()
+        .ok_or_else(|| {
+            parse_provider_status(None, None, "Missing transcription endpoint", false)
+        })?;
 
-    let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
-        parse_provider_status(
-            None,
-            None,
-            &format!("Failed to read extracted audio: {}", e),
-            false,
-        )
-    })?;
-    let filename = audio_path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or("audio.wav")
-        .to_string();
-
-    let file_part = reqwest::multipart::Part::bytes(audio_bytes)
-        .file_name(filename)
-        .mime_str("audio/wav")
-        .map_err(|e| {
+        let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
             parse_provider_status(
                 None,
                 None,
-                &format!("Failed to build multipart audio part: {}", e),
+                &format!("Failed to read extracted audio: {}", e),
                 false,
             )
         })?;
+        // Recalculate remaining time AFTER filesystem preparation so a delayed
+        // audio read can never start an HTTP request past the hard deadline.
+        let remaining_http_timeout = match attempt_deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => Some(rem),
+                _ => {
+                    return Err(parse_provider_status(
+                        None,
+                        None,
+                        "Transcription deadline expired during audio preparation",
+                        true,
+                    ));
+                }
+            },
+            None => None,
+        };
+        let filename = audio_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("audio.wav")
+            .to_string();
 
-    let response_format = if local {
-        "verbose_json"
-    } else {
-        transcription_response_format(&config.transcription_model)
-    };
-    let model = if local {
-        config
-            .local_asr_model
-            .as_ref()
-            .ok_or_else(|| parse_provider_status(None, None, "Missing LOCAL_ASR_MODEL", false))?
-    } else {
-        &config.transcription_model
-    };
-    let mut form = reqwest::multipart::Form::new()
-        .text("model", model.clone())
-        .text("response_format", response_format.to_string())
-        .part("file", file_part);
-    if local {
-        form = form.text("vad_filter", "true");
-    } else if transcription_supports_logprobs(&config.transcription_model) {
-        form = form.text("include[]", "logprobs");
-    }
-    if let Some(lang) = language.and_then(normalize_whisper_language_hint) {
-        form = form.text("language", lang.to_string());
-    }
+        let file_part = reqwest::multipart::Part::bytes(audio_bytes)
+            .file_name(filename)
+            .mime_str("audio/wav")
+            .map_err(|e| {
+                parse_provider_status(
+                    None,
+                    None,
+                    &format!("Failed to build multipart audio part: {}", e),
+                    false,
+                )
+            })?;
 
-    let connect_timeout = request_timeout
-        .map(|d| Duration::from_secs(10).min(d))
-        .unwrap_or(Duration::from_secs(10));
-    let mut client_builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .tcp_keepalive(Some(Duration::from_secs(30)));
-    if let Some(timeout) = request_timeout {
-        client_builder = client_builder.timeout(timeout);
-    }
-    let client = client_builder.build().map_err(|_| {
-        parse_provider_status(None, None, "Cannot build transcription client", false)
-    })?;
-    let mut request = client.post(api_url).multipart(form);
-    if !local {
-        if let Some(api_key) = &config.transcription_api_key {
-            request = request.bearer_auth(api_key);
+        let response_format = if local {
+            "verbose_json"
+        } else {
+            transcription_response_format(&config.transcription_model)
+        };
+        let model = if local {
+            config.local_asr_model.as_ref().ok_or_else(|| {
+                parse_provider_status(None, None, "Missing LOCAL_ASR_MODEL", false)
+            })?
+        } else {
+            &config.transcription_model
+        };
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", model.clone())
+            .text("response_format", response_format.to_string())
+            .part("file", file_part);
+        if local {
+            form = form.text("vad_filter", "true");
+        } else if transcription_supports_logprobs(&config.transcription_model) {
+            form = form.text("include[]", "logprobs");
         }
-    }
+        if let Some(lang) = language.and_then(normalize_whisper_language_hint) {
+            form = form.text("language", lang.to_string());
+        }
 
-    let response = request.send().await.map_err(|e| {
-        parse_provider_request_error(None, None, "Failed to call transcription provider", &e)
-    })?;
+        let connect_timeout = remaining_http_timeout
+            .map(|d| Duration::from_secs(10).min(d))
+            .unwrap_or(Duration::from_secs(10));
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .tcp_keepalive(Some(Duration::from_secs(30)));
+        if let Some(timeout) = remaining_http_timeout {
+            client_builder = client_builder.timeout(timeout);
+        }
+        let client = client_builder.build().map_err(|_| {
+            parse_provider_status(None, None, "Cannot build transcription client", false)
+        })?;
+        let mut request = client.post(api_url).multipart(form);
+        if !local {
+            if let Some(api_key) = &config.transcription_api_key {
+                request = request.bearer_auth(api_key);
+            }
+        }
 
-    let status = response.status();
-    let retry_after_header = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_string());
-    if local {
+        let response = request.send().await.map_err(|e| {
+            parse_provider_request_error(None, None, "Failed to call transcription provider", &e)
+        })?;
+
+        let status = response.status();
+        let retry_after_header = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_string());
+        if local {
+            if !status.is_success() {
+                return Err(parse_provider_status(
+                    Some(status.as_u16()),
+                    retry_after_header.as_deref(),
+                    "Local transcription failed",
+                    false,
+                ));
+            }
+            return caption_inference::read_local_transcript(response).await;
+        }
+        let body = response.text().await.map_err(|e| {
+            parse_provider_request_error(
+                Some(status.as_u16()),
+                retry_after_header.as_deref(),
+                "Failed to read transcription response",
+                &e,
+            )
+        })?;
+
         if !status.is_success() {
             return Err(parse_provider_status(
                 Some(status.as_u16()),
                 retry_after_header.as_deref(),
-                "Local transcription failed",
+                &body,
                 false,
             ));
         }
-        return caption_inference::read_local_transcript(response).await;
-    }
-    let body = response.text().await.map_err(|e| {
-        parse_provider_request_error(
-            Some(status.as_u16()),
-            retry_after_header.as_deref(),
-            "Failed to read transcription response",
-            &e,
-        )
-    })?;
 
-    if !status.is_success() {
-        return Err(parse_provider_status(
-            Some(status.as_u16()),
-            retry_after_header.as_deref(),
-            &body,
-            false,
-        ));
-    }
+        Ok(body)
+    };
 
-    Ok(body)
+    match attempt_deadline {
+        Some(d) => tokio::time::timeout_at(tokio::time::Instant::from_std(d), inner)
+            .await
+            .unwrap_or_else(|_| {
+                Err(parse_provider_status(
+                    None,
+                    None,
+                    "Transcription provider request timed out at hard deadline",
+                    true,
+                ))
+            }),
+        None => inner.await,
+    }
 }
 
 /// Try the configured provider; on a non-silence ProviderError, fall back
@@ -5066,9 +5117,10 @@ async fn transcribe_audio_via_openai_once(
 /// `provider_permit` until the sidecar finishes responding. Queued jobs waiting
 /// on `provider_semaphore` therefore never overlap sidecar inference beyond
 /// `TRANSCRIPTION_MAX_IN_FLIGHT`.
-async fn run_transcription_with_completion_aware_permit<F, Fut, T>(
+async fn run_transcription_with_completion_aware_permit_bounded<F, Fut, T>(
     provider_permit: tokio::sync::OwnedSemaphorePermit,
     caller_deadline: tokio::time::Instant,
+    hard_deadline: Option<tokio::time::Instant>,
     job: F,
 ) -> std::result::Result<T, ()>
 where
@@ -5079,13 +5131,42 @@ where
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _permit = provider_permit;
-        let result = job().await;
-        let _ = tx.send(result);
+        match hard_deadline {
+            Some(limit) => {
+                if let Ok(result) = tokio::time::timeout_at(limit, job()).await {
+                    let _ = tx.send(result);
+                }
+            }
+            None => {
+                let result = job().await;
+                let _ = tx.send(result);
+            }
+        }
     });
     match tokio::time::timeout_at(caller_deadline, rx).await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(_)) | Err(_) => Err(()),
     }
+}
+
+#[cfg(test)]
+async fn run_transcription_with_completion_aware_permit<F, Fut, T>(
+    provider_permit: tokio::sync::OwnedSemaphorePermit,
+    caller_deadline: tokio::time::Instant,
+    job: F,
+) -> std::result::Result<T, ()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    run_transcription_with_completion_aware_permit_bounded(
+        provider_permit,
+        caller_deadline,
+        None,
+        job,
+    )
+    .await
 }
 
 async fn transcribe_with_fallback(
@@ -5114,18 +5195,35 @@ async fn transcribe_with_fallback_with_deadline(
     language: Option<&str>,
     deadline: Option<Instant>,
 ) -> std::result::Result<(String, String), ProviderError> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(ProviderError {
+            failure: parse_provider_status(
+                None,
+                None,
+                "Transcription provider deadline expired before dispatch",
+                true,
+            ),
+            exhausted_retryable: false,
+            attempts: 0,
+        });
+    }
     let primary = state.config.transcription_provider.clone();
     let cfg = &state.config;
     let primary_call =
         transcribe_audio_via_provider_with_deadline(cfg, audio_path, language, None, deadline);
+    let shadow_limit = match deadline {
+        Some(d) => d
+            .checked_duration_since(Instant::now())
+            .filter(|rem| !rem.is_zero())
+            .map(|rem| rem.min(Duration::from_secs(5))),
+        None => Some(Duration::from_secs(5)),
+    };
     let result = if cfg.local_asr_shadow
         && primary != "local"
         && cfg.transcription_fallback_provider.as_deref() != Some("local")
+        && shadow_limit.is_some()
     {
-        let shadow_limit = deadline
-            .and_then(|d| d.checked_duration_since(Instant::now()))
-            .map(|rem| rem.min(Duration::from_secs(5)))
-            .unwrap_or(Duration::from_secs(5));
+        let shadow_limit = shadow_limit.unwrap();
         let (result, shadow) = tokio::join!(
             primary_call,
             tokio::time::timeout(
@@ -6846,13 +6944,17 @@ async fn finalize_transcript(
         return Err(return_err);
     }
 
+    // Report confirmed language exclusively from verified provider output
+    // (`parsed_vtt.language`), never from unverified caller `requested_lang`
+    // hints (including Whisper VTT responses with `language: None`, silent
+    // clips, and audio-free media).
     send_transcript_status_webhook(
         &state.config,
         hash,
         "complete",
         job_id,
         dispatch_token,
-        parsed_vtt.language.as_deref().or(requested_lang),
+        completed_transcript_webhook_language(parsed_vtt.language.as_deref()),
         Some(parsed_vtt.duration_ms),
         Some(parsed_vtt.cue_count),
         parsed_vtt.confidence,
@@ -6870,6 +6972,12 @@ async fn finalize_transcript(
         vtt_path: vtt_path.to_string(),
         transcript_confidence: parsed_vtt.confidence,
     })
+}
+
+fn completed_transcript_webhook_language(verified_language: Option<&str>) -> Option<&str> {
+    verified_language
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())
 }
 
 #[cfg(test)]
@@ -9983,6 +10091,86 @@ mod tests {
         assert!(
             fb_elapsed < Duration::from_millis(380),
             "fallback must share the 240ms absolute deadline, elapsed={fb_elapsed:?}"
+        );
+
+        // 3. Expired deadline starts ZERO primary AND ZERO shadow HTTP calls,
+        //    and bounded completion-aware permit releases permit promptly at
+        //    hard_deadline even if an inner preparation future stalls forever.
+        let exp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let exp_addr = exp_listener.local_addr().unwrap();
+        exp_listener.set_nonblocking(true).unwrap();
+
+        let mut exp_cfg = Config::from_lookup(|_| None);
+        exp_cfg.transcription_provider = "openai".to_string();
+        exp_cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+        exp_cfg.transcription_api_url = Some(format!("http://{exp_addr}/v1/audio/transcriptions"));
+        exp_cfg.local_asr_shadow = true;
+        exp_cfg.local_asr_url = Some(format!("http://{exp_addr}/v1/audio/transcriptions"));
+        exp_cfg.local_asr_model = Some("Systran/faster-whisper-base".to_string());
+        let gcs_client2 = google_cloud_storage::client::Client::new(
+            google_cloud_storage::client::ClientConfig::default().anonymous(),
+        );
+        let media_storage2 = crate::object_storage::MediaStorage::gcs(
+            gcs_client2.clone(),
+            exp_cfg.gcs_bucket.clone(),
+        );
+        let exp_state = Arc::new(crate::AppState {
+            gcs_client: gcs_client2,
+            media_storage: media_storage2,
+            config: exp_cfg,
+            provider_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+
+        let expired_deadline = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
+        let exp_res = super::transcribe_with_fallback_with_deadline(
+            &exp_state,
+            &wav_path,
+            Some("en"),
+            Some(expired_deadline),
+        )
+        .await;
+        assert!(exp_res.is_err(), "expired deadline must fail before starting any provider");
+        assert!(
+            exp_listener.accept().is_err(),
+            "expired deadline must send ZERO primary and ZERO shadow requests"
+        );
+
+        // Bounded hard_deadline releases provider_permit even if inner task hangs forever.
+        let perm = exp_state.provider_semaphore.clone().acquire_owned().await.unwrap();
+        let bounded_start = Instant::now();
+        let bounded_res = super::run_transcription_with_completion_aware_permit_bounded(
+            perm,
+            tokio::time::Instant::now() + Duration::from_millis(40),
+            Some(tokio::time::Instant::now() + Duration::from_millis(120)),
+            || async {
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        assert!(bounded_res.is_err());
+        let reacquired = tokio::time::timeout(
+            Duration::from_millis(400),
+            exp_state.provider_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .expect("hard_deadline must release provider_permit even on hung preparation")
+        .unwrap();
+        assert!(bounded_start.elapsed() >= Duration::from_millis(100));
+        drop(reacquired);
+
+        // 4. Verified provider language helper never invents language from hints
+        //    on Whisper VTT (`language: None`) or silent media (`ParsedVtt::empty`).
+        let silent = super::ParsedVtt::empty(6000);
+        assert_eq!(
+            super::completed_transcript_webhook_language(silent.language.as_deref()),
+            None
+        );
+        assert_eq!(super::completed_transcript_webhook_language(Some("   ")), None);
+        assert_eq!(
+            super::completed_transcript_webhook_language(Some("en")),
+            Some("en")
         );
     }
 
