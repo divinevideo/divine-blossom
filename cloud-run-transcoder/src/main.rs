@@ -3860,12 +3860,29 @@ fn provider_credential_failure(body: &str) -> ProviderFailure {
     }
 }
 
+fn uses_openai_compatible_transcription_provider(provider: &str) -> bool {
+    !matches!(provider, "gemini" | "google_stt_v2" | "parakeet")
+}
+
 fn is_retryable_provider_failure(failure: &ProviderFailure) -> bool {
     matches!(
         failure.kind,
         ProviderFailureKind::Timeout | ProviderFailureKind::CredentialUnavailable
     ) || matches!(failure.status_code, Some(429 | 500 | 502 | 503 | 504))
         || is_expired_gcp_access_token_response(failure.status_code, &failure.body)
+}
+
+fn is_retryable_provider_failure_for_provider(provider: &str, failure: &ProviderFailure) -> bool {
+    if uses_openai_compatible_transcription_provider(provider)
+        && failure.kind == ProviderFailureKind::Timeout
+    {
+        // Local/OpenAI-compatible Whisper sidecars (e.g. Speaches) continue
+        // running inference after the HTTP client disconnects on a post-dispatch
+        // timeout. Never automatically resubmit another inference under the
+        // same permit while the first may still be executing.
+        return false;
+    }
+    is_retryable_provider_failure(failure)
 }
 
 fn is_expired_gcp_access_token_response(status_code: Option<u16>, body: &str) -> bool {
@@ -4328,11 +4345,12 @@ fn normalize_whisper_language_hint(raw: &str) -> Option<&'static str> {
         .find(|&code| code == mapped)
 }
 
-async fn transcribe_audio_via_provider_once(
+async fn transcribe_audio_via_provider_once_with_timeout(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
     provider_override: Option<&str>,
+    openai_request_timeout: Duration,
 ) -> std::result::Result<String, ProviderFailure> {
     let provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     match provider {
@@ -4345,10 +4363,20 @@ async fn transcribe_audio_via_provider_once(
     }
 
     // --- OpenAI / local Whisper path ---
-    transcribe_audio_via_openai_once(
+    transcribe_audio_via_openai_once(config, audio_path, language, openai_request_timeout).await
+}
+
+async fn transcribe_audio_via_provider_once(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    provider_override: Option<&str>,
+) -> std::result::Result<String, ProviderFailure> {
+    transcribe_audio_via_provider_once_with_timeout(
         config,
         audio_path,
         language,
+        provider_override,
         Duration::from_secs(config.transcription_request_timeout_secs),
     )
     .await
@@ -4485,21 +4513,31 @@ async fn transcribe_with_fallback(
 }
 
 /// Call a configured transcription provider and return raw response text.
-async fn transcribe_audio_via_provider(
+async fn transcribe_audio_via_provider_with_request_timeout(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
     provider_override: Option<&str>,
+    openai_request_timeout: Duration,
 ) -> std::result::Result<String, ProviderError> {
+    let effective_provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     let started = Instant::now();
     let mut attempt: u32 = 0;
 
     loop {
-        match transcribe_audio_via_provider_once(config, audio_path, language, provider_override)
-            .await
+        match transcribe_audio_via_provider_once_with_timeout(
+            config,
+            audio_path,
+            language,
+            provider_override,
+            openai_request_timeout,
+        )
+        .await
         {
             Ok(body) => return Ok(body),
-            Err(failure) if !is_retryable_provider_failure(&failure) => {
+            Err(failure)
+                if !is_retryable_provider_failure_for_provider(effective_provider, &failure) =>
+            {
                 return Err(ProviderError {
                     failure,
                     exhausted_retryable: false,
@@ -4547,6 +4585,22 @@ async fn transcribe_audio_via_provider(
             }
         }
     }
+}
+
+async fn transcribe_audio_via_provider(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    provider_override: Option<&str>,
+) -> std::result::Result<String, ProviderError> {
+    transcribe_audio_via_provider_with_request_timeout(
+        config,
+        audio_path,
+        language,
+        provider_override,
+        Duration::from_secs(config.transcription_request_timeout_secs),
+    )
+    .await
 }
 
 fn transcription_supports_logprobs(model: &str) -> bool {
@@ -8086,8 +8140,84 @@ mod tests {
         );
         assert!(
             is_retryable_provider_failure(&err),
-            "timeout must be classified as retryable, got: {:?}",
+            "generic timeout classification remains Timeout, got: {:?}",
             err
+        );
+        assert!(
+            !super::is_retryable_provider_failure_for_provider("openai", &err),
+            "openai/local Whisper provider must not auto-retry post-dispatch timeouts"
+        );
+        assert!(
+            super::is_retryable_provider_failure_for_provider("gemini", &err),
+            "remote managed providers retain timeout retry"
+        );
+
+        // Mock sidecar that continues working after client timeout and tracks
+        // peak concurrent inference: transcribe_audio_via_provider must NOT
+        // resubmit a second overlapping inference under the same permit.
+        let sidecar_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_addr = sidecar_listener.local_addr().unwrap();
+        sidecar_listener.set_nonblocking(true).unwrap();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_sidecar = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let peak_srv = Arc::clone(&peak_concurrent);
+        let total_srv = Arc::clone(&total_requests);
+        let stop_srv = Arc::clone(&stop_sidecar);
+        let sidecar = thread::spawn(move || {
+            let mut workers = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match sidecar_listener.accept() {
+                    Ok((stream, _)) => {
+                        total_srv.fetch_add(1, Ordering::SeqCst);
+                        let cur = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_srv.fetch_max(cur, Ordering::SeqCst);
+                        let in_flight_w = Arc::clone(&in_flight_srv);
+                        workers.push(thread::spawn(move || {
+                            let _stream = stream;
+                            // Continue inference past the 120ms client timeout.
+                            thread::sleep(Duration::from_millis(300));
+                            in_flight_w.fetch_sub(1, Ordering::SeqCst);
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        cfg.transcription_api_url = Some(format!("http://{sidecar_addr}/v1/audio/transcriptions"));
+        cfg.transcription_max_retries = 3;
+        cfg.transcription_retry_base_ms = 20;
+        cfg.transcription_retry_total_ms = 5_000;
+        let provider_err = super::transcribe_audio_via_provider_with_request_timeout(
+            &cfg,
+            &wav_path,
+            Some("en"),
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("stalled local Whisper sidecar must fail without overlapping retry");
+        thread::sleep(Duration::from_millis(350));
+        stop_sidecar.store(true, Ordering::Relaxed);
+        sidecar.join().unwrap();
+
+        assert_eq!(provider_err.failure.kind, super::ProviderFailureKind::Timeout);
+        assert_eq!(provider_err.attempts, 1, "must not resubmit after timeout");
+        assert_eq!(total_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            peak_concurrent.load(Ordering::SeqCst),
+            1,
+            "sidecar must never see overlapping inference from timeout retry"
         );
     }
 

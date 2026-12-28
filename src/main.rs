@@ -69,12 +69,13 @@ use crate::metadata::{
     get_vanish_audit_state, list_blobs_with_metadata, mark_vanish_audit_authorized_delivered,
     mark_vanish_for_operation, next_dispatch_token, open_store, put_audio_mapping, put_auth_event,
     put_blob_metadata, put_subtitle_job_if_absent, refresh_vanish_audit_state,
-    remove_from_audio_source_refs, remove_from_user_index,
-    replace_subtitle_job_id_for_hash_if_generation, set_subtitle_job_id_for_hash,
+    remove_from_audio_source_refs, remove_from_user_index, set_subtitle_job_id_for_hash,
     set_subtitle_job_id_for_hash_if_absent, start_vanish_blob_lookup, update_blob_status,
     update_stats_on_add, update_subtitle_job_conditionally,
-    update_subtitle_job_conditionally_origin_preferred, AuthoritativeSubtitleMapping,
-    StatusUpdateOutcome, TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
+    update_subtitle_job_conditionally_origin_preferred,
+    update_subtitle_job_conditionally_origin_preferred_status, AuthoritativeSubtitleMapping,
+    StatusUpdateOutcome, SubtitleJobCasOutcome, TranscodeMetadataUpdate, TranscriptMetadataUpdate,
+    VanishAuditState,
 };
 use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
@@ -1705,6 +1706,79 @@ fn edge_transcript_metadata_update_now(status: TranscriptStatus) -> TranscriptMe
     }
 }
 
+fn is_expired_processing_transcript(metadata: &BlobMetadata, now_epoch_secs: u64) -> bool {
+    metadata.transcript_status == Some(TranscriptStatus::Processing)
+        && metadata
+            .transcript_last_attempt_at
+            .as_deref()
+            .and_then(transcript_attempt_epoch_secs)
+            .is_some_and(|started| now_epoch_secs.saturating_sub(started) >= 900)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadableVttReconciliation {
+    Noop,
+    PassiveBackfillAttempted,
+    TriggeredWorkerVerification,
+}
+
+fn reconcile_readable_vtt_playback_with_io<PassiveBackfill, RefreshExpired, TriggerWorker>(
+    metadata: &BlobMetadata,
+    now_epoch_secs: u64,
+    mut passive_backfill: PassiveBackfill,
+    mut refresh_expired_processing: RefreshExpired,
+    mut trigger_worker_verification: TriggerWorker,
+) -> ReadableVttReconciliation
+where
+    PassiveBackfill: FnMut(),
+    RefreshExpired: FnMut() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+    TriggerWorker: FnMut() -> Result<()>,
+{
+    if is_expired_processing_transcript(metadata, now_epoch_secs) {
+        // Never promote an expired Processing record directly to Complete on a
+        // playback read (the primary VTT may be cached or lack its required GCS
+        // backup). Refresh the throttle window on origin if still Processing
+        // and route through the worker's locked cache-validation and
+        // backup-repair path.
+        if let Ok((StatusUpdateOutcome::Applied, observed)) = refresh_expired_processing() {
+            if observed.transcript_status == Some(TranscriptStatus::Processing) {
+                let _ = trigger_worker_verification();
+                return ReadableVttReconciliation::TriggeredWorkerVerification;
+            }
+        }
+        return ReadableVttReconciliation::Noop;
+    }
+    if metadata.transcript_status != Some(TranscriptStatus::Complete) {
+        passive_backfill();
+        return ReadableVttReconciliation::PassiveBackfillAttempted;
+    }
+    ReadableVttReconciliation::Noop
+}
+
+fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) {
+    let now = unix_timestamp_secs();
+    let _ = reconcile_readable_vtt_playback_with_io(
+        metadata,
+        now,
+        || {
+            use crate::metadata::update_transcript_status_with_observed;
+            let _ = update_transcript_status_with_observed(
+                hash,
+                TranscriptStatus::Complete,
+                playback_transcript_observation_update(now),
+            );
+        },
+        || {
+            use crate::metadata::update_transcript_status_with_observed;
+            let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+            blob_update.now_epoch_secs = Some(now);
+            blob_update.preserve_completed_status = true;
+            update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
+        },
+        || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
+    );
+}
+
 fn playback_transcript_observation_update(now_epoch_secs: u64) -> TranscriptMetadataUpdate {
     TranscriptMetadataUpdate {
         generation: None,
@@ -2168,14 +2242,7 @@ fn serve_transcript_by_hash(
                 }
                 return Ok(translated);
             }
-            if metadata.transcript_status != Some(TranscriptStatus::Complete) {
-                use crate::metadata::update_transcript_status_with_observed;
-                let _ = update_transcript_status_with_observed(
-                    hash,
-                    TranscriptStatus::Complete,
-                    playback_transcript_observation_update(unix_timestamp_secs()),
-                );
-            }
+            reconcile_readable_vtt_playback(hash, &metadata);
             resp.set_header("Content-Type", "text/vtt; charset=utf-8");
             if is_admin || status_requires_private_response(metadata.status) {
                 add_private_cache_headers(&mut resp, &hash);
@@ -2401,14 +2468,7 @@ fn handle_head_transcript_by_hash(hash: &str) -> Result<Response> {
     let gcs_path = format!("{}/vtt/main.vtt", hash);
     match download_transcript_content(&gcs_path) {
         Ok(_) => {
-            if metadata.transcript_status != Some(TranscriptStatus::Complete) {
-                use crate::metadata::update_transcript_status_with_observed;
-                let _ = update_transcript_status_with_observed(
-                    hash,
-                    TranscriptStatus::Complete,
-                    playback_transcript_observation_update(unix_timestamp_secs()),
-                );
-            }
+            reconcile_readable_vtt_playback(hash, &metadata);
             let mut resp = Response::from_status(StatusCode::OK);
             resp.set_header("Content-Type", "text/vtt; charset=utf-8");
             add_derivative_cache_headers(&mut resp, hash);
@@ -2865,31 +2925,24 @@ where
 ///   Check the mapping ID independently of job visibility; if origin confirms
 ///   our candidate won, return `Ok((candidate, true))`, otherwise preserve the
 ///   candidate and propagate `Err`.
-/// - **Confirmed precondition loss (`Ok(false)`)**: inspect the authoritative
-///   mapping state. If a live winner exists, delete our confirmed-losing
-///   candidate (when `winner.job_id != candidate.job_id`) and return
-///   `Ok((winner, false))`. If origin explicitly confirms the existing mapping
-///   is dangling (`Dangling { generation }`), repair it atomically with
-///   `if_generation_match(generation)`.
-fn claim_initial_subtitle_job_with_io<
-    PutJob,
-    AddMapping,
-    LoadMappingState,
-    RepairDangling,
-    DeleteLoser,
->(
+/// - **Confirmed precondition loss (`Ok(false)`)**: retry authoritative lookup
+///   (which checks both origin and edge fallback) so transient KV read-after-write
+///   lag never displaces a live winning job. If the winner materializes, delete
+///   our confirmed-losing candidate (when `winner.job_id != candidate.job_id`)
+///   and return `Ok((winner, false))`. If still unresolved after retries, delete
+///   only our confirmed-losing candidate (when `mapped_id != candidate.job_id`)
+///   and return retryable `503 ServiceUnavailable` without replacing the mapping.
+fn claim_initial_subtitle_job_with_io<PutJob, AddMapping, LoadMappingState, DeleteLoser>(
     candidate: SubtitleJob,
     mut put_job: PutJob,
     mut add_hash_mapping: AddMapping,
     mut load_mapping_state: LoadMappingState,
-    mut repair_dangling_mapping: RepairDangling,
     mut delete_loser: DeleteLoser,
 ) -> Result<(SubtitleJob, bool)>
 where
     PutJob: FnMut(&SubtitleJob) -> Result<()>,
     AddMapping: FnMut(&str) -> Result<bool>,
     LoadMappingState: FnMut() -> Result<AuthoritativeSubtitleMapping>,
-    RepairDangling: FnMut(&str, u64) -> Result<bool>,
     DeleteLoser: FnMut(&str) -> Result<()>,
 {
     put_job(&candidate)?;
@@ -2924,13 +2977,6 @@ where
                 }
                 return Ok((winner, false));
             }
-            Ok(AuthoritativeSubtitleMapping::Dangling { job_id, generation })
-                if job_id != candidate.job_id =>
-            {
-                if repair_dangling_mapping(&candidate.job_id, generation)? {
-                    return Ok((candidate, true));
-                }
-            }
             Ok(AuthoritativeSubtitleMapping::Unresolved { job_id })
                 if job_id == candidate.job_id =>
             {
@@ -2948,20 +2994,18 @@ where
 
 /// Return an existing authoritative canonical subtitle job if present (avoiding
 /// any candidate KV write), otherwise claim a new canonical job with add-only
-/// mapping, dangling-mapping repair, and loser cleanup.
+/// mapping and loser cleanup.
 fn resolve_or_claim_deferred_subtitle_job_with_io<
     LoadMappingState,
     BuildDeferred,
     PutJob,
     AddMapping,
-    RepairDangling,
     DeleteLoser,
 >(
     mut load_mapping_state: LoadMappingState,
     build_deferred: BuildDeferred,
     put_job: PutJob,
     add_hash_mapping: AddMapping,
-    repair_dangling_mapping: RepairDangling,
     delete_loser: DeleteLoser,
 ) -> Result<SubtitleJob>
 where
@@ -2969,7 +3013,6 @@ where
     BuildDeferred: FnOnce() -> SubtitleJob,
     PutJob: FnMut(&SubtitleJob) -> Result<()>,
     AddMapping: FnMut(&str) -> Result<bool>,
-    RepairDangling: FnMut(&str, u64) -> Result<bool>,
     DeleteLoser: FnMut(&str) -> Result<()>,
 {
     if let AuthoritativeSubtitleMapping::Present(existing) = load_mapping_state()? {
@@ -2981,7 +3024,6 @@ where
         put_job,
         add_hash_mapping,
         load_mapping_state,
-        repair_dangling_mapping,
         delete_loser,
     )?;
     Ok(canonical)
@@ -3462,7 +3504,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 put_subtitle_job_if_absent,
                 |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
                 || get_subtitle_job_mapping_and_state_authoritative(&hash),
-                |job_id, gen| replace_subtitle_job_id_for_hash_if_generation(&hash, job_id, gen),
                 delete_subtitle_job,
             )?;
 
@@ -3498,7 +3539,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             },
             put_subtitle_job_if_absent,
             |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
-            |job_id, gen| replace_subtitle_job_id_for_hash_if_generation(&hash, job_id, gen),
             delete_subtitle_job,
         )?;
         let mut resp = json_response(StatusCode::OK, &canonical_job);
@@ -3567,9 +3607,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                     },
                     put_subtitle_job_if_absent,
                     |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
-                    |job_id, gen| {
-                        replace_subtitle_job_id_for_hash_if_generation(&hash, job_id, gen)
-                    },
                     delete_subtitle_job,
                 )
             },
@@ -3616,7 +3653,6 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         put_subtitle_job_if_absent,
         |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
         || get_subtitle_job_mapping_and_state_authoritative(&hash),
-        |job_id, gen| replace_subtitle_job_id_for_hash_if_generation(&hash, job_id, gen),
         delete_subtitle_job,
     )?;
     if !won_claim {
@@ -3756,7 +3792,6 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
                 },
                 put_subtitle_job_if_absent,
                 |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
-                |job_id, gen| replace_subtitle_job_id_for_hash_if_generation(&hash, job_id, gen),
                 delete_subtitle_job,
             )?;
             let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
@@ -9643,23 +9678,44 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
 
             if let Some(ref job_id) = subtitle_job_id {
                 let mut seen_attempt = false;
-                let updated = update_subtitle_job_conditionally_origin_preferred(job_id, |job| {
-                    apply_transcript_webhook_to_subtitle_job_cas(
-                        job,
-                        sha256,
-                        &parsed,
-                        &mut seen_attempt,
-                    )
-                })?;
-                if let Some(updated_job_id) = updated {
-                    let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
-                        && crate::metadata::is_non_authoritative_transcript_failure(
-                            parsed.error_code.as_deref(),
-                        );
-                    if !is_non_authoritative {
-                        // Add-only backfill so delayed callbacks for a superseded
-                        // job_id never overwrite a newer hash-to-job mapping.
-                        let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
+                let cas_outcome = update_subtitle_job_conditionally_origin_preferred_status(
+                    job_id,
+                    |job| {
+                        apply_transcript_webhook_to_subtitle_job_cas(
+                            job,
+                            sha256,
+                            &parsed,
+                            &mut seen_attempt,
+                        )
+                    },
+                )?;
+                match cas_outcome {
+                    SubtitleJobCasOutcome::Updated(updated_job_id) => {
+                        let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
+                            && crate::metadata::is_non_authoritative_transcript_failure(
+                                parsed.error_code.as_deref(),
+                            );
+                        if !is_non_authoritative {
+                            // Add-only backfill so delayed callbacks for a superseded
+                            // job_id never overwrite a newer hash-to-job mapping.
+                            let _ =
+                                set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
+                        }
+                    }
+                    SubtitleJobCasOutcome::Unchanged => {}
+                    SubtitleJobCasOutcome::NotFound => {
+                        if parsed.job_id.is_some() {
+                            // Tracked webhook arrived before the newly created
+                            // subtitle job record became visible on origin/edge:
+                            // return retryable 503 so bounded webhook retry +
+                            // duplicate-terminal reconciliation finish the job
+                            // update instead of acknowledging 200 and stranding it.
+                            return Err(BlossomError::ServiceUnavailable {
+                                message: "Tracked subtitle job temporarily unavailable; retry webhook"
+                                    .into(),
+                                retry_after: Some("2".into()),
+                            });
+                        }
                     }
                 }
             }
@@ -13564,9 +13620,8 @@ mod transcoder_origin_tests {
                 None => Ok(crate::metadata::AuthoritativeSubtitleMapping::Absent),
                 Some(id) => match stored_jobs.borrow().get(id).cloned() {
                     Some(job) => Ok(crate::metadata::AuthoritativeSubtitleMapping::Present(job)),
-                    None => Ok(crate::metadata::AuthoritativeSubtitleMapping::Dangling {
+                    None => Ok(crate::metadata::AuthoritativeSubtitleMapping::Unresolved {
                         job_id: id.clone(),
-                        generation: 7,
                     }),
                 },
             }
@@ -13590,7 +13645,6 @@ mod transcoder_origin_tests {
                 }
             },
             load_mapping_state,
-            |_, _| Ok(false),
             |job_id| {
                 stored_jobs.borrow_mut().remove(job_id);
                 deleted_jobs.borrow_mut().push(job_id.to_string());
@@ -13623,7 +13677,6 @@ mod transcoder_origin_tests {
                 }
             },
             load_mapping_state,
-            |_, _| Ok(false),
             |job_id| {
                 stored_jobs.borrow_mut().remove(job_id);
                 deleted_jobs.borrow_mut().push(job_id.to_string());
@@ -13644,8 +13697,9 @@ mod transcoder_origin_tests {
         );
         assert_eq!(deleted_jobs.borrow().as_slice(), &["sub_B"]);
 
-        // Losing creator when first winner lookup returns Absent (eventual visibility)
-        // retries, returns the winning job on the second lookup, and cleans up sub_C.
+        // Visible mapping followed by a transient missing job (Unresolved) and
+        // subsequent materialization (Present): zero replacement writes, zero
+        // duplicate dispatches, returns sub_A, cleans up sub_C.
         let load_attempts = std::cell::Cell::new(0usize);
         let (returned_retry, won_retry) = super::claim_initial_subtitle_job_with_io(
             make_job("sub_C"),
@@ -13660,12 +13714,13 @@ mod transcoder_origin_tests {
                 let n = load_attempts.get() + 1;
                 load_attempts.set(n);
                 if n == 1 {
-                    Ok(crate::metadata::AuthoritativeSubtitleMapping::Absent)
+                    Ok(crate::metadata::AuthoritativeSubtitleMapping::Unresolved {
+                        job_id: "sub_A".to_string(),
+                    })
                 } else {
                     load_mapping_state()
                 }
             },
-            |_, _| Ok(false),
             |job_id| {
                 stored_jobs.borrow_mut().remove(job_id);
                 deleted_jobs.borrow_mut().push(job_id.to_string());
@@ -13673,13 +13728,15 @@ mod transcoder_origin_tests {
             },
         )
         .unwrap();
-        assert!(!won_retry);
+        assert!(!won_retry, "must not displace live winner or duplicate dispatch");
         assert_eq!(load_attempts.get(), 2);
         assert_eq!(returned_retry.job_id, "sub_A");
+        assert_eq!(hash_mapping.borrow().as_deref(), Some("sub_A"));
         assert!(!stored_jobs.borrow().contains_key("sub_C"));
 
-        // If winner still cannot be read after retries (Unresolved / Absent),
-        // clean up confirmed-losing candidate and return retryable 503.
+        // If winner still cannot be read after retries (Unresolved), return
+        // retryable 503 without replacing the live mapping; clean up only the
+        // confirmed-losing candidate.
         let err = super::claim_initial_subtitle_job_with_io(
             make_job("sub_D"),
             |job| {
@@ -13694,20 +13751,20 @@ mod transcoder_origin_tests {
                     job_id: "sub_A".to_string(),
                 })
             },
-            |_, _| Ok(false),
             |job_id| {
                 stored_jobs.borrow_mut().remove(job_id);
                 deleted_jobs.borrow_mut().push(job_id.to_string());
                 Ok(())
             },
         )
-        .expect_err("must return retryable error when winning job is unreadable");
+        .expect_err("must return retryable error when winning job is temporarily invisible");
         assert!(matches!(err, crate::error::BlossomError::ServiceUnavailable { .. }));
+        assert_eq!(hash_mapping.borrow().as_deref(), Some("sub_A"));
         assert!(!stored_jobs.borrow().contains_key("sub_D"));
 
-        // Ambiguous mapping-write timeout (Finding 1): immediate read-back
-        // returns Absent, then the timed-out mapping commits later! Candidate
-        // MUST NOT be deleted so the delayed commit never dangles.
+        // Ambiguous mapping-write timeout: immediate read-back returns Absent,
+        // then the timed-out mapping commits later! Candidate MUST NOT be
+        // deleted so the delayed commit never dangles.
         let ambig_jobs: std::cell::RefCell<std::collections::HashMap<String, SubtitleJob>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
         let ambig_mapping: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
@@ -13721,7 +13778,6 @@ mod transcoder_origin_tests {
             },
             |_| Err(crate::error::BlossomError::MetadataError("kv write timed out".into())),
             || Ok(crate::metadata::AuthoritativeSubtitleMapping::Absent),
-            |_, _| Ok(false),
             |id| {
                 ambig_jobs.borrow_mut().remove(id);
                 Ok(())
@@ -13749,14 +13805,12 @@ mod transcoder_origin_tests {
                 || match ambig_mapping.borrow().as_ref() {
                     Some(id) => Ok(match ambig_jobs.borrow().get(id).cloned() {
                         Some(j) => crate::metadata::AuthoritativeSubtitleMapping::Present(j),
-                        None => crate::metadata::AuthoritativeSubtitleMapping::Dangling {
+                        None => crate::metadata::AuthoritativeSubtitleMapping::Unresolved {
                             job_id: id.clone(),
-                            generation: 9,
                         },
                     }),
                     None => Ok(crate::metadata::AuthoritativeSubtitleMapping::Absent),
                 },
-                |_, _| Ok(false),
                 |id| {
                     ambig_jobs.borrow_mut().remove(id);
                     Ok(())
@@ -13765,41 +13819,6 @@ mod transcoder_origin_tests {
             .unwrap();
         assert!(!won_after_timeout);
         assert_eq!(reloaded_after_timeout.job_id, "sub_timed_out");
-
-        // Confirmed dangling mapping at origin is repaired atomically with
-        // generation-conditional CAS (`if_generation_match`).
-        ambig_jobs.borrow_mut().remove("sub_timed_out"); // Simulate pre-existing dangling mapping
-        let repaired_gen = std::cell::Cell::new(0u64);
-        let (repaired_job, won_repair) = super::claim_initial_subtitle_job_with_io(
-            make_job("sub_repair"),
-            |job| {
-                ambig_jobs
-                    .borrow_mut()
-                    .insert(job.job_id.clone(), job.clone());
-                Ok(())
-            },
-            |_| Ok(false),
-            || {
-                Ok(crate::metadata::AuthoritativeSubtitleMapping::Dangling {
-                    job_id: "sub_timed_out".to_string(),
-                    generation: 9,
-                })
-            },
-            |new_id, expected_gen| {
-                repaired_gen.set(expected_gen);
-                *ambig_mapping.borrow_mut() = Some(new_id.to_string());
-                Ok(true)
-            },
-            |id| {
-                ambig_jobs.borrow_mut().remove(id);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(won_repair);
-        assert_eq!(repaired_gen.get(), 9);
-        assert_eq!(repaired_job.job_id, "sub_repair");
-        assert_eq!(ambig_mapping.borrow().as_deref(), Some("sub_repair"));
 
         // Repeated fenced requests against an existing authoritative mapping
         // must return the existing canonical job with ZERO candidate KV writes.
@@ -13813,7 +13832,6 @@ mod transcoder_origin_tests {
                     Ok(())
                 },
                 |_| Ok(false),
-                |_, _| Ok(false),
                 |_| Ok(()),
             )
             .unwrap();
@@ -14486,7 +14504,6 @@ mod transcoder_origin_tests {
                         Ok(())
                     },
                     |_| Ok(false),
-                    |_, _| Ok(false),
                     |_| Ok(()),
                 )
             },
@@ -15167,7 +15184,6 @@ mod transcoder_origin_tests {
                 Ok(())
             },
             |_| Ok(false),
-            |_, _| Ok(false),
             |_| Ok(()),
         )
         .unwrap();
@@ -15198,7 +15214,6 @@ mod transcoder_origin_tests {
             },
             |_| Ok(()),
             |_| Ok(false), // Concurrent creator won mapping!
-            |_, _| Ok(false),
             |id| {
                 backfill_deleted.borrow_mut().push(id.to_string());
                 Ok(())
@@ -15210,6 +15225,158 @@ mod transcoder_origin_tests {
             backfill_deleted.borrow().as_slice(),
             &["sub_backfill_loser"]
         );
+
+        // Finding 2 (missing tracked job vs intentional CAS no-op):
+        // Delivery 1 commits blob (Complete, gen 400), but subtitle job is
+        // temporarily invisible -> update_subtitle_job_with_io_status returns
+        // NotFound (causing tracked webhook to return retryable 503!).
+        // Delivery 2 sees DuplicateGeneration on blob + job visible -> Updated
+        // transitions job to Ready. Delivery 3 returns Unchanged (idempotent 200).
+        let complete_400 = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Complete,
+            job_id: Some("sub_lagging_vis".to_string()),
+            dispatch_token: Some("disp_lag_1".to_string()),
+            language: Some("en".to_string()),
+            duration_ms: Some(6000),
+            cue_count: Some(2),
+            retry_after_epoch_secs: None,
+            error_code: None,
+            error_message: None,
+            terminal: false,
+            generation: Some(400),
+            malformed_generation: false,
+        };
+        let mut seen_d1 = false;
+        let d1_outcome = crate::metadata::update_subtitle_job_with_io_status(
+            |j| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    j,
+                    &hash,
+                    &complete_400,
+                    &mut seen_d1,
+                )
+            },
+            &mut || Ok(None), // Temporarily invisible!
+            &mut |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(d1_outcome, crate::metadata::SubtitleJobCasOutcome::NotFound);
+
+        let lagging_job = SubtitleJob {
+            job_id: "sub_lagging_vis".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_lag_1".to_string()),
+            last_webhook_generation: None,
+            ..tracked_lost_job.clone()
+        };
+        let mut committed_d2: Option<SubtitleJob> = None;
+        let mut seen_d2 = false;
+        let mut d2_reads = vec![Some((serde_json::to_string(&lagging_job).unwrap(), 1u64))]
+            .into_iter();
+        let d2_outcome = crate::metadata::update_subtitle_job_with_io_status(
+            |j| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    j,
+                    &hash,
+                    &complete_400,
+                    &mut seen_d2,
+                )
+            },
+            &mut || Ok(d2_reads.next().flatten()),
+            &mut |json, _, _| {
+                committed_d2 = Some(serde_json::from_str(&json).unwrap());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            d2_outcome,
+            crate::metadata::SubtitleJobCasOutcome::Updated("sub_lagging_vis".to_string())
+        );
+        let ready_d2 = committed_d2.unwrap();
+        assert_eq!(ready_d2.status, SubtitleJobStatus::Ready);
+
+        let mut seen_d3 = false;
+        let mut d3_reads =
+            vec![Some((serde_json::to_string(&ready_d2).unwrap(), 2u64))].into_iter();
+        let d3_outcome = crate::metadata::update_subtitle_job_with_io_status(
+            |j| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    j,
+                    &hash,
+                    &complete_400,
+                    &mut seen_d3,
+                )
+            },
+            &mut || Ok(d3_reads.next().flatten()),
+            &mut |_, _, _| panic!("idempotent repeat must not write"),
+        )
+        .unwrap();
+        assert_eq!(d3_outcome, crate::metadata::SubtitleJobCasOutcome::Unchanged);
+
+        // Finding 3 (readable primary VTT + missing required backup + lost
+        // terminal callback): expired Processing (>= 900s) MUST NOT be promoted
+        // directly to Complete; it triggers worker verification/repair instead!
+        let expired_processing_blob: crate::blossom::BlobMetadata =
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 100,
+                "type": "video/mp4",
+                "uploaded": "2026-12-28T00:00:00Z",
+                "owner": "a".repeat(64),
+                "status": "active",
+                "transcript_status": "processing",
+                "transcript_last_attempt_at": "2026-12-28T00:00:00Z",
+                "transcript_generation": 80,
+                "video_encoding_allowed": true
+            }))
+            .unwrap();
+        let started_epoch = super::transcript_attempt_epoch_secs("2026-12-28T00:00:00Z").unwrap();
+        let mut passive_calls = 0usize;
+        let mut worker_verify_calls = 0usize;
+        let rec = super::reconcile_readable_vtt_playback_with_io(
+            &expired_processing_blob,
+            started_epoch + 900,
+            || {
+                passive_calls += 1;
+            },
+            || {
+                Ok((
+                    crate::metadata::StatusUpdateOutcome::Applied,
+                    expired_processing_blob.clone(),
+                ))
+            },
+            || {
+                worker_verify_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(rec, super::ReadableVttReconciliation::TriggeredWorkerVerification);
+        assert_eq!(passive_calls, 0, "expired Processing must never be promoted passively");
+        assert_eq!(worker_verify_calls, 1, "expired Processing must trigger worker backup verification");
+
+        // If origin already transitioned to Complete, no worker verification call runs.
+        let mut completed_origin = expired_processing_blob.clone();
+        completed_origin.transcript_status = Some(TranscriptStatus::Complete);
+        let mut worker_verify_calls_2 = 0usize;
+        let rec_already_complete = super::reconcile_readable_vtt_playback_with_io(
+            &expired_processing_blob,
+            started_epoch + 900,
+            || {},
+            || {
+                Ok((
+                    crate::metadata::StatusUpdateOutcome::Applied,
+                    completed_origin.clone(),
+                ))
+            },
+            || {
+                worker_verify_calls_2 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(rec_already_complete, super::ReadableVttReconciliation::Noop);
+        assert_eq!(worker_verify_calls_2, 0);
 
         // 2. Tracked `transcription_queue_full` arriving when blob is ALREADY
         //    Complete: blob stays Complete (IgnoredNonAuthoritative), stranded
