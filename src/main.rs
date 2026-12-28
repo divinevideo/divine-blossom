@@ -6509,7 +6509,7 @@ where
     Preflight: FnOnce() -> bool,
     Claim: FnOnce() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
     Dispatch: FnOnce() -> Result<()>,
-    Compensate: FnOnce(&str) -> Result<crate::metadata::TranscriptClaimRecoveryResult>,
+    Compensate: FnOnce(&str, bool) -> Result<crate::metadata::TranscriptClaimRecoveryResult>,
 {
     if !preflight() {
         return AdminBackfillDispatchOutcome::Error;
@@ -6521,8 +6521,9 @@ where
         {
             match dispatch() {
                 Ok(()) => AdminBackfillDispatchOutcome::Triggered,
-                Err(_) => match admin_backfill_recover_pending_claim_with_io(|| compensate(claim_id))
-                {
+                Err(_) => match admin_backfill_recover_pending_claim_with_io(|| {
+                    compensate(claim_id, false)
+                }) {
                     AdminBackfillRecoveryOutcome::Recovered(_)
                     | AdminBackfillRecoveryOutcome::Erased => AdminBackfillDispatchOutcome::Error,
                     AdminBackfillRecoveryOutcome::StillPending => {
@@ -6541,6 +6542,22 @@ where
             Some(TranscriptStatus::Processing) => AdminBackfillDispatchOutcome::SkippedProcessing,
             _ => AdminBackfillDispatchOutcome::SkippedOther,
         },
+        Err(ref err) if crate::metadata::is_uncertain_kv_write_error(err) => {
+            // An uncertain claim write may have committed before its
+            // acknowledgement was lost. Never dispatch without confirmed
+            // ownership; run exact-claim-ID recovery (with generation-checked
+            // pre-claim fencing if the claim never committed) and preserve the
+            // cursor + recovery token whenever relinquishment stays unconfirmed.
+            match admin_backfill_recover_pending_claim_with_io(|| compensate(claim_id, true)) {
+                AdminBackfillRecoveryOutcome::Recovered(_)
+                | AdminBackfillRecoveryOutcome::Erased => AdminBackfillDispatchOutcome::Error,
+                AdminBackfillRecoveryOutcome::StillPending => {
+                    AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                        claim_id: claim_id.to_string(),
+                    }
+                }
+            }
+        }
         Err(_) => AdminBackfillDispatchOutcome::Error,
     }
 }
@@ -10460,6 +10477,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 TranscriptStatus::Pending,
                 admin_backfill_startup_recovery_restore_update(now_epoch_secs, claim_id.clone()),
                 None,
+                false,
             )
         });
         match recovery_outcome {
@@ -10603,7 +10621,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     true,
                 )
             },
-            |claimed| {
+            |claimed, uncertain_claim_write| {
                 let comp_origin_cap = admin_backfill_compensation_origin_cap(
                     crate::kv_origin::request_count(),
                     dispatch_requests.get(),
@@ -10614,6 +10632,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     TranscriptStatus::Failed,
                     playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
                     Some(&pre_claim_fp),
+                    uncertain_claim_write,
                 )
             },
         ) {
@@ -20423,7 +20442,7 @@ mod transcoder_origin_tests {
                     dispatched += 1;
                     Ok(())
                 },
-                |_| panic!("dispatch succeeded"),
+                |_, _| panic!("dispatch succeeded"),
             );
             let final_blob: BlobMetadata = serde_json::from_str(&stored.borrow()).unwrap();
             (outcome, dispatched, final_blob)
@@ -20496,11 +20515,12 @@ mod transcoder_origin_tests {
             || false,
             || panic!("must not claim Processing when preflight fails"),
             || panic!("must not dispatch when preflight fails"),
-            |_| panic!("must not compensate when preflight fails"),
+            |_, _| panic!("must not compensate when preflight fails"),
         );
         assert_eq!(out_preflight, super::AdminBackfillDispatchOutcome::Error);
 
-        // CAS failure never dispatches.
+        // Definite claim failure (not an uncertain KV store error) never
+        // dispatches or compensates.
         let mut cas_err_dispatched = 0usize;
         let out_err = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-err",
@@ -20510,7 +20530,7 @@ mod transcoder_origin_tests {
                 cas_err_dispatched += 1;
                 Ok(())
             },
-            |_| panic!("should not compensate when claim failed"),
+            |_, _| panic!("should not compensate on definite non-write claim failure"),
         );
         assert_eq!(out_err, super::AdminBackfillDispatchOutcome::Error);
         assert_eq!(cas_err_dispatched, 0);
@@ -20822,7 +20842,7 @@ mod transcoder_origin_tests {
                                 dispatched_order.push(hash.to_string());
                                 Ok(())
                             },
-                            |_| panic!("dispatch succeeded"),
+                            |_, _| panic!("dispatch succeeded"),
                         );
                         assert_eq!(out, super::AdminBackfillDispatchOutcome::Triggered);
                         // Simulate worker finding cached VTT and returning the
@@ -20991,7 +21011,7 @@ mod transcoder_origin_tests {
                             "simulated synchronous dispatch failure".into(),
                         ))
                     },
-                    |claimed| {
+                    |claimed, uncertain_claim_write| {
                         let comp_cap = super::admin_backfill_compensation_origin_cap(
                             crate::kv_origin::request_count(),
                             dispatch_used.get(),
@@ -21008,6 +21028,7 @@ mod transcoder_origin_tests {
                             TranscriptStatus::Failed,
                             &restore,
                             Some(&pre_claim_fp),
+                            uncertain_claim_write,
                             || {
                                 let entry = crate::kv_origin::lookup(&target_hash)
                                     .map_err(|e| e.to_string())?
@@ -21080,6 +21101,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
@@ -21111,6 +21133,7 @@ mod transcoder_origin_tests {
                     TranscriptStatus::Pending,
                     &restore,
                     None,
+                    false,
                     || {
                         Ok((
                             crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
@@ -21143,6 +21166,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     let s = kv_state.borrow();
                     Ok((
@@ -21187,6 +21211,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::Origin,
@@ -21234,6 +21259,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::Origin,
@@ -21322,7 +21348,7 @@ mod transcoder_origin_tests {
                         "simulated dispatch error after reset_processing reclaim".into(),
                     ))
                 },
-                |claimed| {
+                |claimed, uncertain_claim_write| {
                     let restore = super::playback_dispatch_failed_restore_update(
                         now_case_c,
                         claimed.to_string(),
@@ -21331,6 +21357,7 @@ mod transcoder_origin_tests {
                         TranscriptStatus::Failed,
                         &restore,
                         Some(&stale_old_proc_fp),
+                        uncertain_claim_write,
                         || Ok((source, Some((stale_old_proc_json.clone(), 20)))),
                         |_, _, _| panic!("stale old Processing snapshot must not write"),
                         |_| {},
@@ -21363,6 +21390,7 @@ mod transcoder_origin_tests {
                         TranscriptStatus::Pending,
                         &restore,
                         None,
+                        false,
                         || Ok((source, Some((stale_json.clone(), 20)))),
                         |_, _, _| panic!("stale snapshot must not write on startup"),
                         |_| {},
@@ -21399,6 +21427,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     let read_idx = transient_miss_reads.get();
                     transient_miss_reads.set(read_idx + 1);
@@ -21449,6 +21478,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     persistent_miss_reads.set(persistent_miss_reads.get() + 1);
                     Ok((crate::metadata::RecoveryReadSource::EdgeOnly, None))
@@ -21478,6 +21508,7 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Pending,
                 &restore,
                 None,
+                false,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::EdgeOnly,
@@ -21530,6 +21561,7 @@ mod transcoder_origin_tests {
                 comp_status,
                 &comp_update,
                 None,
+                false,
                 || {
                     let s = lost_ack_kv.borrow();
                     Ok((
@@ -21575,6 +21607,7 @@ mod transcoder_origin_tests {
                         TranscriptStatus::Pending,
                         &restore,
                         None,
+                        false,
                         || {
                             let s = lost_ack_kv.borrow();
                             Ok((retry_source, Some((s.0.clone(), s.1))))
@@ -21598,6 +21631,226 @@ mod transcoder_origin_tests {
                 }
             }
         }
+
+        // Case G: Uncertain initial backfill claim write (`Failed to store ...`
+        // without rate-limit refusal):
+        // 1. Committed ambiguous claim (KV wrote Processing(claim_id) then lost
+        //    ack): NEVER dispatches, relinquishes Processing(claim_id) via
+        //    exact-claim-ID recovery; and if immediate recovery fails, emits
+        //    `ErrorNeedsCompensationRecovery { claim_id }` so cursor & token
+        //    are preserved for the next batch.
+        // 2. Uncommitted ambiguous claim (KV stayed at pre-claim Pending at
+        //    G_pre): NEVER dispatches, fences G_pre atomically via
+        //    `if_generation_match` stamping `transcript_compensated_claim_id`
+        //    while keeping `Pending` intact.
+        // 3. Concurrent superseding worker (Complete at post-claim generation):
+        //    NEVER dispatches and performs zero writes, preserving Complete.
+        let pre_claim_g = target_blob.clone();
+        let pre_claim_g_fp =
+            crate::metadata::PreClaimRecoveryFingerprint::from_metadata(&pre_claim_g);
+        let pre_claim_g_json = serde_json::to_string(&pre_claim_g).unwrap();
+
+        // G1a: Committed ambiguous claim, immediate recovery succeeds.
+        let g1_claim = "disp_1800000200600_0_101_1111111111111111";
+        let g1_kv = std::cell::RefCell::new((pre_claim_g_json.clone(), 60u64));
+        let g1_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g1_claim,
+            || true,
+            || {
+                let mut upd =
+                    super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now_case_c);
+                upd.playback_admission = Some(
+                    crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                        force_retranscribe: false,
+                        reset_processing: false,
+                    },
+                );
+                upd.dispatch_claim_id = Some(g1_claim.to_string());
+                let res = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &upd,
+                    &mut || {
+                        let s = g1_kv.borrow();
+                        Ok(Some((s.0.clone(), s.1)))
+                    },
+                    &mut |json, expected_gen, _| {
+                        let mut s = g1_kv.borrow_mut();
+                        assert_eq!(expected_gen, Some(s.1));
+                        s.0 = json;
+                        s.1 += 1;
+                        Err("Failed to store blob metadata: transport reset after commit".into())
+                    },
+                );
+                Err(crate::error::BlossomError::MetadataError(res.unwrap_err()))
+            },
+            || panic!("uncertain initial claim must NEVER dispatch"),
+            |claimed, uncertain_claim_write| {
+                assert!(uncertain_claim_write);
+                let restore = super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    claimed.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Failed,
+                    &restore,
+                    Some(&pre_claim_g_fp),
+                    uncertain_claim_write,
+                    || {
+                        let s = g1_kv.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    },
+                    |json, expected_gen, _| {
+                        let mut s = g1_kv.borrow_mut();
+                        if expected_gen != Some(s.1) {
+                            return Ok(false);
+                        }
+                        s.0 = json;
+                        s.1 += 1;
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        );
+        assert_eq!(g1_out, super::AdminBackfillDispatchOutcome::Error);
+        let g1_final: crate::blossom::BlobMetadata =
+            serde_json::from_str(&g1_kv.borrow().0).unwrap();
+        assert_eq!(g1_final.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(g1_final.transcript_dispatch_claim_id, None);
+        assert_eq!(
+            g1_final.transcript_compensated_claim_id.as_deref(),
+            Some(g1_claim)
+        );
+
+        // G1b: Committed ambiguous claim where immediate recovery fails ->
+        // emits `ErrorNeedsCompensationRecovery` preserving cursor & token.
+        let g1b_claim = "disp_1800000200601_0_102_2222222222222222";
+        let g1b_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g1b_claim,
+            || true,
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "Failed to store blob metadata: timeout after commit".into(),
+                ))
+            },
+            || panic!("uncertain initial claim must NEVER dispatch"),
+            |_, uncertain_claim_write| {
+                assert!(uncertain_claim_write);
+                Err(crate::error::BlossomError::MetadataError(
+                    "KV origin backend request budget exhausted".into(),
+                ))
+            },
+        );
+        assert_eq!(
+            g1b_out,
+            super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                claim_id: g1b_claim.to_string(),
+            }
+        );
+
+        // G2: Uncommitted ambiguous claim (KV still at pre-claim Pending at
+        // gen 70) -> never dispatches, fences gen 70 atomically stamping
+        // `transcript_compensated_claim_id` while keeping `Pending`.
+        let g2_claim = "disp_1800000200602_0_103_3333333333333333";
+        let g2_kv = std::cell::RefCell::new((pre_claim_g_json.clone(), 70u64));
+        let g2_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g2_claim,
+            || true,
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "Failed to store blob metadata: connection closed before commit".into(),
+                ))
+            },
+            || panic!("uncommitted ambiguous claim must NEVER dispatch"),
+            |claimed, uncertain_claim_write| {
+                assert!(uncertain_claim_write);
+                let restore = super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    claimed.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Failed,
+                    &restore,
+                    Some(&pre_claim_g_fp),
+                    uncertain_claim_write,
+                    || {
+                        let s = g2_kv.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    },
+                    |json, expected_gen, _| {
+                        let mut s = g2_kv.borrow_mut();
+                        if expected_gen != Some(s.1) {
+                            return Ok(false);
+                        }
+                        s.0 = json;
+                        s.1 += 1;
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        );
+        assert_eq!(g2_out, super::AdminBackfillDispatchOutcome::Error);
+        let g2_final: crate::blossom::BlobMetadata =
+            serde_json::from_str(&g2_kv.borrow().0).unwrap();
+        assert_eq!(g2_final.transcript_status, Some(TranscriptStatus::Pending));
+        assert_eq!(g2_final.transcript_dispatch_claim_id, None);
+        assert_eq!(
+            g2_final.transcript_compensated_claim_id.as_deref(),
+            Some(g2_claim)
+        );
+        assert_eq!(g2_kv.borrow().1, 71, "pre-claim generation must advance to fence delayed writes");
+
+        // G3: Ambiguous claim where a concurrent worker already completed the
+        // blob at a post-claim generation -> never dispatches, zero writes,
+        // preserves Complete.
+        let g3_claim = "disp_1800000200603_0_104_4444444444444444";
+        let mut g3_complete = pre_claim_g.clone();
+        g3_complete.transcript_status = Some(TranscriptStatus::Complete);
+        g3_complete.transcript_generation = Some(18_000_002_010_001);
+        let g3_complete_json = serde_json::to_string(&g3_complete).unwrap();
+        let g3_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g3_claim,
+            || true,
+            || {
+                Err(crate::error::BlossomError::MetadataError(
+                    "Failed to store blob metadata: ambiguous timeout".into(),
+                ))
+            },
+            || panic!("ambiguous claim must NEVER dispatch"),
+            |claimed, uncertain_claim_write| {
+                assert!(uncertain_claim_write);
+                let restore = super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    claimed.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Failed,
+                    &restore,
+                    Some(&pre_claim_g_fp),
+                    uncertain_claim_write,
+                    || {
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((g3_complete_json.clone(), 80)),
+                        ))
+                    },
+                    |_, _, _| panic!("concurrent worker completion must never be overwritten"),
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        );
+        assert_eq!(g3_out, super::AdminBackfillDispatchOutcome::Error);
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry
         // the full continuation and recovery state (`hash_offset`,
