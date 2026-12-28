@@ -5356,7 +5356,9 @@ fn apply_transcript_status_mutation(
         .now_epoch_secs
         .unwrap_or_else(|| current_generation_ms() / 1000);
     let active_retry_fence = (metadata.transcript_status
-        == Some(crate::blossom::TranscriptStatus::Failed))
+        == Some(crate::blossom::TranscriptStatus::Failed)
+        || (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+            && metadata.transcript_dispatch_claim_id.is_some()))
     .then_some(metadata.transcript_retry_after)
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
@@ -13986,100 +13988,156 @@ mod archive_list_tests {
         assert_eq!(b5.transcript_retry_after, Some(abs_deadline));
         assert_eq!(b5.transcript_dispatch_claim_id, None);
 
-        // Two-callback out-of-order lock_failed regression (both delivery
-        // orders): Worker A hits ambiguous conditional create (gen 1000,
-        // retry_after = t0 + 900) and Worker B hits 412 + transient lock-read
-        // failure (gen 1050, retry_after = t0 + 5). Regardless of whether A
-        // arrives before B or B arrives before A, the longer 900s lease fence
-        // MUST be preserved, redelivery MUST perform zero writes, and a newer
-        // authoritative owner (Complete or worker Processing) MUST remain
-        // untouched.
-        for order in ["ambig_then_short", "short_then_ambig"] {
-            let mut ooo_lf = super::tests::status_fixture();
-            ooo_lf.transcript_status = Some(TranscriptStatus::Processing);
-            ooo_lf.transcript_generation = Some(500);
-            ooo_lf.transcript_dispatch_claim_id = Some("claim-a".to_string());
-            ooo_lf.transcript_last_attempt_at = Some("2026-12-28T00:00:00Z".to_string());
-            let ooo_store =
-                std::cell::RefCell::new(serde_json::to_string(&Some(ooo_lf)).unwrap());
-            let cb_a = super::TranscriptMetadataUpdate {
-                error_code: Some("lock_failed".to_string()),
-                error_message: Some("ambiguous conditional create".to_string()),
-                retry_after: Some(t0 + 900),
-                terminal: Some(false),
-                increment_attempt_count: false,
-                generation: Some(1000),
-                now_epoch_secs: Some(t0 + 2),
-                webhook_claim_id: Some("claim-a".to_string()),
-                ..Default::default()
-            };
-            let cb_b = super::TranscriptMetadataUpdate {
-                error_code: Some("lock_failed".to_string()),
-                error_message: Some("transient lock fetch failure".to_string()),
-                retry_after: Some(t0 + 7),
-                terminal: Some(false),
-                increment_attempt_count: false,
-                generation: Some(1050),
-                now_epoch_secs: Some(t0 + 2),
-                webhook_claim_id: Some("claim-b".to_string()),
-                ..Default::default()
-            };
-            let (first, second) = if order == "ambig_then_short" {
-                (&cb_a, &cb_b)
-            } else {
-                (&cb_b, &cb_a)
-            };
-            let _ = super::update_transcript_status_with_io_and_observed(
-                TranscriptStatus::Failed,
-                first,
-                &mut || Ok(Some((ooo_store.borrow().clone(), 1))),
-                &mut |json, _, _| {
-                    *ooo_store.borrow_mut() = json.to_string();
-                    Ok(true)
-                },
-            )
-            .unwrap()
-            .unwrap();
-            let (_, after_both) = super::update_transcript_status_with_io_and_observed(
-                TranscriptStatus::Failed,
-                second,
-                &mut || Ok(Some((ooo_store.borrow().clone(), 2))),
-                &mut |json, _, _| {
-                    *ooo_store.borrow_mut() = json.to_string();
-                    Ok(true)
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                after_both.transcript_status,
-                Some(TranscriptStatus::Failed),
-                "order {order}: active claim A must transition to Failed"
-            );
-            assert_eq!(
-                after_both.transcript_retry_after,
-                Some(t0 + 900),
-                "order {order}: longer 900s ambiguous-create lease fence must be preserved"
-            );
-            assert_eq!(
-                after_both.transcript_last_non_authoritative_generation,
-                Some(1050),
-                "order {order}: non-authoritative watermark must stay at 1050"
-            );
-            // Redelivering older callback A after the 900s fence is recorded
-            // MUST be a zero-write no-op.
-            let (redel_a, _) = super::update_transcript_status_with_io_and_observed(
-                TranscriptStatus::Failed,
-                &cb_a,
-                &mut || Ok(Some((ooo_store.borrow().clone(), 3))),
-                &mut |_, _, _| panic!("order {order}: duplicate cb_a must perform zero writes"),
-            )
-            .unwrap()
-            .unwrap();
-            assert!(matches!(
-                redel_a,
-                super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
-            ));
+        // Two-callback out-of-order lock_failed regression across BOTH active
+        // edge-claim owners ("claim-a" and "claim-b") AND BOTH delivery orders
+        // ("ambig_then_short" and "short_then_ambig"), with a genuinely fresh
+        // edge claim timestamp (`2027-01-15T08:00:00Z` == `t0 = 1_800_000_000`):
+        // Worker A hits ambiguous conditional create (gen 1000, retry_after =
+        // t0 + 900) and Worker B hits 412 + transient lock-read failure (gen
+        // 1050, retry_after = t0 + 7). In all four combinations, the longer
+        // 900s lease fence MUST be preserved, redelivery MUST perform zero
+        // writes, and an authoritative lock-holding worker Processing webhook
+        // MUST still be able to supersede a fresh edge claim that carries a
+        // merged fence.
+        let t0_iso = "2027-01-15T08:00:00Z";
+        assert_eq!(crate::transcript_attempt_epoch_secs(t0_iso), Some(t0));
+        for active_owner in ["claim-a", "claim-b"] {
+            for order in ["ambig_then_short", "short_then_ambig"] {
+                let mut ooo_lf = super::tests::status_fixture();
+                ooo_lf.transcript_status = Some(TranscriptStatus::Processing);
+                ooo_lf.transcript_generation = Some(500);
+                ooo_lf.transcript_dispatch_claim_id = Some(active_owner.to_string());
+                ooo_lf.transcript_last_attempt_at = Some(t0_iso.to_string());
+                let ooo_store =
+                    std::cell::RefCell::new(serde_json::to_string(&Some(ooo_lf)).unwrap());
+                let cb_a = super::TranscriptMetadataUpdate {
+                    error_code: Some("lock_failed".to_string()),
+                    error_message: Some("ambiguous conditional create".to_string()),
+                    retry_after: Some(t0 + 900),
+                    terminal: Some(false),
+                    increment_attempt_count: false,
+                    generation: Some(1000),
+                    now_epoch_secs: Some(t0 + 2),
+                    webhook_claim_id: Some("claim-a".to_string()),
+                    ..Default::default()
+                };
+                let cb_b = super::TranscriptMetadataUpdate {
+                    error_code: Some("lock_failed".to_string()),
+                    error_message: Some("transient lock fetch failure".to_string()),
+                    retry_after: Some(t0 + 7),
+                    terminal: Some(false),
+                    increment_attempt_count: false,
+                    generation: Some(1050),
+                    now_epoch_secs: Some(t0 + 2),
+                    webhook_claim_id: Some("claim-b".to_string()),
+                    ..Default::default()
+                };
+                let (first, second) = if order == "ambig_then_short" {
+                    (&cb_a, &cb_b)
+                } else {
+                    (&cb_b, &cb_a)
+                };
+                let (first_out, after_first) =
+                    super::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Failed,
+                        first,
+                        &mut || Ok(Some((ooo_store.borrow().clone(), 1))),
+                        &mut |json, _, _| {
+                            *ooo_store.borrow_mut() = json.to_string();
+                            Ok(true)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                if first.webhook_claim_id.as_deref() == Some(active_owner) {
+                    assert_eq!(
+                        first_out,
+                        super::StatusUpdateOutcome::Applied,
+                        "owner={active_owner} order={order}: matching first callback must apply"
+                    );
+                    assert_eq!(after_first.transcript_status, Some(TranscriptStatus::Failed));
+                } else {
+                    assert!(
+                        matches!(first_out, super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }),
+                        "owner={active_owner} order={order}: unmatched first callback must preserve fresh edge Processing"
+                    );
+                    assert_eq!(
+                        after_first.transcript_status,
+                        Some(TranscriptStatus::Processing)
+                    );
+                    assert_eq!(
+                        after_first.transcript_dispatch_claim_id.as_deref(),
+                        Some(active_owner)
+                    );
+                    // Verify authoritative worker supersession still works
+                    // while fresh edge claim holds the merged fence.
+                    let worker_proc = super::TranscriptMetadataUpdate {
+                        last_attempt_at: Some(t0_iso.to_string()),
+                        generation: Some(2001),
+                        require_generation_after_versioned: true,
+                        now_epoch_secs: Some(t0 + 3),
+                        ..Default::default()
+                    };
+                    let (wp_out, after_wp) =
+                        super::update_transcript_status_with_io_and_observed(
+                            TranscriptStatus::Processing,
+                            &worker_proc,
+                            &mut || Ok(Some((ooo_store.borrow().clone(), 9))),
+                            &mut |_, _, _| Ok(true),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        wp_out,
+                        super::StatusUpdateOutcome::Applied,
+                        "owner={active_owner} order={order}: authoritative worker Processing must supersede fenced edge claim"
+                    );
+                    assert_eq!(after_wp.transcript_dispatch_claim_id, None);
+                    assert_eq!(after_wp.transcript_retry_after, None);
+                }
+                let (_, after_both) = super::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    second,
+                    &mut || Ok(Some((ooo_store.borrow().clone(), 2))),
+                    &mut |json, _, _| {
+                        *ooo_store.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    after_both.transcript_status,
+                    Some(TranscriptStatus::Failed),
+                    "owner={active_owner} order={order}: active claim must transition to Failed"
+                );
+                assert_eq!(
+                    after_both.transcript_retry_after,
+                    Some(t0 + 900),
+                    "owner={active_owner} order={order}: longer 900s ambiguous-create lease fence must be preserved"
+                );
+                assert_eq!(
+                    after_both.transcript_last_non_authoritative_generation,
+                    Some(1050),
+                    "owner={active_owner} order={order}: non-authoritative watermark must stay at 1050"
+                );
+                // Redelivering older callback A after the 900s fence is
+                // recorded MUST be a zero-write no-op.
+                let (redel_a, _) = super::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &cb_a,
+                    &mut || Ok(Some((ooo_store.borrow().clone(), 3))),
+                    &mut |_, _, _| {
+                        panic!("owner={active_owner} order={order}: duplicate cb_a must perform zero writes")
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert!(matches!(
+                    redel_a,
+                    super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+                ));
+            }
         }
 
         // Also cover the non-Processing (Failed) out-of-order case: B (gen

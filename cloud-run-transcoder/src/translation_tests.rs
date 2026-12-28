@@ -1041,6 +1041,68 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
         del_fail_status
     );
 
+    // 3b. Publication-level confirmed 4xx refusals (405, 415, 422) MUST
+    //     release the transcript lock definitively (no lease fence), while
+    //     HTTP 408 and 503 MUST classify as AmbiguousMediaWrite and keep the
+    //     lock fenced for the remaining lease.
+    for (status, expect_ambiguous) in [
+        (StatusCode::METHOD_NOT_ALLOWED, false),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, false),
+        (StatusCode::UNPROCESSABLE_ENTITY, false),
+        (StatusCode::REQUEST_TIMEOUT, true),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+    ] {
+        let pub_storage = StorageDouble::new().await;
+        let pub_origin = object_storage::tests::Origin::start().await;
+        pub_origin.objects.lock().await.fail = Some(status);
+        let (pub_state, mut pub_rx, pub_hook_task) =
+            review360_status_state(&pub_storage, pub_origin.store()).await;
+        let pub_lock = acquire_transcript_lock(
+            &pub_state.gcs_client,
+            &pub_state.config.gcs_bucket,
+            &hash,
+            TRANSCRIPT_LOCK_LEASE_SECS,
+        )
+        .await
+        .unwrap()
+        .expect("must acquire lock for publication refusal classification test");
+        assert!(finalize_transcript_with_lock(
+            &pub_state,
+            &hash,
+            None,
+            None,
+            None,
+            ParsedVtt::empty(1),
+            &vtt_path,
+            13,
+            Some(&pub_lock),
+        )
+        .await
+        .is_err());
+        pub_hook_task.abort();
+        let lock_kept = pub_storage.objects.lock().await.contains_key(&lock_key);
+        assert_eq!(
+            lock_kept, expect_ambiguous,
+            "HTTP {status} publication failure: lock_kept={lock_kept}, expected {expect_ambiguous}"
+        );
+        let pub_status = pub_rx.try_recv().unwrap();
+        assert_eq!(pub_status["status"], "failed");
+        assert_eq!(pub_status["error_code"], "upload_failed");
+        if expect_ambiguous {
+            assert!(
+                pub_status["retry_after"]
+                    .as_u64()
+                    .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+                "ambiguous HTTP {status} publication must advertise remaining lease fence, got {pub_status:?}"
+            );
+        } else {
+            assert!(
+                pub_status.get("retry_after").is_none(),
+                "confirmed 4xx HTTP {status} publication refusal must release lock without lease fence, got {pub_status:?}"
+            );
+        }
+    }
+
     // 4. Consistent remaining-lease fencing across semaphore exhaustion,
     //    cache validation failure, and provider failure (both failed DELETE
     //    and failed cooldown replacement): whenever lock cleanup cannot be

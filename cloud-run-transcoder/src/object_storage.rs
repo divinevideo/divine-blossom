@@ -1394,11 +1394,7 @@ impl MediaStorage {
                     ))
                 })?;
                 let object = result.map_err(|err| {
-                    if matches!(
-                        err,
-                        google_cloud_storage::http::Error::Response(ref resp)
-                            if write_rejected(resp.code)
-                    ) {
+                    if gcs_status(&err).is_some_and(write_rejected) {
                         anyhow!("GCS media write failed")
                     } else {
                         anyhow::Error::new(AmbiguousMediaWrite(
@@ -1697,9 +1693,10 @@ fn b2_transient_status(status: StatusCode) -> bool {
 }
 
 fn write_rejected(status: u16) -> bool {
-    // Explicit refusal. A transport error, 408, or server error may follow
-    // a committed mutation and must keep the journal in Writing.
-    matches!(status, 400 | 401 | 403 | 404 | 409 | 411 | 412 | 413 | 429)
+    // Explicit 4xx client refusal except HTTP 408 Request Timeout. A transport
+    // error, 408, or 5xx server error may follow a committed mutation and must
+    // keep the journal in Writing and transcript locks fenced.
+    (400..=499).contains(&status) && status != 408
 }
 
 fn gcs_generation_from_metadata(object: &ObjectMetadata) -> Result<i64> {

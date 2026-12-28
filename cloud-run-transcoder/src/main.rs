@@ -9979,43 +9979,56 @@ mod tests {
             "sidecar must never see overlapping inference from timeout retry"
         );
 
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         // Two queued jobs sharing 1 permit against a mock sidecar that continues
-        // computing for 280ms AFTER Job A's 90ms caller timeout: Job A times
+        // computing for 320ms AFTER Job A's 140ms caller timeout: Job A times
         // out promptly while the completion-aware permit remains held until
         // Job A's sidecar inference completes, so Job B waits and succeeds with
         // peak concurrent inference == 1.
-        let queued_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let queued_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let queued_addr = queued_listener.local_addr().unwrap();
         let q_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let q_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let q_in_flight_srv = Arc::clone(&q_in_flight);
         let q_peak_srv = Arc::clone(&q_peak);
-        let queued_server = thread::spawn(move || {
-            let mut handles = Vec::new();
+        let _queued_server = AbortOnDrop(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut req_tasks = Vec::new();
             for _ in 0..2 {
-                let (mut stream, _) = queued_listener.accept().unwrap();
+                let Ok((mut stream, _)) = queued_listener.accept().await else {
+                    break;
+                };
                 let cur = q_in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 q_peak_srv.fetch_max(cur, Ordering::SeqCst);
                 let in_flight_w = Arc::clone(&q_in_flight_srv);
-                handles.push(thread::spawn(move || {
-                    use std::io::{Read, Write};
+                req_tasks.push(tokio::spawn(async move {
                     let mut req_buf = [0u8; 4096];
-                    let _ = stream.read(&mut req_buf);
-                    thread::sleep(Duration::from_millis(280));
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        stream.read(&mut req_buf),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(320)).await;
                     let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
-                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(resp.as_bytes()).await;
                     in_flight_w.fetch_sub(1, Ordering::SeqCst);
                 }));
             }
-            for h in handles {
-                let _ = h.join();
+            for t in req_tasks {
+                let _ = t.await;
             }
-        });
+        }));
 
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
         cfg.transcription_api_url = Some(format!("http://{queued_addr}/v1/audio/transcriptions"));
@@ -10031,7 +10044,7 @@ mod tests {
         let task_a = tokio::spawn(async move {
             super::run_transcription_with_completion_aware_permit(
                 permit_a,
-                tokio::time::Instant::now() + Duration::from_millis(90),
+                tokio::time::Instant::now() + Duration::from_millis(140),
                 move || async move {
                     super::transcribe_audio_via_provider_with_request_timeout(
                         &cfg_a,
@@ -10066,24 +10079,30 @@ mod tests {
             .await
         });
 
-        let res_a = task_a.await.unwrap();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), task_a)
+            .await
+            .expect("Job A must finish within bound")
+            .unwrap();
         assert!(res_a.is_err(), "Job A must time out promptly at caller deadline");
-        let res_b = task_b.await.unwrap().expect("Job B must complete after Job A finishes");
+        let res_b = tokio::time::timeout(Duration::from_secs(5), task_b)
+            .await
+            .expect("Job B must finish within bound")
+            .unwrap()
+            .expect("Job B must complete after Job A finishes");
         assert!(res_b.is_ok(), "Job B must succeed once permit releases after Job A inference");
-        queued_server.join().unwrap();
+        drop(_queued_server);
         assert_eq!(
             q_peak.load(Ordering::SeqCst),
             1,
             "queued Job B must never overlap Job A's surviving local Whisper inference"
         );
 
-        // Fallback path (primary = gemini fails immediately, fallback = openai
-        // Whisper continues past caller timeout): BOTH editor path
-        // (`run_editor_provider_call_with_timeout`) and by-hash path
-        // (`transcribe_with_fallback_with_openai_timeout` + completion-aware
-        // permit) must hold the 1 permit until the sidecar completes (`peak == 1`).
+        // Fallback path (primary = parakeet fails immediately, fallback = openai
+        // Whisper continues past caller timeout): BOTH editor path and by-hash
+        // path must hold the 1 permit until the sidecar completes (`peak == 1`),
+        // with bounded accept, notification, and AbortOnDrop teardown.
         for mode in ["editor", "by_hash"] {
-            let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let fb_addr = fb_listener.local_addr().unwrap();
             let fb_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let fb_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10091,35 +10110,41 @@ mod tests {
             let fb_in_flight_srv = Arc::clone(&fb_in_flight);
             let fb_peak_srv = Arc::clone(&fb_peak);
             let fb_first_entered_srv = Arc::clone(&fb_first_entered);
-            let fb_server = thread::spawn(move || {
-                let mut handles = Vec::new();
+            let _fb_server = AbortOnDrop(tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut req_tasks = Vec::new();
                 for req_idx in 0..2 {
-                    let (mut stream, _) = fb_listener.accept().unwrap();
+                    let Ok((mut stream, _)) = fb_listener.accept().await else {
+                        break;
+                    };
                     let cur = fb_in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
                     fb_peak_srv.fetch_max(cur, Ordering::SeqCst);
                     if req_idx == 0 {
                         fb_first_entered_srv.notify_one();
                     }
                     let in_flight_w = Arc::clone(&fb_in_flight_srv);
-                    handles.push(thread::spawn(move || {
-                        use std::io::{Read, Write};
+                    req_tasks.push(tokio::spawn(async move {
                         let mut req_buf = [0u8; 4096];
-                        let _ = stream.read(&mut req_buf);
-                        thread::sleep(Duration::from_millis(260));
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            stream.read(&mut req_buf),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(340)).await;
                         let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nfallback ok\n";
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         );
-                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(resp.as_bytes()).await;
                         in_flight_w.fetch_sub(1, Ordering::SeqCst);
                     }));
                 }
-                for h in handles {
-                    let _ = h.join();
+                for t in req_tasks {
+                    let _ = t.await;
                 }
-            });
+            }));
 
             let mut fb_cfg = Config::from_lookup(|_| None);
             // Parakeet without PARAKEET_ASR_URL fails locally in 0us with no
@@ -10158,14 +10183,16 @@ mod tests {
                         &st_a,
                         &w_a,
                         Some("en"),
-                        Duration::from_millis(80),
+                        Duration::from_millis(160),
                         Duration::from_secs(5),
                     )
                     .await
                 });
-                // Deterministically wait until Job A holds the permit and has
-                // reached the mock fallback sidecar before starting Job B.
-                fb_first_entered.notified().await;
+                // Deterministically wait (bounded) until Job A holds the permit
+                // and reaches the mock fallback sidecar before starting Job B.
+                tokio::time::timeout(Duration::from_secs(3), fb_first_entered.notified())
+                    .await
+                    .expect("editor fallback Job A must reach mock server within bound");
                 let t_b = tokio::spawn(async move {
                     super::run_editor_provider_call_with_timeouts(
                         &st_b,
@@ -10176,8 +10203,16 @@ mod tests {
                     )
                     .await
                 });
-                assert!(t_a.await.unwrap().is_err(), "editor fallback Job A must time out");
-                let Ok((_, used)) = t_b.await.unwrap() else {
+                let res_a = tokio::time::timeout(Duration::from_secs(5), t_a)
+                    .await
+                    .expect("editor fallback Job A must finish within bound")
+                    .unwrap();
+                assert!(res_a.is_err(), "editor fallback Job A must time out");
+                let Ok((_, used)) = tokio::time::timeout(Duration::from_secs(5), t_b)
+                    .await
+                    .expect("editor fallback Job B must finish within bound")
+                    .unwrap()
+                else {
                     panic!("editor fallback Job B must succeed");
                 };
                 assert_eq!(used, "openai");
@@ -10190,7 +10225,7 @@ mod tests {
                 let t_a = tokio::spawn(async move {
                     super::run_transcription_with_completion_aware_permit(
                         permit_a,
-                        tokio::time::Instant::now() + Duration::from_millis(80),
+                        tokio::time::Instant::now() + Duration::from_millis(160),
                         move || async move {
                             super::transcribe_with_fallback_with_openai_timeout(
                                 &st_a,
@@ -10203,7 +10238,9 @@ mod tests {
                     )
                     .await
                 });
-                fb_first_entered.notified().await;
+                tokio::time::timeout(Duration::from_secs(3), fb_first_entered.notified())
+                    .await
+                    .expect("by-hash fallback Job A must reach mock server within bound");
                 let t_b = tokio::spawn(async move {
                     let permit_b =
                         st_b.provider_semaphore.clone().acquire_owned().await.unwrap();
@@ -10223,16 +10260,21 @@ mod tests {
                     )
                     .await
                 });
-                assert!(t_a.await.unwrap().is_err(), "by-hash fallback Job A must time out");
-                let (_, used) = t_b
+                let res_a = tokio::time::timeout(Duration::from_secs(5), t_a)
                     .await
+                    .expect("by-hash fallback Job A must finish within bound")
+                    .unwrap();
+                assert!(res_a.is_err(), "by-hash fallback Job A must time out");
+                let (_, used) = tokio::time::timeout(Duration::from_secs(5), t_b)
+                    .await
+                    .expect("by-hash fallback Job B must finish within bound")
                     .unwrap()
                     .expect("by-hash fallback Job B must complete")
                     .expect("by-hash fallback Job B must succeed");
                 assert_eq!(used, "openai");
             }
 
-            fb_server.join().unwrap();
+            drop(_fb_server);
             assert_eq!(
                 fb_peak.load(Ordering::SeqCst),
                 1,
@@ -10244,36 +10286,43 @@ mod tests {
         // headers): must NOT permanently leak the provider permit — once the
         // bounded hard timeout expires, the permit releases and Job B succeeds
         // on connection 2, while Job B cannot start before the hard timeout.
+        // Uses async listener + bounded notifications + AbortOnDrop cleanup.
         for mode in ["editor", "by_hash"] {
-            let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dead_addr = dead_listener.local_addr().unwrap();
             let first_accepted = Arc::new(tokio::sync::Notify::new());
             let first_accepted_srv = Arc::clone(&first_accepted);
             let second_accepted_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
             let second_accepted_srv = Arc::clone(&second_accepted_at);
-            let (release_dead_tx, release_dead_rx) = std::sync::mpsc::channel::<()>();
-            let dead_server = thread::spawn(move || {
-                use std::io::{Read, Write};
-                // Connection 1: accept and NEVER send headers until test finishes.
-                let (mut stream1, _) = dead_listener.accept().unwrap();
+            let _dead_server = AbortOnDrop(tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                // Connection 1: accept and NEVER send headers until aborted.
+                let Ok((mut stream1, _)) = dead_listener.accept().await else {
+                    return;
+                };
                 let mut buf = [0u8; 4096];
-                let _ = stream1.read(&mut buf);
+                let _ = tokio::time::timeout(Duration::from_millis(500), stream1.read(&mut buf))
+                    .await;
                 first_accepted_srv.notify_one();
 
                 // Connection 2: respond 200 OK once connection 1's hard timeout releases permit.
-                let (mut stream2, _) = dead_listener.accept().unwrap();
+                let Ok((mut stream2, _)) = dead_listener.accept().await else {
+                    drop(stream1);
+                    return;
+                };
                 *second_accepted_srv.lock().unwrap() = Some(Instant::now());
-                let _ = stream2.read(&mut buf);
+                let _ = tokio::time::timeout(Duration::from_millis(500), stream2.read(&mut buf))
+                    .await;
                 let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nrecovered after stall\n";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
-                let _ = stream2.write_all(resp.as_bytes());
-                let _ = release_dead_rx.recv();
+                let _ = stream2.write_all(resp.as_bytes()).await;
+                std::future::pending::<()>().await;
                 drop(stream1);
-            });
+            }));
 
             let mut dead_cfg = Config::from_lookup(|_| None);
             dead_cfg.transcription_provider = "openai".to_string();
@@ -10295,7 +10344,7 @@ mod tests {
                 provider_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             });
 
-            let hard_timeout = Duration::from_millis(240);
+            let hard_timeout = Duration::from_millis(360);
             let started = Instant::now();
             if mode == "editor" {
                 let st_a = Arc::clone(&dead_state);
@@ -10307,12 +10356,14 @@ mod tests {
                         &st_a,
                         &w_a,
                         Some("en"),
-                        Duration::from_millis(70),
+                        Duration::from_millis(160),
                         hard_timeout,
                     )
                     .await
                 });
-                first_accepted.notified().await;
+                tokio::time::timeout(Duration::from_secs(3), first_accepted.notified())
+                    .await
+                    .expect("stalled editor Job A must reach mock server within bound");
                 // Also verify editor semaphore wait is bounded by caller_timeout!
                 let wait_timed_out = super::run_editor_provider_call_with_timeouts(
                     &dead_state,
@@ -10336,8 +10387,16 @@ mod tests {
                     )
                     .await
                 });
-                assert!(t_a.await.unwrap().is_err(), "stalled editor Job A must time out");
-                let Ok((vtt, used)) = t_b.await.unwrap() else {
+                let res_a = tokio::time::timeout(Duration::from_secs(5), t_a)
+                    .await
+                    .expect("stalled editor Job A must finish within bound")
+                    .unwrap();
+                assert!(res_a.is_err(), "stalled editor Job A must time out");
+                let Ok((vtt, used)) = tokio::time::timeout(Duration::from_secs(5), t_b)
+                    .await
+                    .expect("editor Job B must finish within bound")
+                    .unwrap()
+                else {
                     panic!("editor Job B must recover after stalled Job A hard timeout");
                 };
                 assert_eq!(used, "openai");
@@ -10351,7 +10410,7 @@ mod tests {
                 let t_a = tokio::spawn(async move {
                     super::run_transcription_with_completion_aware_permit(
                         permit_a,
-                        tokio::time::Instant::now() + Duration::from_millis(70),
+                        tokio::time::Instant::now() + Duration::from_millis(160),
                         move || async move {
                             super::transcribe_with_fallback_with_openai_timeout(
                                 &st_a,
@@ -10364,7 +10423,9 @@ mod tests {
                     )
                     .await
                 });
-                first_accepted.notified().await;
+                tokio::time::timeout(Duration::from_secs(3), first_accepted.notified())
+                    .await
+                    .expect("stalled by-hash Job A must reach mock server within bound");
                 let t_b = tokio::spawn(async move {
                     let permit_b =
                         st_b.provider_semaphore.clone().acquire_owned().await.unwrap();
@@ -10384,9 +10445,14 @@ mod tests {
                     )
                     .await
                 });
-                assert!(t_a.await.unwrap().is_err(), "stalled by-hash Job A must time out");
-                let (vtt, used) = t_b
+                let res_a = tokio::time::timeout(Duration::from_secs(5), t_a)
                     .await
+                    .expect("stalled by-hash Job A must finish within bound")
+                    .unwrap();
+                assert!(res_a.is_err(), "stalled by-hash Job A must time out");
+                let (vtt, used) = tokio::time::timeout(Duration::from_secs(5), t_b)
+                    .await
+                    .expect("by-hash Job B must finish within bound")
                     .unwrap()
                     .expect("by-hash Job B must complete")
                     .expect("by-hash Job B must recover after stalled Job A hard timeout");
@@ -10396,11 +10462,10 @@ mod tests {
 
             let second_at = second_accepted_at.lock().unwrap().expect("Job B must hit server");
             assert!(
-                second_at.duration_since(started) >= Duration::from_millis(180),
+                second_at.duration_since(started) >= Duration::from_millis(280),
                 "mode={mode}: Job B must wait until stalled Job A's hard timeout releases permit"
             );
-            let _ = release_dead_tx.send(());
-            dead_server.join().unwrap();
+            drop(_dead_server);
         }
     }
 
