@@ -63,11 +63,11 @@ use crate::metadata::{
     finish_vanish_blob_lookup,
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
-    get_subtitle_job_by_hash, get_subtitle_job_by_hash_authoritative, get_subtitle_job_id_by_hash,
+    get_subtitle_job_by_hash_authoritative, get_subtitle_job_id_by_hash,
     get_subtitle_job_id_by_hash_authoritative, get_tombstone, get_vanish_blobs,
     get_vanish_audit_state, list_blobs_with_metadata, mark_vanish_audit_authorized_delivered,
     mark_vanish_for_operation, next_dispatch_token, open_store, put_audio_mapping, put_auth_event,
-    put_blob_metadata, put_subtitle_job, put_subtitle_job_if_absent, refresh_vanish_audit_state,
+    put_blob_metadata, put_subtitle_job_if_absent, refresh_vanish_audit_state,
     remove_from_audio_source_refs, remove_from_user_index, set_subtitle_job_id_for_hash,
     set_subtitle_job_id_for_hash_if_absent, start_vanish_blob_lookup, update_blob_status,
     update_stats_on_add, update_subtitle_job_conditionally,
@@ -1703,6 +1703,15 @@ fn edge_transcript_metadata_update_now(status: TranscriptStatus) -> TranscriptMe
     }
 }
 
+fn playback_transcript_observation_update(now_epoch_secs: u64) -> TranscriptMetadataUpdate {
+    TranscriptMetadataUpdate {
+        generation: None,
+        now_epoch_secs: Some(now_epoch_secs),
+        passive_playback_observation: true,
+        ..TranscriptMetadataUpdate::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedTranscodeStatusWebhook {
     sha256: String,
@@ -2158,11 +2167,11 @@ fn serve_transcript_by_hash(
                 return Ok(translated);
             }
             if metadata.transcript_status != Some(TranscriptStatus::Complete) {
-                use crate::metadata::update_transcript_status;
-                let _ = update_transcript_status(
+                use crate::metadata::update_transcript_status_with_observed;
+                let _ = update_transcript_status_with_observed(
                     hash,
                     TranscriptStatus::Complete,
-                    edge_transcript_metadata_update_now(TranscriptStatus::Complete),
+                    playback_transcript_observation_update(unix_timestamp_secs()),
                 );
             }
             resp.set_header("Content-Type", "text/vtt; charset=utf-8");
@@ -2391,11 +2400,11 @@ fn handle_head_transcript_by_hash(hash: &str) -> Result<Response> {
     match download_transcript_content(&gcs_path) {
         Ok(_) => {
             if metadata.transcript_status != Some(TranscriptStatus::Complete) {
-                use crate::metadata::update_transcript_status;
-                let _ = update_transcript_status(
+                use crate::metadata::update_transcript_status_with_observed;
+                let _ = update_transcript_status_with_observed(
                     hash,
                     TranscriptStatus::Complete,
-                    edge_transcript_metadata_update_now(TranscriptStatus::Complete),
+                    playback_transcript_observation_update(unix_timestamp_secs()),
                 );
             }
             let mut resp = Response::from_status(StatusCode::OK);
@@ -2616,15 +2625,11 @@ fn apply_transcript_webhook_to_subtitle_job(
         && job.status == SubtitleJobStatus::Processing
         && job.dispatch_token.is_some()
     {
-        // Revalidate dispatch token on authoritative failures so an older
-        // failure (including duplicate-generation redelivery) cannot fail a
-        // subsequent dispatch with a newer dispatch token, and an unrelated
-        // jobless failure cannot clobber a tracked tokenized dispatch.
-        if let Some(ref incoming_token) = parsed.dispatch_token {
-            if job.dispatch_token.as_deref() != Some(incoming_token.as_str()) {
-                return false;
-            }
-        } else if parsed.job_id.is_none() {
+        // Require an exact dispatch-token match whenever the persisted active
+        // Processing job carries one so neither an older tokenized failure nor
+        // a delayed tokenless/legacy callback for the same job_id can fail a
+        // newer dispatch. Persisted tokenless legacy jobs retain compatibility.
+        if parsed.dispatch_token.as_deref() != job.dispatch_token.as_deref() {
             return false;
         }
     }
@@ -2851,8 +2856,27 @@ where
     DeleteLoser: FnMut(&str) -> Result<()>,
 {
     put_job(&candidate)?;
-    if add_hash_mapping(&candidate.job_id)? {
-        return Ok((candidate, true));
+    match add_hash_mapping(&candidate.job_id) {
+        Ok(true) => return Ok((candidate, true)),
+        Ok(false) => {}
+        Err(e) => {
+            // Ambiguous mapping-write error: read back authoritatively before
+            // cleaning up so we never delete a candidate that actually won.
+            match load_winner() {
+                Ok(Some(winner)) if winner.job_id == candidate.job_id => {
+                    return Ok((candidate, true));
+                }
+                Ok(Some(winner)) => {
+                    let _ = delete_loser(&candidate.job_id);
+                    return Ok((winner, false));
+                }
+                Ok(None) => {
+                    let _ = delete_loser(&candidate.job_id);
+                    return Err(e);
+                }
+                Err(_) => return Err(e),
+            }
+        }
     }
     for _ in 0..3 {
         if let Ok(Some(winner)) = load_winner() {
@@ -2870,8 +2894,8 @@ where
 }
 
 /// Return an existing authoritative canonical subtitle job if present (avoiding
-/// any candidate KV write), otherwise claim an initial deferred job with
-/// add-only mapping and loser cleanup.
+/// any candidate KV write), otherwise claim a new canonical job with add-only
+/// mapping and loser cleanup.
 fn resolve_or_claim_deferred_subtitle_job_with_io<
     LoadExisting,
     BuildDeferred,
@@ -2961,18 +2985,19 @@ fn should_reconcile_duplicate_terminal_subtitle_job(
         })
 }
 
-/// Authorize token-scoped subtitle-job refund when a tracked
-/// `transcription_queue_full` webhook arrives after the blob was already
-/// `Complete` (or terminally failed) — e.g. a public `force: true` job hit
-/// queue saturation while an existing VTT was already published — without
-/// downgrading the blob or touching any `Ready` job or mismatched dispatch token.
-fn should_reconcile_tracked_queue_full_on_completed_blob(
+/// Authorize token-scoped subtitle-job refund when a tracked non-authoritative
+/// failure webhook (`transcription_queue_full`, `already_processing`,
+/// `cooling_down`, `lock_failed`, `lock_lease_expired`) arrives after the blob
+/// preserved its existing state (`IgnoredNonAuthoritative`, e.g. `Complete`,
+/// active `Processing`, or terminal `Failed`), without downgrading the blob or
+/// touching any `Ready` job or mismatched dispatch token.
+fn should_reconcile_tracked_non_authoritative_on_preserved_blob(
     outcome: StatusUpdateOutcome,
     parsed: &ParsedTranscriptStatusWebhook,
 ) -> bool {
     matches!(outcome, StatusUpdateOutcome::IgnoredNonAuthoritative { .. })
         && parsed.status == TranscriptStatus::Failed
-        && parsed.error_code.as_deref() == Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE)
+        && crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref())
         && parsed.job_id.is_some()
 }
 
@@ -3143,6 +3168,8 @@ fn execute_forced_subtitle_job_dispatch_with_io<
     ResolveDeferred,
     PutJob,
     SetMapping,
+    LoadCanonicalId,
+    DeleteUnmappedJob,
     TriggerWorker,
     RecordDispatchError,
 >(
@@ -3151,6 +3178,8 @@ fn execute_forced_subtitle_job_dispatch_with_io<
     mut resolve_deferred: ResolveDeferred,
     mut put_job: PutJob,
     mut set_hash_mapping: SetMapping,
+    mut load_canonical_id: LoadCanonicalId,
+    mut delete_unmapped_job: DeleteUnmappedJob,
     mut trigger_worker: TriggerWorker,
     mut record_dispatch_error: RecordDispatchError,
 ) -> std::result::Result<(SubtitleJob, bool), (Option<SubtitleJob>, BlossomError)>
@@ -3159,6 +3188,8 @@ where
     ResolveDeferred: FnMut(u64) -> Result<SubtitleJob>,
     PutJob: FnMut(&SubtitleJob) -> Result<()>,
     SetMapping: FnMut(&str) -> Result<()>,
+    LoadCanonicalId: FnMut() -> Result<Option<String>>,
+    DeleteUnmappedJob: FnMut(&str) -> Result<()>,
     TriggerWorker: FnMut(&SubtitleJob) -> Result<()>,
     RecordDispatchError: FnMut(&str, &str, &str) -> Result<Option<SubtitleJob>>,
 {
@@ -3185,7 +3216,16 @@ where
         return Err((None, e));
     }
     if let Err(e) = set_hash_mapping(&job.job_id) {
-        return Err((None, e));
+        // Authoritatively confirm whether the mapping actually landed before
+        // cleaning up the newly written job record.
+        match load_canonical_id() {
+            Ok(Some(canonical_id)) if canonical_id == job.job_id => {}
+            Ok(_) => {
+                let _ = delete_unmapped_job(&job.job_id);
+                return Err((None, e));
+            }
+            Err(_) => return Err((None, e)),
+        }
     }
 
     match trigger_worker(&job) {
@@ -3426,11 +3466,13 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 let mut blob_update =
                     edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                 blob_update.now_epoch_secs = Some(now);
-                crate::metadata::update_transcript_status(
+                blob_update.preserve_completed_status = true;
+                crate::metadata::update_transcript_status_with_observed(
                     &hash,
                     TranscriptStatus::Processing,
                     blob_update,
                 )
+                .map(|(outcome, _)| outcome)
             },
             |retry_after| {
                 resolve_or_claim_deferred_subtitle_job_with_io(
@@ -3452,6 +3494,8 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             },
             put_subtitle_job_if_absent,
             |job_id| set_subtitle_job_id_for_hash(&hash, job_id),
+            || get_subtitle_job_id_by_hash_authoritative(&hash),
+            delete_subtitle_job,
             |persisted_job| {
                 trigger_on_demand_transcription(
                     &hash,
@@ -3593,7 +3637,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
         }
     }
 
-    if let Some(mut job) = get_subtitle_job_by_hash(&hash)? {
+    if let Some(mut job) = get_subtitle_job_by_hash_authoritative(&hash)? {
         // Surface stale Processing as retryable Failed in memory without writing
         // to KV, matching GET /v1/subtitles/jobs/{job_id}.
         let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
@@ -3606,27 +3650,32 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
         .ok_or_else(|| BlossomError::NotFound("Video hash not found".into()))?;
 
     if metadata.transcript_status == Some(TranscriptStatus::Complete) {
-        let job = SubtitleJob {
-            job_id: generate_subtitle_job_id(&hash),
-            video_sha256: hash.clone(),
-            status: SubtitleJobStatus::Ready,
-            text_track_url: Some(format!("{}/{}.vtt", get_base_url(&req), hash)),
-            language: None,
-            duration_ms: None,
-            cue_count: None,
-            sha256: hash.clone(),
-            attempt_count: 1,
-            max_attempts: SUBTITLE_MAX_ATTEMPTS,
-            next_retry_at_unix: None,
-            error_code: None,
-            error_message: None,
-            dispatch_token: None,
-            last_webhook_generation: metadata.transcript_generation,
-            created_at: current_timestamp(),
-            updated_at: current_timestamp(),
-        };
-        put_subtitle_job(&job)?;
-        set_subtitle_job_id_for_hash(&hash, &job.job_id)?;
+        let mut job = resolve_or_claim_deferred_subtitle_job_with_io(
+            || get_subtitle_job_by_hash_authoritative(&hash),
+            || SubtitleJob {
+                job_id: generate_subtitle_job_id(&hash),
+                video_sha256: hash.clone(),
+                status: SubtitleJobStatus::Ready,
+                text_track_url: Some(format!("{}/{}.vtt", get_base_url(&req), hash)),
+                language: None,
+                duration_ms: None,
+                cue_count: None,
+                sha256: hash.clone(),
+                attempt_count: 1,
+                max_attempts: SUBTITLE_MAX_ATTEMPTS,
+                next_retry_at_unix: None,
+                error_code: None,
+                error_message: None,
+                dispatch_token: None,
+                last_webhook_generation: metadata.transcript_generation,
+                created_at: current_timestamp(),
+                updated_at: current_timestamp(),
+            },
+            put_subtitle_job_if_absent,
+            |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
+            delete_subtitle_job,
+        )?;
+        let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
 
         let mut resp = json_response(StatusCode::OK, &job);
         add_cors_headers(&mut resp);
@@ -9445,6 +9494,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             require_generation_after_versioned: derivative_generation_guard_enabled(),
             malformed_generation: parsed.malformed_generation,
             now_epoch_secs: Some(unix_timestamp_secs()),
+            ..TranscriptMetadataUpdate::default()
         },
     ) {
         Ok((outcome, authoritative_blob)) => {
@@ -9459,9 +9509,9 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 &parsed,
                 Some(&authoritative_blob),
             );
-            let tracked_queue_full_on_completed_blob =
-                should_reconcile_tracked_queue_full_on_completed_blob(outcome, &parsed);
-            if !duplicate_terminal_reconcile && !tracked_queue_full_on_completed_blob {
+            let tracked_non_authoritative_reconcile =
+                should_reconcile_tracked_non_authoritative_on_preserved_blob(outcome, &parsed);
+            if !duplicate_terminal_reconcile && !tracked_non_authoritative_reconcile {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
                 }
@@ -9471,10 +9521,10 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                     "[TRANSCRIPT] Reconciling subtitle job for duplicate {:?} webhook {} (gen {:?})",
                     parsed.status, sha256, parsed.generation
                 );
-            } else if tracked_queue_full_on_completed_blob {
+            } else if tracked_non_authoritative_reconcile {
                 eprintln!(
-                    "[TRANSCRIPT] Reconciling tracked queue-full subtitle job for already-terminal blob {}",
-                    sha256
+                    "[TRANSCRIPT] Reconciling tracked {:?} subtitle job on preserved blob {}",
+                    parsed.error_code, sha256
                 );
             } else {
                 eprintln!(
@@ -9529,7 +9579,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 }
             }
 
-            if duplicate_terminal_reconcile || tracked_queue_full_on_completed_blob {
+            if duplicate_terminal_reconcile || tracked_non_authoritative_reconcile {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
                 }
@@ -14222,7 +14272,7 @@ mod transcoder_origin_tests {
         let mut worker_calls = 0usize;
 
         let (returned, dispatched) = super::execute_forced_subtitle_job_dispatch_with_io(
-            forced_candidate_b,
+            forced_candidate_b.clone(),
             || {
                 Ok(crate::metadata::StatusUpdateOutcome::DeferredActiveRetryFence {
                     retry_after: fence_until,
@@ -14254,6 +14304,8 @@ mod transcoder_origin_tests {
                 *canonical_mapping.borrow_mut() = Some(id.to_string());
                 Ok(())
             },
+            || Ok(canonical_mapping.borrow().clone()),
+            |_| Ok(()),
             |_| {
                 worker_calls += 1;
                 Ok(())
@@ -14269,6 +14321,199 @@ mod transcoder_origin_tests {
         assert_eq!(set_mapping_calls, 0, "must not displace canonical mapping A");
         assert_eq!(worker_calls, 0);
         assert_eq!(stored_jobs.borrow().len(), 1);
+
+        // Full sequence (Finding 1): starting from a Complete blob (gen 50),
+        // public `force: true` admission preserves Complete on the blob while
+        // creating/dispatching forced job B; when the saturated worker emits
+        // tracked `transcription_queue_full`, the blob remains Complete
+        // (IgnoredNonAuthoritative) and job B is refunded to retryable Failed.
+        let complete_blob: crate::blossom::BlobMetadata =
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 100,
+                "type": "video/mp4",
+                "uploaded": "2026-12-28T00:00:00Z",
+                "owner": "a".repeat(64),
+                "status": "active",
+                "transcript_status": "complete",
+                "transcript_generation": 50,
+                "video_encoding_allowed": true
+            }))
+            .unwrap();
+        let blob_state = std::cell::RefCell::new(complete_blob);
+        let blob_writes = std::cell::Cell::new(0usize);
+        let mut forced_worker_calls = 0usize;
+        let (mut forced_job, forced_dispatched) =
+            super::execute_forced_subtitle_job_dispatch_with_io(
+                forced_candidate_b,
+                || {
+                    let mut upd =
+                        super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                    upd.now_epoch_secs = Some(now);
+                    upd.preserve_completed_status = true;
+                    let snap = blob_state.borrow().clone();
+                    let mut reads = vec![Some((serde_json::to_string(&Some(snap)).unwrap(), 1u64))]
+                        .into_iter();
+                    let (outcome, _) =
+                        crate::metadata::update_transcript_status_with_io_and_observed(
+                            TranscriptStatus::Processing,
+                            &upd,
+                            &mut || Ok(reads.next().flatten()),
+                            &mut |json, _, _| {
+                                blob_writes.set(blob_writes.get() + 1);
+                                *blob_state.borrow_mut() =
+                                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(
+                                        &json,
+                                    )
+                                    .unwrap()
+                                    .unwrap();
+                                Ok(true)
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    Ok(outcome)
+                },
+                |_| panic!("unfenced Complete blob must not defer"),
+                |job| {
+                    stored_jobs
+                        .borrow_mut()
+                        .insert(job.job_id.clone(), job.clone());
+                    Ok(())
+                },
+                |id| {
+                    *canonical_mapping.borrow_mut() = Some(id.to_string());
+                    Ok(())
+                },
+                || Ok(canonical_mapping.borrow().clone()),
+                |id| {
+                    stored_jobs.borrow_mut().remove(id);
+                    Ok(())
+                },
+                |_| {
+                    forced_worker_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| Ok(None),
+            )
+            .unwrap();
+        assert!(forced_dispatched);
+        assert_eq!(forced_worker_calls, 1);
+        assert_eq!(blob_writes.get(), 0, "forced admission must not downgrade Complete blob");
+        assert_eq!(
+            blob_state.borrow().transcript_status,
+            Some(TranscriptStatus::Complete)
+        );
+        assert_eq!(blob_state.borrow().transcript_generation, Some(50));
+
+        // Now saturated worker sends tracked `transcription_queue_full` for forced_job.
+        let qf_update = crate::metadata::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            generation: Some(51),
+            ..Default::default()
+        };
+        let snap = blob_state.borrow().clone();
+        let mut qf_reads =
+            vec![Some((serde_json::to_string(&Some(snap)).unwrap(), 1u64))].into_iter();
+        let (qf_outcome, observed_after_qf) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &qf_update,
+                &mut || Ok(qf_reads.next().flatten()),
+                &mut |_, _, _| {
+                    blob_writes.set(blob_writes.get() + 1);
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob_writes.get(), 0);
+        assert!(matches!(
+            qf_outcome,
+            crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(
+            observed_after_qf.transcript_status,
+            Some(TranscriptStatus::Complete)
+        );
+        let qf_webhook = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: Some(forced_job.job_id.clone()),
+            dispatch_token: forced_job.dispatch_token.clone(),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            retry_after_epoch_secs: None,
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("queue full".to_string()),
+            terminal: false,
+            generation: Some(51),
+            malformed_generation: false,
+        };
+        assert!(super::should_reconcile_tracked_non_authoritative_on_preserved_blob(
+            qf_outcome,
+            &qf_webhook,
+        ));
+        let mut seen = false;
+        assert!(super::apply_transcript_webhook_to_subtitle_job_cas(
+            &mut forced_job,
+            &hash,
+            &qf_webhook,
+            &mut seen,
+        )
+        .is_some());
+        assert_eq!(forced_job.status, SubtitleJobStatus::Failed);
+        assert_eq!(forced_job.attempt_count, 0);
+        assert!(forced_job.next_retry_at_unix.is_some());
+
+        // Ambiguous mapping-write error cleanup: when set_hash_mapping errors
+        // and authoritative read-back confirms our candidate did NOT become
+        // canonical, the newly persisted candidate job is deleted.
+        let unmapped_candidate = SubtitleJob {
+            job_id: "sub_unmapped_err".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_err".to_string()),
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let deleted_unmapped = std::cell::RefCell::new(Vec::<String>::new());
+        let err = super::execute_forced_subtitle_job_dispatch_with_io(
+            unmapped_candidate,
+            || Ok(crate::metadata::StatusUpdateOutcome::Applied),
+            |_| panic!("unused"),
+            |job| {
+                stored_jobs
+                    .borrow_mut()
+                    .insert(job.job_id.clone(), job.clone());
+                Ok(())
+            },
+            |_| Err(crate::error::BlossomError::MetadataError("kv timeout".into())),
+            || Ok(Some("sub_forced_B".to_string())),
+            |id| {
+                stored_jobs.borrow_mut().remove(id);
+                deleted_unmapped.borrow_mut().push(id.to_string());
+                Ok(())
+            },
+            |_| panic!("worker must not run after mapping error"),
+            |_, _, _| Ok(None),
+        )
+        .expect_err("mapping error must propagate");
+        assert!(err.0.is_none());
+        assert_eq!(deleted_unmapped.borrow().as_slice(), &["sub_unmapped_err"]);
+        assert!(!stored_jobs.borrow().contains_key("sub_unmapped_err"));
     }
 
     #[test]
@@ -14382,6 +14627,262 @@ mod transcoder_origin_tests {
         );
         assert_eq!(newer_dispatch.status, SubtitleJobStatus::Processing);
 
+        // Delayed tokenless authoritative Failed callback carrying the SAME
+        // job_id must also be rejected against a tokenized active Processing
+        // job — both on first CAS lookup AND after a CAS conflict — while a
+        // persisted tokenless legacy job still accepts it (Finding 5).
+        let tokenless_same_job_failed = ParsedTranscriptStatusWebhook {
+            dispatch_token: None,
+            ..failed_webhook.clone()
+        };
+        let mut seen_tl = false;
+        assert!(
+            super::apply_transcript_webhook_to_subtitle_job_cas(
+                &mut newer_dispatch,
+                &hash,
+                &tokenless_same_job_failed,
+                &mut seen_tl,
+            )
+            .is_none(),
+            "missing dispatch_token must not fail a tokenized active Processing job"
+        );
+        // Simulate CAS conflict where first read saw legacy tokenless job, then
+        // conflict reload sees newer tokenized Processing job: must abort cleanly.
+        let legacy_tokenless_job = SubtitleJob {
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: None,
+            last_webhook_generation: None,
+            ..job.clone()
+        };
+        let mut cas_reads = vec![
+            Some((serde_json::to_string(&legacy_tokenless_job).unwrap(), 1u64)),
+            Some((serde_json::to_string(&newer_dispatch).unwrap(), 2u64)),
+        ]
+        .into_iter();
+        let mut cas_writes = 0usize;
+        let mut seen_cas = false;
+        let cas_res = crate::metadata::update_subtitle_job_with_io(
+            |cur| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    cur,
+                    &hash,
+                    &tokenless_same_job_failed,
+                    &mut seen_cas,
+                )
+            },
+            &mut || Ok(cas_reads.next().flatten()),
+            &mut |_, gen, _| {
+                cas_writes += 1;
+                Ok(gen != Some(1)) // First attempt conflicts; reload sees newer_dispatch
+            },
+        )
+        .unwrap();
+        assert!(
+            cas_res.is_none(),
+            "tokenless callback must abort after CAS reload sees tokenized dispatch"
+        );
+        assert_eq!(cas_writes, 1);
+
+        // Persisted tokenless legacy job still accepts tokenless authoritative Failed.
+        let mut legacy_only = legacy_tokenless_job;
+        let mut seen_legacy = false;
+        assert!(super::apply_transcript_webhook_to_subtitle_job_cas(
+            &mut legacy_only,
+            &hash,
+            &tokenless_same_job_failed,
+            &mut seen_legacy,
+        )
+        .is_some());
+        assert_eq!(legacy_only.status, SubtitleJobStatus::Failed);
+
+        // Finding 3: Eager jobless worker holds lock when tracked job is created.
+        // Tracked dispatch loses lock -> worker sends `already_processing`
+        // carrying (job_id, dispatch_token). Edge preserves Processing blob
+        // (IgnoredNonAuthoritative) and refunds tracked job (clearing
+        // dispatch_token). When eager jobless worker later fails (job_id=None,
+        // dispatch_token=None), tracked job receives the authoritative failure.
+        let processing_blob: crate::blossom::BlobMetadata =
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 100,
+                "type": "video/mp4",
+                "uploaded": "2026-12-28T00:00:00Z",
+                "owner": "a".repeat(64),
+                "status": "active",
+                "transcript_status": "processing",
+                "transcript_generation": 290,
+                "video_encoding_allowed": true
+            }))
+            .unwrap();
+        let ap_update = crate::metadata::TranscriptMetadataUpdate {
+            error_code: Some("already_processing".to_string()),
+            generation: Some(295),
+            ..Default::default()
+        };
+        let mut ap_reads = vec![Some((
+            serde_json::to_string(&Some(processing_blob)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut ap_blob_writes = 0usize;
+        let (ap_outcome, ap_observed) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &ap_update,
+                &mut || Ok(ap_reads.next().flatten()),
+                &mut |_, _, _| {
+                    ap_blob_writes += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ap_blob_writes, 0, "already_processing must not mutate blob");
+        assert!(matches!(
+            ap_outcome,
+            crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(ap_observed.transcript_status, Some(TranscriptStatus::Processing));
+
+        let ap_webhook = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: Some("sub_lost_to_eager".to_string()),
+            dispatch_token: Some("disp_lost_1".to_string()),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            retry_after_epoch_secs: Some(1_800_000_005),
+            error_code: Some("already_processing".to_string()),
+            error_message: Some("Transcript lock already held by another worker".to_string()),
+            terminal: false,
+            generation: Some(295),
+            malformed_generation: false,
+        };
+        assert!(super::should_reconcile_tracked_non_authoritative_on_preserved_blob(
+            ap_outcome,
+            &ap_webhook,
+        ));
+        let mut tracked_lost_job = SubtitleJob {
+            job_id: "sub_lost_to_eager".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_lost_1".to_string()),
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let mut seen_ap = false;
+        assert!(super::apply_transcript_webhook_to_subtitle_job_cas(
+            &mut tracked_lost_job,
+            &hash,
+            &ap_webhook,
+            &mut seen_ap,
+        )
+        .is_some());
+        assert_eq!(tracked_lost_job.status, SubtitleJobStatus::Failed);
+        assert_eq!(tracked_lost_job.attempt_count, 0);
+        assert_eq!(tracked_lost_job.dispatch_token, None);
+
+        // Eager jobless owner subsequently fails with authoritative provider_error
+        // (job_id=None, dispatch_token=None): updates the refunded tracked job cleanly.
+        let eager_owner_failed = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: None,
+            dispatch_token: None,
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            retry_after_epoch_secs: None,
+            error_code: Some("provider_error".to_string()),
+            error_message: Some("eager worker failed".to_string()),
+            terminal: false,
+            generation: Some(300),
+            malformed_generation: false,
+        };
+        let mut seen_eager = false;
+        assert!(super::apply_transcript_webhook_to_subtitle_job_cas(
+            &mut tracked_lost_job,
+            &hash,
+            &eager_owner_failed,
+            &mut seen_eager,
+        )
+        .is_some());
+        assert_eq!(tracked_lost_job.status, SubtitleJobStatus::Failed);
+        assert_eq!(
+            tracked_lost_job.error_code.as_deref(),
+            Some("provider_error")
+        );
+        assert_eq!(tracked_lost_job.last_webhook_generation, Some(300));
+
+        // Finding 4: Stale by-hash GET completed-transcript backfill uses
+        // authoritative lookup + add-only claim with loser cleanup.
+        // Case A: origin already has a canonical job -> returns it with 0 writes.
+        let origin_job = SubtitleJob {
+            job_id: "sub_origin_existing".to_string(),
+            status: SubtitleJobStatus::Ready,
+            ..tracked_lost_job.clone()
+        };
+        let backfill_puts = std::cell::Cell::new(0usize);
+        let resolved_existing = super::resolve_or_claim_deferred_subtitle_job_with_io(
+            || Ok(Some(origin_job.clone())),
+            || panic!("must not build backfill candidate when origin has canonical job"),
+            |_| {
+                backfill_puts.set(backfill_puts.get() + 1);
+                Ok(())
+            },
+            |_| Ok(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(resolved_existing.job_id, "sub_origin_existing");
+        assert_eq!(backfill_puts.get(), 0);
+
+        // Case B: origin initially empty, concurrent creator wins mapping before
+        // backfill's add-only mapping executes -> returns concurrent winner AND
+        // deletes the losing backfill candidate.
+        let lookup_count = std::cell::Cell::new(0usize);
+        let backfill_deleted = std::cell::RefCell::new(Vec::<String>::new());
+        let resolved_race = super::resolve_or_claim_deferred_subtitle_job_with_io(
+            || {
+                let n = lookup_count.get() + 1;
+                lookup_count.set(n);
+                if n == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(origin_job.clone()))
+                }
+            },
+            || SubtitleJob {
+                job_id: "sub_backfill_loser".to_string(),
+                status: SubtitleJobStatus::Ready,
+                ..tracked_lost_job.clone()
+            },
+            |_| Ok(()),
+            |_| Ok(false), // Concurrent creator won mapping!
+            |id| {
+                backfill_deleted.borrow_mut().push(id.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_race.job_id, "sub_origin_existing");
+        assert_eq!(
+            backfill_deleted.borrow().as_slice(),
+            &["sub_backfill_loser"]
+        );
+
         // 2. Tracked `transcription_queue_full` arriving when blob is ALREADY
         //    Complete: blob stays Complete (IgnoredNonAuthoritative), stranded
         //    tracked Processing job with matching token is refunded to retryable
@@ -14444,7 +14945,7 @@ mod transcoder_origin_tests {
             generation: Some(251),
             malformed_generation: false,
         };
-        assert!(super::should_reconcile_tracked_queue_full_on_completed_blob(
+        assert!(super::should_reconcile_tracked_non_authoritative_on_preserved_blob(
             outcome,
             &queue_full_webhook,
         ));

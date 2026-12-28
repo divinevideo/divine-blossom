@@ -2726,11 +2726,23 @@ async fn process_transcribe(
     };
     let transcript_lock = match lock_result {
         Ok(handle) => handle,
-        Err(TranscriptLockAction::AlreadyProcessing) => {
+        Err((TranscriptLockAction::AlreadyProcessing, existing)) => {
             info!(
                 "Transcript already processing for {}, skipping duplicate request",
                 hash
             );
+            notify_tracked_lock_contention_if_needed(
+                &state.config,
+                &hash,
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                TranscriptLockAction::AlreadyProcessing,
+                existing.as_ref(),
+                current_epoch_secs(),
+                pre_lock_generation,
+            )
+            .await;
             return Ok(TranscribeResponse {
                 hash,
                 status: "already_processing".to_string(),
@@ -2738,11 +2750,23 @@ async fn process_transcribe(
                 transcript_confidence: None,
             });
         }
-        Err(TranscriptLockAction::CoolingDown) => {
+        Err((TranscriptLockAction::CoolingDown, existing)) => {
             info!(
                 "Transcript cooldown active for {}, skipping duplicate request",
                 hash
             );
+            notify_tracked_lock_contention_if_needed(
+                &state.config,
+                &hash,
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                TranscriptLockAction::CoolingDown,
+                existing.as_ref(),
+                current_epoch_secs(),
+                pre_lock_generation,
+            )
+            .await;
             return Ok(TranscribeResponse {
                 hash,
                 status: "cooling_down".to_string(),
@@ -2750,7 +2774,7 @@ async fn process_transcribe(
                 transcript_confidence: None,
             });
         }
-        Err(TranscriptLockAction::StartWork | TranscriptLockAction::ReclaimStaleLock) => {
+        Err((TranscriptLockAction::StartWork | TranscriptLockAction::ReclaimStaleLock, _)) => {
             unreachable!("acquire_transcript_lock resolves start/reclaim internally")
         }
     };
@@ -3970,14 +3994,82 @@ async fn delete_transcript_lock(
     Ok(())
 }
 
-async fn acquire_transcript_lock_with_io<W, WFut, F, FFut, D, DFut>(
+fn tracked_lock_contention_callback_params(
+    action: TranscriptLockAction,
+    existing: Option<&TranscriptLockState>,
+    now_secs: u64,
+) -> Option<(&'static str, &'static str, u64)> {
+    match action {
+        TranscriptLockAction::AlreadyProcessing => Some((
+            "already_processing",
+            "Transcript lock already held by another worker",
+            5,
+        )),
+        TranscriptLockAction::CoolingDown => {
+            let retry_after_secs = existing
+                .and_then(|state| state.cooldown_until_epoch_secs)
+                .map(|until| until.saturating_sub(now_secs).max(1))
+                .unwrap_or(30);
+            Some((
+                "cooling_down",
+                "Transcript cooldown active after previous failure",
+                retry_after_secs,
+            ))
+        }
+        TranscriptLockAction::StartWork | TranscriptLockAction::ReclaimStaleLock => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn notify_tracked_lock_contention_if_needed(
+    config: &Config,
+    hash: &str,
+    job_id: Option<&str>,
+    dispatch_token: Option<&str>,
+    lang: Option<&str>,
+    action: TranscriptLockAction,
+    existing: Option<&TranscriptLockState>,
+    now_secs: u64,
+    pre_lock_generation: u64,
+) -> bool {
+    if job_id.is_none() {
+        return false;
+    }
+    let Some((error_code, message, retry_after_secs)) =
+        tracked_lock_contention_callback_params(action, existing, now_secs)
+    else {
+        return false;
+    };
+    send_transcript_status_webhook(
+        config,
+        hash,
+        "failed",
+        job_id,
+        dispatch_token,
+        lang,
+        None,
+        None,
+        None,
+        Some(retry_after_secs),
+        Some(error_code),
+        Some(message),
+        status_event_generation(pre_lock_generation, STATUS_EVENT_TERMINAL),
+        false,
+    )
+    .await;
+    true
+}
+
+async fn acquire_transcript_lock_with_io_and_state<W, WFut, F, FFut, D, DFut>(
     hash: &str,
     stale_after_secs: u64,
     now_secs: u64,
     mut write_lock: W,
     fetch_lock: F,
     delete_lock: D,
-) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>>
+) -> Result<
+    std::result::Result<TranscriptLockHandle, (TranscriptLockAction, Option<TranscriptLockState>)>,
+>
 where
     W: FnMut(TranscriptLockState, Option<i64>) -> WFut,
     WFut: std::future::Future<Output = Result<TranscriptLockHandle>>,
@@ -4007,7 +4099,7 @@ where
             };
             let action = decide_transcript_lock_action(now_secs, Some(&existing), stale_after_secs);
             if action != TranscriptLockAction::ReclaimStaleLock {
-                return Ok(Err(action));
+                return Ok(Err((action, Some(existing))));
             }
 
             let stale_handle = TranscriptLockHandle {
@@ -4028,14 +4120,47 @@ where
     }
 }
 
+#[cfg(test)]
+async fn acquire_transcript_lock_with_io<W, WFut, F, FFut, D, DFut>(
+    hash: &str,
+    stale_after_secs: u64,
+    now_secs: u64,
+    write_lock: W,
+    fetch_lock: F,
+    delete_lock: D,
+) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>>
+where
+    W: FnMut(TranscriptLockState, Option<i64>) -> WFut,
+    WFut: std::future::Future<Output = Result<TranscriptLockHandle>>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = Result<Option<(TranscriptLockState, i64)>>>,
+    D: FnOnce(TranscriptLockHandle) -> DFut,
+    DFut: std::future::Future<Output = Result<()>>,
+{
+    Ok(
+        acquire_transcript_lock_with_io_and_state(
+            hash,
+            stale_after_secs,
+            now_secs,
+            write_lock,
+            fetch_lock,
+            delete_lock,
+        )
+        .await?
+        .map_err(|(action, _)| action),
+    )
+}
+
 async fn acquire_transcript_lock(
     client: &GcsClient,
     bucket: &str,
     hash: &str,
     stale_after_secs: u64,
-) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>> {
+) -> Result<
+    std::result::Result<TranscriptLockHandle, (TranscriptLockAction, Option<TranscriptLockState>)>,
+> {
     let started_at = Instant::now();
-    acquire_transcript_lock_with_io(
+    acquire_transcript_lock_with_io_and_state(
         hash,
         stale_after_secs,
         current_epoch_secs(),
@@ -7997,6 +8122,132 @@ mod tests {
             .await,
             "unreadable lock must fail safe even for tracked jobs"
         );
+    }
+
+    #[tokio::test]
+    async fn tracked_lock_contention_notifies_tracked_jobs_with_token_and_cooldown() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_server = Arc::clone(&received);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(hend), Some(cl)) = (header_end, content_length) {
+                        if buf.len() >= hend + cl {
+                            let body = &buf[hend..hend + cl];
+                            received_server
+                                .lock()
+                                .unwrap()
+                                .push(serde_json::from_slice(body).unwrap());
+                            break;
+                        }
+                    }
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut cfg = Config::from_lookup(|_| None);
+        cfg.transcript_webhook_url = Some(format!("http://{addr}/admin/transcript-status"));
+        cfg.webhook_secret = Some("test-webhook".to_string());
+        let hash = "e".repeat(64);
+        let now = 1_800_000_000u64;
+
+        // Untracked (jobless) contention sends NO callback.
+        assert!(
+            !super::notify_tracked_lock_contention_if_needed(
+                &cfg,
+                &hash,
+                None,
+                None,
+                None,
+                super::TranscriptLockAction::AlreadyProcessing,
+                None,
+                now,
+                42,
+            )
+            .await
+        );
+
+        // Tracked job losing lock to an active eager worker emits token-scoped
+        // non-authoritative `already_processing` callback.
+        assert!(
+            super::notify_tracked_lock_contention_if_needed(
+                &cfg,
+                &hash,
+                Some("sub_tracked_1"),
+                Some("disp_tracked_1"),
+                Some("en"),
+                super::TranscriptLockAction::AlreadyProcessing,
+                None,
+                now,
+                42,
+            )
+            .await
+        );
+
+        // Tracked job hitting cooldown lock emits token-scoped `cooling_down`
+        // callback with exact remaining cooldown retry_after_secs.
+        let cooldown_lock = super::TranscriptLockState {
+            status: super::TranscriptLockStatus::CoolingDown,
+            started_at_epoch_secs: now - 10,
+            cooldown_until_epoch_secs: Some(now + 47),
+            error_code: Some("provider_error".to_string()),
+        };
+        assert!(
+            super::notify_tracked_lock_contention_if_needed(
+                &cfg,
+                &hash,
+                Some("sub_tracked_2"),
+                Some("disp_tracked_2"),
+                Some("en"),
+                super::TranscriptLockAction::CoolingDown,
+                Some(&cooldown_lock),
+                now,
+                43,
+            )
+            .await
+        );
+
+        server.join().unwrap();
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["error_code"], "already_processing");
+        assert_eq!(payloads[0]["job_id"], "sub_tracked_1");
+        assert_eq!(payloads[0]["dispatch_token"], "disp_tracked_1");
+        assert_eq!(payloads[0]["retry_after"], 5);
+        assert_eq!(payloads[1]["error_code"], "cooling_down");
+        assert_eq!(payloads[1]["job_id"], "sub_tracked_2");
+        assert_eq!(payloads[1]["dispatch_token"], "disp_tracked_2");
+        assert_eq!(payloads[1]["retry_after"], 47);
     }
 
     #[tokio::test]

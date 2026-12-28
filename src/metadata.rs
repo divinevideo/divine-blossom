@@ -4975,6 +4975,16 @@ pub struct TranscriptMetadataUpdate {
     /// `transcript_retry_after` fences inside the CAS loop; defaults to current
     /// system clock seconds when `None`.
     pub now_epoch_secs: Option<u64>,
+    /// When `true` on a `Processing` admission update (e.g. public `force: true`
+    /// subtitle job creation without worker repair authority), still checks any
+    /// active retry fence but preserves an existing `Complete` blob status
+    /// instead of downgrading it to `Processing`.
+    pub preserve_completed_status: bool,
+    /// Marks a passive VTT GET/HEAD playback observation. Never stamps a new
+    /// generation, never supersedes an active `Processing` worker or `Failed`
+    /// / fenced blob, and only backfills `Complete` on genuinely idle
+    /// unversioned blobs (`None` or `Pending` with `transcript_generation == None`).
+    pub passive_playback_observation: bool,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -4994,7 +5004,13 @@ pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
 pub(crate) fn is_non_authoritative_transcript_failure(error_code: Option<&str>) -> bool {
     matches!(
         error_code,
-        Some("transcription_queue_full" | "lock_failed" | "lock_lease_expired")
+        Some(
+            "transcription_queue_full"
+                | "lock_failed"
+                | "lock_lease_expired"
+                | "already_processing"
+                | "cooling_down"
+        )
     )
 }
 
@@ -5020,20 +5036,6 @@ fn apply_transcript_status_mutation(
         return Some(outcome);
     }
 
-    if matches!(status, crate::blossom::TranscriptStatus::Failed)
-        && is_non_authoritative_transcript_failure(update.error_code.as_deref())
-        && (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
-            || (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Failed)
-                && metadata.transcript_terminal))
-    {
-        // Pre-lock / capacity-backpressure failures from a non-owner must never
-        // downgrade an already-completed or terminally failed transcript.
-        return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-            incoming: update.generation,
-            stored: metadata.transcript_generation,
-        });
-    }
-
     let now_epoch_secs = update
         .now_epoch_secs
         .unwrap_or_else(|| current_generation_ms() / 1000);
@@ -5042,6 +5044,57 @@ fn apply_transcript_status_mutation(
     .then_some(metadata.transcript_retry_after)
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
+
+    if update.passive_playback_observation {
+        // Passive VTT GET/HEAD reads observe only the primary object without
+        // verifying required GCS backups. Never supersede an active worker,
+        // overwrite a failure, clear a preserved lock lease, or stamp a
+        // generation over a versioned blob.
+        if !matches!(
+            metadata.transcript_status,
+            None | Some(crate::blossom::TranscriptStatus::Pending)
+        ) || metadata.transcript_generation.is_some()
+        {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+    }
+
+    if matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && update.error_code.as_deref() == Some("already_processing")
+    {
+        // `already_processing` is strictly a per-job lock-contention refund
+        // indicating another worker already owns this hash; never downgrade or
+        // overwrite `blob:<hash>` state (Processing, Complete, or Failed).
+        return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+            incoming: update.generation,
+            stored: metadata.transcript_generation,
+        });
+    }
+
+    if matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && is_non_authoritative_transcript_failure(update.error_code.as_deref())
+    {
+        let preserves_verified_complete = metadata.transcript_status
+            == Some(crate::blossom::TranscriptStatus::Complete)
+            && !(update.error_code.as_deref() == Some("lock_lease_expired")
+                && update.retry_after.is_some()
+                && metadata.transcript_generation.is_none());
+        let preserves_terminal_failed = metadata.transcript_status
+            == Some(crate::blossom::TranscriptStatus::Failed)
+            && metadata.transcript_terminal;
+        if preserves_verified_complete || preserves_terminal_failed {
+            // Pre-lock / capacity-backpressure failures from a non-owner must
+            // never downgrade an already-completed or terminally failed
+            // transcript.
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+    }
 
     if matches!(
         status,
@@ -5053,6 +5106,16 @@ fn apply_transcript_status_mutation(
             // ordinary dispatches (including public subtitle creation requests
             // that carry `force: true` without worker repair authority).
             return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+        }
+        if update.preserve_completed_status
+            && status == crate::blossom::TranscriptStatus::Processing
+            && metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+        {
+            // Public forced subtitle creation without worker repair authority
+            // preserves an already-Complete blob while still allowing a new
+            // tracked job to be dispatched (and avoiding blob downgrade if the
+            // ordinary worker queue rejects it).
+            return Some(StatusUpdateOutcome::Applied);
         }
     }
 
@@ -6930,6 +6993,185 @@ mod tests {
         )
         .expect_err("transient KV origin error must propagate so webhook retries");
         assert!(matches!(err, crate::error::BlossomError::MetadataError(_)));
+    }
+
+    #[test]
+    fn playback_observation_never_supersedes_active_worker_or_preserved_lease() {
+        use crate::blossom::TranscriptStatus;
+
+        let now = 1_800_000_000u64;
+        let lease_until = now + 240;
+        let playback_obs = super::TranscriptMetadataUpdate {
+            generation: None,
+            now_epoch_secs: Some(now),
+            passive_playback_observation: true,
+            ..Default::default()
+        };
+
+        // 1. Primary VTT becomes readable while worker is still Processing
+        //    (before GCS backup verification finishes): playback observation
+        //    must NOT stamp Complete or a newer generation; both subsequent
+        //    worker Complete(100) and Failed(100) succeed cleanly.
+        let mut active_processing = status_fixture();
+        active_processing.transcript_status = Some(TranscriptStatus::Processing);
+        active_processing.transcript_generation = Some(50);
+
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(active_processing.clone())).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &playback_obs,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(observed.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(observed.transcript_generation, Some(50));
+
+        // Subsequent worker Complete(100) and Failed(100) both apply cleanly.
+        for terminal_status in [TranscriptStatus::Complete, TranscriptStatus::Failed] {
+            let mut reads = vec![Some((
+                serde_json::to_string(&Some(active_processing.clone())).unwrap(),
+                1u64,
+            ))]
+            .into_iter();
+            let mut committed: Option<crate::blossom::BlobMetadata> = None;
+            let worker_update = super::TranscriptMetadataUpdate {
+                generation: Some(100),
+                require_generation_after_versioned: true,
+                error_code: (terminal_status == TranscriptStatus::Failed)
+                    .then(|| "backup_verification_failed".to_string()),
+                ..Default::default()
+            };
+            let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+                terminal_status,
+                &worker_update,
+                &mut || Ok(reads.next().flatten()),
+                &mut |json, _, _| {
+                    committed = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                        .unwrap();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(outcome, StatusUpdateOutcome::Applied);
+            let committed = committed.expect("worker terminal write must commit");
+            assert_eq!(committed.transcript_status, Some(terminal_status));
+            assert_eq!(committed.transcript_generation, Some(100));
+        }
+
+        // 2. Preserved-lock failure (Failed + future transcript_retry_after):
+        //    playback reading primary VTT must NEVER clear transcript_retry_after.
+        let mut fenced = status_fixture();
+        fenced.transcript_status = Some(TranscriptStatus::Failed);
+        fenced.transcript_error_code = Some("lock_lease_expired".to_string());
+        fenced.transcript_retry_after = Some(lease_until);
+        fenced.transcript_generation = Some(50);
+
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(fenced.clone())).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &playback_obs,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(observed.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(observed.transcript_retry_after, Some(lease_until));
+
+        // 3. Untracked idle blob (Pending, generation None): playback backfills
+        //    Complete WITHOUT stamping a generation, so a racing worker's
+        //    verified Complete(100), authoritative Failed(100), or preserved-lock
+        //    lock_lease_expired still succeeds!
+        let mut idle = status_fixture();
+        idle.transcript_status = Some(TranscriptStatus::Pending);
+        idle.transcript_generation = None;
+
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(idle)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut backfilled: Option<crate::blossom::BlobMetadata> = None;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &playback_obs,
+            &mut || Ok(reads.next().flatten()),
+            &mut |json, _, _| {
+                backfilled =
+                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        let backfilled = backfilled.unwrap();
+        assert_eq!(backfilled.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(backfilled.transcript_generation, None);
+
+        // Racing worker's preserved-lock failure still records retry_after over
+        // the unversioned passive playback backfill.
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(backfilled)).unwrap(),
+            2u64,
+        ))]
+        .into_iter();
+        let mut fenced_after_backfill: Option<crate::blossom::BlobMetadata> = None;
+        let preserved_lock_fail = super::TranscriptMetadataUpdate {
+            error_code: Some("lock_lease_expired".to_string()),
+            retry_after: Some(lease_until),
+            generation: Some(100),
+            now_epoch_secs: Some(now),
+            ..Default::default()
+        };
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &preserved_lock_fail,
+            &mut || Ok(reads.next().flatten()),
+            &mut |json, _, _| {
+                fenced_after_backfill =
+                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        let fenced_after_backfill = fenced_after_backfill.unwrap();
+        assert_eq!(
+            fenced_after_backfill.transcript_status,
+            Some(TranscriptStatus::Failed)
+        );
+        assert_eq!(fenced_after_backfill.transcript_retry_after, Some(lease_until));
     }
 
     // Run the production status transaction against a real generation-fenced
