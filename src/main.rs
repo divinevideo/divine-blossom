@@ -2443,6 +2443,31 @@ fn is_transcript_backpressure_error(error_code: Option<&str>) -> bool {
     error_code == Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE)
 }
 
+/// Reconcile a tracked subtitle job that stayed in `Processing` past the
+/// worker's 900-second lock lease (e.g. lost rejection callback or network loss
+/// during fire-and-forget dispatch). Because the attempt never reported back,
+/// refund its unconfirmed dispatch increment and transition to retryable
+/// `Failed` so both polling clients and subsequent creation POSTs can recover
+/// even if repeated lost callbacks reached `max_attempts`.
+fn reconcile_stale_processing_subtitle_job(job: &mut SubtitleJob, now_epoch_secs: u64) -> bool {
+    if job.status != SubtitleJobStatus::Processing {
+        return false;
+    }
+    let fresh = transcript_attempt_epoch_secs(&job.updated_at).is_some_and(|started| {
+        now_epoch_secs.saturating_sub(started) < SUBTITLE_JOB_STALE_PROCESSING_SECS
+    });
+    if fresh {
+        return false;
+    }
+    job.status = SubtitleJobStatus::Failed;
+    job.attempt_count = job.attempt_count.saturating_sub(1);
+    job.error_code = Some("processing_timeout".to_string());
+    job.error_message = Some("Transcription attempt timed out before completion".to_string());
+    job.next_retry_at_unix = Some(now_epoch_secs);
+    job.updated_at = current_timestamp();
+    true
+}
+
 fn subtitle_job_should_redispatch(job: &SubtitleJob, now_epoch_secs: u64) -> bool {
     if job.attempt_count >= job.max_attempts {
         return false;
@@ -2452,14 +2477,69 @@ fn subtitle_job_should_redispatch(job: &SubtitleJob, now_epoch_secs: u64) -> boo
             .next_retry_at_unix
             .map(|t| now_epoch_secs >= t)
             .unwrap_or(true),
-        SubtitleJobStatus::Processing => {
-            let fresh = transcript_attempt_epoch_secs(&job.updated_at).is_some_and(|started| {
-                now_epoch_secs.saturating_sub(started) < SUBTITLE_JOB_STALE_PROCESSING_SECS
-            });
-            !fresh
+        SubtitleJobStatus::Processing | SubtitleJobStatus::Queued | SubtitleJobStatus::Ready => {
+            false
         }
-        SubtitleJobStatus::Queued | SubtitleJobStatus::Ready => false,
     }
+}
+
+/// Apply a transcript status webhook to a persisted `SubtitleJob`. Returns
+/// `true` if `job` was modified and should be saved.
+///
+/// Capacity backpressure (`transcription_queue_full`) is scoped strictly to the
+/// matching tracked `Processing` job (`parsed.job_id == Some(job.job_id)`) so
+/// jobless playback rejections cannot refund genuine failures on an unrelated
+/// subtitle job, and never overwrites a `Ready` job.
+fn apply_transcript_webhook_to_subtitle_job(
+    job: &mut SubtitleJob,
+    sha256: &str,
+    parsed: &ParsedTranscriptStatusWebhook,
+) -> bool {
+    if matches!(parsed.status, TranscriptStatus::Failed)
+        && is_transcript_backpressure_error(parsed.error_code.as_deref())
+    {
+        if job.status != SubtitleJobStatus::Processing
+            || parsed.job_id.as_deref() != Some(job.job_id.as_str())
+        {
+            return false;
+        }
+    }
+
+    job.updated_at = current_timestamp();
+    match parsed.status {
+        TranscriptStatus::Pending => {
+            job.status = SubtitleJobStatus::Queued;
+        }
+        TranscriptStatus::Processing => {
+            job.status = SubtitleJobStatus::Processing;
+        }
+        TranscriptStatus::Complete => {
+            job.status = SubtitleJobStatus::Ready;
+            if job.text_track_url.is_none() {
+                job.text_track_url = Some(format!("https://media.divine.video/{}.vtt", sha256));
+            }
+            if let Some(lang) = parsed.language.clone() {
+                job.language = Some(lang);
+            }
+            if let Some(ms) = parsed.duration_ms {
+                job.duration_ms = Some(ms);
+            }
+            if let Some(cues) = parsed.cue_count {
+                job.cue_count = Some(cues);
+            }
+            job.next_retry_at_unix = None;
+            job.error_code = None;
+            job.error_message = None;
+        }
+        TranscriptStatus::Failed => {
+            apply_subtitle_job_failure(
+                job,
+                parsed.error_code.clone(),
+                parsed.error_message.clone(),
+            );
+        }
+    }
+    true
 }
 
 fn apply_subtitle_job_failure(
@@ -2558,8 +2638,12 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
 
     if !create_req.force {
         if let Some(mut existing) = get_subtitle_job_by_hash(&hash)? {
-            if subtitle_job_should_redispatch(&existing, unix_timestamp_secs()) {
+            let now = unix_timestamp_secs();
+            let reconciled = reconcile_stale_processing_subtitle_job(&mut existing, now);
+            if subtitle_job_should_redispatch(&existing, now) {
                 let _ = dispatch_subtitle_job(&mut existing, &metadata.owner);
+            } else if reconciled {
+                let _ = put_subtitle_job(&existing);
             }
             let mut resp = json_response(StatusCode::OK, &existing);
             add_cors_headers(&mut resp);
@@ -2648,8 +2732,12 @@ fn handle_get_subtitle_job(path: &str) -> Result<Response> {
         return Err(BlossomError::BadRequest("Missing job_id".into()));
     }
 
-    let job = get_subtitle_job(job_id)?
+    let mut job = get_subtitle_job(job_id)?
         .ok_or_else(|| BlossomError::NotFound("Subtitle job not found".into()))?;
+
+    if reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs()) {
+        let _ = put_subtitle_job(&job);
+    }
 
     let mut resp = json_response(StatusCode::OK, &job);
     add_cors_headers(&mut resp);
@@ -8542,43 +8630,10 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             };
 
             if let Some(mut job) = updated_job.take() {
-                job.updated_at = current_timestamp();
-                match parsed.status {
-                    TranscriptStatus::Pending => {
-                        job.status = SubtitleJobStatus::Queued;
-                    }
-                    TranscriptStatus::Processing => {
-                        job.status = SubtitleJobStatus::Processing;
-                    }
-                    TranscriptStatus::Complete => {
-                        job.status = SubtitleJobStatus::Ready;
-                        if job.text_track_url.is_none() {
-                            job.text_track_url =
-                                Some(format!("https://media.divine.video/{}.vtt", sha256));
-                        }
-                        if let Some(lang) = parsed.language.clone() {
-                            job.language = Some(lang);
-                        }
-                        if let Some(ms) = parsed.duration_ms {
-                            job.duration_ms = Some(ms);
-                        }
-                        if let Some(cues) = parsed.cue_count {
-                            job.cue_count = Some(cues);
-                        }
-                        job.next_retry_at_unix = None;
-                        job.error_code = None;
-                        job.error_message = None;
-                    }
-                    TranscriptStatus::Failed => {
-                        apply_subtitle_job_failure(
-                            &mut job,
-                            parsed.error_code.clone(),
-                            parsed.error_message.clone(),
-                        );
-                    }
+                if apply_transcript_webhook_to_subtitle_job(&mut job, sha256, &parsed) {
+                    set_subtitle_job_id_for_hash(sha256, &job.job_id)?;
+                    put_subtitle_job(&job)?;
                 }
-                set_subtitle_job_id_for_hash(sha256, &job.job_id)?;
-                put_subtitle_job(&job)?;
             }
 
             // Purge VCL cache on transcript completion so cached 202s are evicted
@@ -11637,12 +11692,14 @@ mod derived_origin_provenance_tests {
 #[cfg(test)]
 mod transcoder_origin_tests {
     use super::{
-        apply_subtitle_job_failure, decide_transcript_fetch_action,
-        is_transcript_backpressure_error, resolve_transcoder_origin,
-        subtitle_job_should_redispatch, SubtitleJob, SubtitleJobStatus, TranscriptFetchAction,
-        TranscriptStatus, CLOUD_RUN_TRANSCODER_HOST, HETZNER_TRANSCODE_ADMISSION_BACKEND,
-        HETZNER_TRANSCODE_ADMISSION_HOST, SUBTITLE_JOB_STALE_PROCESSING_SECS,
-        SUBTITLE_MAX_ATTEMPTS, TRANSCODER_BACKEND, TRANSCRIPT_BACKPRESSURE_ERROR_CODE,
+        apply_subtitle_job_failure, apply_transcript_webhook_to_subtitle_job,
+        decide_transcript_fetch_action, is_transcript_backpressure_error,
+        reconcile_stale_processing_subtitle_job, resolve_transcoder_origin,
+        subtitle_job_should_redispatch, ParsedTranscriptStatusWebhook, SubtitleJob,
+        SubtitleJobStatus, TranscriptFetchAction, TranscriptStatus, CLOUD_RUN_TRANSCODER_HOST,
+        HETZNER_TRANSCODE_ADMISSION_BACKEND, HETZNER_TRANSCODE_ADMISSION_HOST,
+        SUBTITLE_JOB_STALE_PROCESSING_SECS, SUBTITLE_MAX_ATTEMPTS, TRANSCODER_BACKEND,
+        TRANSCRIPT_BACKPRESSURE_ERROR_CODE,
     };
 
     #[test]
@@ -11698,20 +11755,82 @@ mod transcoder_origin_tests {
             TranscriptFetchAction::Trigger { .. }
         ));
 
-        // Stale Processing recovery (e.g. if both queue and notification pools
-        // were saturated): fresh Processing does not redispatch, stale >= 900s does.
+        // Repeated lost rejection callbacks through max_attempts: even when
+        // attempt_count == max_attempts in Processing, stale reconciliation
+        // (>900s) transitions to retryable Failed for both pollers and creators.
         let started_epoch = super::transcript_attempt_epoch_secs("2026-12-28T00:00:00Z").unwrap();
         job.status = SubtitleJobStatus::Processing;
-        job.attempt_count = 1;
+        job.attempt_count = SUBTITLE_MAX_ATTEMPTS;
         job.updated_at = "2026-12-28T00:00:00Z".to_string();
-        assert!(!subtitle_job_should_redispatch(
-            &job,
+        assert!(!reconcile_stale_processing_subtitle_job(
+            &mut job,
             started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS - 1
         ));
+        assert!(reconcile_stale_processing_subtitle_job(
+            &mut job,
+            started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS
+        ));
+        assert_eq!(job.status, SubtitleJobStatus::Failed);
+        assert_eq!(job.attempt_count, SUBTITLE_MAX_ATTEMPTS - 1);
         assert!(subtitle_job_should_redispatch(
             &job,
             started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS
         ));
+
+        // Jobless playback queue-full rejection must NOT refund genuine failure
+        // count on an existing subtitle job.
+        let hash = "a".repeat(64);
+        let mut genuine_failed = job.clone();
+        genuine_failed.status = SubtitleJobStatus::Failed;
+        genuine_failed.attempt_count = 2;
+        genuine_failed.error_code = Some("provider_error".to_string());
+        let jobless_backpressure = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: None,
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            retry_after_epoch_secs: Some(1_800_000_005),
+            error_code: Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE.to_string()),
+            error_message: Some("transcription queue full".to_string()),
+            terminal: false,
+            generation: Some(10),
+            malformed_generation: false,
+        };
+        assert!(!apply_transcript_webhook_to_subtitle_job(
+            &mut genuine_failed,
+            &hash,
+            &jobless_backpressure
+        ));
+        assert_eq!(genuine_failed.attempt_count, 2);
+        assert_eq!(genuine_failed.error_code.as_deref(), Some("provider_error"));
+
+        // Matching tracked Processing job DOES get refunded cleanly.
+        let mut tracked_processing = job.clone();
+        tracked_processing.status = SubtitleJobStatus::Processing;
+        tracked_processing.attempt_count = 2;
+        let matching_backpressure = ParsedTranscriptStatusWebhook {
+            job_id: Some("sub_test".to_string()),
+            ..jobless_backpressure.clone()
+        };
+        assert!(apply_transcript_webhook_to_subtitle_job(
+            &mut tracked_processing,
+            &hash,
+            &matching_backpressure
+        ));
+        assert_eq!(tracked_processing.status, SubtitleJobStatus::Failed);
+        assert_eq!(tracked_processing.attempt_count, 1);
+
+        // Ready job is never overwritten by backpressure.
+        let mut ready_job = job;
+        ready_job.status = SubtitleJobStatus::Ready;
+        assert!(!apply_transcript_webhook_to_subtitle_job(
+            &mut ready_job,
+            &hash,
+            &matching_backpressure
+        ));
+        assert_eq!(ready_job.status, SubtitleJobStatus::Ready);
     }
 
     #[test]

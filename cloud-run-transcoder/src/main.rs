@@ -1197,6 +1197,30 @@ async fn notify_queue_rejection_if_unclaimed(
     true
 }
 
+/// Establish that neither an active lock/cooldown nor a published VTT exists
+/// before authorizing a queue-rejection failure callback.
+///
+/// Order matters: every worker uploads `main.vtt` **before** deleting `.lock`.
+/// Checking the lock **first** and re-checking VTT existence **after** lock
+/// absence closes the TOCTOU window where an overlapping worker publishes VTT
+/// and releases its lock between reads. Any lookup error fails safe (`false`).
+async fn is_queue_rejection_unclaimed<LockF, LockFut, VttF, VttFut>(
+    check_lock_active: LockF,
+    check_vtt_exists: VttF,
+) -> bool
+where
+    LockF: FnOnce() -> LockFut,
+    LockFut: std::future::Future<Output = Result<bool>>,
+    VttF: FnOnce() -> VttFut,
+    VttFut: std::future::Future<Output = Result<bool>>,
+{
+    match check_lock_active().await {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return false,
+    }
+    matches!(check_vtt_exists().await, Ok(false))
+}
+
 fn spawn_queue_rejection_recovery(
     state: Arc<AppState>,
     request: &TranscodeRequest,
@@ -1221,53 +1245,60 @@ fn spawn_queue_rejection_recovery(
     tokio::spawn(async move {
         let _notify_permit = notify_permit;
         let vtt_path = format!("{hash}/vtt/main.vtt");
-        let has_existing_transcript = match state.media_storage.stat(&vtt_path).await {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(error) => {
-                // Fail safe: if we cannot verify the transcript is absent, do
-                // not risk overwriting a completed status with `failed`.
-                warn!(
-                    "Skipping queue-rejection status callback for {}: stat failed: {error:#}",
-                    hash
-                );
-                return;
-            }
-        };
         let now_epoch_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let active_lock_or_cooldown =
-            match fetch_transcript_lock_strict(&state.gcs_client, &state.config.gcs_bucket, &hash)
+        let unclaimed = is_queue_rejection_unclaimed(
+            || async {
+                match fetch_transcript_lock_strict(
+                    &state.gcs_client,
+                    &state.config.gcs_bucket,
+                    &hash,
+                )
                 .await
-            {
-                Ok(Some((lock_state, _))) => matches!(
-                    decide_transcript_lock_action(now_epoch_secs, Some(&lock_state), 900),
-                    TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
-                ),
-                Ok(None) => false,
-                Err(error) => {
-                    // Fail safe: a transient GCS error does not prove the lock
-                    // is absent, so never emit a newer-generation `failed`
-                    // callback that could clobber an active concurrent attempt.
-                    warn!(
-                        "Skipping queue-rejection status callback for {}: lock read failed: {error:#}",
-                        hash
-                    );
-                    return;
+                {
+                    Ok(Some((lock_state, _))) => Ok(matches!(
+                        decide_transcript_lock_action(now_epoch_secs, Some(&lock_state), 900),
+                        TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
+                    )),
+                    Ok(None) => Ok(false),
+                    Err(error) => {
+                        warn!(
+                            "Skipping queue-rejection status callback for {}: lock read failed: {error:#}",
+                            hash
+                        );
+                        Err(error)
+                    }
                 }
-            };
-        let _ = notify_queue_rejection_if_unclaimed(
-            &state.config,
-            &hash,
-            job_id.as_deref(),
-            lang.as_deref(),
-            attempt_generation,
-            has_existing_transcript,
-            active_lock_or_cooldown,
+            },
+            || async {
+                match state.media_storage.stat(&vtt_path).await {
+                    Ok(Some(_)) => Ok(true),
+                    Ok(None) => Ok(false),
+                    Err(error) => {
+                        warn!(
+                            "Skipping queue-rejection status callback for {}: stat failed: {error:#}",
+                            hash
+                        );
+                        Err(error)
+                    }
+                }
+            },
         )
         .await;
+        if unclaimed {
+            let _ = notify_queue_rejection_if_unclaimed(
+                &state.config,
+                &hash,
+                job_id.as_deref(),
+                lang.as_deref(),
+                attempt_generation,
+                false,
+                false,
+            )
+            .await;
+        }
     });
 }
 
@@ -5764,7 +5795,7 @@ mod tests {
         enqueue_status_task_request_with_retry, ensure_transcribe_audio_size,
         gcs_error_is_not_found, gcp_provider_response_outcome, identity_token_cache_for_audience,
         is_empty_transcript_normalize_error, is_implausible_text_density, is_loop_hallucination,
-        is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
+        is_queue_rejection_unclaimed, is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
         normalize_transcript_to_vtt, normalize_whisper_language_hint,
         notify_queue_rejection_if_unclaimed, parakeet_request_url,
         parse_audio_analysis_output, parse_metadata_access_token, parse_provider_status,
@@ -7531,6 +7562,48 @@ mod tests {
                 "HTTP {transient_code} must not be treated as confirmed lock absence"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_checks_lock_before_vtt_and_blocks_overlapping_completion() {
+        use std::sync::atomic::AtomicBool;
+
+        // Overlapping worker publishes VTT before deleting lock: once lock read
+        // observes absence (false), the subsequent VTT stat sees the published
+        // VTT (true) and suppresses the failure callback.
+        let vtt_published = Arc::new(AtomicBool::new(false));
+        let vtt_pub_lock = Arc::clone(&vtt_published);
+        let vtt_pub_stat = Arc::clone(&vtt_published);
+        let unclaimed = is_queue_rejection_unclaimed(
+            || async move {
+                // Worker publishes VTT and releases lock right before lock read finishes.
+                vtt_pub_lock.store(true, Ordering::SeqCst);
+                Ok(false)
+            },
+            || async move { Ok(vtt_pub_stat.load(Ordering::SeqCst)) },
+        )
+        .await;
+        assert!(
+            !unclaimed,
+            "published VTT must block queue-rejection failure callback"
+        );
+
+        // Transient lock error fails safe without consulting VTT.
+        let vtt_called = Arc::new(AtomicBool::new(false));
+        let vtt_called_clone = Arc::clone(&vtt_called);
+        let unclaimed_err = is_queue_rejection_unclaimed(
+            || async { Err(anyhow::anyhow!("GCS 503")) },
+            || async move {
+                vtt_called_clone.store(true, Ordering::SeqCst);
+                Ok(false)
+            },
+        )
+        .await;
+        assert!(!unclaimed_err);
+        assert!(!vtt_called.load(Ordering::SeqCst));
+
+        // Confirmed lock absence + confirmed VTT absence -> authorizes callback.
+        assert!(is_queue_rejection_unclaimed(|| async { Ok(false) }, || async { Ok(false) }).await);
     }
 
     // ---- loop-hallucination guard tests ----

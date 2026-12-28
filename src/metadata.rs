@@ -4977,6 +4977,15 @@ pub fn update_transcript_status(
         return Ok(outcome);
     }
 
+    if matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && update.error_code.as_deref() == Some("transcription_queue_full")
+        && metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+    {
+        // Capacity backpressure from a rejected duplicate must never downgrade
+        // an already-completed transcript back to Failed.
+        return Ok(StatusUpdateOutcome::Applied);
+    }
+
     metadata.transcript_status = Some(status);
     match status {
         crate::blossom::TranscriptStatus::Failed => {
