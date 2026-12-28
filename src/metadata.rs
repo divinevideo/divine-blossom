@@ -5107,6 +5107,16 @@ fn update_transcript_status_with_io(
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<Option<StatusUpdateOutcome>, String> {
+    update_transcript_status_with_io_and_observed(status, update, lookup, write)
+        .map(|opt| opt.map(|(outcome, _)| outcome))
+}
+
+pub(crate) fn update_transcript_status_with_io_and_observed(
+    status: crate::blossom::TranscriptStatus,
+    update: &TranscriptMetadataUpdate,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<Option<(StatusUpdateOutcome, BlobMetadata)>, String> {
     update_json_conditionally_with_io(
         8,
         "blob metadata",
@@ -5115,11 +5125,12 @@ fn update_transcript_status_with_io(
                 return Ok(ConditionalJsonMutation::Complete(None));
             };
             if let Some(outcome) = apply_transcript_status_mutation(&mut metadata, status, update) {
-                return Ok(ConditionalJsonMutation::Complete(Some(outcome)));
+                return Ok(ConditionalJsonMutation::Complete(Some((outcome, metadata))));
             }
+            let committed = metadata.clone();
             Ok(ConditionalJsonMutation::Write {
                 value: Some(metadata),
-                result: Some(StatusUpdateOutcome::Applied),
+                result: Some((StatusUpdateOutcome::Applied, committed)),
                 time_to_live: None,
             })
         },
@@ -5128,25 +5139,35 @@ fn update_transcript_status_with_io(
     )
 }
 
-pub fn update_transcript_status(
+pub fn update_transcript_status_with_observed(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
     update: TranscriptMetadataUpdate,
-) -> Result<StatusUpdateOutcome> {
+) -> Result<(StatusUpdateOutcome, BlobMetadata)> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
-    let outcome = with_json_store_io(
+    let (outcome, observed) = with_json_store_io(
         &key,
         "blob metadata",
         JsonRead::EdgeFirst,
         Some("transcript_status"),
         None,
-        |lookup, write, _| update_transcript_status_with_io(status, &update, lookup, write),
+        |lookup, write, _| {
+            update_transcript_status_with_io_and_observed(status, &update, lookup, write)
+        },
     )?
     .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     if outcome == StatusUpdateOutcome::Applied {
         invalidate_metadata_cache(hash);
     }
-    Ok(outcome)
+    Ok((outcome, observed))
+}
+
+pub fn update_transcript_status(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+) -> Result<StatusUpdateOutcome> {
+    update_transcript_status_with_observed(hash, status, update).map(|(outcome, _)| outcome)
 }
 
 /// Conditionally mutate a persisted subtitle job using KV generation CAS so
@@ -5160,6 +5181,27 @@ where
         &key,
         "subtitle job",
         JsonRead::EdgeFirst,
+        None,
+        None,
+        |lookup, write, _| update_subtitle_job_with_io(mutate, lookup, write),
+    )
+}
+
+/// Conditionally mutate a persisted subtitle job using origin-preferred reads
+/// (when KV origin is configured) so a webhook for a newly created `job_id`
+/// cannot mistake an unpropagated edge miss for a nonexistent job.
+pub fn update_subtitle_job_conditionally_origin_preferred<R, F>(
+    job_id: &str,
+    mutate: F,
+) -> Result<Option<R>>
+where
+    F: FnMut(&mut SubtitleJob) -> Option<R>,
+{
+    let key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
+    with_json_store_io(
+        &key,
+        "subtitle job",
+        JsonRead::OriginPreferred,
         None,
         None,
         |lookup, write, _| update_subtitle_job_with_io(mutate, lookup, write),
@@ -6599,22 +6641,24 @@ mod tests {
         assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
         assert_eq!(state.borrow().0.transcript_generation, Some(50));
 
-        // Step 2: Delayed Processing callback (gen 100) arrives after lease_expired ->
-        // MUST be deferred and MUST preserve the active retry fence!
+        // Step 2: Delayed Processing AND Pending callbacks (gen 100) arriving after
+        // lease_expired MUST be deferred and MUST preserve the active retry fence!
         let delayed_processing = super::TranscriptMetadataUpdate {
             generation: Some(100),
             require_generation_after_versioned: true,
             now_epoch_secs: Some(now + 1),
             ..Default::default()
         };
-        assert_eq!(
-            apply(TranscriptStatus::Processing, &delayed_processing),
-            Some(StatusUpdateOutcome::DeferredActiveRetryFence {
-                retry_after: fence_until,
-            })
-        );
-        assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Failed));
-        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+        for status in [TranscriptStatus::Processing, TranscriptStatus::Pending] {
+            assert_eq!(
+                apply(status, &delayed_processing),
+                Some(StatusUpdateOutcome::DeferredActiveRetryFence {
+                    retry_after: fence_until,
+                })
+            );
+            assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Failed));
+            assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+        }
 
         // Step 3: Concurrent ordinary dispatch Processing (no generation) also reloads
         // the newly fenced record inside CAS and returns DeferredActiveRetryFence!
@@ -6675,6 +6719,55 @@ mod tests {
         assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(state.borrow().0.transcript_retry_after, None);
         assert_eq!(state.borrow().0.transcript_generation, Some(104));
+    }
+
+    #[test]
+    fn duplicate_completion_cas_returns_authoritative_origin_record_after_stale_edge_conflict() {
+        use crate::blossom::TranscriptStatus;
+
+        let mut stale_edge = status_fixture();
+        stale_edge.transcript_status = Some(TranscriptStatus::Processing);
+        stale_edge.transcript_generation = Some(100);
+
+        let mut origin_complete = stale_edge.clone();
+        origin_complete.transcript_status = Some(TranscriptStatus::Complete);
+        origin_complete.transcript_generation = Some(101);
+
+        let mut reads = vec![
+            Some((serde_json::to_string(&Some(stale_edge)).unwrap(), 1u64)),
+            Some((serde_json::to_string(&Some(origin_complete)).unwrap(), 2u64)),
+        ]
+        .into_iter();
+        let mut writes = 0usize;
+        let complete_redelivery = super::TranscriptMetadataUpdate {
+            generation: Some(101),
+            require_generation_after_versioned: true,
+            ..Default::default()
+        };
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &complete_redelivery,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, generation, _| {
+                writes += 1;
+                assert_eq!(generation, Some(1));
+                // Edge copy gen 1 conflicts with origin gen 2.
+                Ok(false)
+            },
+        )
+        .unwrap()
+        .expect("must return DuplicateGeneration with authoritative origin snapshot");
+
+        assert_eq!(writes, 1);
+        assert_eq!(
+            outcome,
+            StatusUpdateOutcome::DuplicateGeneration {
+                incoming: Some(101),
+                stored: Some(101),
+            }
+        );
+        assert_eq!(observed.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(observed.transcript_generation, Some(101));
     }
 
     // Run the production status transaction against a real generation-fenced
