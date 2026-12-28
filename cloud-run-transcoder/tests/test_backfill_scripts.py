@@ -688,6 +688,37 @@ global.fetch = async (url) => {{
             self.assertEqual(decoy_srv.requests, [])
             self.assertEqual(len(approved_srv.requests), 1)
 
+    def test_admin_dashboard_retrigger_transcript_distinguishes_202_and_200_retry_time(self):
+        admin_rs = (REPO_ROOT / "src/admin.rs").read_text(encoding="utf-8")
+        start = admin_rs.index("async function retriggerTranscript(hash)")
+        end = admin_rs.index("async function showUserBlobs(", start)
+        fn_src = admin_rs[start:end]
+
+        node_harness = f"""
+const messages = [];
+const replies = [
+    {{ status: 202, ok: true, json: async () => ({{ status: 'processing' }}) }},
+    {{ status: 200, ok: true, json: async () => ({{ status: 'failed', next_retry_at_unix: 1800000300 }}) }},
+];
+function authHeaders() {{ return {{}}; }}
+function setTranscriptBackfillStatus(msg) {{ messages.push(msg); }}
+async function showBlobDetail() {{}}
+function showError(msg) {{ throw new Error('unexpected error: ' + msg); }}
+global.fetch = async () => replies.shift();
+{fn_src}
+(async () => {{
+    await retriggerTranscript('{"a" * 64}');
+    await retriggerTranscript('{"b" * 64}');
+    console.log(JSON.stringify(messages));
+}})();
+"""
+        proc = subprocess.run(["node", "-e", node_harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        messages = json.loads(proc.stdout.strip())
+        self.assertEqual(len(messages), 2)
+        self.assertIn("Queued transcript regeneration for aaaaaaaaaaaa...", messages[0])
+        self.assertIn("Transcript regeneration deferred for bbbbbbbbbbbb...: status=failed (retry after ", messages[1])
+
 
 if __name__ == "__main__":
     unittest.main()

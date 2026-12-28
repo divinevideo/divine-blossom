@@ -22004,6 +22004,155 @@ mod transcoder_origin_tests {
         );
         assert_eq!(g2c_kv.borrow().1, 76);
 
+        // G2d: Uncommitted ambiguous claim at gen 70 -> immediate fence fails
+        // transiently (`.g70` token) -> an UNRELATED metadata update (e.g.
+        // `dim` enrichment) advances KV 70 -> 71 while preserving `Pending` ->
+        // startup recovery encounters a CAS conflict on attempt 1 (unrelated
+        // update 71 -> 72), reloads gen 72 preserving the live metadata, and
+        // succeeds via `if_generation_match(72)` without stalling!
+        // Also verify that if the ambiguous claim ACTUALLY committed (gen 71
+        // has `Processing(claim)` while attempt 1 read stale gen 70), the
+        // conflicting confirmation write reloads gen 71 and relinquishes
+        // `Processing(claim)` cleanly.
+        let g2d_claim = "disp_1800000200606_0_107_7777777777777777";
+        let mut g2d_enriched = pre_claim_g.clone();
+        g2d_enriched.dim = Some("1080x1920".to_string());
+        let g2d_kv = std::cell::RefCell::new((
+            serde_json::to_string(&g2d_enriched).unwrap(),
+            71u64,
+        ));
+        let g2d_conflict_once = std::cell::Cell::new(true);
+        let g2d_token = format!("{g2d_claim}.g70");
+        let (g2d_id, g2d_gen) =
+            super::parse_admin_backfill_recovery_token(&g2d_token).expect("valid token");
+        assert_eq!(g2d_id, g2d_claim);
+        assert_eq!(g2d_gen, Some(70));
+        let g2d_startup = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 1000,
+                g2d_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                g2d_gen,
+                || {
+                    let s = g2d_kv.borrow();
+                    Ok((
+                        crate::metadata::RecoveryReadSource::Origin,
+                        Some((s.0.clone(), s.1)),
+                    ))
+                },
+                |json, expected_gen, _| {
+                    let mut s = g2d_kv.borrow_mut();
+                    if g2d_conflict_once.replace(false) {
+                        // Another unrelated metadata update races during
+                        // confirmation, bumping 71 -> 72 with updated `dim`.
+                        let mut live: crate::blossom::BlobMetadata =
+                            serde_json::from_str(&s.0).unwrap();
+                        live.dim = Some("1920x1080".to_string());
+                        s.0 = serde_json::to_string(&live).unwrap();
+                        s.1 += 1;
+                        return Ok(false);
+                    }
+                    if expected_gen != Some(s.1) {
+                        return Ok(false);
+                    }
+                    s.0 = json;
+                    s.1 += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        match g2d_startup {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Pending));
+                assert_eq!(obs.dim.as_deref(), Some("1920x1080"));
+                assert_eq!(
+                    obs.transcript_compensated_claim_id.as_deref(),
+                    Some(g2d_claim)
+                );
+            }
+            other => panic!(
+                "unrelated KV update + conflict during startup recovery must confirm and preserve live metadata, got {other:?}"
+            ),
+        }
+        assert_eq!(g2d_kv.borrow().1, 73);
+
+        // Stale gen-70 read when the ambiguous claim ACTUALLY committed at
+        // gen 71: confirmation `if_generation_match(70)` conflicts, loop
+        // reloads gen 71 (`Processing(g2e_claim)`), and exact-owner
+        // relinquishment transitions it to `Pending`!
+        let g2e_claim = "disp_1800000200607_0_108_8888888888888888";
+        let mut g2e_committed = pre_claim_g.clone();
+        g2e_committed.transcript_status = Some(TranscriptStatus::Processing);
+        g2e_committed.transcript_last_attempt_at =
+            Some(crate::admin_sweep::format_unix_seconds_iso(now_case_c));
+        g2e_committed.transcript_dispatch_claim_id = Some(g2e_claim.to_string());
+        let g2e_kv = std::cell::RefCell::new((
+            serde_json::to_string(&g2e_committed).unwrap(),
+            71u64,
+        ));
+        let g2e_reads = std::cell::Cell::new(0usize);
+        let g2e_startup = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 10,
+                g2e_claim.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                Some(70),
+                || {
+                    let idx = g2e_reads.get();
+                    g2e_reads.set(idx + 1);
+                    if idx == 0 {
+                        // First read returns stale pre-claim gen 70.
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((pre_claim_g_json.clone(), 70)),
+                        ))
+                    } else {
+                        let s = g2e_kv.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    }
+                },
+                |json, expected_gen, _| {
+                    let mut s = g2e_kv.borrow_mut();
+                    if expected_gen != Some(s.1) {
+                        return Ok(false);
+                    }
+                    s.0 = json;
+                    s.1 += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        match g2e_startup {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Pending));
+                assert_eq!(obs.transcript_dispatch_claim_id, None);
+                assert_eq!(
+                    obs.transcript_compensated_claim_id.as_deref(),
+                    Some(g2e_claim)
+                );
+            }
+            other => panic!(
+                "stale gen-70 read on committed claim must conflict and relinquish gen 71, got {other:?}"
+            ),
+        }
+        assert_eq!(g2e_reads.get(), 2);
+        assert_eq!(g2e_kv.borrow().1, 72);
+
         // G3: Ambiguous claim where a concurrent worker already completed the
         // blob at a post-claim generation (gen 80 != attempted gen 79) -> never
         // dispatches, zero writes, preserves Complete.

@@ -2517,8 +2517,9 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                     setTranscriptBackfillStatus(`Queued transcript regeneration for ${hash.substring(0, 12)}...`);
                 } else {
                     const statusLabel = data.status || 'deferred';
-                    const retrySuffix = data.retry_after_epoch_secs
-                        ? ` (retry after ${new Date(data.retry_after_epoch_secs * 1000).toLocaleString()})`
+                    const retryEpoch = data.next_retry_at_unix;
+                    const retrySuffix = retryEpoch
+                        ? ` (retry after ${new Date(retryEpoch * 1000).toLocaleString()})`
                         : '';
                     setTranscriptBackfillStatus(
                         `Transcript regeneration deferred for ${hash.substring(0, 12)}...: status=${statusLabel}${retrySuffix}`
