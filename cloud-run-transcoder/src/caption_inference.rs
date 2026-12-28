@@ -55,7 +55,38 @@ pub(super) async fn reserve(state: &AppState, limit: u32, day: u64) -> bool {
         .is_ok()
 }
 
-pub(super) fn valid_transcription(raw: &str) -> bool {
+pub(super) fn comparison_text(provider: &str, raw: &str) -> Option<String> {
+    if provider == "google_stt_v2" {
+        return transcription_google_stt_v2::parse_response_to_parsed_vtt(raw, 0)
+            .ok()
+            .map(|(v, _)| v.text);
+    }
+    match normalize_transcript_to_vtt(raw) {
+        Ok(v) => Some(v.text),
+        Err(e) if is_empty_transcript_normalize_error(&e) => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+pub(super) fn valid_flash_transcription(raw: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Flash {
+        language: String,
+        sound_event: String,
+        segments: Vec<serde_json::Value>,
+    }
+    let Ok(flash) = serde_json::from_str::<Flash>(raw) else {
+        return false;
+    };
+    let consistent = match flash.sound_event.as_str() {
+        "none" => !flash.segments.is_empty(),
+        "music" | "applause" | "crowd" | "ambient" | "silence" => flash.segments.is_empty(),
+        _ => false,
+    };
+    consistent && !flash.language.trim().is_empty() && valid_transcription(raw)
+}
+
+fn valid_transcription(raw: &str) -> bool {
     #[derive(Deserialize)]
     struct Transcript {
         segments: Vec<Segment>,
@@ -113,6 +144,38 @@ mod tests {
                 Config::from_lookup(|k| (k == "GEMINI_FALLBACK_DAILY_LIMIT").then(|| raw.into()));
             assert_eq!(cfg.gemini_fallback_daily_limit, expected);
         }
+    }
+
+    #[test]
+    fn shadow_handles_stt_v2_and_empty_local_transcripts() {
+        let raw = r#"{"results":[{"alternatives":[{"transcript":"hello"}]}]}"#;
+        assert_eq!(
+            comparison_text("google_stt_v2", raw).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            comparison_text("local", r#"{"segments":[]}"#).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn flash_requires_classification_even_when_no_speech_was_detected() {
+        for invalid in [
+            r#"{"segments":[]}"#,
+            r#"{"language":"","sound_event":"music","segments":[]}"#,
+            r#"{"language":"en","sound_event":"none","segments":[]}"#,
+            r#"{"language":"und","sound_event":"other","segments":[]}"#,
+            r#"{"language":"en","sound_event":"ambient","segments":[{"start":0,"end":1,"text":"Hi"}]}"#,
+        ] {
+            assert!(!valid_flash_transcription(invalid));
+        }
+        assert!(valid_flash_transcription(
+            r#"{"language":"und","sound_event":"silence","segments":[]}"#
+        ));
+        assert!(valid_flash_transcription(
+            r#"{"language":"en","sound_event":"none","segments":[{"start":0,"end":1,"text":"Hi"}]}"#
+        ));
     }
 
     #[test]

@@ -3738,12 +3738,11 @@ async fn transcribe_with_fallback(
             )
         );
         let candidate = shadow.ok().and_then(Result::ok);
-        let comparison = |raw: &String| normalize_transcript_to_vtt(raw).ok().map(|v| v.text);
         let equal = result
             .as_ref()
             .ok()
-            .and_then(comparison)
-            .zip(candidate.as_ref().and_then(comparison))
+            .and_then(|raw| caption_inference::comparison_text(&primary, raw))
+            .zip(candidate.as_ref().and_then(|raw| caption_inference::comparison_text("local", raw)))
             .map(|(a, b)| a == b);
         info!(workload="transcription",shadow_valid=candidate.is_some(),exact_match=?equal,"Local ASR shadow");
         result
@@ -4397,9 +4396,9 @@ async fn transcribe_via_gemini(
         thinking_tokens=?usage["thoughtsTokenCount"].as_u64(),"Vertex transcription usage");
     let text = extract_gemini_response_text(&resp_json)
         .ok_or_else(|| parse_provider_status(None, None, "No text in Vertex AI response", false))?;
-    if (fallback || model.starts_with("gemini-2.5-flash"))
+    if (fallback || effective_gemini_thinking_budget(model, None) == Some(0))
         && (resp_json["candidates"][0]["finishReason"] != "STOP"
-            || !caption_inference::valid_transcription(&text))
+            || !caption_inference::valid_flash_transcription(&text))
     {
         return Err(parse_provider_status(
             Some(200),
