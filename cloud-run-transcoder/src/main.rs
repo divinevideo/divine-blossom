@@ -2584,6 +2584,24 @@ async fn acquire_provider_permit_within_lease(
 }
 
 #[derive(Debug)]
+struct AmbiguousPublishLeaseExpired(String);
+
+impl std::fmt::Display for AmbiguousPublishLeaseExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousPublishLeaseExpired {}
+
+fn should_release_transcript_lock_after_publish(result: &Result<TranscribeResponse>) -> bool {
+    !result
+        .as_ref()
+        .err()
+        .is_some_and(|err| err.downcast_ref::<AmbiguousPublishLeaseExpired>().is_some())
+}
+
+#[derive(Debug)]
 enum LeaseBoundedPublishError {
     LeaseExpired(String),
     Storage(anyhow::Error),
@@ -2740,7 +2758,15 @@ async fn process_transcribe(
     match cached {
         Ok(false) => {}
         result => {
-            if let Err(error) = delete_transcript_lock(
+            if matches!(result, Err(LeaseBoundedPublishError::LeaseExpired(_))) {
+                // Preserve lock exclusion for the remaining lease window (180s >
+                // CONTROL_TIMEOUT) so any ambiguous in-flight backup PUT settles
+                // before another worker can reclaim the lock.
+                warn!(
+                    "Preserving transcript cache lock for {} after backup-repair lease timeout",
+                    hash
+                );
+            } else if let Err(error) = delete_transcript_lock(
                 &state.gcs_client,
                 &state.config.gcs_bucket,
                 &transcript_lock,
@@ -2871,16 +2897,23 @@ async fn process_transcribe(
             Some(lock_publish_deadline),
         )
         .await;
-        if let Err(lock_error) = delete_transcript_lock(
-            &state.gcs_client,
-            &state.config.gcs_bucket,
-            &transcript_lock,
-        )
-        .await
-        {
+        if should_release_transcript_lock_after_publish(&result) {
+            if let Err(lock_error) = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to release transcript lock for {}: {}",
+                    hash, lock_error
+                );
+            }
+        } else {
             warn!(
-                "Failed to release transcript lock for {}: {}",
-                hash, lock_error
+                "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
+                hash
             );
         }
         return result;
@@ -2974,16 +3007,23 @@ async fn process_transcribe(
             Some(lock_publish_deadline),
         )
         .await;
-        if let Err(lock_error) = delete_transcript_lock(
-            &state.gcs_client,
-            &state.config.gcs_bucket,
-            &transcript_lock,
-        )
-        .await
-        {
+        if should_release_transcript_lock_after_publish(&result) {
+            if let Err(lock_error) = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to release transcript lock for {}: {}",
+                    hash, lock_error
+                );
+            }
+        } else {
             warn!(
-                "Failed to release transcript lock for {}: {}",
-                hash, lock_error
+                "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
+                hash
             );
         }
         return result;
@@ -3385,16 +3425,23 @@ async fn process_transcribe(
         Some(lock_publish_deadline),
     )
     .await;
-    if let Err(lock_error) = delete_transcript_lock(
-        &state.gcs_client,
-        &state.config.gcs_bucket,
-        &transcript_lock,
-    )
-    .await
-    {
+    if should_release_transcript_lock_after_publish(&result) {
+        if let Err(lock_error) = delete_transcript_lock(
+            &state.gcs_client,
+            &state.config.gcs_bucket,
+            &transcript_lock,
+        )
+        .await
+        {
+            warn!(
+                "Failed to release transcript lock for {}: {}",
+                hash, lock_error
+            );
+        }
+    } else {
         warn!(
-            "Failed to release transcript lock for {}: {}",
-            hash, lock_error
+            "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
+            hash
         );
     }
     result
@@ -5679,7 +5726,7 @@ async fn finalize_transcript(
                 "lock_lease_expired",
                 Some(5),
                 message.clone(),
-                anyhow!(message),
+                anyhow::Error::new(AmbiguousPublishLeaseExpired(message)),
             ),
             LeaseBoundedPublishError::Storage(e) => {
                 let message = e.to_string();
@@ -7985,30 +8032,96 @@ mod tests {
             "lease_started_at must be anchored before the slow 30ms lock write"
         );
 
-        // Worker A starts a slow publication whose backup step would run past its deadline.
+        // Worker A initiates a storage PUT whose remote side SURVIVES client
+        // future cancellation (modelling an already-accepted remote PUT).
+        // run_within_lock_publish_budget times out at publish_deadline; Worker A
+        // returns AmbiguousPublishLeaseExpired so should_release_transcript_lock_after_publish
+        // is FALSE and Worker A preserves its lock instead of deleting it!
         let vtts_for_a = Arc::clone(&committed_vtts);
+        let remote_put_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let remote_put_slot = Arc::clone(&remote_put_handle);
         let pub_err = super::run_within_lock_publish_budget(
             Some(lock_a.lease_started_at + Duration::from_millis(70)),
             "VTT upload and backup verification",
             async move {
-                // Slow primary + backup exceeds remaining budget -> must be cancelled.
+                // Spawn the remote server-side commit so it continues even after
+                // the client future is dropped by tokio::time::timeout.
+                let server_commit = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    vtts_for_a.lock().unwrap().push("worker_a_ambiguous_remote_put");
+                });
+                *remote_put_slot.lock().unwrap() = Some(server_commit);
+                // Client waits for response longer than remaining publish budget.
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                vtts_for_a.lock().unwrap().push("worker_a_expired_vtt");
                 Ok(())
             },
         )
         .await
         .expect_err("delayed publication must abort at publish deadline");
-        assert!(matches!(
-            pub_err,
-            super::LeaseBoundedPublishError::LeaseExpired(_)
-        ));
+        let finalize_err: anyhow::Error = match pub_err {
+            super::LeaseBoundedPublishError::LeaseExpired(msg) => {
+                anyhow::Error::new(super::AmbiguousPublishLeaseExpired(msg))
+            }
+            super::LeaseBoundedPublishError::Storage(e) => e,
+        };
         assert!(
-            committed_vtts.lock().unwrap().is_empty(),
-            "aborted Worker A must not commit delayed backup write"
+            !super::should_release_transcript_lock_after_publish(&Err(finalize_err)),
+            "ambiguous publication timeout must preserve the lock rather than deleting it"
+        );
+        // Lock remains held (gen 1) while Worker A's remote PUT is still settling.
+        assert_eq!(shared_lock.lock().unwrap().as_ref().map(|(_, g)| *g), Some(1));
+
+        // Worker B attempts acquisition DURING the remaining 180s lease window
+        // (at t = 721s < 900s) while Worker A's remote PUT is still in flight.
+        // Because Worker A preserved its lock, Worker B is FENCED OUT!
+        let fenced = {
+            let store_w = Arc::clone(&shared_lock);
+            let store_f = Arc::clone(&shared_lock);
+            let path = lock_path.clone();
+            super::acquire_transcript_lock_with_io(
+                &hash,
+                super::TRANSCRIPT_LOCK_LEASE_SECS,
+                1_800_000_000 + super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS + 1,
+                move |state, if_gen| {
+                    let store = Arc::clone(&store_w);
+                    let path = path.clone();
+                    async move {
+                        let guard = store.lock().unwrap();
+                        if if_gen == Some(0) && guard.is_some() {
+                            return Err(anyhow::anyhow!("GCS 412"));
+                        }
+                        Ok(super::TranscriptLockHandle {
+                            path,
+                            generation: 99,
+                            lease_started_at: Instant::now(),
+                        })
+                    }
+                },
+                move || {
+                    let store = Arc::clone(&store_f);
+                    async move { Ok(store.lock().unwrap().clone()) }
+                },
+                |_| async { panic!("must not delete active lock during remaining lease") },
+            )
+            .await
+            .unwrap()
+        };
+        assert!(
+            matches!(fenced, Err(super::TranscriptLockAction::AlreadyProcessing)),
+            "competing worker must be fenced out while ambiguous remote PUT settles"
         );
 
-        // Worker B arrives after the 900s lease expires and reclaims gen 1 -> gen 2.
+        // Worker A's surviving remote PUT finishes settling BEFORE t = 900s.
+        let handle = remote_put_handle.lock().unwrap().take().unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            *committed_vtts.lock().unwrap(),
+            vec!["worker_a_ambiguous_remote_put"]
+        );
+
+        // Only AFTER the 900s lease expires (and A's remote PUT has already settled)
+        // can Worker B reclaim gen 1 -> gen 2 and write the final authoritative VTT.
         let lock_b = {
             let store_w = Arc::clone(&shared_lock);
             let store_f = Arc::clone(&shared_lock);
@@ -8056,22 +8169,12 @@ mod tests {
             )
             .await
             .unwrap()
-            .expect("Worker B must reclaim stale lock gen 1")
+            .expect("Worker B must reclaim stale lock gen 1 after lease expires")
         };
         assert_eq!(lock_b.generation, 2);
 
-        // Worker A's late conditional lock delete (if_generation_match = 1) cannot delete gen 2.
-        {
-            let guard = shared_lock.lock().unwrap();
-            assert_ne!(
-                guard.as_ref().map(|(_, g)| *g),
-                Some(lock_a.generation),
-                "conditional delete for gen 1 must not match reclaimed gen 2"
-            );
-            assert_eq!(guard.as_ref().map(|(_, g)| *g), Some(2));
-        }
-
-        // Worker B publishes cleanly within its own publish budget.
+        // Worker B publishes cleanly after Worker A's remote PUT has already settled,
+        // so Worker B's authoritative VTT is strictly the final write.
         let vtts_for_b = Arc::clone(&committed_vtts);
         super::run_within_lock_publish_budget(
             Some(lock_b.lease_started_at + Duration::from_secs(5)),
@@ -8084,8 +8187,8 @@ mod tests {
         .await
         .expect("Worker B must publish within its lease");
         assert_eq!(
-            *committed_vtts.lock().unwrap(),
-            vec!["worker_b_authoritative_vtt"]
+            committed_vtts.lock().unwrap().last().copied(),
+            Some("worker_b_authoritative_vtt")
         );
     }
 

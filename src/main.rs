@@ -2542,19 +2542,31 @@ fn apply_transcript_webhook_to_subtitle_job(
         {
             return false;
         }
-    } else if job.status == SubtitleJobStatus::Ready
-        && matches!(
-            parsed.status,
-            TranscriptStatus::Pending | TranscriptStatus::Processing
-        )
-    {
-        // Backward-compatible protection for legacy Ready records without a
-        // persisted last_webhook_generation: delayed Pending/Processing
-        // callbacks must never regress Ready.
-        return false;
-    } else if job.status == SubtitleJobStatus::Ready && parsed.generation.is_none() {
-        // Unversioned callbacks must not regress an already-Ready job.
-        return false;
+    } else if matches!(
+        parsed.status,
+        TranscriptStatus::Pending | TranscriptStatus::Processing
+    ) {
+        // Pending/Processing callbacks are informational for an active dispatch:
+        // never reopen a Failed (including refunded) or Ready job, and require
+        // matching dispatch_token when persisted on an active Processing job.
+        if !matches!(
+            job.status,
+            SubtitleJobStatus::Queued | SubtitleJobStatus::Processing
+        ) || (job.dispatch_token.is_some()
+            && parsed.dispatch_token.as_deref() != job.dispatch_token.as_deref())
+        {
+            return false;
+        }
+    } else if job.status == SubtitleJobStatus::Ready {
+        // A single SubtitleJob ID is terminal once Ready (force: true creates a
+        // new job_id). Delayed Pending/Processing/Failed callbacks must never
+        // regress Ready — including generationless backfilled/legacy Ready jobs.
+        if !matches!(parsed.status, TranscriptStatus::Complete)
+            || parsed.generation.is_none()
+            || job.last_webhook_generation.is_none()
+        {
+            return false;
+        }
     }
 
     job.updated_at = current_timestamp();
@@ -2800,7 +2812,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             error_code: None,
             error_message: None,
             dispatch_token: None,
-            last_webhook_generation: None,
+            last_webhook_generation: metadata.transcript_generation,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -2951,7 +2963,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
             error_code: None,
             error_message: None,
             dispatch_token: None,
-            last_webhook_generation: None,
+            last_webhook_generation: metadata.transcript_generation,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -12405,6 +12417,32 @@ mod transcoder_origin_tests {
                     "duplicate delivery for {error_code} round {round} must be ignored"
                 );
                 assert_eq!(job.attempt_count, 1);
+
+                // Intervening delayed `processing` callback (gen 100) for the
+                // refunded dispatch must NOT reopen Failed -> Processing, and a
+                // subsequent duplicate non-authoritative callback must NOT
+                // double-refund the genuine prior failure.
+                let delayed_processing = ParsedTranscriptStatusWebhook {
+                    status: TranscriptStatus::Processing,
+                    error_code: None,
+                    error_message: None,
+                    retry_after_epoch_secs: None,
+                    generation: Some(100),
+                    ..callback.clone()
+                };
+                assert!(
+                    !apply_transcript_webhook_to_subtitle_job(&mut job, &hash, &delayed_processing),
+                    "delayed processing must not reopen refunded attempt for {error_code}"
+                );
+                assert_eq!(job.status, SubtitleJobStatus::Failed);
+                assert!(
+                    !apply_transcript_webhook_to_subtitle_job(&mut job, &hash, &callback),
+                    "duplicate {error_code} after delayed processing must not double-refund"
+                );
+                assert_eq!(
+                    job.attempt_count, 1,
+                    "genuine prior failure count must stay 1 across lease_expired -> delayed processing -> duplicate"
+                );
             }
         }
     }
@@ -12502,14 +12540,24 @@ mod transcoder_origin_tests {
             assert_eq!(writes, 0);
         }
 
-        // Backward-compatible legacy Ready job (last_webhook_generation == None)
-        // must also reject delayed Processing and unversioned Failed callbacks.
+        // Backward-compatible generationless Ready job (last_webhook_generation == None)
+        // must reject delayed Processing, unversioned Failed, AND versioned Failed
+        // callbacks (e.g. a delayed failure arriving after a generationless backfill).
         let mut legacy_ready = ready_job;
         legacy_ready.last_webhook_generation = None;
         assert!(!apply_transcript_webhook_to_subtitle_job(
             &mut legacy_ready,
             &hash,
             &delayed_processing
+        ));
+        let versioned_failed = ParsedTranscriptStatusWebhook {
+            generation: Some(999),
+            ..delayed_failed.clone()
+        };
+        assert!(!apply_transcript_webhook_to_subtitle_job(
+            &mut legacy_ready,
+            &hash,
+            &versioned_failed
         ));
         let unversioned_failed = ParsedTranscriptStatusWebhook {
             generation: None,
