@@ -499,3 +499,22 @@ originals return 503. Prefer renditions for large videos.
 A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
 origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
 provenance endpoint on the writer.
+
+### Public read cache
+
+The read origin sets a one-hour shared lifetime and a 15-second browser lifetime for canonical
+public binary responses. Both writer checks must allow public caching. Query strings, authorization,
+cookies, private responses, errors and fallbacks remain outside this shared cache. Overlapping
+public originals can share an in-flight verified storage read within one instance. Each request
+still checks policy twice and receives its own range. Completed reads leave the in-memory map
+immediately.
+
+Keep stale serving and error caching disabled. Purge all variants on revocation, including the
+shield. The parent hash is also emitted as a CDN tag for new fills. Retain prefix invalidation for
+older untagged entries. A failed purge can leave cached bytes available until expiry. Account for
+both shield and edge lifetime when selecting a revocation budget.
+
+Check an anonymous GET, a subsequent range beyond the browser lifetime and a thumbnail. Verify the
+cache timestamp remains unchanged on a hit. Confirm a denied object stays unavailable. To roll back,
+republish the previous read bundle and invalidate affected hash prefixes as needed. Changing headers
+alone does not shorten the lifetime of existing entries.

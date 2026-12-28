@@ -10,7 +10,7 @@ function fixture(
   statuses = [200, 200],
   body = "abc",
   missing: boolean | 200 | 416 = false,
-  cache = "public, max-age=86400",
+  cache: string | string[] = "public, max-age=86400",
   mime = "video/mp4",
 ) {
   const keys: string[] = [];
@@ -44,7 +44,7 @@ function fixture(
           "x-sha256": hash,
           "content-type": mime,
           "x-content-length": "3",
-          "cache-control": cache,
+          "cache-control": typeof cache === "string" ? cache : cache[checks - 1],
         },
       }),
     );
@@ -96,7 +96,7 @@ Deno.test("quality paths keep transport formats, no shared fallback, auth or que
     const r = await f.serve(request(suffix));
     eq(r.status, 200);
     eq(f.keys[0], hash + key);
-    eq(r.headers.get("cache-control"), "public, max-age=15");
+    eq(r.headers.get("cache-control"), "public, max-age=15, s-maxage=3600");
   }
   for (
     const r of [
@@ -122,9 +122,12 @@ Deno.test("empty renditions cannot be cached, MP4 falls back to verified origina
 });
 Deno.test("writer cache policies and original HEAD length", async () => {
   for (
-    const [cache, expected] of [["public, max-age=31536000, immutable", "public, max-age=15"], [
+    const [cache, expected] of [[
+      "public, max-age=31536000, immutable",
+      "public, max-age=15, s-maxage=3600",
+    ], [
       "public, max-age=86400",
-      "public, max-age=15",
+      "public, max-age=15, s-maxage=3600",
     ], ["private, no-store", "private, no-store"]]
   ) {
     const r = await fixture(undefined, "abc", false, cache).serve(request("", { method: "HEAD" }));
@@ -195,4 +198,98 @@ Deno.test("jpg is the verified original for native JPEG uploads and a poster for
     );
   }
   eq((await fixture(undefined, "abc", true).serve(request(".jpg"))).status, 404);
+});
+
+Deno.test("public originals and derivatives share a purge tag and a short browser lifetime", async () => {
+  for (const suffix of ["", ".mp4", ".jpg", "/thumbnail", "/480p.mp4", "/hls/segment_1.ts"]) {
+    for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=0-1" } }]) {
+      const r = await fixture().serve(request(suffix, init));
+      eq(r.headers.get("cache-control"), "public, max-age=15, s-maxage=3600");
+      eq(r.headers.get("cdn-cache-control"), "public, max-age=3600");
+      eq(r.headers.get("cdn-tag"), hash);
+    }
+  }
+});
+
+Deno.test("uncacheable requests, failed checks and private policy never permit shared caching", async () => {
+  for (
+    const r of [
+      await fixture().serve(request("?v=1")),
+      await fixture().serve(request("", { headers: { authorization: "viewer" } })),
+      await fixture().serve(request("", { headers: { cookie: "session=viewer" } })),
+      await fixture().serve(new Request("https://media.example/" + hash.toUpperCase())),
+      await fixture(undefined, "abc", true).serve(request("/720p.mp4")),
+      await fixture([200, 404]).serve(request()),
+      await fixture(undefined, "abc", false, ["public, max-age=86400", "private, no-store"]).serve(
+        request(),
+      ),
+      await fixture(undefined, "abc", false, ["private, no-store", "public, max-age=86400"]).serve(
+        request(),
+      ),
+      await fixture(undefined, "xyz").serve(request()),
+      await fixture(undefined, "abc", false, "private, no-store").serve(request()),
+    ]
+  ) {
+    eq(r.headers.get("cache-control"), "private, no-store");
+    eq(r.headers.get("cdn-cache-control"), "no-store");
+    eq(r.headers.get("cdn-tag"), null);
+  }
+});
+
+Deno.test("overlapping public ranges share only the verified bytes, never policy decisions", async () => {
+  const f = fixture([200, 200, 200, 200, 200, 200]);
+  const [a, b] = await Promise.all([
+    f.serve(request("", { headers: { range: "bytes=0-0" } })),
+    f.serve(request(".mp4", { headers: { range: "bytes=1-" } })),
+  ]);
+  eq(f.keys.length, 1);
+  eq(f.checks(), 4);
+  eq(a.headers.get("content-range"), "bytes 0-0/3");
+  eq(b.headers.get("content-range"), "bytes 1-2/3");
+  eq(await a.text(), "a");
+  eq(await b.text(), "bc");
+  eq(await (await f.serve(request())).text(), "abc");
+  eq(f.keys.length, 2);
+});
+
+Deno.test("a late denial affects only its own viewer and failed fills can retry", async () => {
+  const f = fixture([200, 200, 404, 200]);
+  const responses = await Promise.all([f.serve(request()), f.serve(request())]);
+  eq(f.keys.length, 1);
+  eq(responses.map((r) => r.status).sort().join(), "200,404");
+  eq(responses.find((r) => r.status === 404)?.body, null);
+  const broken = fixture(undefined, "xyz");
+  for (const r of await Promise.all([broken.serve(request()), broken.serve(request())])) {
+    eq(r.status, 502);
+    eq(r.body, null);
+  }
+  eq(broken.keys.length, 1);
+  eq((await broken.serve(request())).status, 502);
+  eq(broken.keys.length, 2);
+});
+
+Deno.test("a disconnected viewer cannot cancel another reader's verified original", async () => {
+  const f = fixture([200, 200, 200]);
+  const controller = new AbortController();
+  const first = f.serve(request("", { signal: controller.signal }));
+  const second = f.serve(request());
+  for (let i = 0; i < 10 && !f.keys.length; i++) await Promise.resolve();
+  eq(f.keys.length, 1);
+  controller.abort();
+  eq(await (await second).text(), "abc");
+  eq((await first).status, 503);
+  eq(f.keys.length, 1);
+});
+
+Deno.test("private and authenticated requests never join a public fill", async () => {
+  const f = fixture([200, 200, 200, 200, 200, 200]);
+  await Promise.all([
+    f.serve(request()),
+    f.serve(request("?v=2")),
+    f.serve(request("", { headers: { authorization: "viewer" } })),
+  ]);
+  eq(f.keys.length, 3);
+  const privateRead = fixture([200, 200, 200, 200], "abc", false, "private, no-store");
+  await Promise.all([privateRead.serve(request()), privateRead.serve(request())]);
+  eq(privateRead.keys.length, 2);
 });

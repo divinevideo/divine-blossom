@@ -43,14 +43,28 @@ function route(path: string) {
   }
 }
 
+// Public playback can reuse a fill across nearby viewers. Keep client copies short
+// and rely on hash-wide purges for early revocation at the edge and shield.
+const EDGE_SECONDS = 3600;
+function publicPolicy(r: Response) {
+  return /^public, max-age=(?:86400|31536000, immutable)$/.test(
+    r.headers.get("cache-control") ?? "",
+  );
+}
+
 // Verify a complete original against its content address before slicing. A
 // bucket can contain a newer, unconfirmed version under the same key.
-async function original(blobs: Pick<Blobs, "read">, hash: string, size: number, req: Request) {
-  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ORIGINAL) return deny(503);
+async function verifiedBytes(
+  blobs: Pick<Blobs, "read">,
+  hash: string,
+  size: number,
+  req: Request,
+): Promise<Uint8Array<ArrayBuffer> | number> {
+  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ORIGINAL) return 503;
   const res = await blobs.read(hash, new Request(req.url, { signal: req.signal }));
   if (res.status !== 200 || Number(res.headers.get("content-length")) !== size || !res.body) {
     await res.body?.cancel();
-    return deny(res.status === 404 ? 404 : 502);
+    return res.status === 404 ? 404 : 502;
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -64,7 +78,12 @@ async function original(blobs: Pick<Blobs, "read">, hash: string, size: number, 
         new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
         (b) => b.toString(16).padStart(2, "0"),
       ).join("") !== hash
-  ) return deny(502);
+  ) return 502;
+  return bytes;
+}
+
+function sliceOriginal(bytes: Uint8Array<ArrayBuffer>, req: Request) {
+  const size = bytes.length;
   const headers = new Headers({ "content-length": String(size) });
   const range = /^bytes=(\d*)-(\d*)$/i.exec(req.headers.get("range")?.trim() ?? "");
   if (!range || (!range[1] && !range[2])) return new Response(bytes, { headers });
@@ -92,6 +111,46 @@ export function mediaOrigin(
     thumbnail && (new URL(thumbnail.origin).origin !== thumbnail.origin ||
       !thumbnail.origin.startsWith("https://") || !/^[!-~]+$/.test(thumbnail.token))
   ) throw new Error("Invalid thumbnail configuration");
+  // Only share concurrent reads within this origin instance. Never retain completed
+  // bytes or share a Response stream, range, or visibility decision across callers.
+  type Fill = {
+    data: ReturnType<typeof verifiedBytes>;
+    controller: AbortController;
+    readers: number;
+  };
+  const fills = new Map<string, Fill>();
+  async function sharedRead(hash: string, size: number, req: Request) {
+    req.signal.throwIfAborted();
+    const id = hash + ":" + size;
+    let fill = fills.get(id);
+    if (!fill) {
+      const controller = new AbortController();
+      const read = new Request(req.url, { signal: controller.signal });
+      const data = verifiedBytes(blobs, hash, size, read).finally(() => {
+        if (fills.get(id)?.controller === controller) fills.delete(id);
+      });
+      fill = { data, controller, readers: 0 };
+      fills.set(id, fill);
+    }
+    // Preserve cancellation on abandoned downloads without aborting another range.
+    const current = fill;
+    current.readers++;
+    const leave = () => {
+      if (--current.readers === 0 && fills.get(id) === current) {
+        fills.delete(id);
+        current.controller.abort();
+      }
+    };
+    req.signal.addEventListener("abort", leave, { once: true });
+    try {
+      const result = await current.data;
+      req.signal.throwIfAborted();
+      return result;
+    } finally {
+      req.signal.removeEventListener("abort", leave);
+      if (!req.signal.aborted) leave();
+    }
+  }
   return async (req: Request): Promise<Response> => {
     if (req.method !== "GET" && req.method !== "HEAD") return deny(405);
     const url = new URL(req.url);
@@ -162,7 +221,15 @@ export function mediaOrigin(
         }
       }
       const fallback = key !== hash && !source;
-      if (!source) source = await original(blobs, hash, size, req);
+      const canShare = !url.search && url.pathname === url.pathname.toLowerCase() &&
+        !req.headers.has("authorization") && !req.headers.has("cookie") &&
+        !fallback && publicPolicy(policy);
+      if (!source) {
+        const result = canShare
+          ? await sharedRead(hash, size, req)
+          : await verifiedBytes(blobs, hash, size, req);
+        source = typeof result === "number" ? deny(result) : sliceOriginal(result, req);
+      }
       if (source.status !== 200 && source.status !== 206) {
         await source.body?.cancel();
         if (source.status === 416) {
@@ -200,16 +267,10 @@ export function mediaOrigin(
       );
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
-      if (
-        !url.search && !req.headers.has("authorization") && !fallback &&
-        [policy, latest].every((r) =>
-          /^public, max-age=(?:86400|31536000, immutable)$/.test(
-            r.headers.get("cache-control") ?? "",
-          )
-        )
-      ) {
-        headers.set("cache-control", "public, max-age=15");
-        headers.set("cdn-cache-control", "public, max-age=15");
+      if (canShare && publicPolicy(latest)) {
+        headers.set("cache-control", `public, max-age=15, s-maxage=${EDGE_SECONDS}`);
+        headers.set("cdn-cache-control", `public, max-age=${EDGE_SECONDS}`);
+        headers.set("cdn-tag", hash);
       }
       if (req.method === "HEAD") await source.body?.cancel();
       return new Response(req.method === "HEAD" ? null : source.body, {
