@@ -17,13 +17,10 @@
 # Also enable the API once per project:
 #   gcloud services enable speech.googleapis.com --project "$GCP_PROJECT_ID"
 #
-# To canary with fallback to current provider:
-#   TRANSCRIPTION_PROVIDER=google_stt_v2 \
-#   TRANSCRIPTION_FALLBACK_PROVIDER=gemini \
-#   ./deploy.sh
-# Recommended for production canary: STT V2 sync recognize is capped at
-# ~60 s of 16 kHz mono PCM audio; longer clips return 413 and require a
-# fallback provider to deliver a VTT.
+# See CAPTION_INFERENCE.md for paid fallback. This script does not set the
+# required GEMINI_FALLBACK_DAILY_LIMIT. Configure it separately on the worker.
+# Oversize STT V2 audio (413) is not retryable and cannot use Flash fallback.
+# Choose a primary that supports the full clip duration.
 
 set -euo pipefail
 
