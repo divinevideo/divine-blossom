@@ -8914,6 +8914,7 @@ mod tests {
             &cfg,
             &wav_path,
             Some("en"),
+            false,
             Some(Duration::from_millis(150)),
         )
         .await
