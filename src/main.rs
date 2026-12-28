@@ -1939,6 +1939,7 @@ fn preflight_authenticated_transcription_dispatch_edge_first() -> bool {
 fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> ReadableVttReconciliation {
     let now = unix_timestamp_secs();
     let require_verified_replica = crate::storage::derived_media_uses_replicated_storage();
+    let verify_claim_id = next_dispatch_token(0);
     reconcile_readable_vtt_playback_with_mode_io(
         metadata,
         now,
@@ -1962,14 +1963,24 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
             blob_update.playback_admission =
                 Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
             blob_update.allow_idle_verification = require_verified_replica;
-            blob_update.dispatch_claim_id = Some(next_dispatch_token(0));
+            blob_update.dispatch_claim_id = Some(verify_claim_id.clone());
             update_transcript_status_edge_first_with_observed(
                 hash,
                 TranscriptStatus::Processing,
                 blob_update,
             )
         },
-        || trigger_on_demand_transcription_with_options(hash, &metadata.owner, None, None, None, true),
+        || {
+            trigger_on_demand_transcription_with_claim(
+                hash,
+                &metadata.owner,
+                None,
+                None,
+                None,
+                Some(verify_claim_id.as_str()),
+                true,
+            )
+        },
         |claim_id| {
             use crate::metadata::update_transcript_status_edge_first_with_observed;
             let _ = update_transcript_status_edge_first_with_observed(
@@ -2010,6 +2021,7 @@ struct ParsedTranscriptStatusWebhook {
     status: TranscriptStatus,
     job_id: Option<String>,
     dispatch_token: Option<String>,
+    dispatch_claim_id: Option<String>,
     language: Option<String>,
     duration_ms: Option<u64>,
     cue_count: Option<u32>,
@@ -2170,6 +2182,7 @@ fn parse_transcript_status_webhook_payload(
         status,
         job_id: payload["job_id"].as_str().map(|s| s.to_string()),
         dispatch_token: payload["dispatch_token"].as_str().map(|s| s.to_string()),
+        dispatch_claim_id: payload["dispatch_claim_id"].as_str().map(|s| s.to_string()),
         language: payload["language"].as_str().map(|s| s.to_string()),
         duration_ms: payload["duration_ms"].as_u64(),
         cue_count: payload["cue_count"].as_u64().map(|value| value as u32),
@@ -2500,6 +2513,7 @@ fn serve_transcript_by_hash(
                     let mut blob_update =
                         edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                     let claim_id = next_dispatch_token(0);
+                    let claim_id_for_dispatch = claim_id.clone();
                     blob_update.now_epoch_secs = Some(now);
                     blob_update.playback_admission =
                         Some(PlaybackTranscriptAdmissionMode::MissingVtt {
@@ -2519,12 +2533,14 @@ fn serve_transcript_by_hash(
                             .map(|(outcome, _)| outcome)
                         },
                         || {
-                            trigger_on_demand_transcription(
+                            trigger_on_demand_transcription_with_claim(
                                 hash,
                                 &metadata.owner,
                                 None,
                                 None,
                                 None,
+                                Some(claim_id_for_dispatch.as_str()),
+                                false,
                             )
                         },
                         || {
@@ -3929,12 +3945,15 @@ fn trigger_claimed_subtitle_job_dispatch(
         },
         || get_subtitle_job_by_hash_authoritative(&video_sha256),
         || {
-            trigger_on_demand_transcription(
+            let claim_id = claimed_blob_id.borrow().clone();
+            trigger_on_demand_transcription_with_claim(
                 &video_sha256,
                 owner,
                 Some(&job_id),
                 lang_for_provider.as_deref(),
                 Some(expected_token.as_str()),
+                claim_id.as_deref(),
+                false,
             )
         },
         |err_msg| {
@@ -4411,12 +4430,15 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             put_subtitle_job_if_absent,
             |job_id| set_subtitle_job_id_for_hash(&hash, job_id),
             |persisted_job| {
-                trigger_on_demand_transcription(
+                let claim_id = claimed_blob_id.borrow().clone();
+                trigger_on_demand_transcription_with_claim(
                     &hash,
                     &metadata.owner,
                     Some(&persisted_job.job_id),
                     lang_for_provider.as_deref(),
                     persisted_job.dispatch_token.as_deref(),
+                    claim_id.as_deref(),
+                    false,
                 )
             },
             |job_id, expected_token, err_msg| {
@@ -6244,6 +6266,7 @@ fn build_on_demand_transcription_request_payload(
     job_id: Option<&str>,
     lang: Option<&str>,
     dispatch_token: Option<&str>,
+    dispatch_claim_id: Option<&str>,
     verify_existing_vtt: bool,
     webhook_secret: Option<&str>,
 ) -> Result<(serde_json::Value, Option<String>)> {
@@ -6276,6 +6299,9 @@ fn build_on_demand_transcription_request_payload(
     if let Some(token) = dispatch_token {
         payload["dispatch_token"] = serde_json::json!(token);
     }
+    if let Some(claim_id) = dispatch_claim_id {
+        payload["dispatch_claim_id"] = serde_json::json!(claim_id);
+    }
     if verify_existing_vtt {
         payload["verify_existing_vtt"] = serde_json::json!(true);
     }
@@ -6283,6 +6309,7 @@ fn build_on_demand_transcription_request_payload(
 }
 
 /// Trigger on-demand transcript generation via the configured transcoder origin.
+#[allow(dead_code)]
 fn trigger_on_demand_transcription(
     hash: &str,
     owner: &str,
@@ -6290,15 +6317,44 @@ fn trigger_on_demand_transcription(
     lang: Option<&str>,
     dispatch_token: Option<&str>,
 ) -> Result<()> {
-    trigger_on_demand_transcription_with_options(hash, owner, job_id, lang, dispatch_token, false)
+    trigger_on_demand_transcription_with_claim(
+        hash,
+        owner,
+        job_id,
+        lang,
+        dispatch_token,
+        None,
+        false,
+    )
 }
 
+#[allow(dead_code)]
 fn trigger_on_demand_transcription_with_options(
     hash: &str,
     owner: &str,
     job_id: Option<&str>,
     lang: Option<&str>,
     dispatch_token: Option<&str>,
+    verify_existing_vtt: bool,
+) -> Result<()> {
+    trigger_on_demand_transcription_with_claim(
+        hash,
+        owner,
+        job_id,
+        lang,
+        dispatch_token,
+        None,
+        verify_existing_vtt,
+    )
+}
+
+fn trigger_on_demand_transcription_with_claim(
+    hash: &str,
+    owner: &str,
+    job_id: Option<&str>,
+    lang: Option<&str>,
+    dispatch_token: Option<&str>,
+    dispatch_claim_id: Option<&str>,
     verify_existing_vtt: bool,
 ) -> Result<()> {
     if crate::storage::is_local_mode() {
@@ -6347,6 +6403,7 @@ fn trigger_on_demand_transcription_with_options(
         job_id,
         lang,
         dispatch_token,
+        dispatch_claim_id,
         verify_existing_vtt,
         webhook_secret.as_deref(),
     )?;
@@ -6554,12 +6611,13 @@ fn eagerly_trigger_transcription_if_needed(
             })
         },
         || {
-            let res = trigger_on_demand_transcription_with_options(
+            let res = trigger_on_demand_transcription_with_claim(
                 hash,
                 owner,
                 None,
                 None,
                 None,
+                Some(claim_id.as_str()),
                 true,
             );
             if let Err(ref error) = res {
@@ -10273,12 +10331,13 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 )
             },
             || {
-                trigger_on_demand_transcription_with_options(
+                trigger_on_demand_transcription_with_claim(
                     hash,
                     &metadata.owner,
                     None,
                     None,
                     None,
+                    Some(claim_id.as_str()),
                     true,
                 )
             },
@@ -10903,6 +10962,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             require_generation_after_versioned: derivative_generation_guard_enabled(),
             malformed_generation: parsed.malformed_generation,
             now_epoch_secs: Some(unix_timestamp_secs()),
+            webhook_claim_id: parsed.dispatch_claim_id.clone(),
             ..TranscriptMetadataUpdate::default()
         },
     ) {
@@ -14213,6 +14273,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: None,
             dispatch_token: None,
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -14239,6 +14300,7 @@ mod transcoder_origin_tests {
         let matching_backpressure = ParsedTranscriptStatusWebhook {
             job_id: Some("sub_test".to_string()),
             dispatch_token: Some("disp_A".to_string()),
+            dispatch_claim_id: None,
             ..jobless_backpressure.clone()
         };
         assert!(apply_transcript_webhook_to_subtitle_job(
@@ -14318,6 +14380,7 @@ mod transcoder_origin_tests {
                 status: TranscriptStatus::Failed,
                 job_id: Some("sub_cas".to_string()),
                 dispatch_token: Some("disp_attempt_1".to_string()),
+                dispatch_claim_id: None,
                 language: None,
                 duration_ms: None,
                 cue_count: None,
@@ -14405,6 +14468,7 @@ mod transcoder_origin_tests {
             for delayed_token in [Some("disp_attempt_1".to_string()), None] {
                 let delayed_webhook = ParsedTranscriptStatusWebhook {
                     dispatch_token: delayed_token,
+                    dispatch_claim_id: None,
                     ..webhook.clone()
                 };
                 let mut reads = vec![Some((
@@ -14491,6 +14555,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some("sub_cas".to_string()),
             dispatch_token: Some("disp_attempt_1".to_string()),
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(2),
@@ -14670,6 +14735,7 @@ mod transcoder_origin_tests {
                     status: TranscriptStatus::Failed,
                     job_id: Some("sub_budget".to_string()),
                     dispatch_token: Some(token),
+                    dispatch_claim_id: None,
                     language: None,
                     duration_ms: None,
                     cue_count: None,
@@ -14767,6 +14833,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some("sub_gen".to_string()),
             dispatch_token: Some("disp_1".to_string()),
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(5000),
             cue_count: Some(3),
@@ -14893,6 +14960,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some("sub_preserved".to_string()),
             dispatch_token: Some("disp_preserved".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -15365,6 +15433,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some("sub_reconcile".to_string()),
             dispatch_token: Some("disp_1".to_string()),
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(2),
@@ -15526,6 +15595,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some("sub_stale_fail".to_string()),
             dispatch_token: Some("disp_fail_a".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -16422,6 +16492,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some(forced_job.job_id.clone()),
             dispatch_token: forced_job.dispatch_token.clone(),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -16526,6 +16597,7 @@ mod transcoder_origin_tests {
         ));
         let qf_webhook_2 = ParsedTranscriptStatusWebhook {
             dispatch_token: retried_job.dispatch_token.clone(),
+            dispatch_claim_id: None,
             generation: Some(52),
             ..qf_webhook
         };
@@ -16639,6 +16711,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some("sub_fail_rec".to_string()),
             dispatch_token: Some("disp_fail_1".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -16730,6 +16803,7 @@ mod transcoder_origin_tests {
         // persisted tokenless legacy job still accepts it (Finding 5).
         let tokenless_same_job_failed = ParsedTranscriptStatusWebhook {
             dispatch_token: None,
+            dispatch_claim_id: None,
             ..failed_webhook.clone()
         };
         let mut seen_tl = false;
@@ -16846,6 +16920,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some("sub_lost_to_eager".to_string()),
             dispatch_token: Some("disp_lost_1".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -16898,6 +16973,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: None,
             dispatch_token: None,
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -16934,6 +17010,7 @@ mod transcoder_origin_tests {
         let stale_ap_webhook = ParsedTranscriptStatusWebhook {
             job_id: Some("sub_stale_ap".to_string()),
             dispatch_token: Some("disp_stale_ap".to_string()),
+            dispatch_claim_id: None,
             generation: Some(301),
             ..ap_webhook.clone()
         };
@@ -17042,6 +17119,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some("sub_lagging_vis".to_string()),
             dispatch_token: Some("disp_lag_1".to_string()),
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(2),
@@ -17198,6 +17276,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: None, // Jobless eager worker completion!
             dispatch_token: None,
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(2),
@@ -17499,6 +17578,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Failed,
             job_id: Some("sub_forced_queue_full".to_string()),
             dispatch_token: Some("disp_qf_1".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -17592,6 +17672,7 @@ mod transcoder_origin_tests {
                 status: TranscriptStatus::Complete,
                 job_id: Some(original.job_id.clone()),
                 dispatch_token: original.dispatch_token.clone(),
+                dispatch_claim_id: None,
                 language: Some("en".to_string()),
                 duration_ms: Some(5000),
                 cue_count: Some(3),
@@ -17607,6 +17688,7 @@ mod transcoder_origin_tests {
                 status: TranscriptStatus::Failed,
                 job_id: Some(original.job_id.clone()),
                 dispatch_token: original.dispatch_token.clone(),
+                dispatch_claim_id: None,
                 language: None,
                 duration_ms: None,
                 cue_count: None,
@@ -17622,6 +17704,7 @@ mod transcoder_origin_tests {
                 status: TranscriptStatus::Failed,
                 job_id: Some(original.job_id.clone()),
                 dispatch_token: original.dispatch_token.clone(),
+                dispatch_claim_id: None,
                 language: None,
                 duration_ms: None,
                 cue_count: None,
@@ -17765,12 +17848,21 @@ mod transcoder_origin_tests {
     fn on_demand_transcription_dispatch_requires_auth_for_trusted_fields() {
         let hash = "4".repeat(64);
         // Plain upload/playback dispatch without job_id, dispatch_token, or
-        // verify_existing_vtt does not require a secret slot.
+        // verify_existing_vtt does not require a secret slot (even when
+        // carrying an opaque edge `dispatch_claim_id` correlation nonce).
         let (plain_payload, plain_auth) = super::build_on_demand_transcription_request_payload(
-            &hash, "owner", None, None, None, false, None,
+            &hash,
+            "owner",
+            None,
+            None,
+            None,
+            Some("disp_edge_claim_1"),
+            false,
+            None,
         )
-        .expect("plain jobless dispatch must succeed without secret");
+        .expect("plain jobless dispatch with dispatch_claim_id must succeed without secret");
         assert!(plain_auth.is_none());
+        assert_eq!(plain_payload["dispatch_claim_id"], "disp_edge_claim_1");
         assert!(plain_payload.get("verify_existing_vtt").is_none());
 
         // Trusted fields fail closed when webhook_secret is missing or blank.
@@ -17782,14 +17874,21 @@ mod transcoder_origin_tests {
         ] {
             assert!(
                 super::build_on_demand_transcription_request_payload(
-                    &hash, "owner", job_id, lang, token, verify, None,
+                    &hash, "owner", job_id, lang, token, None, verify, None,
                 )
                 .is_err(),
                 "missing secret must fail closed for ({job_id:?}, {lang:?}, {token:?}, {verify})"
             );
             assert!(
                 super::build_on_demand_transcription_request_payload(
-                    &hash, "owner", job_id, lang, token, verify, Some("   "),
+                    &hash,
+                    "owner",
+                    job_id,
+                    lang,
+                    token,
+                    None,
+                    verify,
+                    Some("   "),
                 )
                 .is_err(),
                 "blank secret must fail closed for ({job_id:?}, {lang:?}, {token:?}, {verify})"
@@ -17803,12 +17902,14 @@ mod transcoder_origin_tests {
             None,
             None,
             None,
+            Some("disp_verify_1"),
             true,
             Some("  shared-secret  "),
         )
         .expect("verify_existing_vtt with secret must succeed");
         assert_eq!(verify_auth.as_deref(), Some("Bearer shared-secret"));
         assert_eq!(verify_payload["verify_existing_vtt"], true);
+        assert_eq!(verify_payload["dispatch_claim_id"], "disp_verify_1");
     }
 
     #[test]
@@ -17884,6 +17985,7 @@ mod transcoder_origin_tests {
             terminal: Some(false),
             generation: Some(99),
             now_epoch_secs: Some(now + 1),
+            webhook_claim_id: observed.transcript_dispatch_claim_id.clone(),
             ..crate::metadata::TranscriptMetadataUpdate::default()
         };
         let (qf_outcome, after_qf) = crate::metadata::update_transcript_status_with_io_and_observed(
@@ -18143,6 +18245,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some("sub_owner_A".to_string()),
             dispatch_token: Some("tok_owner_A".to_string()),
+            dispatch_claim_id: None,
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(3),
@@ -18627,6 +18730,7 @@ mod transcoder_origin_tests {
             status: TranscriptStatus::Complete,
             job_id: Some(job.job_id.clone()),
             dispatch_token: job.dispatch_token.clone(),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -19086,12 +19190,133 @@ mod transcoder_origin_tests {
         assert_eq!(after_dup_b.transcript_status, Some(TranscriptStatus::Processing));
         assert_eq!(after_dup_b.transcript_dispatch_claim_id.as_deref(), Some("claim-c"));
 
+        // 3c. Delayed FIRST delivery variant (no prior non-authoritative
+        //     watermark exists when B's lock_failed first arrives):
+        //     Worker A owns gen 1001 -> B generates lock_failed (gen 1052,
+        //     retry_after = now + 6, unrelated or absent dispatch_claim_id) ->
+        //     A reports normalize_failed (gen 1002) -> playback obtains fresh
+        //     edge claim C (`claim-c`) -> B's original webhook finally arrives
+        //     (both after its retry deadline AND while still active).
+        //     Because B does NOT carry `webhook_claim_id == Some("claim-c")`,
+        //     claim C MUST remain intact (never cleared to Failed).
+        for (variant_label, b_claim, arrival_offset) in [
+            ("expired_no_claim", None, 20u64),
+            ("expired_other_claim", Some("claim-b".to_string()), 20u64),
+            ("active_other_claim", Some("claim-b".to_string()), 4u64),
+        ] {
+            let delayed_store =
+                std::cell::RefCell::new(serde_json::to_string(&worker_blob).unwrap());
+            let (wf2_out, _) = crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &worker_a_fail,
+                &mut || Ok(Some((delayed_store.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *delayed_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(wf2_out, StatusUpdateOutcome::Applied);
+
+            let (cc2_out, after_cc2) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &claim_c,
+                    &mut || Ok(Some((delayed_store.borrow().clone(), 2))),
+                    &mut |json, _, _| {
+                        *delayed_store.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(cc2_out, StatusUpdateOutcome::Applied);
+            assert_eq!(after_cc2.transcript_last_non_authoritative_generation, None);
+
+            let delayed_first_b = TranscriptMetadataUpdate {
+                error_code: Some("lock_failed".to_string()),
+                error_message: Some("transient GCS lock read failure".to_string()),
+                last_attempt_at: Some(now_ts.clone()),
+                retry_after: Some(now_secs + 6),
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: Some(1052),
+                require_generation_after_versioned: true,
+                now_epoch_secs: Some(now_secs + arrival_offset),
+                webhook_claim_id: b_claim,
+                ..TranscriptMetadataUpdate::default()
+            };
+            let (first_b_out, after_first_b) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &delayed_first_b,
+                    &mut || Ok(Some((delayed_store.borrow().clone(), 3))),
+                    &mut |json, _, _| {
+                        *delayed_store.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(first_b_out, StatusUpdateOutcome::IgnoredNonAuthoritative { .. }),
+                "delayed first delivery ({variant_label}) must not clear newer edge claim C, got {first_b_out:?}"
+            );
+            assert_eq!(
+                after_first_b.transcript_status,
+                Some(TranscriptStatus::Processing),
+                "delayed first delivery ({variant_label}) must keep claim C in Processing"
+            );
+            assert_eq!(
+                after_first_b.transcript_dispatch_claim_id.as_deref(),
+                Some("claim-c"),
+                "delayed first delivery ({variant_label}) must keep claim C's claim ID"
+            );
+            assert_eq!(
+                after_first_b.transcript_last_non_authoritative_generation,
+                Some(1052),
+                "delayed first delivery ({variant_label}) must persist non-authoritative watermark 1052"
+            );
+            // If claim C's own worker later wins the GCS lock and emits
+            // authoritative Processing (gen 2001), it MUST succeed even if
+            // active_other_claim merged a short retry fence onto claim C.
+            let worker_c_proc = TranscriptMetadataUpdate {
+                last_attempt_at: Some(now_ts.clone()),
+                generation: Some(2001),
+                require_generation_after_versioned: true,
+                now_epoch_secs: Some(now_secs + arrival_offset),
+                ..TranscriptMetadataUpdate::default()
+            };
+            let (wc_out, after_wc) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &worker_c_proc,
+                    &mut || Ok(Some((delayed_store.borrow().clone(), 4))),
+                    &mut |json, _, _| {
+                        *delayed_store.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                wc_out,
+                StatusUpdateOutcome::Applied,
+                "authoritative worker Processing must supersede edge claim C ({variant_label})"
+            );
+            assert_eq!(after_wc.transcript_dispatch_claim_id, None);
+            assert_eq!(after_wc.transcript_retry_after, None);
+            assert_eq!(after_wc.transcript_generation, Some(2001));
+        }
+
         // 4. Tracked job B STILL reconciles through the preserved-blob refund path.
         let parsed_lock_failed = super::ParsedTranscriptStatusWebhook {
             sha256: hash.clone(),
             status: TranscriptStatus::Failed,
             job_id: Some("sub_job_b".to_string()),
             dispatch_token: Some("tok-b".to_string()),
+            dispatch_claim_id: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -19323,6 +19548,7 @@ mod transcoder_origin_tests {
                 increment_attempt_count: false,
                 generation: Some(200),
                 now_epoch_secs: Some(now + 1),
+                webhook_claim_id: Some(claim_id.clone()),
                 ..TranscriptMetadataUpdate::default()
             };
             let (rej_outcome, after_rej) =
@@ -19562,6 +19788,7 @@ mod transcoder_origin_tests {
             generation: Some(305),
             require_generation_after_versioned: true,
             now_epoch_secs: Some(now + 1),
+            webhook_claim_id: Some("playback-cooldown-claim".to_string()),
             ..TranscriptMetadataUpdate::default()
         };
         let (cd_outcome, after_cd) =
@@ -19814,6 +20041,7 @@ mod transcoder_origin_tests {
             terminal: Some(false),
             generation: Some(710),
             now_epoch_secs: Some(now + 10),
+            webhook_claim_id: Some("admin-bf-claim".to_string()),
             ..TranscriptMetadataUpdate::default()
         };
         let (qf_admin_out, after_qf_admin) =

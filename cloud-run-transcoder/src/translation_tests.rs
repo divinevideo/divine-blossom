@@ -222,6 +222,7 @@ fn transcribe_request() -> TranscodeRequest {
         job_id: None,
         lang: None,
         dispatch_token: None,
+        dispatch_claim_id: None,
         verify_existing_vtt: false,
     }
 }
@@ -1212,6 +1213,7 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
     let mut request = transcribe_request();
     request.job_id = Some("synthetic-subtitle-job".into());
     request.lang = Some("de-CH".into());
+    request.dispatch_claim_id = Some("edge-claim-review360".into());
     let before_attempt = next_status_generation();
     let error = process_transcribe(state, request)
         .await
@@ -1224,6 +1226,7 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
         .expect("a failed mandatory lock must not leave the edge job processing forever");
     assert_eq!(status["status"], "failed");
     assert_eq!(status["error_code"], "lock_failed");
+    assert_eq!(status["dispatch_claim_id"], "edge-claim-review360");
     assert!(
         status["retry_after"]
             .as_u64()

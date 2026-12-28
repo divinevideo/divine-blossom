@@ -277,6 +277,7 @@ fn request(hash: &str, force: bool) -> crate::TranscodeRequest {
         job_id: None,
         lang: None,
         dispatch_token: None,
+        dispatch_claim_id: None,
         verify_existing_vtt: false,
     }
 }
