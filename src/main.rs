@@ -6186,17 +6186,22 @@ enum AdminBackfillDispatchOutcome {
     Error,
 }
 
-fn admin_backfill_claim_and_dispatch_with_io<Claim, Dispatch, Compensate>(
+fn admin_backfill_claim_and_dispatch_with_io<Preflight, Claim, Dispatch, Compensate>(
     claim_id: &str,
+    preflight: Preflight,
     claim: Claim,
     dispatch: Dispatch,
     compensate: Compensate,
 ) -> AdminBackfillDispatchOutcome
 where
+    Preflight: FnOnce() -> bool,
     Claim: FnOnce() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
     Dispatch: FnOnce() -> Result<()>,
     Compensate: FnOnce(&str),
 {
+    if !preflight() {
+        return AdminBackfillDispatchOutcome::Error;
+    }
     match claim() {
         Ok((StatusUpdateOutcome::Applied, observed))
             if observed.transcript_status == Some(TranscriptStatus::Processing)
@@ -6986,6 +6991,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcode_terminal = false;
             transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
+        let observed_transcript_status = metadata.transcript_status;
         let mut reset_transcript_failure = false;
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
@@ -7013,7 +7019,8 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_retry_after = None;
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
-            reset_transcript_failure = true;
+            reset_transcript_failure =
+                observed_transcript_status == Some(TranscriptStatus::Failed);
         }
         if !from_compiler && compiler_output::needs_no_transcript(&metadata) {
             // Someone else has this compilation too, so it now gets a transcript.
@@ -9997,9 +10004,13 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             return true;
         }
 
-        // Revalidate backfill eligibility inside KV CAS (respecting explicit
-        // `force_retranscribe` and `reset_processing` flags) and dispatch ONLY
-        // after confirming our exact `claim_id` committed on `blob:<hash>`.
+        // Preflight authenticated transcription dispatch, revalidate backfill
+        // eligibility inside KV CAS (respecting explicit `force_retranscribe`
+        // and `reset_processing` flags), confirm our exact `claim_id`
+        // committed, and dispatch with `verify_existing_vtt = true` so queue
+        // saturation delivers `transcription_queue_full` recovery even when a
+        // primary VTT already exists (while suppressing recovery if a
+        // concurrent worker holds the GCS lock).
         let claim_id = next_dispatch_token(0);
         let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
         blob_update.now_epoch_secs = Some(now_epoch_secs);
@@ -10010,6 +10021,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         blob_update.dispatch_claim_id = Some(claim_id.clone());
         match admin_backfill_claim_and_dispatch_with_io(
             &claim_id,
+            preflight_authenticated_transcription_dispatch,
             || {
                 crate::metadata::update_transcript_status_with_observed(
                     hash,
@@ -10017,7 +10029,16 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     blob_update,
                 )
             },
-            || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
+            || {
+                trigger_on_demand_transcription_with_options(
+                    hash,
+                    &metadata.owner,
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+            },
             |claimed| {
                 let _ = crate::metadata::update_transcript_status_with_observed(
                     hash,
@@ -18805,6 +18826,7 @@ mod transcoder_origin_tests {
             let mut dispatched = 0usize;
             let outcome = super::admin_backfill_claim_and_dispatch_with_io(
                 claim_id,
+                || true,
                 || {
                     let mut upd =
                         super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
@@ -18857,7 +18879,12 @@ mod transcoder_origin_tests {
         assert_eq!(disp_cd, 0);
         assert_eq!(blob_cd.transcript_retry_after, Some(now + 60));
 
-        // Explicit force_retranscribe overrides both Complete and cooldown.
+        // Explicit force_retranscribe overrides both Complete and cooldown,
+        // and queue rejection (`transcription_queue_full` emitted via
+        // `verify_existing_vtt = true` even when primary VTT already exists)
+        // recovers the admin edge claim cleanly without a 900s strand, while a
+        // concurrent worker-owned Processing (dispatch_claim_id = None) stays
+        // protected against delayed queue_full.
         let (out_force, disp_force, blob_force) = run_backfill(&cd_blob, true, false);
         assert_eq!(out_force, super::AdminBackfillDispatchOutcome::Triggered);
         assert_eq!(disp_force, 1);
@@ -18866,11 +18893,48 @@ mod transcoder_origin_tests {
             blob_force.transcript_dispatch_claim_id.as_deref(),
             Some("admin-bf-claim")
         );
+        let stored_force = std::cell::RefCell::new(serde_json::to_string(&blob_force).unwrap());
+        let qf_admin = TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("queue full".to_string()),
+            last_attempt_at: Some(now_ts.clone()),
+            retry_after: Some(now + 15),
+            terminal: Some(false),
+            generation: Some(710),
+            now_epoch_secs: Some(now + 10),
+            ..TranscriptMetadataUpdate::default()
+        };
+        let (qf_admin_out, after_qf_admin) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &qf_admin,
+                &mut || Ok(Some((stored_force.borrow().clone(), 2))),
+                &mut |json, _, _| {
+                    *stored_force.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(qf_admin_out, StatusUpdateOutcome::Applied);
+        assert_eq!(after_qf_admin.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_qf_admin.transcript_retry_after, Some(now + 15));
+
+        // Preflight failure never claims or dispatches.
+        let out_preflight = super::admin_backfill_claim_and_dispatch_with_io(
+            "admin-bf-preflight",
+            || false,
+            || panic!("must not claim Processing when preflight fails"),
+            || panic!("must not dispatch when preflight fails"),
+            |_| panic!("must not compensate when preflight fails"),
+        );
+        assert_eq!(out_preflight, super::AdminBackfillDispatchOutcome::Error);
 
         // CAS failure never dispatches.
         let mut cas_err_dispatched = 0usize;
         let out_err = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-err",
+            || true,
             || Err(crate::error::BlossomError::MetadataError("kv error".into())),
             || {
                 cas_err_dispatched += 1;
