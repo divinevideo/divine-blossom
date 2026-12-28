@@ -1217,23 +1217,79 @@ async fn notify_queue_rejection_if_unclaimed(
     true
 }
 
-/// Establish whether a queue-rejected `/transcribe` request should emit a
-/// retryable `transcription_queue_full` webhook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueRejectionRecoveryDecision {
+    Suppress,
+    QueueFull,
+    LockContention {
+        action: TranscriptLockAction,
+        existing: Option<TranscriptLockState>,
+    },
+}
+
+/// Decide how a queue-rejected `/transcribe` request should recover.
 ///
 /// Order matters: every worker uploads `main.vtt` **before** deleting `.lock`.
-/// Checking the lock **first** ensures an active owner (or unreadable lock)
-/// suppresses the callback.
-///
-/// - For **jobless** requests (`has_tracked_job == false`), an existing
-///   `main.vtt` (or unreadable VTT stat) suppresses the callback so an already
-///   completed transcript never receives a needless jobless failure webhook.
-/// - For **tracked** subtitle jobs (`has_tracked_job == true`, e.g. a public
-///   `force: true` creation when a VTT already exists), once lock absence is
-///   confirmed we STILL emit the token-scoped `transcription_queue_full`
-///   callback so the newly tracked job is refunded and made retryable instead
-///   of stranding in `Processing` for 900s. On the edge, non-authoritative
-///   `transcription_queue_full` never downgrades a `Complete` blob or `Ready`
-///   job and only affects a `Processing` job with matching `(job_id, dispatch_token)`.
+/// Checking the lock **first** distinguishes:
+/// - **Unreadable lock** (`Err`): fail safe (`Suppress`).
+/// - **Confirmed active lock or cooldown**:
+///   - For **jobless** requests (`!has_tracked_job`): `Suppress` (the active
+///     lock owner or cooldown handles the hash).
+///   - For **tracked** subtitle jobs (`has_tracked_job`): emit token-scoped
+///     `LockContention` (`already_processing` / `cooling_down`) so the newly
+///     tracked job is refunded and clears its dispatch token instead of stranding
+///     in `Processing` for 900s if an eager jobless owner subsequently fails.
+/// - **Confirmed lock absence / reclaimable lock**:
+///   - For **tracked** jobs: emit `QueueFull` even if `main.vtt` exists (edge
+///     non-authoritative guard protects `Complete` blobs and `Ready` jobs).
+///   - For **jobless** requests: emit `QueueFull` only when `main.vtt` is
+///     confirmed absent.
+async fn decide_queue_rejection_recovery<LockF, LockFut, VttF, VttFut>(
+    has_tracked_job: bool,
+    now_epoch_secs: u64,
+    fetch_lock: LockF,
+    check_vtt_exists: VttF,
+) -> QueueRejectionRecoveryDecision
+where
+    LockF: FnOnce() -> LockFut,
+    LockFut: std::future::Future<Output = Result<Option<TranscriptLockState>>>,
+    VttF: FnOnce() -> VttFut,
+    VttFut: std::future::Future<Output = Result<bool>>,
+{
+    match fetch_lock().await {
+        Ok(Some(lock_state)) => {
+            let action = decide_transcript_lock_action(
+                now_epoch_secs,
+                Some(&lock_state),
+                TRANSCRIPT_LOCK_LEASE_SECS,
+            );
+            if matches!(
+                action,
+                TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
+            ) {
+                if has_tracked_job {
+                    return QueueRejectionRecoveryDecision::LockContention {
+                        action,
+                        existing: Some(lock_state),
+                    };
+                }
+                return QueueRejectionRecoveryDecision::Suppress;
+            }
+        }
+        Ok(None) => {}
+        Err(_) => return QueueRejectionRecoveryDecision::Suppress,
+    }
+    if has_tracked_job {
+        return QueueRejectionRecoveryDecision::QueueFull;
+    }
+    if matches!(check_vtt_exists().await, Ok(false)) {
+        QueueRejectionRecoveryDecision::QueueFull
+    } else {
+        QueueRejectionRecoveryDecision::Suppress
+    }
+}
+
+#[cfg(test)]
 async fn should_notify_queue_rejection<LockF, LockFut, VttF, VttFut>(
     has_tracked_job: bool,
     check_lock_active: LockF,
@@ -1245,14 +1301,25 @@ where
     VttF: FnOnce() -> VttFut,
     VttFut: std::future::Future<Output = Result<bool>>,
 {
-    match check_lock_active().await {
-        Ok(false) => {}
-        Ok(true) | Err(_) => return false,
-    }
-    if has_tracked_job {
-        return true;
-    }
-    matches!(check_vtt_exists().await, Ok(false))
+    let now_secs = 1_800_000_000u64;
+    let decision = decide_queue_rejection_recovery(
+        has_tracked_job,
+        now_secs,
+        || async {
+            match check_lock_active().await? {
+                true => Ok(Some(TranscriptLockState {
+                    status: TranscriptLockStatus::Processing,
+                    started_at_epoch_secs: now_secs,
+                    cooldown_until_epoch_secs: None,
+                    error_code: None,
+                })),
+                false => Ok(None),
+            }
+        },
+        check_vtt_exists,
+    )
+    .await;
+    matches!(decision, QueueRejectionRecoveryDecision::QueueFull)
 }
 
 #[cfg(test)]
@@ -1299,8 +1366,9 @@ fn spawn_queue_rejection_recovery(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let should_notify = should_notify_queue_rejection(
+        let decision = decide_queue_rejection_recovery(
             has_tracked_job,
+            now_epoch_secs,
             || async {
                 match fetch_transcript_lock_strict(
                     &state.gcs_client,
@@ -1309,15 +1377,8 @@ fn spawn_queue_rejection_recovery(
                 )
                 .await
                 {
-                    Ok(Some((lock_state, _))) => Ok(matches!(
-                        decide_transcript_lock_action(
-                            now_epoch_secs,
-                            Some(&lock_state),
-                            TRANSCRIPT_LOCK_LEASE_SECS,
-                        ),
-                        TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
-                    )),
-                    Ok(None) => Ok(false),
+                    Ok(Some((lock_state, _))) => Ok(Some(lock_state)),
+                    Ok(None) => Ok(None),
                     Err(error) => {
                         warn!(
                             "Skipping queue-rejection status callback for {}: lock read failed: {error:#}",
@@ -1342,18 +1403,35 @@ fn spawn_queue_rejection_recovery(
             },
         )
         .await;
-        if should_notify {
-            let _ = notify_queue_rejection_if_unclaimed(
-                &state.config,
-                &hash,
-                job_id.as_deref(),
-                dispatch_token.as_deref(),
-                lang.as_deref(),
-                attempt_generation,
-                false,
-                false,
-            )
-            .await;
+        match decision {
+            QueueRejectionRecoveryDecision::QueueFull => {
+                let _ = notify_queue_rejection_if_unclaimed(
+                    &state.config,
+                    &hash,
+                    job_id.as_deref(),
+                    dispatch_token.as_deref(),
+                    lang.as_deref(),
+                    attempt_generation,
+                    false,
+                    false,
+                )
+                .await;
+            }
+            QueueRejectionRecoveryDecision::LockContention { action, existing } => {
+                let _ = notify_tracked_lock_contention_if_needed(
+                    &state.config,
+                    &hash,
+                    job_id.as_deref(),
+                    dispatch_token.as_deref(),
+                    lang.as_deref(),
+                    action,
+                    existing.as_ref(),
+                    now_epoch_secs,
+                    attempt_generation,
+                )
+                .await;
+            }
+            QueueRejectionRecoveryDecision::Suppress => {}
         }
     });
 }
@@ -8248,6 +8326,87 @@ mod tests {
         assert_eq!(payloads[1]["job_id"], "sub_tracked_2");
         assert_eq!(payloads[1]["dispatch_token"], "disp_tracked_2");
         assert_eq!(payloads[1]["retry_after"], 47);
+
+        // Saturated queue admission with confirmed active lock/cooldown must
+        // emit LockContention for tracked jobs (and Suppress for jobless).
+        let active_lock = super::TranscriptLockState {
+            status: super::TranscriptLockStatus::Processing,
+            started_at_epoch_secs: now - 5,
+            cooldown_until_epoch_secs: None,
+            error_code: None,
+        };
+        assert_eq!(
+            super::decide_queue_rejection_recovery(
+                true,
+                now,
+                || async { Ok(Some(active_lock.clone())) },
+                || async { Ok(false) },
+            )
+            .await,
+            super::QueueRejectionRecoveryDecision::LockContention {
+                action: super::TranscriptLockAction::AlreadyProcessing,
+                existing: Some(active_lock.clone()),
+            }
+        );
+        assert_eq!(
+            super::decide_queue_rejection_recovery(
+                false,
+                now,
+                || async { Ok(Some(active_lock)) },
+                || async { Ok(false) },
+            )
+            .await,
+            super::QueueRejectionRecoveryDecision::Suppress
+        );
+        assert_eq!(
+            super::decide_queue_rejection_recovery(
+                true,
+                now,
+                || async { Ok(Some(cooldown_lock.clone())) },
+                || async { Ok(false) },
+            )
+            .await,
+            super::QueueRejectionRecoveryDecision::LockContention {
+                action: super::TranscriptLockAction::CoolingDown,
+                existing: Some(cooldown_lock),
+            }
+        );
+
+        // Direct webhook delivery retries transient 503/drop on completion
+        // callbacks when Cloud Tasks status queue is disabled.
+        let retry_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let retry_addr = retry_listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_server = Arc::clone(&attempts);
+        let retry_server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = retry_listener.accept().unwrap();
+                let mut tmp = [0u8; 4096];
+                let _ = stream.read(&mut tmp);
+                attempts_server.fetch_add(1, Ordering::SeqCst);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        let res = super::post_status_payload_with_retry_delays(
+            &client,
+            &cfg,
+            &format!("http://{retry_addr}/admin/transcript-status"),
+            "transcript",
+            &hash,
+            "complete",
+            &serde_json::json!({"sha256": hash, "status": "complete", "generation": 100}),
+            &[Duration::from_millis(5), Duration::from_millis(5)],
+        )
+        .await;
+        retry_server.join().unwrap();
+        assert!(res.is_ok(), "transient 503 completion callback must succeed on retry");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -12337,6 +12496,76 @@ async fn deliver_status_payload(
     post_status_payload(client, config, target_url, label, hash, status, &payload).await
 }
 
+fn is_retryable_status_webhook_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn post_status_payload_with_retry_delays(
+    client: &reqwest::Client,
+    config: &Config,
+    target_url: &str,
+    label: &str,
+    hash: &str,
+    status: &str,
+    payload: &serde_json::Value,
+    retry_delays: &[Duration],
+) -> Result<()> {
+    let total_attempts = retry_delays.len() + 1;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 0..total_attempts {
+        let mut request = client.post(target_url).json(&payload);
+        if let Some(secret) = &config.webhook_secret {
+            request = request.header("Authorization", format!("Bearer {}", secret));
+        }
+
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                info!("{} status webhook sent for {}: {}", label, hash, status);
+                return Ok(());
+            }
+            Ok(response) => {
+                let code = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let retryable = is_retryable_status_webhook_http_status(code);
+                error!(
+                    "{} status webhook failed for {} (attempt {}/{}): {} - {}",
+                    label,
+                    hash,
+                    attempt + 1,
+                    total_attempts,
+                    code,
+                    body
+                );
+                last_err = Some(anyhow!("Status webhook rejected the update ({})", code));
+                if !retryable || attempt + 1 >= total_attempts {
+                    break;
+                }
+            }
+            Err(e) => {
+                error!(
+                    "{} status webhook request failed for {} (attempt {}/{}): {}",
+                    label,
+                    hash,
+                    attempt + 1,
+                    total_attempts,
+                    e
+                );
+                last_err = Some(anyhow!("Status webhook request failed: {}", e));
+                if attempt + 1 >= total_attempts {
+                    break;
+                }
+            }
+        }
+
+        tokio::time::sleep(retry_delays[attempt]).await;
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("Status webhook delivery failed")))
+}
+
 async fn post_status_payload(
     client: &reqwest::Client,
     config: &Config,
@@ -12346,34 +12575,19 @@ async fn post_status_payload(
     status: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let mut request = client.post(target_url).json(&payload);
-    if let Some(secret) = &config.webhook_secret {
-        request = request.header("Authorization", format!("Bearer {}", secret));
-    }
-
-    match request.send().await {
-        Ok(response) if response.status().is_success() => {
-            info!("{} status webhook sent for {}: {}", label, hash, status);
-            Ok(())
-        }
-        Ok(response) => {
-            error!(
-                "{} status webhook failed for {}: {} - {}",
-                label,
-                hash,
-                response.status(),
-                response.text().await.unwrap_or_default()
-            );
-            Err(anyhow!("Status webhook rejected the update"))
-        }
-        Err(e) => {
-            error!(
-                "{} status webhook request failed for {}: {}",
-                label, hash, e
-            );
-            Err(anyhow!("Status webhook request failed"))
-        }
-    }
+    const DIRECT_WEBHOOK_RETRY_DELAYS: [Duration; 2] =
+        [Duration::from_millis(250), Duration::from_millis(1000)];
+    post_status_payload_with_retry_delays(
+        client,
+        config,
+        target_url,
+        label,
+        hash,
+        status,
+        payload,
+        &DIRECT_WEBHOOK_RETRY_DELAYS,
+    )
+    .await
 }
 
 async fn enqueue_status_task_with_retry(

@@ -5049,12 +5049,22 @@ fn apply_transcript_status_mutation(
         // Passive VTT GET/HEAD reads observe only the primary object without
         // verifying required GCS backups. Never supersede an active worker,
         // overwrite a failure, clear a preserved lock lease, or stamp a
-        // generation over a versioned blob.
-        if !matches!(
+        // generation over a versioned blob. Reconcile ONLY:
+        // - genuinely idle unversioned blobs (None | Pending, gen None), OR
+        // - expired Processing blobs (>= 900s past lock lease) whose completion
+        //   webhook was lost, while keeping `transcript_generation` unchanged.
+        let idle_unversioned = matches!(
             metadata.transcript_status,
             None | Some(crate::blossom::TranscriptStatus::Pending)
-        ) || metadata.transcript_generation.is_some()
-        {
+        ) && metadata.transcript_generation.is_none();
+        let expired_processing =
+            metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+                && metadata
+                    .transcript_last_attempt_at
+                    .as_deref()
+                    .and_then(crate::transcript_attempt_epoch_secs)
+                    .is_some_and(|started| now_epoch_secs.saturating_sub(started) >= 900);
+        if !idle_unversioned && !expired_processing {
             return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
                 incoming: update.generation,
                 stored: metadata.transcript_generation,
@@ -5422,6 +5432,118 @@ pub fn set_subtitle_job_id_for_hash_if_absent(hash: &str, job_id: &str) -> Resul
             "Failed to store subtitle hash mapping: {}",
             e
         ))),
+    }
+}
+
+/// Replace an existing subtitle hash mapping only if its current KV origin
+/// generation matches `expected_generation` (used for generation-conditional
+/// repair of a confirmed dangling hash mapping).
+pub fn replace_subtitle_job_id_for_hash_if_generation(
+    hash: &str,
+    job_id: &str,
+    expected_generation: u64,
+) -> Result<bool> {
+    let store = open_store()?;
+    let key = subtitle_hash_key(hash);
+    match store
+        .build_insert()
+        .if_generation_match(expected_generation)
+        .execute(&key, job_id.to_string())
+    {
+        Ok(()) => Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(e) => Err(BlossomError::MetadataError(format!(
+            "Failed to conditionally update subtitle hash mapping: {}",
+            e
+        ))),
+    }
+}
+
+/// Authoritative state of a hash-to-subtitle-job mapping at KV origin.
+#[derive(Debug, Clone)]
+pub enum AuthoritativeSubtitleMapping {
+    /// No hash mapping exists.
+    Absent,
+    /// Hash mapping points to a live subtitle job record.
+    Present(SubtitleJob),
+    /// Hash mapping exists with `job_id` at `generation`, and KV origin
+    /// explicitly confirmed `subtitle_job:<job_id>` is absent (eligible for
+    /// generation-conditional repair).
+    Dangling { job_id: String, generation: u64 },
+    /// Hash mapping exists (`job_id`), but the job record could not yet be
+    /// proven absent (e.g. origin unconfigured and edge miss, or still
+    /// propagating). Never repair or delete blindly.
+    Unresolved { job_id: String },
+}
+
+/// Read blob metadata directly from KV origin when configured (falling back to
+/// uncached edge KV only when KV origin is unconfigured), propagating origin
+/// errors. Used to revalidate `Complete` before publishing a `Ready` subtitle
+/// job backfill so stale POP-cached `Complete` never publishes a terminal
+/// `Ready` job after origin transitioned to `Failed` or `Processing`.
+pub fn get_blob_metadata_authoritative(hash: &str) -> Result<Option<BlobMetadata>> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    match crate::kv_origin::lookup(&key)? {
+        Some(Some(entry)) => {
+            let parsed: Option<BlobMetadata> =
+                serde_json::from_slice(&entry.body).map_err(|e| {
+                    BlossomError::MetadataError(format!("Failed to parse blob metadata: {}", e))
+                })?;
+            Ok(parsed)
+        }
+        Some(None) => Ok(None),
+        None => get_blob_metadata_uncached(hash),
+    }
+}
+
+/// Inspect the authoritative hash-to-subtitle-job mapping AND its referenced
+/// job record, separating confirmed absence, live job, confirmed dangling
+/// mapping (with its KV generation), and unresolved mapping.
+pub fn get_subtitle_job_mapping_and_state_authoritative(
+    hash: &str,
+) -> Result<AuthoritativeSubtitleMapping> {
+    let hash_key = subtitle_hash_key(hash);
+    match crate::kv_origin::lookup(&hash_key)? {
+        Some(Some(mapping_entry)) => {
+            let id = String::from_utf8(mapping_entry.body).map_err(|_| {
+                BlossomError::MetadataError("Invalid UTF-8 for subtitle hash mapping".into())
+            })?;
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                return Ok(AuthoritativeSubtitleMapping::Absent);
+            }
+            let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, trimmed);
+            match crate::kv_origin::lookup(&job_key)? {
+                Some(Some(job_entry)) => {
+                    let job: SubtitleJob =
+                        serde_json::from_slice(&job_entry.body).map_err(|e| {
+                            BlossomError::MetadataError(format!(
+                                "Failed to parse subtitle job: {}",
+                                e
+                            ))
+                        })?;
+                    Ok(AuthoritativeSubtitleMapping::Present(job))
+                }
+                Some(None) => Ok(AuthoritativeSubtitleMapping::Dangling {
+                    job_id: trimmed.to_string(),
+                    generation: mapping_entry.generation,
+                }),
+                None => match get_subtitle_job(trimmed)? {
+                    Some(job) => Ok(AuthoritativeSubtitleMapping::Present(job)),
+                    None => Ok(AuthoritativeSubtitleMapping::Unresolved {
+                        job_id: trimmed.to_string(),
+                    }),
+                },
+            }
+        }
+        Some(None) => Ok(AuthoritativeSubtitleMapping::Absent),
+        None => match get_subtitle_job_id_by_hash(hash)? {
+            Some(job_id) => match get_subtitle_job(&job_id)? {
+                Some(job) => Ok(AuthoritativeSubtitleMapping::Present(job)),
+                None => Ok(AuthoritativeSubtitleMapping::Unresolved { job_id }),
+            },
+            None => Ok(AuthoritativeSubtitleMapping::Absent),
+        },
     }
 }
 
@@ -7172,6 +7294,79 @@ mod tests {
             Some(TranscriptStatus::Failed)
         );
         assert_eq!(fenced_after_backfill.transcript_retry_after, Some(lease_until));
+
+        // 4. Dropped completion callback recovery (Finding 5): a versioned
+        //    Processing record whose lock lease has EXPIRED (>= 900s) reconciles
+        //    to Complete on a readable VTT observation WITHOUT bumping
+        //    transcript_generation, while a fresh Processing record (< 900s)
+        //    is still left untouched.
+        let mut fresh_processing = status_fixture();
+        fresh_processing.transcript_status = Some(TranscriptStatus::Processing);
+        fresh_processing.transcript_generation = Some(80);
+        fresh_processing.transcript_last_attempt_at = Some("2026-12-28T00:00:00Z".to_string());
+        let fresh_ts = crate::transcript_attempt_epoch_secs("2026-12-28T00:00:00Z").unwrap();
+
+        let fresh_obs = super::TranscriptMetadataUpdate {
+            generation: None,
+            now_epoch_secs: Some(fresh_ts + 899),
+            passive_playback_observation: true,
+            ..Default::default()
+        };
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(fresh_processing.clone())).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &fresh_obs,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+
+        let expired_obs = super::TranscriptMetadataUpdate {
+            generation: None,
+            now_epoch_secs: Some(fresh_ts + 900),
+            passive_playback_observation: true,
+            ..Default::default()
+        };
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(fresh_processing)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut reconciled: Option<crate::blossom::BlobMetadata> = None;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &expired_obs,
+            &mut || Ok(reads.next().flatten()),
+            &mut |json, _, _| {
+                reconciled =
+                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        let reconciled = reconciled.unwrap();
+        assert_eq!(reconciled.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(
+            reconciled.transcript_generation,
+            Some(80),
+            "expired Processing reconciliation must preserve existing generation without bumping"
+        );
     }
 
     // Run the production status transaction against a real generation-fenced
