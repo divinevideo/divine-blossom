@@ -844,6 +844,13 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
     let failing_origin = object_storage::tests::Origin::start().await;
     failing_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
 
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let (hook_entered_tx, hook_entered_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
     let (hook_release_tx, hook_release_rx) = tokio::sync::oneshot::channel::<()>();
     let hook_entered = Arc::new(tokio::sync::Mutex::new(Some(hook_entered_tx)));
@@ -862,15 +869,15 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
                     let _ = tx.send(payload);
                 }
                 if let Some(rx) = release.lock().await.take() {
-                    let _ = rx.await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
                 }
                 StatusCode::OK
             }
         }),
     );
-    let hook_task = tokio::spawn(async move {
+    let _hook_task = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(hook_listener, hook_app).await;
-    });
+    }));
 
     let mut state = with_media(&storage, failing_origin.store());
     Arc::get_mut(&mut state).unwrap().config.transcript_webhook_url =
@@ -891,7 +898,7 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
     let state_for_finalize = Arc::clone(&state);
     let hash_for_finalize = hash.clone();
     let vtt_for_finalize = vtt_path.clone();
-    let finalize_task = tokio::spawn(async move {
+    let mut finalize_task = tokio::spawn(async move {
         finalize_transcript_with_lock(
             &state_for_finalize,
             &hash_for_finalize,
@@ -906,9 +913,18 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
         .await
     });
 
-    let webhook_payload = hook_entered_rx
-        .await
-        .expect("upload_failed webhook must arrive");
+    // Race callback arrival against premature finalizer completion and a hard
+    // 5-second bound so a missing callback or early error never hangs the test.
+    let webhook_payload = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(5), hook_entered_rx) => {
+            res.expect("timed out waiting for upload_failed webhook")
+                .expect("upload_failed webhook sender dropped before delivery")
+        }
+        fin = &mut finalize_task => {
+            let summary = fin.map(|r| r.map(|resp| resp.status));
+            panic!("finalize_transcript_with_lock ended before delivering upload_failed webhook: {summary:?}");
+        }
+    };
     assert_eq!(webhook_payload["status"], "failed");
     assert_eq!(webhook_payload["error_code"], "upload_failed");
     assert!(webhook_payload["retry_after"].is_null());
@@ -933,21 +949,32 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
     .unwrap();
     let (verify_state, mut verify_rx, verify_hook_task) =
         review360_status_state(&storage, healthy_media).await;
+    let _verify_hook_guard = AbortOnDrop(verify_hook_task);
     let mut verify_req = transcribe_request();
     verify_req.job_id = None;
     verify_req.dispatch_token = None;
     verify_req.verify_existing_vtt = true;
-    let verify_res = process_transcribe(verify_state, verify_req)
-        .await
-        .expect("concurrent playback verification must succeed while original upload_failed webhook is open");
+    let verify_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        process_transcribe(verify_state, verify_req),
+    )
+    .await
+    .expect("concurrent playback verification must finish within bound")
+    .expect("concurrent playback verification must succeed while original upload_failed webhook is open");
     assert_eq!(verify_res.status, "already_exists");
     let verify_status = verify_rx.try_recv().unwrap();
     assert_eq!(verify_status["status"], "complete");
-    verify_hook_task.abort();
+    drop(_verify_hook_guard);
 
     let _ = hook_release_tx.send(());
-    assert!(finalize_task.await.unwrap().is_err());
-    hook_task.abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), finalize_task)
+            .await
+            .expect("finalize_transcript_with_lock must complete after releasing webhook")
+            .unwrap()
+            .is_err()
+    );
+    drop(_hook_task);
 
     // 2. Ambiguous publication lease expiry MUST keep the GCS lock in place
     //    while delivering `lock_lease_expired` with a retry_after fence.

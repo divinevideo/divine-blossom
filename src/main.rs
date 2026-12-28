@@ -1721,11 +1721,10 @@ fn needs_readable_vtt_worker_verification_with_mode(
     let eligible_status = matches!(
         metadata.transcript_status,
         Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Failed)
-    ) || (require_verified_replica
-        && matches!(
-            metadata.transcript_status,
-            None | Some(TranscriptStatus::Pending)
-        ));
+    ) || (matches!(
+        metadata.transcript_status,
+        None | Some(TranscriptStatus::Pending)
+    ) && (require_verified_replica || metadata.transcript_generation.is_some()));
     eligible_status
         && matches!(
             decide_transcript_fetch_action(
@@ -18196,6 +18195,82 @@ mod transcoder_origin_tests {
                 "fenced unversioned Pending ({fence_secs}s) must emit no-store before expiry"
             );
         }
+
+        // Single-store readable playback on a VERSIONED Pending blob (e.g.
+        // after clean-upload reset of a versioned Failed blob, followed by
+        // preflight failure or compensation back to Pending): passive backfill
+        // stays restricted to unversioned records, while worker verification
+        // MUST accept and reconcile the versioned Pending record once eligible
+        // (and defer while an active retry fence holds).
+        let mut versioned_pending = failed_blob.clone();
+        versioned_pending.transcript_status = Some(TranscriptStatus::Pending);
+        versioned_pending.transcript_generation = Some(500);
+        versioned_pending.transcript_error_code = None;
+        versioned_pending.transcript_attempt_count = 0;
+        versioned_pending.transcript_retry_after = Some(now + 10);
+        assert!(
+            !super::needs_readable_vtt_worker_verification_with_mode(
+                &versioned_pending,
+                now + 5,
+                false,
+            ),
+            "fenced versioned Pending must wait until retry fence expires"
+        );
+        assert!(
+            super::needs_readable_vtt_worker_verification_with_mode(
+                &versioned_pending,
+                now + 11,
+                false,
+            ),
+            "eligible versioned Pending in single-store mode must route to worker verification"
+        );
+        let vp_store =
+            std::cell::RefCell::new(serde_json::to_string(&Some(versioned_pending.clone())).unwrap());
+        let mut dispatched_vp = 0usize;
+        let rec_vp = super::reconcile_readable_vtt_playback_with_mode_io(
+            &versioned_pending,
+            now + 11,
+            false,
+            || true,
+            || panic!("versioned Pending must route to worker verification, not passive backfill"),
+            || {
+                let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now + 11);
+                upd.playback_admission =
+                    Some(crate::metadata::PlaybackTranscriptAdmissionMode::ReadableVttVerification);
+                upd.allow_idle_verification = false;
+                upd.dispatch_claim_id = Some("vp-verify-claim".to_string());
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &upd,
+                    &mut || Ok(Some((vp_store.borrow().clone(), 1))),
+                    &mut |json, _, _| {
+                        *vp_store.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .map_err(crate::error::BlossomError::MetadataError)?
+                .ok_or_else(|| crate::error::BlossomError::NotFound("missing".into()))
+            },
+            || {
+                dispatched_vp += 1;
+                Ok(())
+            },
+            |_| panic!("dispatch succeeded"),
+        );
+        assert_eq!(
+            rec_vp,
+            super::ReadableVttReconciliation::TriggeredWorkerVerification
+        );
+        assert_eq!(dispatched_vp, 1);
+        let vp_after: Option<crate::blossom::BlobMetadata> =
+            serde_json::from_str(&vp_store.borrow()).unwrap();
+        let vp_after = vp_after.unwrap();
+        assert_eq!(vp_after.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            vp_after.transcript_dispatch_claim_id.as_deref(),
+            Some("vp-verify-claim")
+        );
 
         // Same-second concurrent worker Processing webhook clears
         // transcript_dispatch_claim_id to None while sharing the exact same

@@ -2286,11 +2286,13 @@ fn preserve_concurrent_transcript_state_fields(
         return;
     }
 
+    // Derive the recoverable failure's attempt count strictly from the live
+    // CAS record so a delayed upload failure carrying a stale pre-reset
+    // attempt count can never turn a reset Pending (or reset + queue-rejected
+    // Failed) blob terminal at DERIVATIVE_MAX_ATTEMPTS.
+    next.transcript_attempt_count = existing.transcript_attempt_count.max(1);
     if existing.transcript_status == Some(TranscriptStatus::Failed) {
         next.transcript_terminal |= existing.transcript_terminal;
-        next.transcript_attempt_count = next
-            .transcript_attempt_count
-            .max(existing.transcript_attempt_count);
         if existing.transcript_retry_after > next.transcript_retry_after {
             next.transcript_retry_after = existing.transcript_retry_after;
         }
@@ -5517,11 +5519,11 @@ fn apply_transcript_status_mutation(
                     metadata.transcript_status,
                     Some(crate::blossom::TranscriptStatus::Processing)
                         | Some(crate::blossom::TranscriptStatus::Failed)
-                ) || (update.allow_idle_verification
-                    && matches!(
-                        metadata.transcript_status,
-                        None | Some(crate::blossom::TranscriptStatus::Pending)
-                    ));
+                ) || (matches!(
+                    metadata.transcript_status,
+                    None | Some(crate::blossom::TranscriptStatus::Pending)
+                ) && (update.allow_idle_verification
+                    || metadata.transcript_generation.is_some()));
                 if !allowed_status {
                     return TranscriptMutationDecision::Complete(
                         StatusUpdateOutcome::IgnoredNonAuthoritative {
@@ -14968,6 +14970,92 @@ mod archive_list_tests {
             assert_eq!(
                 after_obs.transcript_dispatch_claim_id.as_deref(),
                 Some("pb-after-uf-expired")
+            );
+        }
+
+        // Delayed recoverable upload failure (`RecordUploadFailure`, built from
+        // a stale pre-reset snapshot with `attempts = 3`) arriving after a
+        // clean upload reset `Failed(gen=500, attempts=3)` to `Pending(attempts=0)`
+        // (both direct reset-to-Pending AND reset followed by queue-full
+        // backpressure `Failed(attempts=0, retry_after=t0+6)`): MUST derive
+        // attempt count from the live CAS record (`0.max(1) == 1`, NOT stale 3),
+        // preserve the active retry fence, and admit playback after expiry.
+        for (case_label, live_status) in [
+            ("reset_to_pending", TranscriptStatus::Pending),
+            ("reset_then_backpressure", TranscriptStatus::Failed),
+        ] {
+            let mut live_after_reset = super::tests::status_fixture();
+            live_after_reset.transcript_status = Some(live_status);
+            live_after_reset.transcript_generation = Some(500);
+            live_after_reset.transcript_attempt_count = 0;
+            live_after_reset.transcript_terminal = false;
+            live_after_reset.transcript_retry_after = Some(t0 + 6);
+
+            let mut stale_upload_failure = super::tests::status_fixture();
+            stale_upload_failure.transcript_status = Some(TranscriptStatus::Failed);
+            stale_upload_failure.transcript_generation = Some(500);
+            stale_upload_failure.transcript_error_code = Some("invalid_media".to_string());
+            stale_upload_failure.transcript_error_message = Some("invalid media".to_string());
+            stale_upload_failure.transcript_retry_after = None;
+            stale_upload_failure.transcript_terminal = false;
+            stale_upload_failure.transcript_attempt_count = 3;
+
+            super::preserve_concurrent_transcript_state_at(
+                &mut stale_upload_failure,
+                &live_after_reset,
+                super::WholeRecordTranscriptIntent::RecordUploadFailure,
+                t0 + 1,
+            );
+            assert_eq!(
+                stale_upload_failure.transcript_status,
+                Some(TranscriptStatus::Failed),
+                "{case_label}: recoverable upload failure applies"
+            );
+            assert_eq!(
+                stale_upload_failure.transcript_attempt_count,
+                1,
+                "{case_label}: must derive attempt count from live CAS record (1, not stale 3)"
+            );
+            assert!(!stale_upload_failure.transcript_terminal);
+            assert_eq!(
+                stale_upload_failure.transcript_retry_after,
+                Some(t0 + 6),
+                "{case_label}: must preserve live active retry fence"
+            );
+
+            // Playback admission succeeds cleanly once the preserved fence expires.
+            let uf_store = std::cell::RefCell::new(
+                serde_json::to_string(&Some(stale_upload_failure)).unwrap(),
+            );
+            let post_admit = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some(t0_iso.to_string()),
+                now_epoch_secs: Some(t0 + 7),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                    observed_status: Some(TranscriptStatus::Failed),
+                    observed_generation: Some(500),
+                }),
+                dispatch_claim_id: Some(format!("pb-{case_label}")),
+                ..Default::default()
+            };
+            let (admit_out, after_admit) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &post_admit,
+                &mut || Ok(Some((uf_store.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *uf_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                admit_out,
+                super::StatusUpdateOutcome::Applied,
+                "{case_label}: playback must admit cleanly after fence expiry instead of treating blob as terminal"
+            );
+            assert_eq!(
+                after_admit.transcript_status,
+                Some(TranscriptStatus::Processing)
             );
         }
 
