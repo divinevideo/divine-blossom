@@ -1782,6 +1782,17 @@ fn apply_readable_vtt_cache_headers(
     }
 }
 
+fn eager_dispatch_failed_restore_update(
+    now_epoch_secs: u64,
+    expected_processing_claim_id: String,
+) -> TranscriptMetadataUpdate {
+    TranscriptMetadataUpdate {
+        now_epoch_secs: Some(now_epoch_secs),
+        expected_processing_claim_id: Some(expected_processing_claim_id),
+        ..TranscriptMetadataUpdate::default()
+    }
+}
+
 fn playback_dispatch_failed_restore_update(
     now_epoch_secs: u64,
     expected_processing_claim_id: String,
@@ -6279,8 +6290,8 @@ fn eagerly_trigger_transcription_if_needed(
         |claimed| {
             let _ = crate::metadata::update_transcript_status_with_observed(
                 hash,
-                TranscriptStatus::Failed,
-                playback_dispatch_failed_restore_update(now, claimed.to_string()),
+                TranscriptStatus::Pending,
+                eager_dispatch_failed_restore_update(now, claimed.to_string()),
             );
         },
         || compiler_output::record_transcript_wanted(hash),
@@ -6967,7 +6978,7 @@ fn publish_upload_service_upload_with_policy(
                 &mut metadata,
             )?;
         } else {
-            put_blob_metadata(&metadata)?;
+            metadata = crate::metadata::put_blob_metadata_returning(&metadata)?;
         }
         if !from_compiler {
             eagerly_trigger_transcription_if_needed(
@@ -18440,8 +18451,8 @@ mod transcoder_origin_tests {
             || Err(crate::error::BlossomError::Internal("backend unavailable".into())),
             |claimed| {
                 let _ = crate::metadata::update_transcript_status_with_io_and_observed(
-                    TranscriptStatus::Failed,
-                    &super::playback_dispatch_failed_restore_update(now, claimed.to_string()),
+                    TranscriptStatus::Pending,
+                    &super::eager_dispatch_failed_restore_update(now, claimed.to_string()),
                     &mut || Ok(Some((stored_fail.borrow().clone(), 2))),
                     &mut |json, _, _| {
                         *stored_fail.borrow_mut() = json.to_string();
@@ -18458,11 +18469,8 @@ mod transcoder_origin_tests {
         );
         assert_eq!(wanted_recorded, 1);
         let blob_after_fail: BlobMetadata = serde_json::from_str(&stored_fail.borrow()).unwrap();
-        assert_eq!(blob_after_fail.transcript_status, Some(TranscriptStatus::Failed));
-        assert_eq!(
-            blob_after_fail.transcript_error_code.as_deref(),
-            Some("dispatch_failed")
-        );
+        assert_eq!(blob_after_fail.transcript_status, Some(TranscriptStatus::Pending));
+        assert_eq!(blob_after_fail.transcript_dispatch_claim_id, None);
 
         // Racing worker Complete between claim and dispatch failure compensation:
         let stored_race = std::cell::RefCell::new(serde_json::to_string(&make_blob(None, None)).unwrap());
@@ -18510,8 +18518,8 @@ mod transcoder_origin_tests {
             },
             |claimed| {
                 let _ = crate::metadata::update_transcript_status_with_io_and_observed(
-                    TranscriptStatus::Failed,
-                    &super::playback_dispatch_failed_restore_update(now, claimed.to_string()),
+                    TranscriptStatus::Pending,
+                    &super::eager_dispatch_failed_restore_update(now, claimed.to_string()),
                     &mut || Ok(Some((stored_race.borrow().clone(), 3))),
                     &mut |_, _, _| panic!("fenced compensation must not overwrite racing Complete"),
                 )
@@ -18526,6 +18534,95 @@ mod transcoder_origin_tests {
         let blob_after_race: BlobMetadata = serde_json::from_str(&stored_race.borrow()).unwrap();
         assert_eq!(blob_after_race.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(blob_after_race.transcript_generation, Some(900));
+
+        // 4. Jobless playback claim encountering `cooling_down` clears the edge
+        //    claim with the real cooldown fence (no 900s strand) and becomes
+        //    eligible again immediately after cooldown expires; meanwhile a
+        //    genuine worker-owned Processing (dispatch_claim_id = None) is
+        //    preserved against delayed `cooling_down`.
+        let edge_claimed = BlobMetadata {
+            transcript_status: Some(TranscriptStatus::Processing),
+            transcript_last_attempt_at: Some(now_ts.clone()),
+            transcript_dispatch_claim_id: Some("playback-cooldown-claim".to_string()),
+            transcript_attempt_count: 1,
+            ..make_blob(None, Some(300))
+        };
+        let stored_cd = std::cell::RefCell::new(serde_json::to_string(&edge_claimed).unwrap());
+        let cd_update = TranscriptMetadataUpdate {
+            error_code: Some("cooling_down".to_string()),
+            error_message: Some("Transcript cooldown active after previous failure".to_string()),
+            last_attempt_at: Some(now_ts.clone()),
+            retry_after: Some(now + 14),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(305),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 1),
+            ..TranscriptMetadataUpdate::default()
+        };
+        let (cd_outcome, after_cd) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &cd_update,
+                &mut || Ok(Some((stored_cd.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *stored_cd.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cd_outcome, StatusUpdateOutcome::Applied);
+        assert_eq!(after_cd.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_cd.transcript_retry_after, Some(now + 14));
+        assert_eq!(after_cd.transcript_attempt_count, 1);
+        assert_eq!(after_cd.transcript_generation, Some(300));
+        assert_eq!(
+            super::decide_transcript_fetch_action(
+                after_cd.transcript_status,
+                after_cd.transcript_last_attempt_at.as_deref(),
+                after_cd.transcript_retry_after,
+                after_cd.transcript_attempt_count,
+                after_cd.transcript_terminal,
+                now + 10,
+            ),
+            super::TranscriptFetchAction::Accepted {
+                state: super::TranscriptPendingState::CoolingDown,
+                retry_after_secs: 4,
+            }
+        );
+        assert!(matches!(
+            super::decide_transcript_fetch_action(
+                after_cd.transcript_status,
+                after_cd.transcript_last_attempt_at.as_deref(),
+                after_cd.transcript_retry_after,
+                after_cd.transcript_attempt_count,
+                after_cd.transcript_terminal,
+                now + 15,
+            ),
+            super::TranscriptFetchAction::Trigger { .. }
+        ));
+
+        // Genuine worker-owned Processing preserves against delayed cooling_down
+        // even when the cooling_down webhook carries a newer pre-lock generation.
+        let worker_owned = make_blob(Some(TranscriptStatus::Processing), Some(400));
+        let stored_wo = std::cell::RefCell::new(serde_json::to_string(&worker_owned).unwrap());
+        let mut cd_update_newer = cd_update.clone();
+        cd_update_newer.generation = Some(405);
+        let (wo_outcome, after_wo) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &cd_update_newer,
+                &mut || Ok(Some((stored_wo.borrow().clone(), 1))),
+                &mut |_, _, _| panic!("delayed cooling_down must not overwrite worker Processing"),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            wo_outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(after_wo.transcript_status, Some(TranscriptStatus::Processing));
     }
 
     #[test]

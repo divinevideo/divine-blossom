@@ -1,8 +1,7 @@
 // ABOUTME: Recognises finished compilations by the key that signed their upload
 // ABOUTME: They repeat audio Divine already holds, so no transcript is made for them unasked
 
-use crate::blossom::{BlobMetadata, BlossomAuthEvent, TranscriptStatus};
-use crate::metadata::{get_blob_metadata_uncached, put_blob_metadata};
+use crate::blossom::{BlobMetadata, BlossomAuthEvent};
 use crate::request_bindings;
 
 /// Comma-separated hex pubkeys the compiler signs uploads with. Absent means no
@@ -29,15 +28,10 @@ pub(crate) fn needs_no_transcript(metadata: &BlobMetadata) -> bool {
 /// that the next transcript request does. Any other record is left untouched: an
 /// unset status already lets a request start the job there.
 pub(crate) fn record_transcript_wanted(hash: &str) {
-    if let Ok(Some(mut metadata)) = get_blob_metadata_uncached(hash) {
-        if needs_no_transcript(&metadata) {
-            metadata.transcript_status = Some(TranscriptStatus::Pending);
-            if let Err(error) = put_blob_metadata(&metadata) {
-                eprintln!(
-                    "[COMPILER-OUTPUT] Could not record that {hash} needs a transcript: {error}"
-                );
-            }
-        }
+    if let Err(error) = crate::metadata::mark_compiler_transcript_wanted_if_unset(hash) {
+        eprintln!(
+            "[COMPILER-OUTPUT] Could not record that {hash} needs a transcript: {error}"
+        );
     }
 }
 

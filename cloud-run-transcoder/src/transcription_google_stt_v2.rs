@@ -635,23 +635,29 @@ pub(crate) async fn transcribe_with_budget(
     }
 
     let access_token = crate::fetch_gcp_access_token().await?;
+    let url = recognize_url(config);
+    let body = build_recognize_request(config, &audio_bytes, language);
+    let client = reqwest::Client::new();
+    let request = client
+        .post(&url)
+        .bearer_auth(&access_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+
+    // Recompute remaining worker budget AFTER base64 encoding, JSON request
+    // serialization, and client/request construction, immediately before
+    // `.send()`, so preparation overhead can never push submission below the
+    // detached worker's minimum budget.
     let worker_remaining = crate::remaining_budget_for_dispatch(
         worker_deadline,
         min_dispatch_budget,
         "before STT V2 inference dispatch",
     )?;
-    let url = recognize_url(config);
-    let body = build_recognize_request(config, &audio_bytes, language);
     let request_timeout = worker_remaining
         .map(|rem| std::time::Duration::from_secs(120).min(rem))
         .unwrap_or(std::time::Duration::from_secs(120));
 
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&url)
-        .bearer_auth(&access_token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
+    let response = request
         .timeout(request_timeout)
         .send()
         .await

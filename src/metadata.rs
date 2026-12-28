@@ -2140,6 +2140,101 @@ fn preserve_newer_inline_transcode(next: &mut BlobMetadata, existing: &BlobMetad
     }
 }
 
+fn copy_transcript_fields(dst: &mut BlobMetadata, src: &BlobMetadata) {
+    dst.transcript_status = src.transcript_status;
+    dst.transcript_error_code = src.transcript_error_code.clone();
+    dst.transcript_error_message = src.transcript_error_message.clone();
+    dst.transcript_last_attempt_at = src.transcript_last_attempt_at.clone();
+    dst.transcript_retry_after = src.transcript_retry_after;
+    dst.transcript_attempt_count = src.transcript_attempt_count;
+    dst.transcript_terminal = src.transcript_terminal;
+    dst.transcript_generation = src.transcript_generation;
+    dst.transcript_dispatch_claim_id = src.transcript_dispatch_claim_id.clone();
+}
+
+/// Preserve concurrent transcript transitions inside whole-record
+/// `put_blob_metadata` writes (duplicate uploads enriching metadata, lifting a
+/// compiler exemption, or recording an upload-service transcript failure) so a
+/// stale pre-upload snapshot never overwrites an active worker, edge claim,
+/// completed transcript, newer generation, or terminal failure.
+fn preserve_concurrent_transcript_state(next: &mut BlobMetadata, existing: &BlobMetadata) {
+    use crate::blossom::TranscriptStatus;
+
+    if existing.transcript_generation > next.transcript_generation {
+        copy_transcript_fields(next, existing);
+        return;
+    }
+
+    if matches!(
+        existing.transcript_status,
+        Some(TranscriptStatus::Complete) | Some(TranscriptStatus::Processing)
+    ) {
+        copy_transcript_fields(next, existing);
+        return;
+    }
+
+    if existing.transcript_status == Some(TranscriptStatus::Failed) && existing.transcript_terminal
+    {
+        copy_transcript_fields(next, existing);
+        return;
+    }
+
+    if existing.transcript_status == Some(TranscriptStatus::Failed) {
+        match next.transcript_status {
+            None => copy_transcript_fields(next, existing),
+            Some(TranscriptStatus::Failed) => {
+                next.transcript_terminal |= existing.transcript_terminal;
+                next.transcript_attempt_count = next
+                    .transcript_attempt_count
+                    .max(existing.transcript_attempt_count);
+                if existing.transcript_retry_after > next.transcript_retry_after {
+                    next.transcript_retry_after = existing.transcript_retry_after;
+                }
+            }
+            Some(TranscriptStatus::Pending) => {
+                if next.transcript_generation < existing.transcript_generation {
+                    next.transcript_generation = existing.transcript_generation;
+                }
+            }
+            Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Complete) => {}
+        }
+        return;
+    }
+
+    if existing.transcript_status == Some(TranscriptStatus::Pending)
+        && next.transcript_status.is_none()
+    {
+        copy_transcript_fields(next, existing);
+    }
+}
+
+/// Conditionally transition a compiler-owned blob's unset `transcript_status`
+/// (`None`) to `Some(Pending)` inside KV CAS, leaving any concurrent
+/// `Processing`, `Complete`, `Failed`, or already-`Pending` state untouched.
+pub(crate) fn mark_compiler_transcript_wanted_if_unset(hash: &str) -> Result<bool> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let changed = update_json_conditionally::<Option<BlobMetadata>, _, _>(
+        &key,
+        8,
+        "blob metadata",
+        |current| match current {
+            Some(Some(mut existing)) if crate::compiler_output::needs_no_transcript(&existing) => {
+                existing.transcript_status = Some(crate::blossom::TranscriptStatus::Pending);
+                Ok(ConditionalJsonMutation::Write {
+                    result: true,
+                    value: Some(existing),
+                    time_to_live: None,
+                })
+            }
+            _ => Ok(ConditionalJsonMutation::Complete(false)),
+        },
+    )?;
+    if changed {
+        invalidate_metadata_cache(hash);
+    }
+    Ok(changed)
+}
+
 /// Store blob metadata
 pub fn put_blob_metadata(metadata: &BlobMetadata) -> Result<()> {
     put_blob_metadata_returning(metadata).map(|_| ())
@@ -2341,6 +2436,7 @@ fn put_blob_metadata_with_observed_transcode_io(
                     } else {
                         preserve_newer_inline_transcode(&mut next, &existing);
                     }
+                    preserve_concurrent_transcript_state(&mut next, &existing);
                 }
                 None => {}
             }
@@ -5217,7 +5313,7 @@ fn apply_transcript_status_mutation(
             && metadata.transcript_terminal;
         let preserves_active_worker_processing = matches!(
             update.error_code.as_deref(),
-            Some("lock_failed") | Some("transcription_queue_full")
+            Some("lock_failed") | Some("transcription_queue_full") | Some("cooling_down")
         ) && metadata.transcript_status
             == Some(crate::blossom::TranscriptStatus::Processing)
             && metadata.transcript_dispatch_claim_id.is_none()
@@ -6858,7 +6954,7 @@ mod tests {
         }
     }
 
-    fn status_fixture() -> crate::blossom::BlobMetadata {
+    pub(super) fn status_fixture() -> crate::blossom::BlobMetadata {
         serde_json::from_value(serde_json::json!({
             "sha256": "a1".repeat(32), "size": 100, "type": "video/mp4",
             "uploaded": "2026-01-01T00:00:00Z", "owner": "b2".repeat(32),
@@ -12574,5 +12670,75 @@ mod archive_list_tests {
         assert!(store.build_insert().mode(InsertMode::Add).execute(&extra, "[]").is_err());
         store.insert(&extra, "malformed").unwrap();
         assert!(get_user_blobs(&owner).is_err());
+    }
+
+    #[test]
+    fn whole_record_upload_writes_preserve_concurrent_worker_transcript_state() {
+        use crate::blossom::TranscriptStatus;
+
+        // Duplicate upload reads an idle blob (transcript_status = None) and
+        // later persists a whole-record metadata update (e.g. enriching `dim`
+        // or clearing a compiler exemption to `Pending`). Between the read and
+        // the write, a worker publishes `Processing` (with or without an edge
+        // claim) or `Complete`. `put_blob_metadata_with_io` MUST preserve the
+        // concurrent worker transcript state while still persisting `dim`.
+        for concurrent_status in [TranscriptStatus::Processing, TranscriptStatus::Complete] {
+            let mut stale_upload = super::tests::status_fixture();
+            stale_upload.dim = Some("720x1280".to_string());
+            stale_upload.transcript_status = Some(TranscriptStatus::Pending);
+
+            let mut live_worker = super::tests::status_fixture();
+            live_worker.transcript_status = Some(concurrent_status);
+            live_worker.transcript_generation = Some(777);
+            live_worker.transcript_last_attempt_at = Some("2026-12-28T00:00:05Z".to_string());
+            live_worker.transcript_dispatch_claim_id = if concurrent_status == TranscriptStatus::Processing {
+                Some("live-claim-1".to_string())
+            } else {
+                None
+            };
+
+            let stored = std::cell::RefCell::new(
+                serde_json::to_string(&Some(live_worker.clone())).unwrap(),
+            );
+            let committed = super::put_blob_metadata_with_io(
+                &stale_upload,
+                &mut || Ok(Some((stored.borrow().clone(), 3))),
+                &mut |json, generation, _| {
+                    assert_eq!(generation, Some(3));
+                    *stored.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap();
+
+            assert_eq!(committed.dim.as_deref(), Some("720x1280"));
+            assert_eq!(committed.transcript_status, Some(concurrent_status));
+            assert_eq!(committed.transcript_generation, Some(777));
+            assert_eq!(
+                committed.transcript_dispatch_claim_id,
+                live_worker.transcript_dispatch_claim_id
+            );
+        }
+
+        // Also verify preserve_concurrent_transcript_state preserves a worker's
+        // Processing / Complete record against a stale upload failure write,
+        // while still allowing an unset compiler exemption (None) to become
+        // Pending when existing is still None.
+        let mut compiler_exempt = super::tests::status_fixture();
+        compiler_exempt.transcript_status = None;
+        let mut lift_exemption = super::tests::status_fixture();
+        lift_exemption.transcript_status = Some(TranscriptStatus::Pending);
+        super::preserve_concurrent_transcript_state(&mut lift_exemption, &compiler_exempt);
+        assert_eq!(lift_exemption.transcript_status, Some(TranscriptStatus::Pending));
+
+        let mut worker_complete = super::tests::status_fixture();
+        worker_complete.transcript_status = Some(TranscriptStatus::Complete);
+        worker_complete.transcript_generation = Some(888);
+        let mut stale_failed = super::tests::status_fixture();
+        stale_failed.transcript_status = Some(TranscriptStatus::Failed);
+        stale_failed.transcript_error_code = Some("upload_err".to_string());
+        super::preserve_concurrent_transcript_state(&mut stale_failed, &worker_complete);
+        assert_eq!(stale_failed.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(stale_failed.transcript_generation, Some(888));
     }
 }

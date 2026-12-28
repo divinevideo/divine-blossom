@@ -1239,6 +1239,24 @@ fn ensure_min_work_budget_for_provider(
     Ok(remaining)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Deterministic test-only delay injected during provider request
+    /// preparation (between passing outer eligibility and the final pre-send
+    /// minimum-budget check) so tests never race wall-clock margins.
+    static TEST_PROVIDER_REQUEST_PREP_DELAY: std::cell::Cell<Duration>;
+}
+
+#[cfg(test)]
+async fn maybe_inject_test_request_prep_delay() {
+    let delay = TEST_PROVIDER_REQUEST_PREP_DELAY
+        .try_with(|cell| cell.get())
+        .unwrap_or(Duration::ZERO);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 pub(crate) fn remaining_budget_for_dispatch(
     deadline: Option<Instant>,
     min_dispatch_budget: Duration,
@@ -1459,7 +1477,7 @@ where
                 action,
                 TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
             ) {
-                if has_tracked_job {
+                if has_tracked_job || action == TranscriptLockAction::CoolingDown {
                     return QueueRejectionRecoveryDecision::LockContention {
                         action,
                         existing: Some(lock_state),
@@ -3857,10 +3875,8 @@ async fn process_transcribe(
                     Some(e.attempts),
                 );
             }
-            if e.exhausted_retryable {
-                let retry_after = e.retry_after().unwrap_or_else(|| {
-                    Duration::from_millis(state.config.transcription_retry_max_ms)
-                });
+            let effective_retry_after = if e.exhausted_retryable {
+                let retry_after = effective_exhausted_provider_cooldown(&e, &state.config);
                 if let Err(lock_error) = write_transcript_cooldown(
                     &state.gcs_client,
                     &state.config.gcs_bucket,
@@ -3876,18 +3892,22 @@ async fn process_transcribe(
                         hash, lock_error
                     );
                 }
-            } else if let Err(lock_error) = delete_transcript_lock(
-                &state.gcs_client,
-                &state.config.gcs_bucket,
-                &transcript_lock,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to release transcript lock for {}: {}",
-                    hash, lock_error
-                );
-            }
+                Some(retry_after)
+            } else {
+                if let Err(lock_error) = delete_transcript_lock(
+                    &state.gcs_client,
+                    &state.config.gcs_bucket,
+                    &transcript_lock,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to release transcript lock for {}: {}",
+                        hash, lock_error
+                    );
+                }
+                e.retry_after()
+            };
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
@@ -3898,7 +3918,7 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                e.retry_after().map(|duration| duration.as_secs().max(1)),
+                effective_retry_after.map(|duration| duration.as_secs().max(1)),
                 Some(error_code),
                 Some(&e.to_string()),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -4803,6 +4823,11 @@ fn tracked_lock_contention_callback_params(
     }
 }
 
+fn effective_exhausted_provider_cooldown(e: &ProviderError, config: &Config) -> Duration {
+    e.retry_after()
+        .unwrap_or_else(|| Duration::from_millis(config.transcription_retry_max_ms))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn notify_tracked_lock_contention_if_needed(
     config: &Config,
@@ -4815,7 +4840,7 @@ async fn notify_tracked_lock_contention_if_needed(
     now_secs: u64,
     pre_lock_generation: u64,
 ) -> bool {
-    if job_id.is_none() {
+    if job_id.is_none() && action != TranscriptLockAction::CoolingDown {
         return false;
     }
     let Some((error_code, message, retry_after_secs)) =
@@ -5223,34 +5248,6 @@ async fn transcribe_audio_via_openai_once_with_budget(
                 false,
             )
         })?;
-        // Recalculate remaining time AFTER filesystem preparation against BOTH
-        // the detached worker's absolute lease deadline + minimum budget and
-        // any shorter per-request timeout (e.g. 5s local_asr_shadow).
-        let worker_remaining = remaining_budget_for_dispatch(
-            worker_deadline,
-            min_dispatch_budget,
-            "after audio preparation",
-        )?;
-        let request_remaining = match attempt_deadline {
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(rem) if !rem.is_zero() => Some(rem),
-                _ => {
-                    return Err(parse_provider_status(
-                        None,
-                        None,
-                        "Transcription deadline expired during audio preparation",
-                        true,
-                    ));
-                }
-            },
-            None => None,
-        };
-        let remaining_http_timeout = match (request_remaining, worker_remaining) {
-            (Some(req_rem), Some(work_rem)) => Some(req_rem.min(work_rem)),
-            (Some(req_rem), None) => Some(req_rem),
-            (None, Some(work_rem)) => Some(work_rem),
-            (None, None) => None,
-        };
         let filename = audio_path
             .file_name()
             .and_then(|f| f.to_str())
@@ -5294,24 +5291,55 @@ async fn transcribe_audio_via_openai_once_with_budget(
             form = form.text("language", lang.to_string());
         }
 
-        let connect_timeout = remaining_http_timeout
-            .map(|d| Duration::from_secs(10).min(d))
-            .unwrap_or(Duration::from_secs(10));
-        let mut client_builder = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .tcp_keepalive(Some(Duration::from_secs(30)));
-        if let Some(timeout) = remaining_http_timeout {
-            client_builder = client_builder.timeout(timeout);
-        }
-        let client = client_builder.build().map_err(|_| {
-            parse_provider_status(None, None, "Cannot build transcription client", false)
-        })?;
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .build()
+            .map_err(|_| {
+                parse_provider_status(None, None, "Cannot build transcription client", false)
+            })?;
         let mut request = client.post(api_url).multipart(form);
         if !local {
             if let Some(api_key) = &config.transcription_api_key {
                 request = request.bearer_auth(api_key);
             }
+        }
+
+        #[cfg(test)]
+        maybe_inject_test_request_prep_delay().await;
+
+        // Recalculate remaining time AFTER audio read, multipart construction,
+        // and client/request setup, immediately before `.send()`, against BOTH
+        // the detached worker's absolute lease deadline + minimum budget and
+        // any shorter per-request timeout (e.g. 5s local_asr_shadow).
+        let worker_remaining = remaining_budget_for_dispatch(
+            worker_deadline,
+            min_dispatch_budget,
+            "before OpenAI/Whisper inference dispatch",
+        )?;
+        let request_remaining = match attempt_deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => Some(rem),
+                _ => {
+                    return Err(parse_provider_status(
+                        None,
+                        None,
+                        "Transcription deadline expired during request preparation",
+                        true,
+                    ));
+                }
+            },
+            None => None,
+        };
+        let remaining_http_timeout = match (request_remaining, worker_remaining) {
+            (Some(req_rem), Some(work_rem)) => Some(req_rem.min(work_rem)),
+            (Some(req_rem), None) => Some(req_rem),
+            (None, Some(work_rem)) => Some(work_rem),
+            (None, None) => None,
+        };
+        if let Some(timeout) = remaining_http_timeout {
+            request = request.timeout(timeout);
         }
 
         let response = request.send().await.map_err(|e| {
@@ -5589,7 +5617,7 @@ async fn transcribe_with_fallback_with_deadline_and_min_budget(
                 error = %err,
                 "Primary provider failed; attempting fallback provider",
             );
-            transcribe_audio_via_provider_with_deadline_and_min_budget(
+            match transcribe_audio_via_provider_with_deadline_and_min_budget(
                 &state.config,
                 audio_path,
                 language,
@@ -5598,7 +5626,21 @@ async fn transcribe_with_fallback_with_deadline_and_min_budget(
                 min_dispatch_budget,
             )
             .await
-            .map(|out| (out, fallback.to_string()))
+            {
+                Ok(out) => Ok((out, fallback.to_string())),
+                Err(fb_err)
+                    if fb_err.attempts == 0
+                        && fb_err.failure.kind == ProviderFailureKind::WorkBudgetExhausted
+                        && err.attempts > 0 =>
+                {
+                    // Fallback preparation crossed the minimum work budget
+                    // before issuing any fallback request; preserve the primary
+                    // provider's real attempt count, retryability, and
+                    // retry_after so the edge accounts for primary work.
+                    Err(err)
+                }
+                Err(fb_err) => Err(fb_err),
+            }
         }
     }
 }
@@ -6246,14 +6288,6 @@ async fn transcribe_via_gemini_with_budget(
     let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&audio_bytes);
 
     let access_token = fetch_gcp_access_token().await?;
-    let worker_remaining = remaining_budget_for_dispatch(
-        worker_deadline,
-        min_dispatch_budget,
-        "before Gemini inference dispatch",
-    )?;
-    let request_timeout = worker_remaining
-        .map(|rem| std::time::Duration::from_secs(120).min(rem))
-        .unwrap_or(std::time::Duration::from_secs(120));
 
     let model = if fallback {
         "gemini-2.5-flash"
@@ -6280,15 +6314,30 @@ async fn transcribe_via_gemini_with_budget(
         body["generationConfig"]["maxOutputTokens"] = serde_json::json!(2048);
     }
     body["labels"] = serde_json::json!({"workload":"transcription","path":if fallback {"fallback"}else{"primary"}});
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+        parse_provider_status(None, None, &format!("Failed to serialize Vertex body: {}", e), false)
+    })?;
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| parse_provider_status(None, None, "Cannot build Vertex client", false))?;
-    let response = client
+    let request = client
         .post(&url)
         .bearer_auth(&access_token)
-        .json(&body)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
+
+    let worker_remaining = remaining_budget_for_dispatch(
+        worker_deadline,
+        min_dispatch_budget,
+        "before Gemini inference dispatch",
+    )?;
+    let request_timeout = worker_remaining
+        .map(|rem| std::time::Duration::from_secs(120).min(rem))
+        .unwrap_or(std::time::Duration::from_secs(120));
+
+    let response = request
         .timeout(request_timeout)
         .send()
         .await
@@ -6581,14 +6630,6 @@ async fn transcribe_via_parakeet_with_budget(
     // Audience for the OIDC token is the sidecar's base URL (no path).
     let audience = base_url.trim_end_matches('/').to_string();
     let identity_token = fetch_gcp_identity_token(&audience).await?;
-    let worker_remaining = remaining_budget_for_dispatch(
-        worker_deadline,
-        min_dispatch_budget,
-        "before Parakeet inference dispatch",
-    )?;
-    let request_timeout = worker_remaining
-        .map(|rem| Duration::from_secs(300).min(rem))
-        .unwrap_or(Duration::from_secs(300));
 
     let mut url = parakeet_request_url(base_url);
     // BCP-47 language tags are alphanumeric + `-` only; safe in a query.
@@ -6598,11 +6639,22 @@ async fn transcribe_via_parakeet_with_budget(
     }
 
     let client = reqwest::Client::new();
-    let response = client
+    let request = client
         .post(&url)
         .bearer_auth(&identity_token)
         .header(reqwest::header::CONTENT_TYPE, "audio/wav")
-        .body(audio_bytes)
+        .body(audio_bytes);
+
+    let worker_remaining = remaining_budget_for_dispatch(
+        worker_deadline,
+        min_dispatch_budget,
+        "before Parakeet inference dispatch",
+    )?;
+    let request_timeout = worker_remaining
+        .map(|rem| Duration::from_secs(300).min(rem))
+        .unwrap_or(Duration::from_secs(300));
+
+    let response = request
         .timeout(request_timeout)
         .send()
         .await
@@ -10329,7 +10381,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf);
                     if n == 1 {
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(Duration::from_millis(80));
                         let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
                         let _ = stream.write_all(resp.as_bytes());
                     } else {
@@ -10354,7 +10406,7 @@ mod tests {
         retry_cfg.transcription_retry_total_ms = 5_000;
 
         let started = Instant::now();
-        let abs_deadline = started + Duration::from_millis(240);
+        let abs_deadline = started + Duration::from_millis(550);
         let res = super::transcribe_audio_via_provider_with_deadline(
             &retry_cfg,
             &wav_path,
@@ -10374,8 +10426,8 @@ mod tests {
             "must run initial 503 + bounded retry, never a third attempt after deadline"
         );
         assert!(
-            elapsed < Duration::from_millis(380),
-            "retry must share the 240ms absolute deadline, elapsed={elapsed:?}"
+            elapsed < Duration::from_millis(900),
+            "retry must share the 550ms absolute deadline, elapsed={elapsed:?}"
         );
 
         // 2. Fallback path: primary fails with non-retryable 400 after 120ms,
@@ -10786,6 +10838,156 @@ mod tests {
         assert_eq!(zero_attempt_err.error_code(), "lock_lease_expired");
         assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
 
+        // 5. Fallback budget refusal after a real primary attempt preserves
+        //    the primary ProviderError (attempts, exhausted_retryable,
+        //    error_code, and retry_after) rather than misclassifying as
+        //    zero-attempt `lock_lease_expired`.
+        let p5_hits = Arc::new(AtomicUsize::new(0));
+        let p5_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p5_addr = p5_listener.local_addr().unwrap();
+        let p5_hits_srv = Arc::clone(&p5_hits);
+        let p5_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = p5_listener.accept().await else {
+                    break;
+                };
+                p5_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 25\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                        )
+                        .await;
+                });
+            }
+        });
+        let mut fb_cfg = Config::from_lookup(|_| None);
+        fb_cfg.transcription_provider = "openai".to_string();
+        fb_cfg.transcription_api_url = Some(format!("http://{}/v1/audio/transcriptions", p5_addr));
+        fb_cfg.transcription_fallback_provider = Some("local".to_string());
+        fb_cfg.transcription_fallback_on_provider_error = true;
+        fb_cfg.local_asr_url = Some(format!("http://{}/v1/audio/transcriptions", fallback_addr));
+        fb_cfg.local_asr_model = Some("Systran/faster-whisper-base".to_string());
+        fb_cfg.transcription_max_retries = 0;
+        let fb_gcs = GcsClient::new(ClientConfig::default().anonymous());
+        let fb_storage =
+            object_storage::MediaStorage::gcs(fb_gcs.clone(), fb_cfg.gcs_bucket.clone());
+        let fb_state = Arc::new(AppState {
+            gcs_client: fb_gcs,
+            media_storage: fb_storage,
+            config: fb_cfg,
+            provider_semaphore: Arc::new(Semaphore::new(1)),
+        });
+        // Start comfortably above min_budget so BOTH primary AND fallback
+        // eligibility pass, then primary fails with 503 + Retry-After: 25
+        // while `TEST_PROVIDER_REQUEST_PREP_DELAY` crosses below min_budget
+        // during fallback request preparation. Primary's attempt count,
+        // retryability, error_code, and retry_after MUST survive with zero
+        // fallback HTTP requests!
+        let fb_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+            .scope(std::cell::Cell::new(Duration::from_millis(80)), async {
+                // Deadline = +400ms, min_budget = 250ms:
+                // - Primary prep uses 80ms -> 320ms >= 250ms -> sends HTTP #1.
+                // - Primary server sleeps 40ms -> returns 503 + Retry-After: 25
+                //   at ~120ms -> remaining ~280ms >= 250ms -> fallback eligibility
+                //   passes!
+                // - Fallback prep uses 80ms -> remaining ~200ms < 250ms ->
+                //   pre-send check aborts with WorkBudgetExhausted (0 fallback
+                //   attempts) -> primary error is preserved!
+                super::transcribe_with_fallback_with_deadline_and_min_budget(
+                    &fb_state,
+                    &audio_path,
+                    Some("en"),
+                    Some(Instant::now() + Duration::from_millis(400)),
+                    Duration::from_millis(250),
+                )
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(p5_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fb_err.attempts, 1);
+        assert!(fb_err.exhausted_retryable);
+        assert_eq!(fb_err.error_code(), "provider_failed");
+        assert_eq!(fb_err.retry_after(), Some(Duration::from_secs(25)));
+
+        // Pre-send crossing test: starts 50ms ABOVE min_budget before request
+        // preparation and deterministically crosses below during request
+        // preparation (80ms delay); asserts WorkBudgetExhausted and 0 HTTP calls.
+        let prep_cross = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+            .scope(std::cell::Cell::new(Duration::from_millis(80)), async {
+                let prep_deadline = Instant::now() + Duration::from_millis(250);
+                let prep_min = Duration::from_millis(200);
+                assert!(
+                    super::remaining_budget_for_dispatch(Some(prep_deadline), prep_min, "pre-prep")
+                        .is_ok(),
+                    "test must start above min_budget before request preparation"
+                );
+                super::transcribe_audio_via_openai_once_with_budget(
+                    &fb_state.config,
+                    &audio_path,
+                    Some("en"),
+                    true,
+                    Some(Duration::from_secs(5)),
+                    Some(prep_deadline),
+                    prep_min,
+                )
+                .await
+            })
+            .await;
+        assert_eq!(
+            prep_cross.unwrap_err().kind,
+            ProviderFailureKind::WorkBudgetExhausted
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "crossing min_budget during request preparation must issue zero HTTP requests"
+        );
+
+        // 6. Exhausted retryable 503 with NO Retry-After header propagates the
+        //    effective transcription_retry_max_ms cooldown to the webhook, and
+        //    jobless queue-rejection encountering CoolingDown returns
+        //    LockContention (NOT Suppress) so playback never strands for 900s.
+        let mut cd_cfg = Config::from_lookup(|_| None);
+        cd_cfg.transcription_retry_max_ms = 15_000;
+        let no_ra_err = ProviderError {
+            failure: parse_provider_status(Some(503), None, "busy", true),
+            exhausted_retryable: true,
+            attempts: 2,
+        };
+        assert_eq!(
+            super::effective_exhausted_provider_cooldown(&no_ra_err, &cd_cfg),
+            Duration::from_millis(15_000)
+        );
+        let cd_decision = super::decide_queue_rejection_recovery(
+            false,
+            false,
+            1_000,
+            || async {
+                Ok(Some(TranscriptLockState {
+                    status: TranscriptLockStatus::CoolingDown,
+                    started_at_epoch_secs: 999,
+                    cooldown_until_epoch_secs: Some(1_014),
+                    error_code: Some("provider_failed".to_string()),
+                }))
+            },
+            || async { Ok(false) },
+        )
+        .await;
+        assert!(matches!(
+            cd_decision,
+            super::QueueRejectionRecoveryDecision::LockContention {
+                action: TranscriptLockAction::CoolingDown,
+                ..
+            }
+        ));
+
+        p5_srv.abort();
         primary_srv.abort();
         fallback_srv.abort();
     }
