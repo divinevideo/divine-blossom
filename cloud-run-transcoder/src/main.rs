@@ -1239,13 +1239,18 @@ fn spawn_queue_rejection_recovery(
             .unwrap_or_default()
             .as_secs();
         let active_lock_or_cooldown =
-            match fetch_transcript_lock(&state.gcs_client, &state.config.gcs_bucket, &hash).await {
+            match fetch_transcript_lock_strict(&state.gcs_client, &state.config.gcs_bucket, &hash)
+                .await
+            {
                 Ok(Some((lock_state, _))) => matches!(
                     decide_transcript_lock_action(now_epoch_secs, Some(&lock_state), 900),
                     TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
                 ),
                 Ok(None) => false,
                 Err(error) => {
+                    // Fail safe: a transient GCS error does not prove the lock
+                    // is absent, so never emit a newer-generation `failed`
+                    // callback that could clobber an active concurrent attempt.
                     warn!(
                         "Skipping queue-rejection status callback for {}: lock read failed: {error:#}",
                         hash
@@ -3548,6 +3553,52 @@ fn sanitized_transcript_lock_failure(error: &anyhow::Error) -> String {
     }
 }
 
+fn gcs_error_is_not_found(error: &google_cloud_storage::http::Error) -> bool {
+    matches!(
+        error,
+        google_cloud_storage::http::Error::Response(resp) if resp.code == 404
+    )
+}
+
+/// Strictly distinguish confirmed lock absence (HTTP 404 -> `Ok(None)`) from
+/// transient GCS/network lookup errors (`Err`), so queue-rejection recovery
+/// never assumes a lock is absent during a GCS outage.
+async fn fetch_transcript_lock_strict(
+    client: &GcsClient,
+    bucket: &str,
+    hash: &str,
+) -> Result<Option<(TranscriptLockState, i64)>> {
+    let path = transcript_lock_path(hash);
+    let object = match client
+        .get_object(&GetObjectRequest {
+            bucket: bucket.to_string(),
+            object: path.clone(),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(object) => object,
+        Err(error) if gcs_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(anyhow!("Failed to read transcript lock metadata: {error}")),
+    };
+
+    let raw = client
+        .download_object(
+            &GetObjectRequest {
+                bucket: bucket.to_string(),
+                object: path,
+                ..Default::default()
+            },
+            &DownloadRange::default(),
+        )
+        .await
+        .context("Failed to download transcript lock")?;
+    let state = serde_json::from_slice::<TranscriptLockState>(&raw)
+        .map_err(|e| anyhow!("Failed to parse transcript lock: {}", e))?;
+
+    Ok(Some((state, object.generation)))
+}
+
 async fn fetch_transcript_lock(
     client: &GcsClient,
     bucket: &str,
@@ -5711,7 +5762,7 @@ mod tests {
         build_transcode_status_webhook_payload, classify_audio_extract_error, constant_time_eq,
         contains_instruction_echo, decide_transcript_lock_action, enqueue_status_task_request,
         enqueue_status_task_request_with_retry, ensure_transcribe_audio_size,
-        gcp_provider_response_outcome, identity_token_cache_for_audience,
+        gcs_error_is_not_found, gcp_provider_response_outcome, identity_token_cache_for_audience,
         is_empty_transcript_normalize_error, is_implausible_text_density, is_loop_hallucination,
         is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
         normalize_transcript_to_vtt, normalize_whisper_language_hint,
@@ -7455,6 +7506,31 @@ mod tests {
             "timeout must be classified as retryable, got: {:?}",
             err
         );
+    }
+
+    #[test]
+    fn gcs_error_is_not_found_distinguishes_404_from_transient_errors() {
+        use google_cloud_storage::http::error::ErrorResponse as GcsErrorResponse;
+        use google_cloud_storage::http::Error as GcsHttpError;
+
+        let not_found = GcsHttpError::Response(GcsErrorResponse {
+            code: 404,
+            message: "No such object".to_string(),
+            errors: vec![],
+        });
+        assert!(gcs_error_is_not_found(&not_found));
+
+        for transient_code in [429u16, 500, 502, 503] {
+            let err = GcsHttpError::Response(GcsErrorResponse {
+                code: transient_code,
+                message: "transient".to_string(),
+                errors: vec![],
+            });
+            assert!(
+                !gcs_error_is_not_found(&err),
+                "HTTP {transient_code} must not be treated as confirmed lock absence"
+            );
+        }
     }
 
     // ---- loop-hallucination guard tests ----

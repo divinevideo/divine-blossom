@@ -2430,15 +2430,56 @@ fn subtitle_backoff_seconds(attempt_count: u32) -> u64 {
     }
 }
 
+/// Capacity backpressure code returned when the worker's detached `/transcribe`
+/// queue is full. Preserves the caller's processing-attempt budget so transient
+/// saturation cannot poison-queue a clip or subtitle job before inference runs.
+const TRANSCRIPT_BACKPRESSURE_ERROR_CODE: &str = "transcription_queue_full";
+/// Match the worker's 900-second transcript lock lease when reconciling tracked
+/// subtitle jobs that stayed in `Processing` (e.g., dropped rejection callback
+/// or network loss during fire-and-forget dispatch).
+const SUBTITLE_JOB_STALE_PROCESSING_SECS: u64 = 900;
+
+fn is_transcript_backpressure_error(error_code: Option<&str>) -> bool {
+    error_code == Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE)
+}
+
+fn subtitle_job_should_redispatch(job: &SubtitleJob, now_epoch_secs: u64) -> bool {
+    if job.attempt_count >= job.max_attempts {
+        return false;
+    }
+    match job.status {
+        SubtitleJobStatus::Failed => job
+            .next_retry_at_unix
+            .map(|t| now_epoch_secs >= t)
+            .unwrap_or(true),
+        SubtitleJobStatus::Processing => {
+            let fresh = transcript_attempt_epoch_secs(&job.updated_at).is_some_and(|started| {
+                now_epoch_secs.saturating_sub(started) < SUBTITLE_JOB_STALE_PROCESSING_SECS
+            });
+            !fresh
+        }
+        SubtitleJobStatus::Queued | SubtitleJobStatus::Ready => false,
+    }
+}
+
 fn apply_subtitle_job_failure(
     job: &mut SubtitleJob,
     error_code: Option<String>,
     error_message: Option<String>,
 ) {
+    let backpressure = is_transcript_backpressure_error(error_code.as_deref());
     job.status = SubtitleJobStatus::Failed;
     job.updated_at = current_timestamp();
     job.error_code = error_code;
     job.error_message = error_message;
+
+    if backpressure {
+        // Refund the dispatch increment so capacity backpressure does not burn
+        // the job's inference-attempt budget or strand it in the poison queue.
+        job.attempt_count = job.attempt_count.saturating_sub(1);
+        job.next_retry_at_unix = Some(unix_timestamp_secs() + 5);
+        return;
+    }
 
     if job.attempt_count >= job.max_attempts {
         if job.error_code.is_none() {
@@ -2517,17 +2558,8 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
 
     if !create_req.force {
         if let Some(mut existing) = get_subtitle_job_by_hash(&hash)? {
-            if existing.status == SubtitleJobStatus::Failed
-                && existing.attempt_count < existing.max_attempts
-            {
-                let now = unix_timestamp_secs();
-                if existing
-                    .next_retry_at_unix
-                    .map(|t| now >= t)
-                    .unwrap_or(true)
-                {
-                    let _ = dispatch_subtitle_job(&mut existing, &metadata.owner);
-                }
+            if subtitle_job_should_redispatch(&existing, unix_timestamp_secs()) {
+                let _ = dispatch_subtitle_job(&mut existing, &metadata.owner);
             }
             let mut resp = json_response(StatusCode::OK, &existing);
             add_cors_headers(&mut resp);
@@ -8486,7 +8518,8 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             last_attempt_at: Some(current_timestamp()),
             retry_after: parsed.retry_after_epoch_secs,
             terminal: Some(parsed.terminal),
-            increment_attempt_count: matches!(parsed.status, TranscriptStatus::Failed),
+            increment_attempt_count: matches!(parsed.status, TranscriptStatus::Failed)
+                && !is_transcript_backpressure_error(parsed.error_code.as_deref()),
             generation: parsed.generation,
             require_generation_after_versioned: derivative_generation_guard_enabled(),
             malformed_generation: parsed.malformed_generation,
@@ -11604,9 +11637,82 @@ mod derived_origin_provenance_tests {
 #[cfg(test)]
 mod transcoder_origin_tests {
     use super::{
-        resolve_transcoder_origin, CLOUD_RUN_TRANSCODER_HOST,
-        HETZNER_TRANSCODE_ADMISSION_BACKEND, HETZNER_TRANSCODE_ADMISSION_HOST, TRANSCODER_BACKEND,
+        apply_subtitle_job_failure, decide_transcript_fetch_action,
+        is_transcript_backpressure_error, resolve_transcoder_origin,
+        subtitle_job_should_redispatch, SubtitleJob, SubtitleJobStatus, TranscriptFetchAction,
+        TranscriptStatus, CLOUD_RUN_TRANSCODER_HOST, HETZNER_TRANSCODE_ADMISSION_BACKEND,
+        HETZNER_TRANSCODE_ADMISSION_HOST, SUBTITLE_JOB_STALE_PROCESSING_SECS,
+        SUBTITLE_MAX_ATTEMPTS, TRANSCODER_BACKEND, TRANSCRIPT_BACKPRESSURE_ERROR_CODE,
     };
+
+    #[test]
+    fn subtitle_job_backpressure_preserves_attempt_budget_and_recovers_stale_processing() {
+        let mut job = SubtitleJob {
+            job_id: "sub_test".to_string(),
+            video_sha256: "a".repeat(64),
+            status: SubtitleJobStatus::Queued,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: "a".repeat(64),
+            attempt_count: 0,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        // Five consecutive queue-full rejections must never burn attempt_count
+        // or poison-queue the subtitle job.
+        for _ in 0..5 {
+            job.status = SubtitleJobStatus::Processing;
+            job.attempt_count = job.attempt_count.saturating_add(1);
+            apply_subtitle_job_failure(
+                &mut job,
+                Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE.to_string()),
+                Some("transcription queue full".to_string()),
+            );
+            assert_eq!(job.status, SubtitleJobStatus::Failed);
+            assert_eq!(job.attempt_count, 0);
+            assert!(job.next_retry_at_unix.is_some());
+            assert!(is_transcript_backpressure_error(job.error_code.as_deref()));
+            let retry_at = job.next_retry_at_unix.unwrap();
+            assert!(!subtitle_job_should_redispatch(&job, retry_at - 1));
+            assert!(subtitle_job_should_redispatch(&job, retry_at));
+        }
+
+        // Playback-triggered fetch also stays non-terminal across backpressure
+        // because attempt_count is not incremented.
+        assert!(matches!(
+            decide_transcript_fetch_action(
+                Some(TranscriptStatus::Failed),
+                Some("2026-12-28T00:00:00Z"),
+                Some(1_800_000_005),
+                0,
+                false,
+                1_800_000_010,
+            ),
+            TranscriptFetchAction::Trigger { .. }
+        ));
+
+        // Stale Processing recovery (e.g. if both queue and notification pools
+        // were saturated): fresh Processing does not redispatch, stale >= 900s does.
+        let started_epoch = super::transcript_attempt_epoch_secs("2026-12-28T00:00:00Z").unwrap();
+        job.status = SubtitleJobStatus::Processing;
+        job.attempt_count = 1;
+        job.updated_at = "2026-12-28T00:00:00Z".to_string();
+        assert!(!subtitle_job_should_redispatch(
+            &job,
+            started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS - 1
+        ));
+        assert!(subtitle_job_should_redispatch(
+            &job,
+            started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS
+        ));
+    }
 
     #[test]
     fn resolve_transcoder_origin_switches_only_on_exact_true() {
