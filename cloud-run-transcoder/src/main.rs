@@ -46,9 +46,11 @@ mod aspect_playlist;
 mod aspect_repair;
 mod camera_proof;
 mod camera_proof_rules;
+mod caption_inference;
 mod hls_claim;
 mod hls_dispatch;
 use hls_claim::{Claim, ClaimStore, Dirty};
+mod local_translation;
 mod media_command;
 mod media_policy;
 mod media_reuse;
@@ -83,7 +85,11 @@ struct Config {
     /// When unset, `gemini-2.5-flash*` models default to `0` (thinking disabled)
     /// so speech-to-text does not burn hidden reasoning tokens or extra latency.
     transcription_thinking_budget: Option<u32>,
-    /// Transcription provider: "gemini" or "openai"
+    gemini_fallback_daily_limit: u32,
+    /// Explicit URL for a private OpenAI-compatible sidecar. Never inherit API credentials.
+    local_asr_url: Option<String>,
+    local_asr_model: Option<String>,
+    local_asr_shadow: bool,
     transcription_provider: String,
     /// GCP project ID for Vertex AI (required for Gemini provider)
     gcp_project_id: String,
@@ -112,6 +118,9 @@ struct Config {
     /// Cloud Translation v3 location for subtitle translation (default
     /// `global`). Independent of the STT location.
     google_translate_location: String,
+    translation_provider: String,
+    local_translation_url: Option<String>,
+    local_translation_model: Option<String>,
     /// If set and the primary provider returns a `ProviderError`, retry once
     /// with this provider (subject to `transcription_fallback_on_provider_error`).
     transcription_fallback_provider: Option<String>,
@@ -240,6 +249,13 @@ impl Config {
                     }
                 }
             }),
+            gemini_fallback_daily_limit: lookup("GEMINI_FALLBACK_DAILY_LIMIT")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n <= 100)
+                .unwrap_or(0),
+            local_asr_model: lookup("LOCAL_ASR_MODEL").filter(|v| !v.trim().is_empty()),
+            local_asr_shadow: parse_bool(&mut lookup, "LOCAL_ASR_SHADOW", false),
+            local_asr_url: lookup("LOCAL_ASR_URL").filter(|s| !s.trim().is_empty()),
             transcription_provider: lookup("TRANSCRIPTION_PROVIDER")
                 .unwrap_or_else(|| "gemini".to_string()),
             gcp_project_id: lookup("GCP_PROJECT_ID")
@@ -307,6 +323,10 @@ impl Config {
             translate_shared_secret: lookup("TRANSLATE_SHARED_SECRET")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
+            translation_provider: lookup("TRANSLATION_PROVIDER").unwrap_or_else(|| "google".into()),
+            local_translation_url: lookup("LOCAL_TRANSLATION_URL").filter(|v| !v.trim().is_empty()),
+            local_translation_model: lookup("LOCAL_TRANSLATION_MODEL")
+                .filter(|v| !v.trim().is_empty()),
             google_translate_location: lookup("GOOGLE_TRANSLATE_LOCATION")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
@@ -364,6 +384,7 @@ impl Config {
         match self.transcription_provider.as_str() {
             "google_stt_v2" => self.google_stt_model.clone(),
             "parakeet" => "parakeet-tdt".to_string(),
+            "local" => self.local_asr_model.clone().unwrap_or_default(),
             _ => self.transcription_model.clone(),
         }
     }
@@ -3554,18 +3575,33 @@ async fn transcribe_audio_via_provider_once(
 ) -> std::result::Result<String, ProviderFailure> {
     let provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     match provider {
-        "gemini" => return transcribe_via_gemini(config, audio_path, language).await,
+        "gemini" => {
+            return transcribe_via_gemini(config, audio_path, language, provider_override.is_some())
+                .await
+        }
         "google_stt_v2" => {
             return transcription_google_stt_v2::transcribe(config, audio_path, language).await
         }
         "parakeet" => return transcribe_via_parakeet(config, audio_path, language).await,
-        _ => {} // fall through to OpenAI multipart path below
+        "openai" | "local" => {}
+        _ => {
+            return Err(parse_provider_status(
+                None,
+                None,
+                "Unknown transcription provider",
+                false,
+            ))
+        }
     }
 
-    // --- OpenAI path (original) ---
-    let api_url = config.transcription_api_url.as_ref().ok_or_else(|| {
-        parse_provider_status(None, None, "TRANSCRIPTION_API_URL is not configured", false)
-    })?;
+    let local = provider == "local";
+    let api_url = if local {
+        &config.local_asr_url
+    } else {
+        &config.transcription_api_url
+    }
+    .as_ref()
+    .ok_or_else(|| parse_provider_status(None, None, "Missing transcription endpoint", false))?;
 
     let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
         parse_provider_status(
@@ -3593,23 +3629,46 @@ async fn transcribe_audio_via_provider_once(
             )
         })?;
 
-    let response_format = transcription_response_format(&config.transcription_model);
+    let response_format = if local {
+        "verbose_json"
+    } else {
+        transcription_response_format(&config.transcription_model)
+    };
+    let model = if local {
+        config
+            .local_asr_model
+            .as_ref()
+            .ok_or_else(|| parse_provider_status(None, None, "Missing LOCAL_ASR_MODEL", false))?
+    } else {
+        &config.transcription_model
+    };
     let mut form = reqwest::multipart::Form::new()
-        .text("model", config.transcription_model.clone())
+        .text("model", model.clone())
         .text("response_format", response_format.to_string())
         .part("file", file_part);
-    if transcription_supports_logprobs(&config.transcription_model) {
+    if local {
+        form = form.text("vad_filter", "true");
+    } else if transcription_supports_logprobs(&config.transcription_model) {
         form = form.text("include[]", "logprobs");
     }
     if let Some(lang) = language.and_then(normalize_whisper_language_hint) {
         form = form.text("language", lang.to_string());
     }
 
-    let client = reqwest::Client::new();
-    let mut request = client.post(api_url).multipart(form);
-
-    if let Some(api_key) = &config.transcription_api_key {
-        request = request.bearer_auth(api_key);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            parse_provider_status(None, None, "Cannot build transcription client", false)
+        })?;
+    let mut request = client
+        .post(api_url)
+        .multipart(form)
+        .timeout(Duration::from_secs(120));
+    if !local {
+        if let Some(api_key) = &config.transcription_api_key {
+            request = request.bearer_auth(api_key);
+        }
     }
 
     let response = request.send().await.map_err(|e| {
@@ -3622,6 +3681,17 @@ async fn transcribe_audio_via_provider_once(
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string());
+    if local {
+        if !status.is_success() {
+            return Err(parse_provider_status(
+                Some(status.as_u16()),
+                retry_after_header.as_deref(),
+                "Local transcription failed",
+                false,
+            ));
+        }
+        return caption_inference::read_local_transcript(response).await;
+    }
     let body = response.text().await.map_err(|e| {
         parse_provider_request_error(
             Some(status.as_u16()),
@@ -3654,14 +3724,54 @@ async fn transcribe_with_fallback(
     language: Option<&str>,
 ) -> std::result::Result<(String, String), ProviderError> {
     let primary = state.config.transcription_provider.clone();
-    match transcribe_audio_via_provider(&state.config, audio_path, language, None).await {
+    let cfg = &state.config;
+    let primary_call = transcribe_audio_via_provider(cfg, audio_path, language, None);
+    let result = if cfg.local_asr_shadow
+        && primary != "local"
+        && cfg.transcription_fallback_provider.as_deref() != Some("local")
+    {
+        let (result, shadow) = tokio::join!(
+            primary_call,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                transcribe_audio_via_provider_once(cfg, audio_path, language, Some("local"))
+            )
+        );
+        let candidate = shadow.ok().and_then(Result::ok);
+        let comparison = |raw: &String| normalize_transcript_to_vtt(raw).ok().map(|v| v.text);
+        let equal = result
+            .as_ref()
+            .ok()
+            .and_then(comparison)
+            .zip(candidate.as_ref().and_then(comparison))
+            .map(|(a, b)| a == b);
+        info!(workload="transcription",shadow_valid=candidate.is_some(),exact_match=?equal,"Local ASR shadow");
+        result
+    } else {
+        primary_call.await
+    };
+    match result {
         Ok(output) => Ok((output, primary)),
         Err(err) => {
             let Some(fallback) = state.config.transcription_fallback_provider.as_deref() else {
                 return Err(err);
             };
-            if !state.config.transcription_fallback_on_provider_error {
+            if !state.config.transcription_fallback_on_provider_error || primary == fallback {
                 return Err(err);
+            }
+            if fallback == "gemini" {
+                let limit = state.config.gemini_fallback_daily_limit;
+                if !err.exhausted_retryable
+                    || !tokio::time::timeout(
+                        Duration::from_secs(3),
+                        caption_inference::reserve(state, limit, current_epoch_secs() / 86400),
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    info!(workload = "transcription", "Paid fallback skipped");
+                    return Err(err);
+                }
             }
             warn!(
                 primary = %primary,
@@ -3687,9 +3797,19 @@ async fn transcribe_audio_via_provider(
     let mut attempt: u32 = 0;
 
     loop {
-        match transcribe_audio_via_provider_once(config, audio_path, language, provider_override)
-            .await
-        {
+        let result =
+            transcribe_audio_via_provider_once(config, audio_path, language, provider_override)
+                .await;
+        info!(
+            workload = "transcription",
+            provider = provider_override.unwrap_or(&config.transcription_provider),
+            fallback = provider_override.is_some(),
+            attempt = attempt.saturating_add(1),
+            success = result.is_ok(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Transcription attempt"
+        );
+        match result {
             Ok(body) => return Ok(body),
             Err(failure) if !is_retryable_provider_failure(&failure) => {
                 return Err(ProviderError {
@@ -3699,7 +3819,9 @@ async fn transcribe_audio_via_provider(
                 });
             }
             Err(failure) => {
-                if attempt >= config.transcription_max_retries {
+                if provider_override == Some("gemini")
+                    || attempt >= config.transcription_max_retries
+                {
                     return Err(ProviderError {
                         failure,
                         exhausted_retryable: true,
@@ -4126,6 +4248,7 @@ fn build_gemini_request_body(
         "responseMimeType": "application/json",
         "responseSchema": {
             "type": "object",
+            "required": ["language","sound_event","segments"],
             "properties": {
                 "language": {"type": "string"},
                 "sound_event": {
@@ -4136,6 +4259,7 @@ fn build_gemini_request_body(
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "required": ["start","end","text"],
                         "properties": {
                             "start": {"type": "number"},
                             "end": {"type": "number"},
@@ -4191,6 +4315,7 @@ async fn transcribe_via_gemini(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
+    fallback: bool,
 ) -> std::result::Result<String, ProviderFailure> {
     let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
         parse_provider_status(None, None, &format!("Failed to read audio: {}", e), false)
@@ -4199,20 +4324,36 @@ async fn transcribe_via_gemini(
 
     let access_token = fetch_gcp_access_token().await?;
 
+    let model = if fallback {
+        "gemini-2.5-flash"
+    } else {
+        &config.transcription_model
+    };
     let url = format!(
         "https://{}-aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
-        config.gcp_region, config.gcp_project_id, config.gcp_region, config.transcription_model,
+        config.gcp_region, config.gcp_project_id, config.gcp_region, model,
     );
 
     let prompt = build_gemini_prompt(language);
-    let body = build_gemini_request_body(
+    let mut body = build_gemini_request_body(
         &prompt,
         &audio_b64,
-        &config.transcription_model,
-        config.transcription_thinking_budget,
+        model,
+        if fallback {
+            Some(0)
+        } else {
+            config.transcription_thinking_budget
+        },
     );
+    if fallback {
+        body["generationConfig"]["maxOutputTokens"] = serde_json::json!(2048);
+    }
+    body["labels"] = serde_json::json!({"workload":"transcription","path":if fallback {"fallback"}else{"primary"}});
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| parse_provider_status(None, None, "Cannot build Vertex client", false))?;
     let response = client
         .post(&url)
         .bearer_auth(&access_token)
@@ -4249,14 +4390,25 @@ async fn transcribe_via_gemini(
         parse_provider_status(None, None, &format!("Invalid Vertex AI JSON: {}", e), false)
     })?;
 
-    extract_gemini_response_text(&resp_json).ok_or_else(|| {
-        parse_provider_status(
+    let usage = &resp_json["usageMetadata"];
+    info!(workload="transcription",provider="gemini",model,fallback,
+        prompt_tokens=?usage["promptTokenCount"].as_u64(),
+        output_tokens=?usage["candidatesTokenCount"].as_u64(),
+        thinking_tokens=?usage["thoughtsTokenCount"].as_u64(),"Vertex transcription usage");
+    let text = extract_gemini_response_text(&resp_json)
+        .ok_or_else(|| parse_provider_status(None, None, "No text in Vertex AI response", false))?;
+    if (fallback || model.starts_with("gemini-2.5-flash"))
+        && (resp_json["candidates"][0]["finishReason"] != "STOP"
+            || !caption_inference::valid_transcription(&text))
+    {
+        return Err(parse_provider_status(
+            Some(200),
             None,
-            None,
-            &format!("No text in Vertex AI response: {}", resp_body),
+            "Invalid Flash transcript",
             false,
-        )
-    })
+        ));
+    }
+    Ok(text)
 }
 
 /// Build the Parakeet sidecar transcribe URL from a configured base URL.
@@ -6695,6 +6847,15 @@ mod tests {
                 body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
                 serde_json::json!(0),
                 "expected thinkingBudget=0 for {model}"
+            );
+            let schema = &body["generationConfig"]["responseSchema"];
+            assert_eq!(
+                schema["required"],
+                serde_json::json!(["language", "sound_event", "segments"])
+            );
+            assert_eq!(
+                schema["properties"]["segments"]["items"]["required"],
+                serde_json::json!(["start", "end", "text"])
             );
             assert_eq!(
                 body["generationConfig"]["audioTimestamp"],
