@@ -3404,21 +3404,26 @@ fn should_reconcile_addressed_stale_complete_subtitle_job(
 
 /// Authorize narrowly scoped authoritative-failure reconciliation for an
 /// explicitly addressed tracked subtitle job (`job_id` + `dispatch_token`
-/// present) when an authoritative `Failed` redelivery hits `StaleGeneration` on
-/// `blob:<hash>` (e.g. a jobless playback retry acquired the released lock and
-/// advanced the blob's generation while the tracked job's earlier KV update had
-/// failed transiently).
+/// present) when an authoritative `Failed` redelivery hits `StaleGeneration` or
+/// `DuplicateGeneration` on `blob:<hash>` (e.g. a jobless playback retry
+/// reclaimed the blob to `Processing` at the same generation, or a newer worker
+/// advanced the blob's generation, while the tracked job's earlier KV update
+/// had failed transiently).
 ///
 /// Only the explicitly addressed still-active `Processing` job with matching
 /// `job_id`, `video_sha256`, `dispatch_token`, and strictly newer job-level
-/// generation is reconciled; the newer blob generation and canonical mapping
-/// stay untouched, and `Ready` or superseding dispatches can never be regressed.
+/// generation is reconciled; the newer blob state/generation and canonical
+/// mapping stay untouched, and `Ready` or superseding dispatches can never be
+/// regressed.
 fn should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
     outcome: StatusUpdateOutcome,
     parsed: &ParsedTranscriptStatusWebhook,
 ) -> bool {
-    matches!(outcome, StatusUpdateOutcome::StaleGeneration { .. })
-        && parsed.status == TranscriptStatus::Failed
+    matches!(
+        outcome,
+        StatusUpdateOutcome::StaleGeneration { .. }
+            | StatusUpdateOutcome::DuplicateGeneration { .. }
+    ) && parsed.status == TranscriptStatus::Failed
         && !crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref())
         && parsed.generation.is_some()
         && parsed.job_id.is_some()
@@ -10890,8 +10895,8 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                     &parsed,
                     Some(&authoritative_blob),
                 );
-            let addressed_stale_authoritative_failure_reconcile =
-                should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+            let addressed_stale_authoritative_failure_reconcile = !duplicate_terminal_reconcile
+                && should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
                     outcome, &parsed,
                 );
             let addressed_stale_terminal_reconcile = addressed_stale_complete_reconcile
@@ -15657,6 +15662,84 @@ mod transcoder_origin_tests {
             stale_fail_outcome,
             &non_auth_fail,
         ));
+
+        // Equal-generation intervening edge claim: job A committed Failed(101)
+        // on the blob (job KV write failed transiently), then a playback request
+        // reclaimed the missing VTT so the blob became Processing(101) with an
+        // edge dispatch_claim_id (generation unchanged). A's normalize_failed(101)
+        // redelivery hits DuplicateGeneration on the blob, leaves the active
+        // edge claim completely untouched (0 blob writes), and still reconciles
+        // addressed job A to Failed without refunding its genuine attempt.
+        let mut reclaimed_blob = committed_blob.clone();
+        reclaimed_blob.transcript_status = Some(TranscriptStatus::Processing);
+        reclaimed_blob.transcript_generation = Some(101);
+        reclaimed_blob.transcript_dispatch_claim_id = Some("playback_reclaim_1".to_string());
+        let mut eq_fail = stale_auth_failed.clone();
+        eq_fail.error_code = Some("normalize_failed".to_string());
+        let eq_blob_upd = crate::metadata::TranscriptMetadataUpdate {
+            error_code: eq_fail.error_code.clone(),
+            error_message: eq_fail.error_message.clone(),
+            increment_attempt_count: true,
+            generation: eq_fail.generation,
+            require_generation_after_versioned: true,
+            ..Default::default()
+        };
+        let (eq_outcome, observed_reclaimed) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &eq_blob_upd,
+                &mut || Ok(Some((serde_json::to_string(&Some(reclaimed_blob.clone())).unwrap(), 4))),
+                &mut |_, _, _| {
+                    panic!("equal-generation failure redelivery must not overwrite reclaimed edge Processing claim")
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eq_outcome,
+            crate::metadata::StatusUpdateOutcome::DuplicateGeneration {
+                incoming: Some(101),
+                stored: Some(101),
+            }
+        );
+        assert_eq!(observed_reclaimed.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            observed_reclaimed.transcript_dispatch_claim_id.as_deref(),
+            Some("playback_reclaim_1")
+        );
+        assert!(!super::should_reconcile_duplicate_terminal_subtitle_job(
+            eq_outcome,
+            &eq_fail,
+            Some(&observed_reclaimed),
+        ));
+        assert!(super::should_reconcile_addressed_stale_authoritative_failure_subtitle_job(
+            eq_outcome,
+            &eq_fail,
+        ));
+        let mut eq_job_a = SubtitleJob {
+            job_id: "sub_stale_fail".to_string(),
+            status: SubtitleJobStatus::Processing,
+            attempt_count: 1,
+            dispatch_token: Some("disp_fail_a".to_string()),
+            last_webhook_generation: Some(100),
+            ..active_fail_job.clone()
+        };
+        let mut seen_eq = false;
+        assert_eq!(
+            super::apply_addressed_stale_terminal_to_subtitle_job_cas(
+                &mut eq_job_a,
+                &hash,
+                &eq_fail,
+                &mut seen_eq,
+            )
+            .as_deref(),
+            Some("sub_stale_fail")
+        );
+        assert_eq!(eq_job_a.status, SubtitleJobStatus::Failed);
+        assert_eq!(eq_job_a.attempt_count, 1);
+        assert_eq!(eq_job_a.dispatch_token, None);
+        assert_eq!(eq_job_a.last_webhook_generation, Some(101));
+        assert_eq!(eq_job_a.error_code.as_deref(), Some("normalize_failed"));
         assert!(!super::should_reconcile_duplicate_terminal_subtitle_job(
             crate::metadata::StatusUpdateOutcome::StaleGeneration {
                 incoming: Some(100),
@@ -19074,12 +19157,19 @@ mod transcoder_origin_tests {
             );
 
             // Worker rejects with queue_full / lock_failed: MUST transition blob
-            // out of Processing to retryable Failed with 5s retry_after.
+            // out of Processing to retryable Failed with a >= 5s playback cooldown
+            // even if a legacy/older worker omits retry_after_secs (and when the
+            // worker supplies retry_after_secs = 5).
+            let supplied_retry_after = if rejection_code == "lock_failed" {
+                None
+            } else {
+                Some(now + 6)
+            };
             let reject_upd = TranscriptMetadataUpdate {
                 error_code: Some(rejection_code.to_string()),
                 error_message: Some("rejected".to_string()),
                 last_attempt_at: Some(now_ts.clone()),
-                retry_after: Some(now + 5),
+                retry_after: supplied_retry_after,
                 terminal: Some(false),
                 increment_attempt_count: false,
                 generation: Some(200),
@@ -19104,8 +19194,28 @@ mod transcoder_origin_tests {
                 "eager upload claim must allow {rejection_code} recovery without 900s stall"
             );
             assert_eq!(after_rej.transcript_status, Some(TranscriptStatus::Failed));
-            assert_eq!(after_rej.transcript_retry_after, Some(now + 5));
+            assert_eq!(
+                after_rej.transcript_retry_after,
+                Some(now + 6),
+                "{rejection_code} must enforce at least a 5s cooldown from now_epoch_secs"
+            );
             assert_eq!(after_rej.transcript_dispatch_claim_id, None);
+            // Playback immediately after lock_failed / queue_full MUST see
+            // CoolingDown instead of dispatching in a tight retry loop.
+            assert_eq!(
+                super::decide_transcript_fetch_action(
+                    after_rej.transcript_status,
+                    after_rej.transcript_last_attempt_at.as_deref(),
+                    after_rej.transcript_retry_after,
+                    after_rej.transcript_attempt_count,
+                    after_rej.transcript_terminal,
+                    now + 2,
+                ),
+                super::TranscriptFetchAction::Accepted {
+                    state: super::TranscriptPendingState::CoolingDown,
+                    retry_after_secs: 4,
+                }
+            );
         }
 
         // 2. Concurrent worker / Complete state is preserved untouched by EagerUpload.

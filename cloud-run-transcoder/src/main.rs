@@ -3224,7 +3224,7 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                None,
+                Some(5),
                 Some("lock_failed"),
                 Some(&message),
                 status_event_generation(pre_lock_generation, STATUS_EVENT_TERMINAL),

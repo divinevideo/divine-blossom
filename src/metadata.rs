@@ -5613,7 +5613,15 @@ fn apply_transcript_status_mutation(
             metadata.transcript_error_message = update.error_message.clone();
             metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
             metadata.transcript_retry_after = if non_authoritative_failure {
-                match (active_retry_fence, update.retry_after) {
+                // Enforce a minimum 5-second playback cooldown when a
+                // non-authoritative failure omits `retry_after` (such as an
+                // older worker emitting `lock_failed` without `retry_after_secs`),
+                // while honoring any explicit worker-supplied `retry_after` and
+                // always preserving any longer active retry fence.
+                let effective_incoming = update
+                    .retry_after
+                    .or_else(|| update.now_epoch_secs.map(|now| now.saturating_add(5)));
+                match (active_retry_fence, effective_incoming) {
                     (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
                     (Some(existing), None) => Some(existing),
                     (None, incoming) => incoming,
