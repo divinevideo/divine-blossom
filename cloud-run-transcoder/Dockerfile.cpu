@@ -19,6 +19,13 @@ RUN rm -rf src
 COPY src ./src
 RUN touch src/main.rs && cargo build --release --locked
 
+# C2PA reader for the camera-proof check. Built from source on an older Debian
+# so it does not require a newer glibc than bookworm-slim. Keep the version
+# equal to cloud-run-transcoder/Dockerfile, cloud-functions/process-blob/Dockerfile,
+# and .github/workflows/ci.yml.
+FROM rust:1.88-bullseye AS c2patool
+RUN cargo install c2patool --version 0.26.53 --locked --root /c2patool
+
 FROM debian:bookworm-slim
 
 WORKDIR /app
@@ -32,11 +39,15 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin transcoder
 
 COPY --from=builder /app/target/release/divine-transcoder /app/divine-transcoder
+COPY --from=c2patool /c2patool/bin/c2patool /usr/local/bin/c2patool
 
 ENV PORT=8080
 ENV USE_GPU=false
 
 EXPOSE 8080
 USER transcoder
+
+# Verify the non-root runtime user can execute the pinned C2PA reader.
+RUN c2patool --version
 
 CMD ["/app/divine-transcoder"]

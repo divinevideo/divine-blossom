@@ -286,12 +286,79 @@ class OffGcpUploadConfigTest(unittest.TestCase):
             "https://divine-transcoder-149672065768.us-central1.run.app",
         )
 
-        # TRANSCRIBER_URL is explicitly set to the Cloud Run transcription origin
-        # so switching TRANSCODER_URL to the off-GCP worker cannot fall back to
-        # the worker's Caddy vhost (which returns 404 for /transcribe/audio).
+        # TRANSCRIBER_URL points at the Hetzner worker vhost, which now serves
+        # secret-gated POST /transcribe/audio backed by the local Whisper sidecar.
         transcriber_match = re.search(r"(?m)^TRANSCRIBER_URL=(\S+)$", text)
         self.assertIsNotNone(transcriber_match, "Expected active TRANSCRIBER_URL in .env.upload.example")
-        self.assertNotIn("transcoder-worker.divine.video", transcriber_match.group(1))
+        self.assertEqual(
+            transcriber_match.group(1),
+            "https://transcoder-worker.divine.video",
+        )
+
+    def test_base_compose_declares_isolated_local_whisper_sidecar(self) -> None:
+        base_text = BASE_COMPOSE.read_text(encoding="utf-8")
+        whisper_match = re.search(
+            r"(?ms)^  whisper:\n(.*?)(?:^  [a-z0-9_-]+:|^\S|\Z)", base_text
+        )
+        self.assertIsNotNone(whisper_match, "Expected whisper sidecar in docker-compose.yml")
+        whisper_block = whisper_match.group(1)
+        self.assertRegex(
+            whisper_block,
+            r"(?m)^\s+image:\s+ghcr\.io/speaches-ai/speaches:[0-9]+\.[0-9]+\.[0-9]+-cpu$",
+        )
+        self.assertNotIn("ports:", whisper_block)
+        self.assertIn("cap_drop:", whisper_block)
+        self.assertIn("no-new-privileges:true", whisper_block)
+        self.assertIn("mem_limit:", whisper_block)
+        self.assertIn('WHISPER__INFERENCE_DEVICE: "cpu"', whisper_block)
+
+        preload_match = re.search(
+            r"(?ms)^  whisper-preload:\n(.*?)(?:^  [a-z0-9_-]+:|^\S|\Z)", base_text
+        )
+        self.assertIsNotNone(
+            preload_match, "Expected whisper-preload one-shot service in docker-compose.yml"
+        )
+        preload_block = preload_match.group(1)
+        self.assertRegex(
+            preload_block,
+            r"(?m)^\s+image:\s+ghcr\.io/speaches-ai/speaches:[0-9]+\.[0-9]+\.[0-9]+-cpu$",
+        )
+        self.assertNotIn("ports:", preload_block)
+        self.assertIn("cap_drop:", preload_block)
+        self.assertIn("no-new-privileges:true", preload_block)
+        self.assertIn("condition: service_healthy", preload_block)
+        self.assertIn(
+            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}",
+            preload_block,
+        )
+
+        self.assertIn('TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-openai}', base_text)
+        self.assertIn(
+            'TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-http://whisper:8000/v1/audio/transcriptions}',
+            base_text,
+        )
+        self.assertIn(
+            'TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}',
+            base_text,
+        )
+
+        env_example = (BASE_COMPOSE.parent / ".env.example").read_text(encoding="utf-8")
+        self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_MODE=log$")
+        self.assertRegex(env_example, r"(?m)^CAMERA_PROOF_SECRET=")
+        self.assertRegex(env_example, r"(?m)^AUDIO_ANALYZER_URL=https://")
+
+        gpu_dockerfile = (REPO_ROOT / "cloud-run-transcoder" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        cpu_dockerfile = (REPO_ROOT / "cloud-run-transcoder" / "Dockerfile.cpu").read_text(
+            encoding="utf-8"
+        )
+        gpu_ver = re.search(r"cargo install c2patool --version ([0-9.]+) --locked", gpu_dockerfile)
+        cpu_ver = re.search(r"cargo install c2patool --version ([0-9.]+) --locked", cpu_dockerfile)
+        self.assertIsNotNone(gpu_ver, "Expected pinned c2patool version in Dockerfile")
+        self.assertIsNotNone(cpu_ver, "Expected pinned c2patool version in Dockerfile.cpu")
+        self.assertEqual(cpu_ver.group(1), gpu_ver.group(1))
+        self.assertIn("RUN c2patool --version", cpu_dockerfile)
 
     def test_gitignore_covers_populated_off_gcp_deployment_files(self) -> None:
         text = GITIGNORE.read_text(encoding="utf-8")
@@ -579,10 +646,16 @@ class OffGcpUploadConfigTest(unittest.TestCase):
                     self.fail(f"caddy failed to bind loopback port after retries: {last_bind_err}")
 
                 def send_with_headers(
-                    host: str, method: str, path: str, body: bytes | None = None
+                    host: str,
+                    method: str,
+                    path: str,
+                    body: bytes | None = None,
+                    extra_headers: dict[str, str] | None = None,
                 ) -> tuple[int, http.client.HTTPMessage]:
                     conn = http.client.HTTPConnection("127.0.0.1", caddy_port, timeout=5)
                     headers = {"Host": f"{host}:{caddy_port}"}
+                    if extra_headers:
+                        headers.update(extra_headers)
                     if body is not None:
                         headers["Content-Length"] = str(len(body))
                     try:
@@ -596,8 +669,16 @@ class OffGcpUploadConfigTest(unittest.TestCase):
                     finally:
                         conn.close()
 
-                def send(host: str, method: str, path: str, body: bytes | None = None) -> int:
-                    status, _ = send_with_headers(host, method, path, body=body)
+                def send(
+                    host: str,
+                    method: str,
+                    path: str,
+                    body: bytes | None = None,
+                    extra_headers: dict[str, str] | None = None,
+                ) -> int:
+                    status, _ = send_with_headers(
+                        host, method, path, body=body, extra_headers=extra_headers
+                    )
                     return status
 
                 allowed_upload = [
@@ -658,14 +739,45 @@ class OffGcpUploadConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(recorded, [("transcoder", "GET", "/health")])
 
-                # Worker vhost intentionally returns 404 for /transcribe/audio, proving
-                # why upload's TRANSCRIBER_URL must not fall back to transcoder-worker.
-                recorded.clear()
-                self.assertEqual(
-                    send("transcoder-worker.example.test", "POST", "/transcribe/audio"),
-                    404,
-                )
-                self.assertEqual(recorded, [])
+                # Worker vhost rejects unauthenticated secret-gated routes at Caddy
+                # with 401 and forwards them only when the expected auth header is present.
+                for path, auth_header in (
+                    ("/transcribe/audio", "X-Divine-Transcribe-Secret"),
+                    ("/analyze-sound", "X-Divine-Transcribe-Secret"),
+                    ("/translate", "X-Divine-Translate-Secret"),
+                    ("/camera-proof", "X-Divine-Camera-Proof-Secret"),
+                    ("/audio/extract", "Authorization"),
+                ):
+                    recorded.clear()
+                    self.assertEqual(
+                        send("transcoder-worker.example.test", "POST", path),
+                        401,
+                        f"Expected 401 without {auth_header} on POST {path}",
+                    )
+                    self.assertEqual(recorded, [])
+
+                    # Secret-gated worker routes are server-to-server; header-free
+                    # OPTIONS preflights are rejected at Caddy with 401 as well.
+                    recorded.clear()
+                    self.assertEqual(
+                        send("transcoder-worker.example.test", "OPTIONS", path),
+                        401,
+                        f"Expected 401 without {auth_header} on OPTIONS {path}",
+                    )
+                    self.assertEqual(recorded, [])
+
+                    recorded.clear()
+                    self.assertEqual(
+                        send(
+                            "transcoder-worker.example.test",
+                            "POST",
+                            path,
+                            extra_headers={auth_header: "synthetic-token"},
+                        ),
+                        200,
+                        f"Expected 200 with {auth_header} on {path}",
+                    )
+                    self.assertEqual(recorded, [("transcoder", "POST", path)])
 
                 # Enforce 16 MiB request body cap on allowed upload routes with browser CORS on 413.
                 limit = 16 * 1024 * 1024

@@ -155,6 +155,8 @@ url = "http://127.0.0.1:{server.server_port}"
 url = "http://127.0.0.1:{server.server_port}"
 [local_server.backends.cloud_run_upload]
 url = "http://127.0.0.1:{server.server_port}"
+[local_server.backends.cloud_run_transcoder]
+url = "http://127.0.0.1:{server.server_port}"
 [local_server.kv_stores]
 blossom_metadata = []
 '''

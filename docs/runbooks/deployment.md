@@ -123,10 +123,9 @@ The rotated value crosses every one of these directions:
 - transcoder -> Fastly `/admin/transcode-status`
 - transcoder -> Fastly `/admin/transcript-status`
 
-Fastly sends the value as a bearer token to `/audio/extract`, but that handler
-does not currently validate the header. An extraction probe verifies that the
-direction still works after the Fastly update; it does not prove secret parity
-with the transcoder. The value is also admin-equivalent at the edge on routes
+Fastly sends the value as a bearer token to `/audio/extract`, which validates it
+against `WEBHOOK_SECRET` in constant time (returning `503` if unset or `401` on
+mismatch). The value is also admin-equivalent at the edge on routes
 protected by `validate_admin_auth`: those bearer clients may use either
 `webhook_secret` or `admin_token`. Inventory and move every client that uses
 `webhook_secret`, not only the moderation Worker.
@@ -168,6 +167,12 @@ Rotate forward in this order:
 4. Create fresh revisions of both Cloud Run services with a config-only
    `gcloud run services update` that reapplies
    `WEBHOOK_SECRET=webhook_secret:latest` and uses a unique revision suffix.
+   For any active off-GCP worker, follow the queue-pause and drain procedure in
+   `docs/runbooks/off-cloud-run-worker.md` first (pause `divine-transcode` and
+   wait for in-flight HLS jobs to reach **0** before recreating `transcoder` —
+   do not SIGTERM an active writer), then update `WEBHOOK_SECRET` in
+   `/opt/divine-transcoder/.env`, recreate `transcoder` (`docker compose up -d transcoder`),
+   and resume `divine-transcode`.
    Do not run the source deploy scripts for this step. This preserves the
    current images and other configuration while making each new instance
    resolve the new value. Follow [Check live configuration before running a
@@ -179,7 +184,8 @@ Rotate forward in this order:
    `/admin/api/blob/{sha256}/content` route successfully; run the
    authenticated [`/delete-blob/health` parity check](#deploy-cleanup-dependencies-before-the-edge)
    with `X-Expected-GCS-Bucket`; exercise a controlled audio extraction through
-   the edge as a reachability check, not a secret-parity check; and confirm new
+   the edge (which now verifies `WEBHOOK_SECRET` bearer parity as well as
+   reachability); and confirm new
    transcode and transcript jobs on the fresh revision callback to Fastly
    without `401` or `403`. Also verify the funnelcake janitor's separate
    `admin_token` still authenticates an admin read route. Inspect the edge,
@@ -220,8 +226,13 @@ but does not make running services dual-accept both values.
 
 Rollback disables the new GCP version, re-enables the recorded old version,
 restores all three write-only copies and the `blossom-webhook-secret-prod` mirror from
-that exact old version, and creates fresh revisions of both Cloud Run services
-again. Repeat the same direction checks before disabling any superseded version.
+that exact old version, creates fresh revisions of both Cloud Run services
+again, and restores the exact old `WEBHOOK_SECRET` on any active off-GCP worker
+using the same queue-pause and drain-to-zero procedure (pause `divine-transcode`,
+wait for in-flight HLS jobs to reach **0**, restore `WEBHOOK_SECRET` in
+`/opt/divine-transcoder/.env`, run `docker compose up -d transcoder`, and resume
+`divine-transcode`). Repeat the same direction checks — including `/audio/extract`
+bearer parity and transcoder status callbacks — before disabling any superseded version.
 
 The 2026-08-31 rotation's Cloudflare and Fastly API writes were 18 seconds
 apart, but the edge did not accept the new value until a probe 88 seconds after

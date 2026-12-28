@@ -57,11 +57,12 @@ gcloud services enable iamcredentials.googleapis.com \
 
 Create a dedicated service account (for example `divine-transcoder-worker@rich-compiler-479518-d2.iam.gserviceaccount.com`) with least-privilege roles:
 
-- `roles/storage.objectViewer` on `gs://divine-blossom-media` plus an IAM-conditioned `roles/storage.objectAdmin` scoped to the `.internal/hls-claims/` prefix (or bucket-scoped `roles/storage.objectAdmin` if legacy GCS writes are needed — note the broader blast radius of a static key on an off-GCP VM).
-- `roles/aiplatform.user` (only if Vertex AI Gemini transcription runs on the worker).
+- `roles/storage.objectViewer` on `gs://divine-blossom-media` plus `roles/storage.objectAdmin` scoped to the `.internal/hls-claims/` and `.internal/sound-claims/` prefixes — and, when by-hash transcription and subtitle translation run on the off-GCP worker, write/delete access for `{hash}/vtt/.lock` and `{hash}/vtt/translations/` (or bucket-scoped `roles/storage.objectAdmin` when IAM prefix conditions cannot express hash-prefixed VTT lock/translation paths or when legacy GCS writes are needed — note the broader blast radius of a static key on an off-GCP VM).
+- `roles/cloudtranslate.user` (required when `/translate` runs on the off-GCP worker via Google Cloud Translation v3).
+- `roles/aiplatform.user` (only if Vertex AI Gemini transcription is configured; not needed when using the local `whisper` sidecar).
 - `roles/cloudtasks.enqueuer` (only if `STATUS_QUEUE_ENABLED=true` or the worker enqueues follow-up tasks).
 - `roles/iam.serviceAccountTokenCreator` **on itself** (required by `fetch_gcp_identity_token` via `iamcredentials.googleapis.com:generateIdToken` to mint OIDC tokens for private Cloud Run sidecars).
-- `roles/run.invoker` on `divine-asr-parakeet` and `divine-audio-analyzer` (required for those private Cloud Run services to accept the worker's OIDC identity tokens).
+- `roles/run.invoker` on `divine-audio-analyzer` (required to preserve sound classification and silence verdicts on `/transcribe` and `/analyze-sound`; `roles/run.invoker` on `divine-asr-parakeet` is only needed if `PARAKEET_ASR_URL` is configured).
 
 Export its JSON key to `/etc/divine-transcoder/gcp-sa.json` (`chmod 600`, readable by container UID `10001` or `chown 10001:10001`) on each worker host.
 
@@ -197,6 +198,66 @@ Never purge `divine-transcode` or discard a write journal blindly (see
    propagation before resuming.
 5. Resume `divine-transcode` (and clear any temporary URI override once queued
    tasks have drained).
+
+### Local Whisper sidecar & full-route cutover (existing host migration)
+
+Because Docker Compose `environment:` interpolates values from `/opt/divine-transcoder/.env`,
+updating `docker-compose.yml` alone does **not** switch an existing host off Gemini or an
+external API if `.env` still defines the old keys.
+
+1. **Update `/opt/divine-transcoder/.env`** on the worker host:
+   - Set `TRANSCRIPTION_PROVIDER=openai`, `TRANSCRIPTION_MODEL=Systran/faster-whisper-small`,
+     `TRANSCRIPTION_API_URL=http://whisper:8000/v1/audio/transcriptions`,
+     `TRANSCRIPTION_API_KEY=`, and `TRANSCRIPTION_FALLBACK_PROVIDER=` (empty so errors do
+     not silently bill Vertex AI).
+   - Remove or blank any obsolete `OPENAI_API_KEY` (the worker falls back from blank
+     `TRANSCRIPTION_API_KEY` to a non-empty `OPENAI_API_KEY`).
+   - Set `TRANSCRIBE_SHARED_SECRET`, `TRANSLATE_SHARED_SECRET`, `CAMERA_PROOF_MODE=log`,
+     `CAMERA_PROOF_SECRET`, and `WEBHOOK_SECRET` to match production stores.
+   - Keep `AUDIO_ANALYZER_URL` configured so sound classification continues on `/transcribe`
+     and `/analyze-sound`; leave `PARAKEET_ASR_URL` unset.
+   - Confirm the worker service account has the GCS lock/translation write grants and
+     `roles/cloudtranslate.user` listed in section 1.
+2. **Deploy the updated CPU image (with `c2patool`), `Caddyfile`, and Compose stack (preserving in-flight worker drain):**
+   Because `TRANSCODE_WRITES_PAUSED` is read only at container startup (it does not
+   drain an already-running container), pause `divine-transcode` and wait for
+   in-flight HLS jobs on the running `transcoder` to reach **0** before recreating
+   `transcoder` (per section 3 rollback steps 1–2). Once drained, run
+   `docker compose up -d` to start `whisper`, `whisper-preload`, and the updated
+   `transcoder`, resume `divine-transcode`, and explicitly validate and reload
+   `caddy` (a bind-mounted `Caddyfile` update does not recreate an already-running
+   `caddy` container):
+   ```sh
+   docker compose up -d
+   docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
+   docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+   docker compose exec transcoder env | grep -E '^(TRANSCRIPTION_PROVIDER|TRANSCRIPTION_MODEL|TRANSCRIPTION_API_URL|TRANSCRIPTION_FALLBACK_PROVIDER|CAMERA_PROOF_MODE|AUDIO_ANALYZER_URL)='
+   ```
+3. **Wait for Whisper readiness before shifting transcription traffic:**
+   `transcoder` and `caddy` start independently of `whisper-preload` so HLS transcoding is
+   not blocked on HuggingFace downloads. Confirm the one-shot preload job exited `0` and the
+   model is installed before routing callers:
+   ```sh
+   docker compose ps -a whisper-preload
+   docker compose exec whisper curl -fsS http://127.0.0.1:8000/v1/models
+   ```
+4. **Run live probes before flipping Fastly `hetzner_transcoder_origin=true` or merging GKE `TRANSCRIBER_URL`:**
+   - **Auth enforcement:** confirm missing/wrong headers return `401` on `/transcribe/audio`,
+     `/analyze-sound`, `/translate`, `/camera-proof`, and `/audio/extract` (these routes are
+     server-to-server; header-free `OPTIONS` also returns `401` at Caddy).
+   - **Editor Whisper probe (non-silent, regional locale):** POST a spoken-word WAV clip to
+     `https://transcoder-worker.divine.video/transcribe/audio?language=en-US` with
+     `X-Divine-Transcribe-Secret`, verify `200 text/vtt` with intelligible non-empty timed
+     cues, and confirm `docker compose logs whisper` served the request.
+   - **By-hash transcription & sound classification:** POST `/transcribe` with `{hash, owner}`
+     for a spoken clip and verify persisted `main.vtt`, lock cleanup, and status webhook
+     delivery; also exercise a previously unclassified **audio** object (video objects are
+     intentionally skipped by sound classification) via `/transcribe` or `/analyze-sound`
+     and verify its persisted sound-classification verdict (confirming `.internal/sound-claims/`
+     write access and `divine-audio-analyzer` OIDC invocation).
+   - **Translation, camera-proof & audio extraction:** verify `/translate` succeeds with
+     `X-Divine-Translate-Secret`, `/camera-proof` produces a real `c2patool` verdict (not
+     `reader_failed`), and `/audio/extract` succeeds with `Authorization: Bearer <WEBHOOK_SECRET>`.
 
 ## 4. Co-locating `divine-upload-server` on the worker host
 
@@ -481,15 +542,14 @@ sole writer.
    the Cloud Run default). Confirm `MEDIA_WRITE_PROVIDER`, `B2_MEDIA_BUCKET`, `GCS_BUCKET`,
    and `GCS_COMPAT_ENABLED` match live GKE production so both hosts share object
    storage and resumable sessions. Keep `TRANSCRIBER_URL` explicitly set to an
-   origin serving `POST /transcribe/audio` (the Cloud Run origin
-   `https://divine-transcoder-149672065768.us-central1.run.app` by default, or
-   internal `http://transcoder:8080` only if you also attach `transcoder` to the
-   `upload_edge` network and configure the local worker with transcription
-   credentials and matching `TRANSCRIBE_SHARED_SECRET`). Leaving
-   `TRANSCRIBER_URL` unset falls back to `TRANSCODER_URL`, which works against
-   the Cloud Run default but fails with `404` if `TRANSCODER_URL` is pointed at
-   the off-GCP worker's public Caddy vhost (which intentionally blocks
-   `/transcribe/audio`). Set
+   origin serving secret-gated `POST /transcribe/audio` (by default
+   `https://transcoder-worker.divine.video`, where Caddy requires a non-empty
+   `X-Divine-Transcribe-Secret` header and the Rust worker validates it against
+   `TRANSCRIBE_SHARED_SECRET`; or internal `http://transcoder:8080` only if you
+   also attach `transcoder` to the `upload_edge` network). Before pointing
+   `TRANSCRIBER_URL` at the off-GCP worker, deploy the updated `Caddyfile` +
+   `whisper` + `whisper-preload` stack and complete the local Whisper readiness
+   and probe checks above. Set
    `UPLOAD_BASE_URL=https://upload-hetzner.divine.video` for candidate testing
    so `/upload/init` returns candidate-host `/sessions/:id` URLs instead of
    pointing chunk uploads back to GKE.

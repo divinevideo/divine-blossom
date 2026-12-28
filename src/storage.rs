@@ -6076,14 +6076,15 @@ pub fn trigger_audio_extraction(hash: &str, owner: &str) -> Result<AudioExtracti
         "owner": owner
     });
 
-    let url = format!("https://{}/audio/extract", CLOUD_RUN_TRANSCODER_HOST);
+    let (host, backend) = crate::transcoder_origin();
+    let url = format!("https://{}/audio/extract", host);
     let mut req = Request::new(Method::POST, &url);
-    req.set_header("Host", CLOUD_RUN_TRANSCODER_HOST);
+    req.set_header("Host", host);
     req.set_header("Content-Type", "application/json");
     req.set_header("Authorization", format!("Bearer {}", webhook_secret));
     req.set_body(body.to_string());
 
-    let mut resp = req.send(CLOUD_RUN_BACKEND).map_err(|e| {
+    let mut resp = req.send(backend).map_err(|e| {
         BlossomError::Internal(format!("Audio extraction service unavailable: {}", e))
     })?;
 

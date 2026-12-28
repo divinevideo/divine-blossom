@@ -3726,6 +3726,29 @@ const TRANSCODER_BACKEND: &str = "cloud_run_transcoder";
 const HETZNER_TRANSCODE_ADMISSION_HOST: &str = "transcoder-worker.divine.video";
 const HETZNER_TRANSCODE_ADMISSION_BACKEND: &str = "hetzner_transcode_admission";
 
+/// Resolve the active transcoder origin (host, Fastly backend name) from a
+/// `blossom_config["hetzner_transcoder_origin"]` value.
+fn resolve_transcoder_origin(flag: Option<&str>) -> (&'static str, &'static str) {
+    match flag.map(str::trim) {
+        Some("true") => (
+            HETZNER_TRANSCODE_ADMISSION_HOST,
+            HETZNER_TRANSCODE_ADMISSION_BACKEND,
+        ),
+        _ => (CLOUD_RUN_TRANSCODER_HOST, TRANSCODER_BACKEND),
+    }
+}
+
+/// Return the `(host, backend)` pair for non-admission transcoder routes
+/// (`/transcribe`, `/translate`, `/backfill-fmp4`, `/camera-proof`, `/audio/extract`).
+/// Defaults to Cloud Run when `blossom_config["hetzner_transcoder_origin"]` is
+/// unset or unavailable so edge deploys can ship safely ahead of Hetzner cutover.
+pub(crate) fn transcoder_origin() -> (&'static str, &'static str) {
+    let flag = crate::request_bindings::config("hetzner_transcoder_origin")
+        .ok()
+        .flatten();
+    resolve_transcoder_origin(flag.as_deref())
+}
+
 /// Secret-store key for the token divine-upload-server can require on
 /// `/thumbnail/<hash>` (divine-upload-server#52). Blossom has already decided
 /// who may see the thumbnail when it makes this call; the token tells the
@@ -4021,7 +4044,7 @@ fn complete_transcode_admission_metadata(
     Ok(())
 }
 
-fn transcode_dispatch_request(host: &str, path: &str, hash: &str, owner: &str) -> Request {
+pub(crate) fn transcode_dispatch_request(host: &str, path: &str, hash: &str, owner: &str) -> Request {
     let mut request = Request::new(Method::POST, format!("https://{host}{path}"));
     request.set_header("Host", host);
     request.set_header("Content-Type", "application/json");
@@ -4038,7 +4061,7 @@ fn transcode_admission_unavailable() -> BlossomError {
 
 /// `Ok(true)` requires durable admission. `Ok(false)` identifies a legacy
 /// transcoder that does not implement the queue-only route.
-fn queue_transcode(hash: &str, owner: &str) -> Result<bool> {
+pub(crate) fn queue_transcode(hash: &str, owner: &str) -> Result<bool> {
     const ADMISSION_SECRET: &str = "transcode_admission_secret";
     let hetzner_enabled = match crate::request_bindings::config("hetzner_transcode_admission")
         .map_err(|_| transcode_admission_unavailable())?
@@ -4085,15 +4108,16 @@ fn trigger_fmp4_backfill(hash: &str) -> Result<()> {
         return Ok(());
     }
 
-    let url = format!("https://{}/backfill-fmp4", CLOUD_RUN_TRANSCODER_HOST);
+    let (host, backend) = transcoder_origin();
+    let url = format!("https://{}/backfill-fmp4", host);
     let body = format!(r#"{{"hash":"{}"}}"#, hash);
 
     let mut proxy_req = Request::new(Method::POST, &url);
-    proxy_req.set_header("Host", CLOUD_RUN_TRANSCODER_HOST);
+    proxy_req.set_header("Host", host);
     proxy_req.set_header("Content-Type", "application/json");
     proxy_req.set_body(body);
 
-    match proxy_req.send_async(TRANSCODER_BACKEND) {
+    match proxy_req.send_async(backend) {
         Ok(_) => {
             eprintln!("[HLS] Triggered fMP4 backfill for {}", hash);
             Ok(())
@@ -4157,7 +4181,8 @@ fn trigger_on_demand_transcription(
         return Ok(());
     }
 
-    let url = format!("https://{}/transcribe", CLOUD_RUN_TRANSCODER_HOST);
+    let (host, backend) = transcoder_origin();
+    let url = format!("https://{}/transcribe", host);
 
     let mut payload = serde_json::json!({
         "hash": hash,
@@ -4172,11 +4197,11 @@ fn trigger_on_demand_transcription(
     let body = payload.to_string();
 
     let mut proxy_req = Request::new(Method::POST, &url);
-    proxy_req.set_header("Host", CLOUD_RUN_TRANSCODER_HOST);
+    proxy_req.set_header("Host", host);
     proxy_req.set_header("Content-Type", "application/json");
     proxy_req.set_body(body);
 
-    match proxy_req.send_async(TRANSCODER_BACKEND) {
+    match proxy_req.send_async(backend) {
         Ok(_) => {
             eprintln!("[VTT] Triggered on-demand transcription for {}", hash);
             Ok(())
@@ -11572,6 +11597,39 @@ mod derived_origin_provenance_tests {
             let mut hit = fetch().unwrap();
             assert_eq!(hit.get_header_str("X-Divine-Source"), Some("unknown"));
             assert_eq!(hit.take_body().into_string(), "b2 bytes");
+        }
+    }
+}
+
+#[cfg(test)]
+mod transcoder_origin_tests {
+    use super::{
+        resolve_transcoder_origin, CLOUD_RUN_TRANSCODER_HOST,
+        HETZNER_TRANSCODE_ADMISSION_BACKEND, HETZNER_TRANSCODE_ADMISSION_HOST, TRANSCODER_BACKEND,
+    };
+
+    #[test]
+    fn resolve_transcoder_origin_switches_only_on_exact_true() {
+        assert_eq!(
+            resolve_transcoder_origin(Some("true")),
+            (
+                HETZNER_TRANSCODE_ADMISSION_HOST,
+                HETZNER_TRANSCODE_ADMISSION_BACKEND,
+            )
+        );
+        assert_eq!(
+            resolve_transcoder_origin(Some(" true ")),
+            (
+                HETZNER_TRANSCODE_ADMISSION_HOST,
+                HETZNER_TRANSCODE_ADMISSION_BACKEND,
+            )
+        );
+        for fallback in [None, Some(""), Some("false"), Some("1"), Some("TRUE")] {
+            assert_eq!(
+                resolve_transcoder_origin(fallback),
+                (CLOUD_RUN_TRANSCODER_HOST, TRANSCODER_BACKEND),
+                "unexpected origin for {fallback:?}"
+            );
         }
     }
 }

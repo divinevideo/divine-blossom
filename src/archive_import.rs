@@ -732,32 +732,36 @@ fn process(i: &Item, phase: &str) -> Result<serde_json::Value> {
             }
             Ok(serde_json::json!({"accepted":true}))
         }),
-        "transcode" | "transcript" => {
-            let stage = if phase == "transcode" {
-                Stage::ProcessTranscode
-            } else {
-                Stage::ProcessTranscript
-            };
-            with_stage(stage, || {
-                let path = if phase == "transcode" {
-                    "transcode"
-                } else {
-                    "transcribe"
-                };
-                let host = crate::CLOUD_RUN_TRANSCODER_HOST;
-                let mut req = Request::post(format!("https://{host}/{path}"));
-                req.set_header("Host", host);
-                req.set_header("Content-Type", "application/json");
-                req.set_body(serde_json::json!({"hash":i.sha256,"owner":i.owner}).to_string());
-                let response = req
-                    .send(crate::TRANSCODER_BACKEND)
-                    .map_err(|_| unavailable())?;
+        "transcode" => with_stage(Stage::ProcessTranscode, || {
+            let durably_admitted =
+                crate::queue_transcode(&i.sha256, &i.owner).map_err(|_| unavailable())?;
+            if !durably_admitted {
+                let response = crate::transcode_dispatch_request(
+                    crate::CLOUD_RUN_TRANSCODER_HOST,
+                    "/transcode",
+                    &i.sha256,
+                    &i.owner,
+                )
+                .send(crate::TRANSCODER_BACKEND)
+                .map_err(|_| unavailable())?;
                 if !response.get_status().is_success() {
                     return Err(unavailable());
                 }
-                Ok(serde_json::json!({"accepted":true}))
-            })
-        }
+            }
+            Ok(serde_json::json!({"accepted":true}))
+        }),
+        "transcript" => with_stage(Stage::ProcessTranscript, || {
+            let (host, backend) = crate::transcoder_origin();
+            let mut req = Request::post(format!("https://{host}/transcribe"));
+            req.set_header("Host", host);
+            req.set_header("Content-Type", "application/json");
+            req.set_body(serde_json::json!({"hash":i.sha256,"owner":i.owner}).to_string());
+            let response = req.send(backend).map_err(|_| unavailable())?;
+            if !response.get_status().is_success() {
+                return Err(unavailable());
+            }
+            Ok(serde_json::json!({"accepted":true}))
+        }),
         "moderation" => with_stage(Stage::ProcessModeration, || {
             // Moderation runs reactively on user reports; pre-screening archive imports is
             // opt-in via `archive_import_moderation_enabled=true` in blossom_config.

@@ -15,13 +15,24 @@
 
 {$TRANSCODER_DOMAIN} {
 	@worker_routes <<CEL
-		path('/health', '/internal/transcode', '/backfill-fmp4', '/transcribe', '/translate')
+		path('/health', '/internal/transcode', '/backfill-fmp4', '/transcribe')
 		|| (path('/transcode') && {env.TRANSCODE_ADMISSION_AUTH_REQUIRED} in ['false', '0'])
 		|| (path('/transcode', '/transcode/queue') && {env.TRANSCODE_ADMISSION_AUTH_REQUIRED} == 'true'
 			&& {env.TRANSCODE_ADMISSION_SECRET} != ''
 			&& {http.request.header.X-Divine-Transcode-Admission} == {env.TRANSCODE_ADMISSION_SECRET})
+		|| (path('/transcribe/audio', '/analyze-sound')
+			&& {http.request.header.X-Divine-Transcribe-Secret} != '')
+		|| (path('/translate')
+			&& {http.request.header.X-Divine-Translate-Secret} != '')
+		|| (path('/camera-proof')
+			&& {http.request.header.X-Divine-Camera-Proof-Secret} != '')
+		|| (path('/audio/extract')
+			&& {http.request.header.Authorization} != '')
 		CEL
-	@rejected_admission `path('/transcode', '/transcode/queue') && {env.TRANSCODE_ADMISSION_AUTH_REQUIRED} == 'true'`
+	@rejected_auth <<CEL
+		(path('/transcode', '/transcode/queue') && {env.TRANSCODE_ADMISSION_AUTH_REQUIRED} == 'true')
+		|| path('/transcribe/audio', '/analyze-sound', '/translate', '/camera-proof', '/audio/extract')
+		CEL
 
 	handle @worker_routes {
 		reverse_proxy transcoder:8080 {
@@ -35,7 +46,7 @@
 		}
 	}
 
-	handle @rejected_admission {
+	handle @rejected_auth {
 		respond 401
 	}
 

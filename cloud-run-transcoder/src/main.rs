@@ -209,9 +209,17 @@ impl Config {
             transcription_api_url: lookup("TRANSCRIPTION_API_URL")
                 .or_else(|| lookup("OPENAI_API_URL"))
                 .or_else(|| Some("https://api.openai.com/v1/audio/transcriptions".to_string())),
-            // Provider auth token
+            // Provider auth token (treat blank/whitespace values as unset so
+            // local OpenAI-compatible servers like Whisper sidecars receive no
+            // malformed `Authorization: Bearer ` header).
             transcription_api_key: lookup("TRANSCRIPTION_API_KEY")
-                .or_else(|| lookup("OPENAI_API_KEY")),
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    lookup("OPENAI_API_KEY")
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                }),
             // Provider model
             transcription_model: lookup("TRANSCRIPTION_MODEL")
                 .or_else(|| lookup("OPENAI_MODEL"))
@@ -909,7 +917,13 @@ async fn main() -> Result<()> {
         )
         .route("/transcribe/audio", options(handle_cors_preflight))
         .route("/backfill-fmp4", post(handle_backfill_fmp4))
-        .route("/audio/extract", post(handle_audio_extract))
+        .route(
+            "/audio/extract",
+            post(handle_audio_extract).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_audio_extract_secret,
+            )),
+        )
         .route("/audio/extract", options(handle_cors_preflight))
         .merge(camera_proof::router(state.clone()))
         .route("/health", get(handle_health))
@@ -1489,6 +1503,47 @@ where
         ));
     }
     Ok("ok")
+}
+
+/// Guards `/audio/extract` with `Authorization: Bearer <WEBHOOK_SECRET>`.
+/// Fails closed: 503 when `WEBHOOK_SECRET` is unset/blank, 401 when missing/wrong.
+fn authorize_audio_extract(
+    config: &Config,
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<(), Response> {
+    let Some(expected) = config
+        .webhook_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audio-extract secret not configured",
+        )
+            .into_response());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "invalid audio-extract secret").into_response())
+    }
+}
+
+async fn require_audio_extract_secret(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(rejection) = authorize_audio_extract(&state.config, request.headers()) {
+        return rejection;
+    }
+    next.run(request).await
 }
 
 async fn handle_audio_extract(
@@ -3443,6 +3498,54 @@ async fn write_transcript_cooldown(
     Ok(())
 }
 
+/// Universal 99 Whisper language codes present in the `Systran/faster-whisper-small`
+/// (Whisper v1/v2) tokenizer as well as `faster-whisper` 1.1.1 (`speaches` 0.8.3).
+/// Excludes `yue` (large-v3 only) so Cantonese hints fall back to auto-detection
+/// instead of suppressing detection without a matching language token. Regional
+/// BCP-47 tags like `en-US`, `de-CH`, or `pt-BR` are normalized to their base code.
+const WHISPER_LANGUAGE_CODES: &[&str] = &[
+    "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
+    "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he",
+    "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la",
+    "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl",
+    "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so",
+    "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz",
+    "vi", "yi", "yo", "zh",
+];
+
+/// Normalize a BCP-47 / locale language hint (e.g. `en-US`, `de-CH`, `pt_BR`,
+/// `zh-Hant-TW`, `jv-ID`) to a Whisper-accepted language code. Returns `None`
+/// for blank, `auto`/`und`, or unsupported tags so Whisper falls back to
+/// automatic language detection rather than rejecting the request.
+fn normalize_whisper_language_hint(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if primary.is_empty() || primary == "auto" || primary == "und" {
+        return None;
+    }
+    let mapped = match primary.as_str() {
+        "iw" => "he",
+        "in" => "id",
+        "ji" => "yi",
+        "jv" => "jw",
+        "nb" => "no",
+        "fil" => "tl",
+        "cmn" => "zh",
+        other => other,
+    };
+    WHISPER_LANGUAGE_CODES
+        .iter()
+        .copied()
+        .find(|&code| code == mapped)
+}
+
 async fn transcribe_audio_via_provider_once(
     config: &Config,
     audio_path: &Path,
@@ -3498,10 +3601,8 @@ async fn transcribe_audio_via_provider_once(
     if transcription_supports_logprobs(&config.transcription_model) {
         form = form.text("include[]", "logprobs");
     }
-    if let Some(lang) = language {
-        if !lang.trim().is_empty() {
-            form = form.text("language", lang.trim().to_string());
-        }
+    if let Some(lang) = language.and_then(normalize_whisper_language_hint) {
+        form = form.text("language", lang.to_string());
     }
 
     let client = reqwest::Client::new();
@@ -5376,17 +5477,19 @@ mod tests {
     }
 
     use super::{
-        access_token_cache, attach_generation, build_cloud_tasks_task_body, build_gemini_prompt,
+        access_token_cache, attach_generation, authorize_audio_extract,
+        build_cloud_tasks_task_body, build_gemini_prompt,
         build_transcode_status_webhook_payload, classify_audio_extract_error, constant_time_eq,
         contains_instruction_echo, decide_transcript_lock_action, enqueue_status_task_request,
         enqueue_status_task_request_with_retry, ensure_transcribe_audio_size,
         gcp_provider_response_outcome, identity_token_cache_for_audience,
         is_empty_transcript_normalize_error, is_implausible_text_density, is_loop_hallucination,
         is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
-        normalize_transcript_to_vtt, parakeet_request_url, parse_audio_analysis_output,
-        parse_metadata_access_token, parse_provider_status, retry_delay_for_attempt,
-        should_drop_low_signal_transcript, should_preserve_source_timing, status_event_generation,
-        status_task_id, token_fetch_retry_delay, transcript_drop_reason,
+        normalize_transcript_to_vtt, normalize_whisper_language_hint, parakeet_request_url,
+        parse_audio_analysis_output, parse_metadata_access_token, parse_provider_status,
+        retry_delay_for_attempt, should_drop_low_signal_transcript,
+        should_preserve_source_timing, status_event_generation, status_task_id,
+        token_fetch_retry_delay, transcribe_audio_via_provider_once, transcript_drop_reason,
         transcription_response_format, AccessTokenCache, AudioAnalysis, AudioExtractErrorKind,
         AudioRemux, Config, ParsedVtt, StatusTaskRequest, TranscriptConfidence,
         TranscriptDropReason, TranscriptLockAction, TranscriptLockState, TranscriptLockStatus,
@@ -6726,6 +6829,191 @@ mod tests {
                 "unexpected parse result for TRANSCRIPTION_THINKING_BUDGET={raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn config_treats_blank_transcription_api_key_as_none() {
+        for raw in ["", "   "] {
+            let cfg = Config::from_lookup(|k| {
+                if k == "TRANSCRIPTION_API_KEY" {
+                    Some(raw.to_string())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(cfg.transcription_api_key, None);
+        }
+
+        let cfg = Config::from_lookup(|k| match k {
+            "TRANSCRIPTION_API_KEY" => Some("  ".to_string()),
+            "OPENAI_API_KEY" => Some(" sk-test ".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.transcription_api_key.as_deref(), Some("sk-test"));
+    }
+
+    #[test]
+    fn authorize_audio_extract_enforces_webhook_bearer_secret() {
+        use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+        let mut cfg = Config::from_lookup(|_| None);
+        let mut headers = HeaderMap::new();
+
+        // Fail closed with 503 when WEBHOOK_SECRET is unset or blank.
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        cfg.webhook_secret = Some("   ".to_string());
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        cfg.webhook_secret = Some("expected-secret".to_string());
+
+        // Missing header -> 401
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong scheme -> 401
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic expected-secret"),
+        );
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong secret -> 401
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-secret"),
+        );
+        let err = authorize_audio_extract(&cfg, &headers).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // Exact Bearer secret -> Ok
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer expected-secret"),
+        );
+        assert!(authorize_audio_extract(&cfg, &headers).is_ok());
+    }
+
+    #[test]
+    fn normalize_whisper_language_hint_handles_bcp47_aliases_and_unsupported() {
+        assert_eq!(normalize_whisper_language_hint("en-US"), Some("en"));
+        assert_eq!(normalize_whisper_language_hint("de-CH"), Some("de"));
+        assert_eq!(normalize_whisper_language_hint("pt_BR"), Some("pt"));
+        assert_eq!(normalize_whisper_language_hint("zh-Hant-TW"), Some("zh"));
+        assert_eq!(normalize_whisper_language_hint("  FR  "), Some("fr"));
+        // Cantonese (`yue`) is large-v3-only and absent from faster-whisper-small's
+        // 99-language tokenizer, so omit it and let Whisper auto-detect.
+        assert_eq!(normalize_whisper_language_hint("yue-HK"), None);
+        assert_eq!(normalize_whisper_language_hint("yue"), None);
+        // Legacy / macro aliases
+        assert_eq!(normalize_whisper_language_hint("iw-IL"), Some("he"));
+        assert_eq!(normalize_whisper_language_hint("in-ID"), Some("id"));
+        assert_eq!(normalize_whisper_language_hint("jv-ID"), Some("jw"));
+        assert_eq!(normalize_whisper_language_hint("nb-NO"), Some("no"));
+        assert_eq!(normalize_whisper_language_hint("fil-PH"), Some("tl"));
+        // Auto / blank / unsupported -> None (omit so Whisper auto-detects)
+        assert_eq!(normalize_whisper_language_hint(""), None);
+        assert_eq!(normalize_whisper_language_hint("   "), None);
+        assert_eq!(normalize_whisper_language_hint("auto"), None);
+        assert_eq!(normalize_whisper_language_hint("und"), None);
+        assert_eq!(normalize_whisper_language_hint("xx-ZZ"), None);
+    }
+
+    #[tokio::test]
+    async fn openai_provider_normalizes_regional_language_and_omits_unsupported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_server = Arc::clone(&captured);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_length: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(hend), Some(cl)) = (header_end, content_length) {
+                        if buf.len() >= hend + cl {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
+                captured_server.lock().unwrap().push(raw);
+                let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wav_path = temp_dir.path().join("clip.wav");
+        tokio::fs::write(&wav_path, b"RIFFfakewav").await.unwrap();
+
+        let mut cfg = Config::from_lookup(|_| None);
+        cfg.transcription_provider = "openai".to_string();
+        cfg.transcription_model = "Systran/faster-whisper-small".to_string();
+        cfg.transcription_api_url = Some(format!("http://{addr}/v1/audio/transcriptions"));
+        cfg.transcription_api_key = None;
+
+        // 1. Regional BCP-47 hint ("de-CH") is normalized to "de" and no Authorization header is sent.
+        let out = transcribe_audio_via_provider_once(&cfg, &wav_path, Some("de-CH"), None)
+            .await
+            .unwrap();
+        assert!(out.contains("hello"));
+
+        // 2. Unsupported/auto hint ("auto") omits the `language` multipart field altogether.
+        let out2 = transcribe_audio_via_provider_once(&cfg, &wav_path, Some("auto"), None)
+            .await
+            .unwrap();
+        assert!(out2.contains("hello"));
+
+        server.join().unwrap();
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].contains("name=\"language\"\r\n\r\nde\r\n"),
+            "expected normalized language=de in multipart body, got: {}",
+            requests[0]
+        );
+        assert!(!requests[0].contains("de-CH"));
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+
+        assert!(
+            !requests[1].contains("name=\"language\""),
+            "expected language field omitted for auto hint, got: {}",
+            requests[1]
+        );
     }
 
     // ---- loop-hallucination guard tests ----
