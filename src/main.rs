@@ -64,18 +64,18 @@ use crate::metadata::{
     get_audio_mapping, get_audio_source_refs, get_auth_event, get_blob_metadata,
     get_blob_metadata_authoritative, get_blob_metadata_uncached, get_blob_refs,
     get_quarantine_holds, get_subtitle_job, get_subtitle_job_by_hash_authoritative,
-    get_subtitle_job_id_by_hash, get_subtitle_job_id_by_hash_authoritative,
+    get_subtitle_job_id_by_hash_authoritative,
     get_subtitle_job_mapping_and_state_authoritative, get_tombstone, get_vanish_blobs,
     get_vanish_audit_state, list_blobs_with_metadata, mark_vanish_audit_authorized_delivered,
     mark_vanish_for_operation, next_dispatch_token, open_store, put_audio_mapping, put_auth_event,
     put_blob_metadata, put_subtitle_job_if_absent, refresh_vanish_audit_state,
     remove_from_audio_source_refs, remove_from_user_index, set_subtitle_job_id_for_hash,
     set_subtitle_job_id_for_hash_if_absent, start_vanish_blob_lookup, update_blob_status,
-    update_stats_on_add, update_subtitle_job_conditionally,
+    update_stats_on_add,
     update_subtitle_job_conditionally_origin_preferred,
     update_subtitle_job_conditionally_origin_preferred_status, AuthoritativeSubtitleMapping,
-    StatusUpdateOutcome, SubtitleJobCasOutcome, TranscodeMetadataUpdate, TranscriptMetadataUpdate,
-    VanishAuditState,
+    PlaybackTranscriptAdmissionMode, StatusUpdateOutcome, SubtitleJobCasOutcome,
+    TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
 use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
@@ -125,7 +125,7 @@ const DIVINE_UPLOAD_EXTENSION_RESUMABLE: &str = "resumable-sessions";
 /// Max automatic subtitle transcription attempts before poison state.
 const SUBTITLE_MAX_ATTEMPTS: u32 = 3;
 /// Max derivative failures before public endpoints stop re-triggering work.
-const DERIVATIVE_MAX_ATTEMPTS: u32 = 3;
+pub(crate) const DERIVATIVE_MAX_ATTEMPTS: u32 = 3;
 
 mod subtitle_translation;
 use subtitle_translation::{finish_subtitle_translation, serve_translated_transcript};
@@ -1706,13 +1706,21 @@ fn edge_transcript_metadata_update_now(status: TranscriptStatus) -> TranscriptMe
     }
 }
 
-fn is_expired_processing_transcript(metadata: &BlobMetadata, now_epoch_secs: u64) -> bool {
-    metadata.transcript_status == Some(TranscriptStatus::Processing)
-        && metadata
-            .transcript_last_attempt_at
-            .as_deref()
-            .and_then(transcript_attempt_epoch_secs)
-            .is_some_and(|started| now_epoch_secs.saturating_sub(started) >= 900)
+fn needs_readable_vtt_worker_verification(metadata: &BlobMetadata, now_epoch_secs: u64) -> bool {
+    matches!(
+        metadata.transcript_status,
+        Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Failed)
+    ) && matches!(
+        decide_transcript_fetch_action(
+            metadata.transcript_status,
+            metadata.transcript_last_attempt_at.as_deref(),
+            metadata.transcript_retry_after,
+            metadata.transcript_attempt_count,
+            metadata.transcript_terminal,
+            now_epoch_secs,
+        ),
+        TranscriptFetchAction::Trigger { .. }
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1726,7 +1734,7 @@ fn reconcile_readable_vtt_playback_with_io<PassiveBackfill, RefreshExpired, Trig
     metadata: &BlobMetadata,
     now_epoch_secs: u64,
     mut passive_backfill: PassiveBackfill,
-    mut refresh_expired_processing: RefreshExpired,
+    mut refresh_for_verification: RefreshExpired,
     mut trigger_worker_verification: TriggerWorker,
 ) -> ReadableVttReconciliation
 where
@@ -1734,13 +1742,14 @@ where
     RefreshExpired: FnMut() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
     TriggerWorker: FnMut() -> Result<()>,
 {
-    if is_expired_processing_transcript(metadata, now_epoch_secs) {
-        // Never promote an expired Processing record directly to Complete on a
-        // playback read (the primary VTT may be cached or lack its required GCS
-        // backup). Refresh the throttle window on origin if still Processing
-        // and route through the worker's locked cache-validation and
+    if needs_readable_vtt_worker_verification(metadata, now_epoch_secs) {
+        // Never promote an expired Processing or retryable Failed record
+        // directly to Complete on a playback read (the primary VTT may be
+        // cached or lack its required GCS backup). Conditionally revalidate
+        // eligibility inside origin-preferred CAS and route only winning
+        // refreshes through the worker's locked cache-validation and
         // backup-repair path.
-        if let Ok((StatusUpdateOutcome::Applied, observed)) = refresh_expired_processing() {
+        if let Ok((StatusUpdateOutcome::Applied, observed)) = refresh_for_verification() {
             if observed.transcript_status == Some(TranscriptStatus::Processing) {
                 let _ = trigger_worker_verification();
                 return ReadableVttReconciliation::TriggeredWorkerVerification;
@@ -1772,7 +1781,8 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) {
             use crate::metadata::update_transcript_status_with_observed;
             let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
             blob_update.now_epoch_secs = Some(now);
-            blob_update.require_expired_processing = true;
+            blob_update.playback_admission =
+                Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
             update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
         },
         || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
@@ -2295,15 +2305,18 @@ fn serve_transcript_by_hash(
                     let mut blob_update =
                         edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                     blob_update.now_epoch_secs = Some(now);
+                    blob_update.playback_admission =
+                        Some(PlaybackTranscriptAdmissionMode::MissingVtt);
                     let dispatched_retry_after = dispatch_playback_transcription_with_io(
                         now,
                         retry_after_secs,
                         || {
-                            crate::metadata::update_transcript_status(
+                            crate::metadata::update_transcript_status_with_observed(
                                 hash,
                                 TranscriptStatus::Processing,
                                 blob_update,
                             )
+                            .map(|(outcome, _)| outcome)
                         },
                         || {
                             trigger_on_demand_transcription(
@@ -3397,6 +3410,70 @@ fn trigger_claimed_subtitle_job_dispatch(job: &mut SubtitleJob, owner: &str) -> 
     )
 }
 
+/// Resolve and (if eligible) claim an existing canonical subtitle job during an
+/// ordinary `POST /v1/subtitles/jobs` without ever mutating or redispatching a
+/// superseded job from a stale edge mapping.
+///
+/// Returns:
+/// - `Ok(None)` when no canonical mapping exists (`Absent`).
+/// - `Ok(Some((job, true)))` when the authoritative canonical job was claimed
+///   for redispatch AND revalidated as still canonical.
+/// - `Ok(Some((job, false)))` when an existing canonical job should be returned
+///   as-is without redispatching.
+/// - `Err(503)` when a mapping exists but its job record is still propagating.
+fn resolve_existing_canonical_subtitle_job_for_ordinary_create_with_io<
+    LoadMappingState,
+    ClaimRedispatch,
+    LoadCanonicalId,
+    RefundSuperseded,
+>(
+    mut load_mapping_state: LoadMappingState,
+    mut claim_redispatch: ClaimRedispatch,
+    mut load_canonical_id: LoadCanonicalId,
+    mut refund_superseded: RefundSuperseded,
+) -> Result<Option<(SubtitleJob, bool)>>
+where
+    LoadMappingState: FnMut() -> Result<AuthoritativeSubtitleMapping>,
+    ClaimRedispatch: FnMut(&str) -> Result<(Option<SubtitleJob>, Option<SubtitleJob>)>,
+    LoadCanonicalId: FnMut() -> Result<Option<String>>,
+    RefundSuperseded: FnMut(&str, &str) -> Result<()>,
+{
+    let existing_job = match load_mapping_state()? {
+        AuthoritativeSubtitleMapping::Absent => return Ok(None),
+        AuthoritativeSubtitleMapping::Unresolved { .. } => {
+            return Err(BlossomError::ServiceUnavailable {
+                message: "Subtitle job temporarily unavailable; please retry".into(),
+                retry_after: Some("1".into()),
+            });
+        }
+        AuthoritativeSubtitleMapping::Present(job) => job,
+    };
+
+    let (claimed, last_observed) = claim_redispatch(&existing_job.job_id)?;
+    if let Some(claimed_job) = claimed {
+        // Revalidate canonical ownership before dispatching so a concurrent
+        // `force: true` replacement between initial lookup and claim never
+        // dispatches superseded job A against canonical job B.
+        if load_canonical_id()?.as_deref() != Some(claimed_job.job_id.as_str()) {
+            if let Some(token) = claimed_job.dispatch_token.as_deref() {
+                let _ = refund_superseded(&claimed_job.job_id, token);
+            }
+            return match load_mapping_state()? {
+                AuthoritativeSubtitleMapping::Present(canonical) => Ok(Some((canonical, false))),
+                _ => Err(BlossomError::ServiceUnavailable {
+                    message: "Subtitle job superseded concurrently; please retry".into(),
+                    retry_after: Some("1".into()),
+                }),
+            };
+        }
+        return Ok(Some((claimed_job, true)));
+    }
+    if let Some(observed_job) = last_observed {
+        return Ok(Some((observed_job, false)));
+    }
+    Ok(Some((existing_job, false)))
+}
+
 /// POST /v1/subtitles/jobs
 fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let body = req.take_body().into_string();
@@ -3423,41 +3500,55 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let mut active_blob_retry = active_blob_transcript_retry_after(&metadata, now);
 
     if !create_req.force {
-        if let Some(existing_job_id) = get_subtitle_job_id_by_hash(&hash)? {
-            let now_iso = current_timestamp();
-            let dispatch_token = next_dispatch_token(0);
-            let mut last_observed: Option<SubtitleJob> = None;
-            let claimed = update_subtitle_job_conditionally(&existing_job_id, |current| {
-                claim_subtitle_job_for_redispatch_step(
-                    current,
-                    now,
-                    &now_iso,
-                    &dispatch_token,
-                    active_blob_retry,
-                    &mut last_observed,
-                )
-            })?;
-            if let Some(mut claimed_job) = claimed {
-                match trigger_claimed_subtitle_job_dispatch(&mut claimed_job, &metadata.owner) {
+        let now_iso = current_timestamp();
+        let dispatch_token = next_dispatch_token(0);
+        if let Some((mut existing_job, should_dispatch)) =
+            resolve_existing_canonical_subtitle_job_for_ordinary_create_with_io(
+                || get_subtitle_job_mapping_and_state_authoritative(&hash),
+                |existing_job_id| {
+                    let mut last_observed: Option<SubtitleJob> = None;
+                    let claimed =
+                        update_subtitle_job_conditionally_origin_preferred(existing_job_id, |cur| {
+                            claim_subtitle_job_for_redispatch_step(
+                                cur,
+                                now,
+                                &now_iso,
+                                &dispatch_token,
+                                active_blob_retry,
+                                &mut last_observed,
+                            )
+                        })?;
+                    Ok((claimed, last_observed))
+                },
+                || get_subtitle_job_id_by_hash_authoritative(&hash),
+                |superseded_id, token| {
+                    let _ = update_subtitle_job_conditionally_origin_preferred(
+                        superseded_id,
+                        |cur| restore_subtitle_job_validation_failed_step(cur, token, now + 5),
+                    )?;
+                    Ok(())
+                },
+            )?
+        {
+            if should_dispatch {
+                match trigger_claimed_subtitle_job_dispatch(&mut existing_job, &metadata.owner) {
                     Ok(_) => {
-                        let mut resp = json_response(StatusCode::OK, &claimed_job);
+                        let mut resp = json_response(StatusCode::OK, &existing_job);
                         add_cors_headers(&mut resp);
                         return Ok(resp);
                     }
                     Err(e @ BlossomError::ServiceUnavailable { .. }) => return Err(e),
                     Err(e) => {
-                        let mut resp = json_response(StatusCode::BAD_GATEWAY, &claimed_job);
+                        let mut resp = json_response(StatusCode::BAD_GATEWAY, &existing_job);
                         add_cors_headers(&mut resp);
                         resp.set_header("X-Error", format!("Dispatch failed: {}", e));
                         return Ok(resp);
                     }
                 }
             }
-            if let Some(observed_job) = last_observed {
-                let mut resp = json_response(StatusCode::OK, &observed_job);
-                add_cors_headers(&mut resp);
-                return Ok(resp);
-            }
+            let mut resp = json_response(StatusCode::OK, &existing_job);
+            add_cors_headers(&mut resp);
+            return Ok(resp);
         }
     }
 
@@ -15495,6 +15586,158 @@ mod transcoder_origin_tests {
             .job_id,
             "sub_origin_existing"
         );
+
+        // Finding 3 (readable primary VTT with retryable backup failure after
+        // cooldown expires): routes through locked worker verification/repair,
+        // while preserving terminal failures and active retry fences!
+        let retryable_backup_fail_blob: crate::blossom::BlobMetadata =
+            serde_json::from_value(serde_json::json!({
+                "sha256": hash,
+                "size": 100,
+                "type": "video/mp4",
+                "uploaded": "2026-12-28T00:00:00Z",
+                "owner": "a".repeat(64),
+                "status": "active",
+                "transcript_status": "failed",
+                "transcript_error_code": "backup_verification_failed",
+                "transcript_retry_after": started_epoch + 60,
+                "transcript_attempt_count": 1,
+                "transcript_terminal": false,
+                "transcript_generation": 85,
+                "video_encoding_allowed": true
+            }))
+            .unwrap();
+        let mut repair_worker_calls = 0usize;
+        let mut processing_after_refresh = retryable_backup_fail_blob.clone();
+        processing_after_refresh.transcript_status = Some(TranscriptStatus::Processing);
+        // Before cooldown expires: does NOT dispatch verification.
+        assert!(!super::needs_readable_vtt_worker_verification(
+            &retryable_backup_fail_blob,
+            started_epoch + 30
+        ));
+        // After cooldown expires: triggers locked worker verification/repair!
+        let rec_backup_repair = super::reconcile_readable_vtt_playback_with_io(
+            &retryable_backup_fail_blob,
+            started_epoch + 61,
+            || panic!("must not passively backfill failed backup"),
+            || {
+                Ok((
+                    crate::metadata::StatusUpdateOutcome::Applied,
+                    processing_after_refresh.clone(),
+                ))
+            },
+            || {
+                repair_worker_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            rec_backup_repair,
+            super::ReadableVttReconciliation::TriggeredWorkerVerification
+        );
+        assert_eq!(repair_worker_calls, 1);
+
+        // Terminal failure with readable VTT is NEVER re-dispatched.
+        let mut terminal_fail_blob = retryable_backup_fail_blob.clone();
+        terminal_fail_blob.transcript_terminal = true;
+        assert!(!super::needs_readable_vtt_worker_verification(
+            &terminal_fail_blob,
+            started_epoch + 1000
+        ));
+
+        // Finding 2 (missing-VTT playback dispatch conflict): when a competing
+        // terminal Failed update wins inside CAS, dispatch_playback_transcription_with_io
+        // dispatches ZERO workers.
+        let mut missing_vtt_worker_calls = 0usize;
+        let missing_res = super::dispatch_playback_transcription_with_io(
+            started_epoch + 900,
+            10,
+            || {
+                Ok(crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: None,
+                    stored: Some(85),
+                })
+            },
+            || {
+                missing_vtt_worker_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(missing_vtt_worker_calls, 0);
+        assert!(matches!(
+            missing_res,
+            super::PlaybackTranscriptDispatch::CoolingDown(_)
+        ));
+
+        // Finding 4 (ordinary POST when stale edge holds retryable failed A
+        // while origin maps to active/ready canonical B): returns B with ZERO
+        // mutations to A and ZERO dispatches for A.
+        let ready_b = SubtitleJob {
+            job_id: "sub_canonical_B".to_string(),
+            status: SubtitleJobStatus::Ready,
+            ..origin_job.clone()
+        };
+        let mut claim_calls = 0usize;
+        let (resolved_b, should_dispatch_b) =
+            super::resolve_existing_canonical_subtitle_job_for_ordinary_create_with_io(
+                || {
+                    Ok(crate::metadata::AuthoritativeSubtitleMapping::Present(
+                        ready_b.clone(),
+                    ))
+                },
+                |job_id| {
+                    assert_eq!(job_id, "sub_canonical_B", "must never touch superseded job A");
+                    claim_calls += 1;
+                    Ok((None, Some(ready_b.clone())))
+                },
+                || Ok(Some("sub_canonical_B".to_string())),
+                |_, _| panic!("must not refund when canonical B was returned"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_b.job_id, "sub_canonical_B");
+        assert!(!should_dispatch_b);
+        assert_eq!(claim_calls, 1);
+
+        // Concurrent `force: true` replaces A with B between lookup and claim:
+        // canonical revalidation refunds superseded A and returns B with
+        // should_dispatch == false!
+        let failed_a_claimed = SubtitleJob {
+            job_id: "sub_superseded_A".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_superseded_A".to_string()),
+            ..origin_job.clone()
+        };
+        let lookup_step = std::cell::Cell::new(0usize);
+        let refunded_ids = std::cell::RefCell::new(Vec::<String>::new());
+        let (resolved_after_force, should_dispatch_after_force) =
+            super::resolve_existing_canonical_subtitle_job_for_ordinary_create_with_io(
+                || {
+                    let n = lookup_step.get() + 1;
+                    lookup_step.set(n);
+                    if n == 1 {
+                        Ok(crate::metadata::AuthoritativeSubtitleMapping::Present(
+                            failed_a_claimed.clone(),
+                        ))
+                    } else {
+                        Ok(crate::metadata::AuthoritativeSubtitleMapping::Present(
+                            ready_b.clone(),
+                        ))
+                    }
+                },
+                |_| Ok((Some(failed_a_claimed.clone()), None)),
+                || Ok(Some("sub_canonical_B".to_string())), // Forced B won!
+                |superseded_id, token| {
+                    assert_eq!(token, "disp_superseded_A");
+                    refunded_ids.borrow_mut().push(superseded_id.to_string());
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_after_force.job_id, "sub_canonical_B");
+        assert!(!should_dispatch_after_force);
+        assert_eq!(refunded_ids.borrow().as_slice(), &["sub_superseded_A"]);
 
         // 2. Tracked `transcription_queue_full` arriving when blob is ALREADY
         //    Complete: blob stays Complete (IgnoredNonAuthoritative), stranded

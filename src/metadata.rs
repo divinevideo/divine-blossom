@@ -4960,6 +4960,24 @@ fn update_transcode_status_with_io_tracked(
 }
 
 /// Update transcript status for an audio/video blob
+/// Authoritative playback transcript admission guard revalidated inside every
+/// CAS iteration against the live blob record (terminal flag, attempt budget,
+/// active retry deadline on any status, processing freshness, and status mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackTranscriptAdmissionMode {
+    /// Missing-VTT playback dispatch (`GET /{sha256}.vtt` on 404): rejects
+    /// terminal, attempt-capped, fresh Processing (< 900s), and active
+    /// `retry_after > now`; permits `None`, `Pending`, expired `Processing`,
+    /// retryable `Failed` after cooldown, and `Complete` repair when VTT is absent.
+    MissingVtt,
+    /// Readable-VTT verification dispatch (expired `Processing` or retryable
+    /// `Failed` after cooldown): enforces the same full eligibility rules AND
+    /// permits ONLY expired `Processing` or retryable `Failed` after cooldown,
+    /// preserving `Complete`, `None`, `Pending`, active fences, attempt caps,
+    /// and terminal failures.
+    ReadableVttVerification,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptMetadataUpdate {
     pub error_code: Option<String>,
@@ -4985,12 +5003,10 @@ pub struct TranscriptMetadataUpdate {
     /// / fenced blob, and only backfills `Complete` on genuinely idle
     /// unversioned blobs (`None` or `Pending` with `transcript_generation == None`).
     pub passive_playback_observation: bool,
-    /// When `true` on an expired-playback verification refresh (`Processing`),
-    /// revalidates inside every CAS iteration that the authoritative record is
-    /// still expired `Processing` (`>= 900s` old) so stale POPs can never
-    /// double-refresh a fresh attempt or overwrite a terminal `Failed` /
-    /// `Complete` blob.
-    pub require_expired_processing: bool,
+    /// Revalidate full playback eligibility (terminal flag, attempt budget,
+    /// active retry deadline on any status, processing freshness, and mode)
+    /// inside every CAS iteration before transitioning to `Processing`.
+    pub playback_admission: Option<PlaybackTranscriptAdmissionMode>,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5051,15 +5067,52 @@ fn apply_transcript_status_mutation(
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
 
-    if update.require_expired_processing {
-        let still_expired_processing = metadata.transcript_status
-            == Some(crate::blossom::TranscriptStatus::Processing)
-            && metadata
-                .transcript_last_attempt_at
-                .as_deref()
-                .and_then(crate::transcript_attempt_epoch_secs)
-                .is_some_and(|started| now_epoch_secs.saturating_sub(started) >= 900);
-        if !still_expired_processing {
+    if let Some(mode) = update.playback_admission {
+        // Revalidate full playback eligibility against the live blob inside
+        // every CAS iteration (matching `decide_transcript_fetch_action`).
+        if metadata.transcript_terminal {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+        if matches!(
+            metadata.transcript_status,
+            Some(crate::blossom::TranscriptStatus::Failed)
+                | Some(crate::blossom::TranscriptStatus::Processing)
+        ) && metadata.transcript_attempt_count >= crate::DERIVATIVE_MAX_ATTEMPTS
+        {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+        let processing_fresh = metadata
+            .transcript_last_attempt_at
+            .as_deref()
+            .and_then(crate::transcript_attempt_epoch_secs)
+            .is_some_and(|started| now_epoch_secs.saturating_sub(started) < 900);
+        if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+            && processing_fresh
+        {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+        if let Some(retry_after) = metadata
+            .transcript_retry_after
+            .filter(|&retry_at| retry_at > now_epoch_secs)
+        {
+            return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+        }
+        if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification
+            && !matches!(
+                metadata.transcript_status,
+                Some(crate::blossom::TranscriptStatus::Processing)
+                    | Some(crate::blossom::TranscriptStatus::Failed)
+            )
+        {
             return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
                 incoming: update.generation,
                 stored: metadata.transcript_generation,
@@ -7360,14 +7413,14 @@ mod tests {
             assert_eq!(observed.transcript_generation, Some(80));
         }
 
-        // 5. Conditional expired-playback refresh (`require_expired_processing`):
-        //    revalidates status, expiry, and terminal state inside every CAS
-        //    iteration — covering concurrent refresh, fresh origin Processing,
-        //    and terminal origin Failed.
+        // 5. Conditional playback admission (`PlaybackTranscriptAdmissionMode`):
+        //    revalidates status, expiry, terminal flag, attempt cap, and active
+        //    retry deadlines inside every CAS iteration for BOTH readable-VTT
+        //    verification and missing-VTT playback dispatch.
         let refresh_update = super::TranscriptMetadataUpdate {
             last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
             now_epoch_secs: Some(started_ts + 900),
-            require_expired_processing: true,
+            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::ReadableVttVerification),
             ..Default::default()
         };
 
@@ -7464,7 +7517,7 @@ mod tests {
 
         // 5d. Still expired at origin -> Applied (1 write), refreshes last_attempt_at.
         let mut reads = vec![Some((
-            serde_json::to_string(&Some(expired_processing)).unwrap(),
+            serde_json::to_string(&Some(expired_processing.clone())).unwrap(),
             1u64,
         ))]
         .into_iter();
@@ -7486,6 +7539,130 @@ mod tests {
             committed.unwrap().transcript_last_attempt_at.as_deref(),
             Some("2026-12-28T00:15:00Z")
         );
+
+        // 5e. Attempt-capped or retry-fenced Processing -> rejected inside CAS.
+        let mut capped_processing = expired_processing.clone();
+        capped_processing.transcript_attempt_count = crate::DERIVATIVE_MAX_ATTEMPTS;
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(capped_processing)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+
+        let mut fenced_processing = expired_processing.clone();
+        fenced_processing.transcript_retry_after = Some(started_ts + 1200);
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(fenced_processing)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert_eq!(
+            outcome,
+            StatusUpdateOutcome::DeferredActiveRetryFence {
+                retry_after: started_ts + 1200,
+            }
+        );
+
+        // 5f. Readable primary VTT with retryable backup failure after cooldown
+        //     expires -> ReadableVttVerification applies cleanly so worker
+        //     repairs the missing GCS backup and restores Complete.
+        let mut retryable_backup_fail = status_fixture();
+        retryable_backup_fail.transcript_status = Some(TranscriptStatus::Failed);
+        retryable_backup_fail.transcript_error_code = Some("backup_verification_failed".to_string());
+        retryable_backup_fail.transcript_retry_after = Some(started_ts + 60);
+        retryable_backup_fail.transcript_attempt_count = 1;
+        retryable_backup_fail.transcript_terminal = false;
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(retryable_backup_fail)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut repaired_trigger = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                repaired_trigger += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        assert_eq!(repaired_trigger, 1);
+
+        // 5g. Missing-VTT playback dispatch (`MissingVtt`): conflict against
+        //     competing terminal Failed or fresh Processing aborts with 0 writes
+        //     and preserves terminal flag.
+        let missing_vtt_update = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
+            now_epoch_secs: Some(started_ts + 900),
+            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt),
+            ..Default::default()
+        };
+        let mut competing_terminal = expired_processing.clone();
+        competing_terminal.transcript_status = Some(TranscriptStatus::Failed);
+        competing_terminal.transcript_terminal = true;
+        let mut reads = vec![
+            Some((
+                serde_json::to_string(&Some(expired_processing)).unwrap(),
+                1u64,
+            )),
+            Some((
+                serde_json::to_string(&Some(competing_terminal)).unwrap(),
+                2u64,
+            )),
+        ]
+        .into_iter();
+        let mut missing_attempts = 0usize;
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &missing_vtt_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, gen, _| {
+                missing_attempts += 1;
+                Ok(gen != Some(1)) // Conflict on gen 1!
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(missing_attempts, 1);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert!(observed.transcript_terminal);
     }
 
     // Run the production status transaction against a real generation-fenced

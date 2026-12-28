@@ -2579,6 +2579,70 @@ enum TranscribeError {
 /// Returns the validated VTT plus the provider that produced it.
 ///
 /// No GCS, lock, or webhook side effects — the caller owns those.
+async fn run_editor_provider_call_with_timeout(
+    state: &Arc<AppState>,
+    audio_path: &Path,
+    language: Option<&str>,
+    caller_timeout: Duration,
+) -> std::result::Result<(String, String), TranscribeError> {
+    let permit = state
+        .provider_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| TranscribeError::Normalize(anyhow!("Provider semaphore closed: {}", e)))?;
+
+    if config_may_use_openai_compatible_provider(&state.config) {
+        let owned_dir = TempDir::new().map_err(|e| TranscribeError::Normalize(e.into()))?;
+        let owned_audio = owned_dir.path().join("audio.wav");
+        tokio::fs::copy(audio_path, &owned_audio)
+            .await
+            .map_err(|e| TranscribeError::Normalize(e.into()))?;
+        let state_clone = Arc::clone(state);
+        let lang_clone = language.map(str::to_string);
+        let caller_deadline = tokio::time::Instant::now() + caller_timeout;
+        match run_transcription_with_completion_aware_permit(
+            permit,
+            caller_deadline,
+            move || async move {
+                let _keep_dir = owned_dir;
+                // Pass `None` as the OpenAI HTTP read timeout so the detached
+                // task holds `permit` until the sidecar actually completes its
+                // response (including when reached via fallback).
+                transcribe_with_fallback_with_openai_timeout(
+                    &state_clone,
+                    &owned_audio,
+                    lang_clone.as_deref(),
+                    None,
+                )
+                .await
+            },
+        )
+        .await
+        {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(e)) => Err(TranscribeError::Provider(e)),
+            Err(()) => Err(TranscribeError::Provider(ProviderError {
+                failure: parse_provider_status(
+                    None,
+                    None,
+                    "Transcription provider request timed out while local inference remains bounded",
+                    true,
+                ),
+                exhausted_retryable: false,
+                attempts: 1,
+            })),
+        }
+    } else {
+        let pair = match transcribe_with_fallback(state, audio_path, language).await {
+            Ok(pair) => pair,
+            Err(e) => return Err(TranscribeError::Provider(e)),
+        };
+        drop(permit);
+        Ok(pair)
+    }
+}
+
 async fn transcribe_audio_file(
     state: &Arc<AppState>,
     audio_path: &Path,
@@ -2610,63 +2674,13 @@ async fn transcribe_audio_file(
         ));
     }
 
-    let permit = state
-        .provider_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|e| TranscribeError::Normalize(anyhow!("Provider semaphore closed: {}", e)))?;
-
-    let (raw_output, used_provider) =
-        if uses_openai_compatible_transcription_provider(&state.config.transcription_provider) {
-            let owned_dir = TempDir::new().map_err(|e| TranscribeError::Normalize(e.into()))?;
-            let owned_audio = owned_dir.path().join("audio.wav");
-            tokio::fs::copy(audio_path, &owned_audio)
-                .await
-                .map_err(|e| TranscribeError::Normalize(e.into()))?;
-            let state_clone = Arc::clone(state);
-            let lang_clone = language.map(str::to_string);
-            let caller_deadline = tokio::time::Instant::now()
-                + Duration::from_secs(state.config.transcription_request_timeout_secs);
-            match run_transcription_with_completion_aware_permit(
-                permit,
-                caller_deadline,
-                move || async move {
-                    let _keep_dir = owned_dir;
-                    transcribe_with_fallback_with_openai_timeout(
-                        &state_clone,
-                        &owned_audio,
-                        lang_clone.as_deref(),
-                        Duration::from_secs(TRANSCRIPT_LOCK_LEASE_SECS),
-                    )
-                    .await
-                },
-            )
-            .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => return Err(TranscribeError::Provider(e)),
-                Err(()) => {
-                    return Err(TranscribeError::Provider(ProviderError {
-                        failure: parse_provider_status(
-                            None,
-                            None,
-                            "Transcription provider request timed out while local inference remains bounded",
-                            true,
-                        ),
-                        exhausted_retryable: false,
-                        attempts: 1,
-                    }));
-                }
-            }
-        } else {
-            let pair = match transcribe_with_fallback(state, audio_path, language).await {
-                Ok(pair) => pair,
-                Err(e) => return Err(TranscribeError::Provider(e)),
-            };
-            drop(permit);
-            pair
-        };
+    let (raw_output, used_provider) = run_editor_provider_call_with_timeout(
+        state,
+        audio_path,
+        language,
+        Duration::from_secs(state.config.transcription_request_timeout_secs),
+    )
+    .await?;
 
     let parsed_vtt = if used_provider == "google_stt_v2" {
         transcription_google_stt_v2::parse_response_to_parsed_vtt(
@@ -3294,22 +3308,24 @@ async fn process_transcribe(
         "Calling transcription provider",
     );
 
-    let is_openai_compatible_primary =
-        uses_openai_compatible_transcription_provider(&state.config.transcription_provider);
-    let provider_caller_deadline = if is_openai_compatible_primary {
+    let may_use_openai_compatible = config_may_use_openai_compatible_provider(&state.config);
+    let provider_caller_deadline = if may_use_openai_compatible {
         let request_deadline =
             Instant::now() + Duration::from_secs(state.config.transcription_request_timeout_secs);
         lock_work_deadline.min(request_deadline)
     } else {
         lock_work_deadline
     };
-    let detached_openai_timeout = if is_openai_compatible_primary {
-        // Hold the socket and provider_permit open until the local Whisper
-        // sidecar finishes computing (capped by TRANSCRIPT_LOCK_LEASE_SECS) so
-        // queued jobs never overlap sidecar inference after a caller timeout.
-        Duration::from_secs(TRANSCRIPT_LOCK_LEASE_SECS)
+    let detached_openai_timeout = if may_use_openai_compatible {
+        // Hold the HTTP socket and provider_permit open until the local Whisper
+        // sidecar actually finishes responding (including when reached via
+        // fallback) so queued jobs never overlap sidecar inference after a
+        // caller timeout.
+        None
     } else {
-        Duration::from_secs(state.config.transcription_request_timeout_secs)
+        Some(Duration::from_secs(
+            state.config.transcription_request_timeout_secs,
+        ))
     };
     let state_for_provider = Arc::clone(&state);
     let temp_dir_for_provider = Arc::clone(&temp_dir);
@@ -3947,6 +3963,15 @@ fn uses_openai_compatible_transcription_provider(provider: &str) -> bool {
     !matches!(provider, "gemini" | "google_stt_v2" | "parakeet")
 }
 
+fn config_may_use_openai_compatible_provider(config: &Config) -> bool {
+    uses_openai_compatible_transcription_provider(&config.transcription_provider)
+        || (config.transcription_fallback_on_provider_error
+            && config
+                .transcription_fallback_provider
+                .as_deref()
+                .is_some_and(uses_openai_compatible_transcription_provider))
+}
+
 fn is_retryable_provider_failure(failure: &ProviderFailure) -> bool {
     matches!(
         failure.kind,
@@ -4433,7 +4458,7 @@ async fn transcribe_audio_via_provider_once_with_timeout(
     audio_path: &Path,
     language: Option<&str>,
     provider_override: Option<&str>,
-    openai_request_timeout: Duration,
+    openai_request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderFailure> {
     let provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     match provider {
@@ -4460,7 +4485,7 @@ async fn transcribe_audio_via_provider_once(
         audio_path,
         language,
         provider_override,
-        Duration::from_secs(config.transcription_request_timeout_secs),
+        Some(Duration::from_secs(config.transcription_request_timeout_secs)),
     )
     .await
 }
@@ -4469,7 +4494,7 @@ async fn transcribe_audio_via_openai_once(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
-    request_timeout: Duration,
+    request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderFailure> {
     let api_url = config.transcription_api_url.as_ref().ok_or_else(|| {
         parse_provider_status(None, None, "TRANSCRIPTION_API_URL is not configured", false)
@@ -4513,11 +4538,14 @@ async fn transcribe_audio_via_openai_once(
         form = form.text("language", lang.to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10).min(request_timeout))
-        .timeout(request_timeout)
-        .build()
-        .map_err(|e| {
+    let connect_timeout = request_timeout
+        .map(|d| Duration::from_secs(10).min(d))
+        .unwrap_or(Duration::from_secs(10));
+    let mut client_builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    if let Some(timeout) = request_timeout {
+        client_builder = client_builder.timeout(timeout);
+    }
+    let client = client_builder.build().map_err(|e| {
             parse_provider_status(
                 None,
                 None,
@@ -4608,7 +4636,9 @@ async fn transcribe_with_fallback(
         state,
         audio_path,
         language,
-        Duration::from_secs(state.config.transcription_request_timeout_secs),
+        Some(Duration::from_secs(
+            state.config.transcription_request_timeout_secs,
+        )),
     )
     .await
 }
@@ -4617,7 +4647,7 @@ async fn transcribe_with_fallback_with_openai_timeout(
     state: &AppState,
     audio_path: &Path,
     language: Option<&str>,
-    openai_request_timeout: Duration,
+    openai_request_timeout: Option<Duration>,
 ) -> std::result::Result<(String, String), ProviderError> {
     let primary = state.config.transcription_provider.clone();
     match transcribe_audio_via_provider_with_request_timeout(
@@ -4662,7 +4692,7 @@ async fn transcribe_audio_via_provider_with_request_timeout(
     audio_path: &Path,
     language: Option<&str>,
     provider_override: Option<&str>,
-    openai_request_timeout: Duration,
+    openai_request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderError> {
     let effective_provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     let started = Instant::now();
@@ -4742,7 +4772,7 @@ async fn transcribe_audio_via_provider(
         audio_path,
         language,
         provider_override,
-        Duration::from_secs(config.transcription_request_timeout_secs),
+        Some(Duration::from_secs(config.transcription_request_timeout_secs)),
     )
     .await
 }
@@ -8268,7 +8298,7 @@ mod tests {
             &cfg,
             &wav_path,
             Some("en"),
-            Duration::from_millis(150),
+            Some(Duration::from_millis(150)),
         )
         .await
         .expect_err("stalled provider must time out");
@@ -8347,7 +8377,7 @@ mod tests {
             &wav_path,
             Some("en"),
             None,
-            Duration::from_millis(120),
+            Some(Duration::from_millis(120)),
         )
         .await
         .expect_err("stalled local Whisper sidecar must fail without overlapping retry");
@@ -8423,7 +8453,7 @@ mod tests {
                         &wav_a,
                         Some("en"),
                         None,
-                        Duration::from_secs(5),
+                        None,
                     )
                     .await
                 },
@@ -8443,7 +8473,7 @@ mod tests {
                         &wav_b,
                         Some("en"),
                         None,
-                        Duration::from_secs(5),
+                        None,
                     )
                     .await
                 },
@@ -8461,6 +8491,157 @@ mod tests {
             1,
             "queued Job B must never overlap Job A's surviving local Whisper inference"
         );
+
+        // Fallback path (primary = gemini fails immediately, fallback = openai
+        // Whisper continues past caller timeout): BOTH editor path
+        // (`run_editor_provider_call_with_timeout`) and by-hash path
+        // (`transcribe_with_fallback_with_openai_timeout` + completion-aware
+        // permit) must hold the 1 permit until the sidecar completes (`peak == 1`).
+        for mode in ["editor", "by_hash"] {
+            let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let fb_addr = fb_listener.local_addr().unwrap();
+            let fb_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fb_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fb_in_flight_srv = Arc::clone(&fb_in_flight);
+            let fb_peak_srv = Arc::clone(&fb_peak);
+            let fb_server = thread::spawn(move || {
+                let mut handles = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = fb_listener.accept().unwrap();
+                    let cur = fb_in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    fb_peak_srv.fetch_max(cur, Ordering::SeqCst);
+                    let in_flight_w = Arc::clone(&fb_in_flight_srv);
+                    handles.push(thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut req_buf = [0u8; 4096];
+                        let _ = stream.read(&mut req_buf);
+                        thread::sleep(Duration::from_millis(260));
+                        let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nfallback ok\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        in_flight_w.fetch_sub(1, Ordering::SeqCst);
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+
+            let mut fb_cfg = Config::from_lookup(|_| None);
+            fb_cfg.transcription_provider = "gemini".to_string(); // Fails immediately (no API key)
+            fb_cfg.transcription_fallback_provider = Some("openai".to_string());
+            fb_cfg.transcription_fallback_on_provider_error = true;
+            fb_cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+            fb_cfg.transcription_api_url =
+                Some(format!("http://{fb_addr}/v1/audio/transcriptions"));
+            fb_cfg.transcription_max_in_flight = 1;
+            assert!(super::config_may_use_openai_compatible_provider(&fb_cfg));
+
+            let gcs_client = google_cloud_storage::client::Client::new(
+                google_cloud_storage::client::ClientConfig::default().anonymous(),
+            );
+            let media_storage = crate::object_storage::MediaStorage::gcs(
+                gcs_client.clone(),
+                fb_cfg.gcs_bucket.clone(),
+            );
+            let fb_state = Arc::new(crate::AppState {
+                gcs_client,
+                media_storage,
+                config: fb_cfg,
+                provider_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            });
+
+            if mode == "editor" {
+                let st_a = Arc::clone(&fb_state);
+                let st_b = Arc::clone(&fb_state);
+                let w_a = wav_path.clone();
+                let w_b = wav_path.clone();
+                let t_a = tokio::spawn(async move {
+                    super::run_editor_provider_call_with_timeout(
+                        &st_a,
+                        &w_a,
+                        Some("en"),
+                        Duration::from_millis(80),
+                    )
+                    .await
+                });
+                // Give Job A a moment to acquire permit and enter fallback.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let t_b = tokio::spawn(async move {
+                    super::run_editor_provider_call_with_timeout(
+                        &st_b,
+                        &w_b,
+                        Some("en"),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                });
+                assert!(t_a.await.unwrap().is_err(), "editor fallback Job A must time out");
+                let Ok((_, used)) = t_b.await.unwrap() else {
+                    panic!("editor fallback Job B must succeed");
+                };
+                assert_eq!(used, "openai");
+            } else {
+                let st_a = Arc::clone(&fb_state);
+                let st_b = Arc::clone(&fb_state);
+                let w_a = wav_path.clone();
+                let w_b = wav_path.clone();
+                let permit_a = fb_state.provider_semaphore.clone().acquire_owned().await.unwrap();
+                let t_a = tokio::spawn(async move {
+                    super::run_transcription_with_completion_aware_permit(
+                        permit_a,
+                        tokio::time::Instant::now() + Duration::from_millis(80),
+                        move || async move {
+                            super::transcribe_with_fallback_with_openai_timeout(
+                                &st_a,
+                                &w_a,
+                                Some("en"),
+                                None,
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                });
+                let t_b = tokio::spawn(async move {
+                    let permit_b =
+                        st_b.provider_semaphore.clone().acquire_owned().await.unwrap();
+                    let st_b2 = Arc::clone(&st_b);
+                    super::run_transcription_with_completion_aware_permit(
+                        permit_b,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                        move || async move {
+                            super::transcribe_with_fallback_with_openai_timeout(
+                                &st_b2,
+                                &w_b,
+                                Some("en"),
+                                None,
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                });
+                assert!(t_a.await.unwrap().is_err(), "by-hash fallback Job A must time out");
+                let (_, used) = t_b
+                    .await
+                    .unwrap()
+                    .expect("by-hash fallback Job B must complete")
+                    .expect("by-hash fallback Job B must succeed");
+                assert_eq!(used, "openai");
+            }
+
+            fb_server.join().unwrap();
+            assert_eq!(
+                fb_peak.load(Ordering::SeqCst),
+                1,
+                "mode={mode}: queued Job B must never overlap Job A's Whisper fallback inference"
+            );
+        }
     }
 
     #[test]
