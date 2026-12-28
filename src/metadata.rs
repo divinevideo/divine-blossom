@@ -6181,8 +6181,8 @@ pub enum TranscriptClaimRecoveryResult {
     /// An authoritative read proved our `claim_id` is no longer live (for
     /// example, completed, failed, or taken over by another claim/worker).
     AlreadySuperseded(BlobMetadata),
-    /// An explicit JSON `"null"` erasure fence (or confirmed deletion when KV
-    /// origin is unconfigured) was observed; no metadata was recreated.
+    /// An explicit JSON `"null"` erasure fence was observed; no metadata was
+    /// recreated.
     Erased,
     /// Recovery could not prove relinquishment or supersession (for example,
     /// KV origin returned 404, origin or edge returned a stale pre-claim
@@ -6265,14 +6265,18 @@ where
             RawRecoveryDecision::Erased => {
                 return Ok(TranscriptClaimRecoveryResult::Erased);
             }
-            RawRecoveryDecision::Missing => {
-                return Ok(match source {
-                    RecoveryReadSource::EdgeOnly => TranscriptClaimRecoveryResult::Erased,
-                    RecoveryReadSource::Origin | RecoveryReadSource::EdgeAfterOriginNotFound => {
-                        TranscriptClaimRecoveryResult::Inconclusive
+            RawRecoveryDecision::Missing => match source {
+                RecoveryReadSource::Origin | RecoveryReadSource::EdgeAfterOriginNotFound => {
+                    return Ok(TranscriptClaimRecoveryResult::Inconclusive);
+                }
+                RecoveryReadSource::EdgeOnly => {
+                    edge_only_attempt += 1;
+                    if edge_only_attempt >= EDGE_COMPENSATION_MAX_ATTEMPTS {
+                        return Ok(TranscriptClaimRecoveryResult::Inconclusive);
                     }
-                });
-            }
+                    sleep(EDGE_COMPENSATION_RETRY_DELAY);
+                }
+            },
             RawRecoveryDecision::NotMatching(observed) => {
                 let stale_pre_claim = observed_could_be_stale_pre_claim(
                     &observed,

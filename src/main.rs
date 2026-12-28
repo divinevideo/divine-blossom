@@ -21356,15 +21356,130 @@ mod transcoder_origin_tests {
                     )
                     .map_err(crate::error::BlossomError::MetadataError)
                 });
-                assert!(
-                    matches!(
-                        startup_stale,
-                        super::AdminBackfillRecoveryOutcome::StillPending
-                    ),
-                    "startup recovery reading {label} from {source:?} must stay StillPending"
-                );
+            assert!(
+                matches!(
+                    startup_stale,
+                    super::AdminBackfillRecoveryOutcome::StillPending
+                ),
+                "startup recovery reading {label} from {source:?} must stay StillPending"
+            );
             }
         }
+
+        // Case E: `EdgeOnly` missing key (`ItemNotFound`) vs explicit JSON
+        // `"null"` erasure fence:
+        // 1. Transient edge-only miss on attempt 1 followed by visible matching
+        //    `Processing(claim_id)` on attempt 2 must retry and relinquish.
+        let mut live_edge_claim = target_blob.clone();
+        live_edge_claim.transcript_status = Some(TranscriptStatus::Processing);
+        live_edge_claim.transcript_dispatch_claim_id = Some(new_reclaim_id.to_string());
+        let live_edge_json = serde_json::to_string(&live_edge_claim).unwrap();
+        let edge_state = std::cell::RefCell::new((live_edge_json, 30u64));
+        let transient_miss_reads = std::cell::Cell::new(0usize);
+        let transient_miss_sleeps = std::cell::Cell::new(0usize);
+        let transient_miss_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 2,
+                new_reclaim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                || {
+                    let read_idx = transient_miss_reads.get();
+                    transient_miss_reads.set(read_idx + 1);
+                    if read_idx == 0 {
+                        Ok((crate::metadata::RecoveryReadSource::EdgeOnly, None))
+                    } else {
+                        let s = edge_state.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::EdgeOnly,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    }
+                },
+                |json, expected_gen, _| {
+                    let mut s = edge_state.borrow_mut();
+                    if expected_gen != Some(s.1) {
+                        return Ok(false);
+                    }
+                    s.0 = json;
+                    s.1 += 1;
+                    Ok(true)
+                },
+                |_| transient_miss_sleeps.set(transient_miss_sleeps.get() + 1),
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        match transient_miss_out {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Pending));
+                assert_eq!(obs.transcript_dispatch_claim_id, None);
+            }
+            other => panic!(
+                "transient EdgeOnly miss followed by matching claim must relinquish, got {other:?}"
+            ),
+        }
+        assert_eq!(transient_miss_reads.get(), 2);
+        assert_eq!(transient_miss_sleeps.get(), 1);
+
+        // 2. Persistent `EdgeOnly` misses (without an explicit JSON `"null"`
+        //    erasure fence) must remain `StillPending` with zero writes.
+        let persistent_miss_reads = std::cell::Cell::new(0usize);
+        let persistent_miss_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 2,
+                new_reclaim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                || {
+                    persistent_miss_reads.set(persistent_miss_reads.get() + 1);
+                    Ok((crate::metadata::RecoveryReadSource::EdgeOnly, None))
+                },
+                |_, _, _| panic!("persistent EdgeOnly miss must not write"),
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        assert!(
+            matches!(
+                persistent_miss_out,
+                super::AdminBackfillRecoveryOutcome::StillPending
+            ),
+            "persistent EdgeOnly miss without explicit null fence must stay StillPending"
+        );
+        assert_eq!(persistent_miss_reads.get(), 3);
+
+        // 3. Explicit JSON `"null"` erasure fence on `EdgeOnly` clears recovery
+        //    as `Erased` on the first read with zero writes.
+        let edge_erased_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 2,
+                new_reclaim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                || {
+                    Ok((
+                        crate::metadata::RecoveryReadSource::EdgeOnly,
+                        Some(("null".to_string(), 31)),
+                    ))
+                },
+                |_, _, _| panic!("explicit null erasure fence on EdgeOnly must not write"),
+                |_| panic!("explicit null erasure fence should not sleep/retry"),
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        assert!(
+            matches!(edge_erased_out, super::AdminBackfillRecoveryOutcome::Erased),
+            "explicit JSON null erasure fence on EdgeOnly must clear recovery as Erased"
+        );
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry
         // the full continuation and recovery state (`hash_offset`,

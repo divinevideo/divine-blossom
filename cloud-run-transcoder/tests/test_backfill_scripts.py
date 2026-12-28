@@ -632,7 +632,11 @@ global.fetch = async (url) => {{
                 self.assertNotIn("recover_hash", srv.requests[3]["params"])
                 self.assertNotIn("recover_claim_id", srv.requests[3]["params"])
                 # Final-page totals are exact (not shifted by collapsed empty fields).
-                self.assertIn(expected_total, proc.stdout, f"{name} stdout: {proc.stdout}")
+                self.assertIn(
+                    expected_total,
+                    [line.strip() for line in proc.stdout.splitlines()],
+                    f"{name} stdout: {proc.stdout}",
+                )
 
 
 if __name__ == "__main__":
