@@ -492,9 +492,9 @@ capability endpoint. Remove the rule to roll back. There is no writer migration 
 
 To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct HTTPS origin) and
 `BLOSSOM_THUMBNAIL_TOKEN`. Without both bindings missing thumbnails return 404. This path requires
-stored video derivatives. Missing MP4 renditions can use the verified MP4 original without caching
-the fallback. Originals, including range reads, are verified in memory up to 24 MiB. Larger
-originals return 503. Prefer renditions for large videos.
+stored video derivatives. Missing MP4 renditions can use the verified MP4 original as a fallback.
+Originals, including range reads, are verified in memory up to 24 MiB. Larger originals return 503.
+Prefer renditions for large videos.
 
 A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
 origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
@@ -506,9 +506,22 @@ The read origin sets a 30-day shared lifetime for verified public originals and 
 public derivatives. A native JPEG served at its original hash with a JPG suffix is an original. A
 video poster at the same suffix is a derivative. Browsers can reuse either for five minutes. Both
 writer checks must allow public caching. Query strings, authorization, cookies, private responses,
-errors and fallbacks remain outside this shared cache. Overlapping public originals can share an
-in-flight verified storage read within one instance. Each request still checks policy twice and
-receives its own range. Completed reads leave the in-memory map immediately.
+errors and empty renditions remain outside this shared cache.
+
+If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
+be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
+fallbacks stay uncached. Keep the parent purge tag and invalidate the alias on replacement or
+removal. A fresh rendition may be hidden until cached fallback entries expire across layers.
+
+On a script zone that bypasses its own cache and rewrites the downstream headers, match only the
+exact **response** header `CDN-Cache-Control: public, max-age=60` and restore
+`Cache-Control: public, max-age=0, s-maxage=60, must-revalidate`. Keep the private rule and the
+longer public rules unchanged. Test a missing rendition and its replacement or deletion using
+disposable media. Check the fallback marker, range bytes and cache hit before expiry.
+
+Overlapping public originals can share an in-flight verified storage read within one instance. Each
+request still checks policy twice and receives its own range. Completed reads leave the in-memory
+map immediately.
 
 Keep stale serving and error caching disabled. Before enabling these lifetimes, upload a disposable
 video, warm its original, MP4 alias, poster, thumbnail and quality URLs, then delete it as the

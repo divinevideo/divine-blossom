@@ -48,6 +48,7 @@ function route(path: string) {
 const ORIGINAL_SECONDS = 30 * 86400;
 const DERIVATIVE_SECONDS = 7 * 86400;
 const BROWSER_SECONDS = 300;
+const MP4_FALLBACK_SECONDS = 60;
 function publicPolicy(r: Response) {
   return /^public, max-age=(?:86400|31536000, immutable)$/.test(
     r.headers.get("cache-control") ?? "",
@@ -177,6 +178,7 @@ export function mediaOrigin(
       // A native JPEG uses the same object and digest for both extensions.
       const key = type === "image/jpeg" && url.pathname.endsWith(".jpg") ? hash : media.key;
       const size = Number(policy.headers.get("x-content-length"));
+      let missing720p = false;
       if (key !== hash) {
         source = await blobs.read(key, req);
         const empty = (source.status === 200 && source.headers.get("content-length") === "0") ||
@@ -218,6 +220,8 @@ export function mediaOrigin(
           }
         }
         if (media.fallback && type === "video/mp4" && source.status === 404) {
+          // Keep zero-byte renditions uncached while they are being repaired.
+          missing720p = !empty && url.pathname === "/" + hash + "/720p.mp4";
           await source.body?.cancel();
           source = undefined;
         }
@@ -225,7 +229,7 @@ export function mediaOrigin(
       const fallback = key !== hash && !source;
       const canShare = !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
-        !fallback && publicPolicy(policy);
+        (!fallback || missing720p) && publicPolicy(policy);
       if (!source) {
         const result = canShare
           ? await sharedRead(hash, size, req)
@@ -270,8 +274,17 @@ export function mediaOrigin(
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
       if (canShare && publicPolicy(latest)) {
-        const seconds = key === hash ? ORIGINAL_SECONDS : DERIVATIVE_SECONDS;
-        headers.set("cache-control", `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`);
+        // The alias can switch to a real rendition at any time. Only the
+        // shared cache gets a short lifetime for the verified stand-in.
+        const seconds = fallback
+          ? MP4_FALLBACK_SECONDS
+          : key === hash
+          ? ORIGINAL_SECONDS
+          : DERIVATIVE_SECONDS;
+        const cache = fallback
+          ? `public, max-age=0, s-maxage=${seconds}, must-revalidate`
+          : `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`;
+        headers.set("cache-control", cache);
         headers.set("cdn-cache-control", `public, max-age=${seconds}`);
         headers.set("cdn-tag", hash);
       }
