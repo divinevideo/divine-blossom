@@ -2230,11 +2230,28 @@ fn preserve_concurrent_transcript_state_at(
     let existing_compensated_claim_id = existing.transcript_compensated_claim_id.clone();
     preserve_concurrent_transcript_state_fields(next, existing, intent, now_epoch_secs);
     next.transcript_last_non_authoritative_generation = merged_non_auth_gen;
-    if next.transcript_compensated_claim_id.is_none()
-        && next.transcript_status != Some(crate::blossom::TranscriptStatus::Complete)
-        && next.transcript_dispatch_claim_id.is_none()
-    {
-        next.transcript_compensated_claim_id = existing_compensated_claim_id;
+    // Unconditionally preserve any live compensation marker on whole-record
+    // writes ending in Pending/Failed so a stale upload snapshot carrying an
+    // older non-empty marker can never erase newer lost-ack compensation
+    // evidence. Keep Complete/Processing transitions cleared.
+    if matches!(
+        next.transcript_status,
+        Some(
+            crate::blossom::TranscriptStatus::Pending
+                | crate::blossom::TranscriptStatus::Failed
+        )
+    ) {
+        if existing_compensated_claim_id.is_some() {
+            next.transcript_compensated_claim_id = existing_compensated_claim_id;
+        }
+    } else if matches!(
+        next.transcript_status,
+        Some(
+            crate::blossom::TranscriptStatus::Complete
+                | crate::blossom::TranscriptStatus::Processing
+        )
+    ) {
+        next.transcript_compensated_claim_id = None;
     }
 }
 
@@ -15590,6 +15607,91 @@ mod archive_list_tests {
             assert_eq!(committed.transcript_dispatch_claim_id, None);
             assert_eq!(committed.transcript_retry_after, recovered_live.transcript_retry_after);
             assert_eq!(committed.transcript_error_code, recovered_live.transcript_error_code);
+        }
+
+        // Delayed whole-record upload writes (`ResetFailedToPending` and
+        // `RecordUploadFailure`) carrying an older non-empty
+        // `transcript_compensated_claim_id` (claim A) must NEVER overwrite a
+        // newer live compensation marker (claim B) committed via lost-ack
+        // compensation at the same transcript generation, so startup recovery
+        // for B still clears cleanly across all three read sources.
+        let claim_a = "disp_1800000100000_0_1_000000000000000a";
+        let claim_b = "disp_1800000200500_0_2_000000000000000b";
+        for intent in [
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
+            super::WholeRecordTranscriptIntent::RecordUploadFailure,
+        ] {
+            let mut live_after_lost_ack = super::tests::status_fixture();
+            live_after_lost_ack.transcript_status = Some(TranscriptStatus::Failed);
+            live_after_lost_ack.transcript_generation = Some(500);
+            live_after_lost_ack.transcript_error_code = Some("dispatch_failed".to_string());
+            live_after_lost_ack.transcript_dispatch_claim_id = None;
+            live_after_lost_ack.transcript_compensated_claim_id = Some(claim_b.to_string());
+
+            let mut stale_upload_snapshot = super::tests::status_fixture();
+            stale_upload_snapshot.transcript_generation = Some(500);
+            stale_upload_snapshot.transcript_dispatch_claim_id = None;
+            stale_upload_snapshot.transcript_compensated_claim_id = Some(claim_a.to_string());
+            match intent {
+                super::WholeRecordTranscriptIntent::ResetFailedToPending => {
+                    stale_upload_snapshot.transcript_status = Some(TranscriptStatus::Pending);
+                    stale_upload_snapshot.transcript_attempt_count = 0;
+                }
+                super::WholeRecordTranscriptIntent::RecordUploadFailure => {
+                    stale_upload_snapshot.transcript_status = Some(TranscriptStatus::Failed);
+                    stale_upload_snapshot.transcript_error_code =
+                        Some("invalid_media".to_string());
+                    stale_upload_snapshot.transcript_attempt_count = 1;
+                }
+                super::WholeRecordTranscriptIntent::PreserveLive => unreachable!(),
+            }
+
+            let mut merged = stale_upload_snapshot.clone();
+            super::preserve_concurrent_transcript_state_at(
+                &mut merged,
+                &live_after_lost_ack,
+                intent,
+                1_800_000_250,
+            );
+            assert_eq!(
+                merged.transcript_compensated_claim_id.as_deref(),
+                Some(claim_b),
+                "{intent:?} must preserve live compensation marker B over stale marker A"
+            );
+
+            let merged_json = serde_json::to_string(&merged).unwrap();
+            for source in [
+                super::RecoveryReadSource::Origin,
+                super::RecoveryReadSource::EdgeOnly,
+                super::RecoveryReadSource::EdgeAfterOriginNotFound,
+            ] {
+                let restore = super::TranscriptMetadataUpdate {
+                    last_attempt_at: Some("2027-01-15T08:05:00Z".to_string()),
+                    now_epoch_secs: Some(1_800_000_300),
+                    expected_processing_claim_id: Some(claim_b.to_string()),
+                    ..Default::default()
+                };
+                let res = super::recover_transcript_claim_with_io(
+                    TranscriptStatus::Pending,
+                    &restore,
+                    None,
+                    || Ok((source, Some((merged_json.clone(), 42)))),
+                    |_, _, _| panic!("{intent:?}/{source:?}: recognized marker B must not rewrite"),
+                    |_| {},
+                )
+                .unwrap();
+                match res {
+                    super::TranscriptClaimRecoveryResult::AlreadySuperseded(obs) => {
+                        assert_eq!(
+                            obs.transcript_compensated_claim_id.as_deref(),
+                            Some(claim_b)
+                        );
+                    }
+                    other => panic!(
+                        "{intent:?}/{source:?} must clear recovery via preserved marker B, got {other:?}"
+                    ),
+                }
+            }
         }
     }
 }

@@ -12,7 +12,35 @@
 
 set -euo pipefail
 
-URL="${URL:-https://separately-robust-roughy.edgecompute.app/admin/api/backfill-vtt}"
+DEFAULT_BACKFILL_VTT_URL="https://separately-robust-roughy.edgecompute.app/admin/api/backfill-vtt"
+BACKFILL_VTT_URL="${BACKFILL_VTT_URL:-$DEFAULT_BACKFILL_VTT_URL}"
+ALLOW_LOOPBACK_BACKFILL_URL="${ALLOW_LOOPBACK_BACKFILL_URL:-false}"
+
+validate_backfill_url() {
+    python3 - "$BACKFILL_VTT_URL" "$ALLOW_LOOPBACK_BACKFILL_URL" <<'PY'
+import sys
+from urllib import parse
+
+raw_url, allow_loopback = sys.argv[1], sys.argv[2] == "true"
+parsed = parse.urlsplit(raw_url)
+approved_hosts = {"separately-robust-roughy.edgecompute.app", "media.divine.video"}
+loopback_hosts = {"127.0.0.1", "::1", "localhost"}
+if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+    print(f"ERROR: Invalid BACKFILL_VTT_URL (credentials, query, or fragment disallowed): {raw_url}", file=sys.stderr)
+    raise SystemExit(1)
+if parsed.path != "/admin/api/backfill-vtt":
+    print(f"ERROR: BACKFILL_VTT_URL must target /admin/api/backfill-vtt: {raw_url}", file=sys.stderr)
+    raise SystemExit(1)
+if parsed.scheme == "https" and parsed.hostname in approved_hosts:
+    raise SystemExit(0)
+if parsed.scheme == "http" and allow_loopback and parsed.hostname in loopback_hosts:
+    raise SystemExit(0)
+print(f"ERROR: Refusing unapproved BACKFILL_VTT_URL: {raw_url}", file=sys.stderr)
+raise SystemExit(1)
+PY
+}
+
+validate_backfill_url
 
 # Auth: prefer webhook secret from env, fall back to GCP Secret Manager
 if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
@@ -106,7 +134,7 @@ echo ""
 while true; do
     BATCH=$((BATCH + 1))
 
-    REQ_URL="${URL}?offset=${OFFSET}&hash_offset=${HASH_OFFSET}&limit=${LIMIT}&max_triggers=${MAX_TRIGGERS}&force_retranscribe=true"
+    REQ_URL="${BACKFILL_VTT_URL}?offset=${OFFSET}&hash_offset=${HASH_OFFSET}&limit=${LIMIT}&max_triggers=${MAX_TRIGGERS}&force_retranscribe=true"
     if [[ -n "$RECOVER_HASH" && -n "$RECOVER_CLAIM_ID" ]]; then
         REQ_URL="${REQ_URL}&recover_hash=${RECOVER_HASH}&recover_claim_id=${RECOVER_CLAIM_ID}"
     fi

@@ -165,7 +165,8 @@ class BackfillCallerTests(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 {
-                    "URL": f"{srv.url}/admin/api/backfill-vtt",
+                    "BACKFILL_VTT_URL": f"{srv.url}/admin/api/backfill-vtt",
+                    "ALLOW_LOOPBACK_BACKFILL_URL": "true",
                     "WEBHOOK_SECRET": "test-secret",
                     "RETRY_DELAY": "0",
                     "MAX_CONSECUTIVE_ERRORS": "3",
@@ -370,7 +371,8 @@ global.fetch = async (url) => {{
                 "backfill-vtt-force.sh",
                 ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
                 lambda url: {
-                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "BACKFILL_VTT_URL": f"{url}/admin/api/backfill-vtt",
+                    "ALLOW_LOOPBACK_BACKFILL_URL": "true",
                     "WEBHOOK_SECRET": "sec",
                     "RETRY_DELAY": "0",
                     "MAX_CONSECUTIVE_ERRORS": "3",
@@ -455,7 +457,8 @@ global.fetch = async (url) => {{
                 "backfill-vtt-force.sh",
                 ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
                 lambda url: {
-                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "BACKFILL_VTT_URL": f"{url}/admin/api/backfill-vtt",
+                    "ALLOW_LOOPBACK_BACKFILL_URL": "true",
                     "WEBHOOK_SECRET": "sec",
                     "RETRY_DELAY": "0",
                     "MAX_CONSECUTIVE_ERRORS": "1",
@@ -588,7 +591,8 @@ global.fetch = async (url) => {{
                 "backfill-vtt-force.sh",
                 ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
                 lambda url: {
-                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "BACKFILL_VTT_URL": f"{url}/admin/api/backfill-vtt",
+                    "ALLOW_LOOPBACK_BACKFILL_URL": "true",
                     "WEBHOOK_SECRET": "sec",
                     "RETRY_DELAY": "0",
                 },
@@ -637,6 +641,52 @@ global.fetch = async (url) => {{
                     [line.strip() for line in proc.stdout.splitlines()],
                     f"{name} stdout: {proc.stdout}",
                 )
+
+    def test_backfill_vtt_force_ignores_generic_url_env_and_rejects_unapproved_override(self):
+        # 1. Unapproved BACKFILL_VTT_URL is rejected before any HTTP call or credential send.
+        with _MockBackfillServer([]) as srv:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "BACKFILL_VTT_URL": f"{srv.url}/admin/api/backfill-vtt",
+                    # ALLOW_LOOPBACK_BACKFILL_URL intentionally unset!
+                    "WEBHOOK_SECRET": "do-not-send",
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Refusing unapproved BACKFILL_VTT_URL", proc.stderr)
+            self.assertEqual(srv.requests, [])
+
+        # 2. Unrelated generic URL env var is ignored when BACKFILL_VTT_URL points at the approved test target.
+        with _MockBackfillServer([_batch_response(has_more=False, next_offset=None, triggered=0)]) as approved_srv, \
+                _MockBackfillServer([]) as decoy_srv:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "URL": f"{decoy_srv.url}/admin/api/backfill-vtt",
+                    "BACKFILL_VTT_URL": f"{approved_srv.url}/admin/api/backfill-vtt",
+                    "ALLOW_LOOPBACK_BACKFILL_URL": "true",
+                    "WEBHOOK_SECRET": "test-secret",
+                    "RETRY_DELAY": "0",
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(decoy_srv.requests, [])
+            self.assertEqual(len(approved_srv.requests), 1)
 
 
 if __name__ == "__main__":
