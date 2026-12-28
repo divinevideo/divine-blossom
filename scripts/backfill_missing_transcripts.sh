@@ -220,7 +220,33 @@ print("|".join(fields))
 }
 
 print_resume_hint() {
-    echo "Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
+    local args=(
+        --admin-url "$ADMIN_URL"
+        --scope "$SCOPE"
+        --limit "$LIMIT"
+        --max-triggers "$MAX_TRIGGERS"
+        --sleep "$SLEEP_SECONDS"
+        --offset "$OFFSET"
+        --hash-offset "$HASH_OFFSET"
+    )
+    if [[ "$DRY_RUN" == "true" ]]; then
+        args+=(--dry-run)
+    fi
+    if [[ "$RESET_PROCESSING" == "true" ]]; then
+        args+=(--reset-processing)
+    fi
+    if [[ "$FORCE_RETRANSCRIBE" == "true" ]]; then
+        args+=(--force-retranscribe)
+    fi
+    if [[ -n "$RECOVER_HASH" && -n "$RECOVER_CLAIM_ID" ]]; then
+        args+=(--recover-hash "$RECOVER_HASH" --recover-claim-id "$RECOVER_CLAIM_ID")
+    fi
+    local escaped=""
+    local arg
+    for arg in "${args[@]}"; do
+        escaped+=" $(printf '%q' "$arg")"
+    done
+    echo "Resume with:${escaped}" >&2
 }
 
 print_candidates() {

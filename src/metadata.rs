@@ -6286,6 +6286,7 @@ where
     let mut edge_only_attempt = 0usize;
     loop {
         let last_source = std::cell::Cell::new(RecoveryReadSource::EdgeOnly);
+        let last_kv_generation = std::cell::Cell::new(None::<u64>);
         let decision = update_json_conditionally_with_io(
             8,
             "blob metadata",
@@ -6331,19 +6332,23 @@ where
                             //   with a conflict and the loop reloads the live
                             //   record (relinquishing `expected_claim_id` or
                             //   preserving any superseding worker).
-                            if fence_uncommitted_kv_generation.is_some() {
+                            if let Some(target_kv_gen) = fence_uncommitted_kv_generation {
                                 if let Some(expected_claim_id) =
                                     &update.expected_processing_claim_id
                                 {
                                     let already_compensated =
                                         metadata.transcript_compensated_claim_id.as_deref()
                                             == Some(expected_claim_id.as_str());
+                                    let at_attempted_gen =
+                                        last_kv_generation.get() == Some(target_kv_gen);
                                     let could_be_pre_claim = observed_could_be_stale_pre_claim(
                                         &metadata,
                                         pre_claim,
                                         Some(expected_claim_id.as_str()),
                                     );
-                                    if !already_compensated && could_be_pre_claim {
+                                    if !already_compensated
+                                        && (at_attempted_gen || could_be_pre_claim)
+                                    {
                                         metadata.transcript_compensated_claim_id =
                                             Some(expected_claim_id.clone());
                                         let committed = metadata.clone();
@@ -6365,6 +6370,7 @@ where
             &mut || {
                 let (source, entry) = lookup()?;
                 last_source.set(source);
+                last_kv_generation.set(entry.as_ref().map(|(_, gen)| *gen));
                 Ok(entry)
             },
             &mut write,

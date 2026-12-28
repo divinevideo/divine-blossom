@@ -22153,6 +22153,85 @@ mod transcoder_origin_tests {
         assert_eq!(g2e_reads.get(), 2);
         assert_eq!(g2e_kv.borrow().1, 72);
 
+        // G2f: Worker publishes retryable `Failed` at gen 75 with transcript
+        // generation 10ms NEWER than `claim_id` (generated before the claim
+        // CAS read gen 75); admin claim commits `Processing` at gen 76 then
+        // loses its ack; recovery reads stale gen 75 -> exact attempted-gen
+        // match forces confirmation CAS `if_generation_match(75)` -> conflicts
+        // against gen 76 -> reloads gen 76 -> relinquishes `Processing(claim)`!
+        let g2f_claim = "disp_1800000200600_0_109_9999999999999999";
+        let mut g2f_failed_75 = pre_claim_g.clone();
+        g2f_failed_75.transcript_status = Some(TranscriptStatus::Failed);
+        // 10ms newer than g2f_claim (1_800_000_200_600 -> 1_800_000_200_610)
+        g2f_failed_75.transcript_generation = Some(18_000_002_006_101);
+        g2f_failed_75.transcript_error_code = Some("provider_503".to_string());
+        let g2f_failed_75_json = serde_json::to_string(&g2f_failed_75).unwrap();
+        let mut g2f_committed_76 = g2f_failed_75.clone();
+        g2f_committed_76.transcript_status = Some(TranscriptStatus::Processing);
+        g2f_committed_76.transcript_last_attempt_at =
+            Some(crate::admin_sweep::format_unix_seconds_iso(now_case_c));
+        g2f_committed_76.transcript_dispatch_claim_id = Some(g2f_claim.to_string());
+        let g2f_kv = std::cell::RefCell::new((
+            serde_json::to_string(&g2f_committed_76).unwrap(),
+            76u64,
+        ));
+        let g2f_reads = std::cell::Cell::new(0usize);
+        let g2f_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 5,
+                g2f_claim.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                Some(75),
+                || {
+                    let idx = g2f_reads.get();
+                    g2f_reads.set(idx + 1);
+                    if idx == 0 {
+                        // Stale read of exact attempted gen 75 (with newer transcript_generation).
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((g2f_failed_75_json.clone(), 75)),
+                        ))
+                    } else {
+                        let s = g2f_kv.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    }
+                },
+                |json, expected_gen, _| {
+                    let mut s = g2f_kv.borrow_mut();
+                    if expected_gen != Some(s.1) {
+                        return Ok(false);
+                    }
+                    s.0 = json;
+                    s.1 += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        match g2f_out {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Pending));
+                assert_eq!(obs.transcript_dispatch_claim_id, None);
+                assert_eq!(
+                    obs.transcript_compensated_claim_id.as_deref(),
+                    Some(g2f_claim)
+                );
+            }
+            other => panic!(
+                "stale read at attempted gen 75 with newer worker timestamp must conflict and relinquish gen 76, got {other:?}"
+            ),
+        }
+        assert_eq!(g2f_reads.get(), 2);
+        assert_eq!(g2f_kv.borrow().1, 77);
+
         // G3: Ambiguous claim where a concurrent worker already completed the
         // blob at a post-claim generation (gen 80 != attempted gen 79) -> never
         // dispatches, zero writes, preserves Complete.

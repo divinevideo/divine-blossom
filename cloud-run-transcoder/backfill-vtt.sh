@@ -20,7 +20,7 @@ total_errors=0
 stalled_recovery_count=0
 
 print_resume_hint() {
-    echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+    echo "Resume with: ADMIN_URL=$(printf '%q' "$ADMIN_URL") BATCH_SIZE=$(printf '%q' "$BATCH_SIZE") OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
 }
 
 validate_and_parse_response() {

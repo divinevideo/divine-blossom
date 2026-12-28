@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import threading
 import unittest
@@ -262,6 +263,85 @@ class BackfillCallerTests(unittest.TestCase):
                 f"--offset 0 --hash-offset 7 --recover-hash {RECOVER_HASH} --recover-claim-id {RECOVER_CLAIM_ID}",
                 proc.stderr,
             )
+
+        # Replay emitted resume args for BOTH a non-production dry run AND a
+        # live users-scope force+reset invocation, confirming destination,
+        # scope, dry_run, reset_processing, force_retranscribe, offsets, and
+        # recovery params are preserved (and credentials are never printed).
+        for label, extra_args, expect_params in [
+            (
+                "dry-run non-prod users scope",
+                ["--scope", "users", "--dry-run", "--offset", "2", "--hash-offset", "7", "--limit", "25", "--max-triggers", "4", "--sleep", "0"],
+                {
+                    "scope": "users",
+                    "dry_run": "true",
+                    "offset": "2",
+                    "hash_offset": "7",
+                    "limit": "25",
+                    "max_triggers": "4",
+                    "reset_processing": "false",
+                    "force_retranscribe": "false",
+                },
+            ),
+            (
+                "live users scope with reset+force+recovery",
+                ["--scope", "users", "--reset-processing", "--force-retranscribe", "--offset", "3", "--hash-offset", "5", "--recover-hash", RECOVER_HASH, "--recover-claim-id", RECOVER_CLAIM_ID, "--sleep", "0"],
+                {
+                    "scope": "users",
+                    "dry_run": "false",
+                    "offset": "3",
+                    "hash_offset": "5",
+                    "reset_processing": "true",
+                    "force_retranscribe": "true",
+                    "recover_hash": RECOVER_HASH,
+                    "recover_claim_id": RECOVER_CLAIM_ID,
+                },
+            ),
+        ]:
+            with self.subTest(resume_replay=label), _MockBackfillServer(
+                [(503, "Service Unavailable"), _batch_response(has_more=False, next_offset=None, triggered=0)]
+            ) as srv:
+                env = os.environ.copy()
+                env.update({"ADMIN_BEARER_TOKEN": "super-secret-token"})
+                failed = subprocess.run(
+                    [
+                        "bash",
+                        str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
+                        "--admin-url",
+                        srv.url,
+                        *extra_args,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertNotIn("super-secret-token", failed.stderr)
+                resume_lines = [
+                    line for line in failed.stderr.splitlines() if line.startswith("Resume with: ")
+                ]
+                self.assertEqual(len(resume_lines), 1, failed.stderr)
+                replayed_args = shlex.split(resume_lines[0].removeprefix("Resume with: "))
+                resumed = subprocess.run(
+                    [
+                        "bash",
+                        str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
+                        *replayed_args,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                self.assertEqual(len(srv.requests), 2)
+                for key, expected_val in expect_params.items():
+                    self.assertEqual(
+                        srv.requests[1]["params"].get(key),
+                        expected_val,
+                        f"{label}: replayed param {key} mismatch ({srv.requests[1]['params']})",
+                    )
 
     def test_admin_dashboard_preserves_continuation_across_250_batch_pause(self):
         admin_rs = (REPO_ROOT / "src/admin.rs").read_text(encoding="utf-8")
