@@ -12613,6 +12613,8 @@ mod tests {
         let committed_vtts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
         let before_worker_a_acquire = Instant::now();
+        let lock_write_entered = Arc::new(tokio::sync::Notify::new());
+        let lock_write_entered_w = Arc::clone(&lock_write_entered);
         let lock_a = {
             let store = Arc::clone(&shared_lock);
             let gens = Arc::clone(&next_gen);
@@ -12625,10 +12627,12 @@ mod tests {
                     let store = Arc::clone(&store);
                     let gens = Arc::clone(&gens);
                     let path = path.clone();
+                    let entered = Arc::clone(&lock_write_entered_w);
                     async move {
                         // Simulate slow lock creation: lease_started_at must remain
                         // anchored to BEFORE this write, not after it finishes.
-                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        entered.notify_one();
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                         let mut guard = store.lock().unwrap();
                         if if_gen == Some(0) && guard.is_some() {
                             return Err(anyhow::anyhow!("GCS 412"));
@@ -12649,39 +12653,47 @@ mod tests {
             .unwrap()
             .expect("Worker A acquires lock gen 1")
         };
+        let after_worker_a_acquire = Instant::now();
         assert_eq!(lock_a.generation, 1);
         assert!(
-            lock_a.lease_started_at <= before_worker_a_acquire + Duration::from_millis(15),
-            "lease_started_at must be anchored before the slow 30ms lock write"
+            lock_a.lease_started_at >= before_worker_a_acquire
+                && after_worker_a_acquire.saturating_duration_since(lock_a.lease_started_at)
+                    >= Duration::from_millis(50),
+            "lease_started_at must be anchored before the slow 60ms lock write"
         );
 
         // Worker A initiates a storage PUT whose remote side SURVIVES client
         // future cancellation (modelling an already-accepted remote PUT).
-        // run_within_lock_publish_budget times out at publish_deadline; Worker A
-        // returns AmbiguousPublishLeaseExpired so should_release_transcript_lock_after_publish
-        // is FALSE and Worker A preserves its lock instead of deleting it!
+        // Use explicit start synchronization so the simulated remote PUT is
+        // guaranteed to have launched before the publication budget expires.
         let vtts_for_a = Arc::clone(&committed_vtts);
         let remote_put_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
         let remote_put_slot = Arc::clone(&remote_put_handle);
+        let remote_put_started = Arc::new(tokio::sync::Notify::new());
+        let remote_put_started_w = Arc::clone(&remote_put_started);
+        let pub_deadline = Instant::now() + Duration::from_millis(250);
         let pub_err = super::run_within_lock_publish_budget(
-            Some(lock_a.lease_started_at + Duration::from_millis(70)),
+            Some(pub_deadline),
             "VTT upload and backup verification",
             async move {
                 // Spawn the remote server-side commit so it continues even after
                 // the client future is dropped by tokio::time::timeout.
                 let server_commit = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    tokio::time::sleep(Duration::from_millis(320)).await;
                     vtts_for_a.lock().unwrap().push("worker_a_ambiguous_remote_put");
                 });
                 *remote_put_slot.lock().unwrap() = Some(server_commit);
-                // Client waits for response longer than remaining publish budget.
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                Ok(())
+                remote_put_started_w.notify_one();
+                // Client waits indefinitely until publication deadline cancels it.
+                std::future::pending::<anyhow::Result<()>>().await
             },
         )
         .await
         .expect_err("delayed publication must abort at publish deadline");
+        tokio::time::timeout(Duration::from_secs(2), remote_put_started.notified())
+            .await
+            .expect("simulated remote PUT must have started before deadline expiry");
         let finalize_err: anyhow::Error = match pub_err {
             super::LeaseBoundedPublishError::LeaseExpired(msg) => {
                 anyhow::Error::new(super::AmbiguousPublishLeaseExpired(msg))

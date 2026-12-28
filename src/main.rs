@@ -473,6 +473,7 @@ fn route_request(req: Request) -> Result<Response> {
         (Method::POST, "/admin/api/vanish") => handle_admin_vanish(req),
         (Method::POST, "/admin/api/backfill") => admin::handle_admin_backfill(req),
         (Method::POST, "/admin/api/backfill-vtt") => handle_admin_backfill_vtt(req),
+        (Method::POST, "/admin/api/subtitles/jobs") => handle_admin_create_subtitle_job(req),
         (Method::POST, "/admin/api/reset-stuck-transcodes") => {
             admin::handle_admin_reset_stuck_transcodes(req)
         }
@@ -4144,9 +4145,21 @@ fn authorize_create_subtitle_job_request(
     Ok(())
 }
 
+/// POST /admin/api/subtitles/jobs — session- or bearer-authenticated admin
+/// regeneration endpoint (used by the admin dashboard so OAuth cookies scoped
+/// to `/admin` authorize forced regeneration without widening cookie scope).
+fn handle_admin_create_subtitle_job(req: Request) -> Result<Response> {
+    admin::validate_admin_auth_prefer_webhook(&req)?;
+    handle_create_subtitle_job_with_authority(req, true)
+}
+
 /// POST /v1/subtitles/jobs
-fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
+fn handle_create_subtitle_job(req: Request) -> Result<Response> {
     let is_admin = admin::validate_bearer_token(&req).is_ok();
+    handle_create_subtitle_job_with_authority(req, is_admin)
+}
+
+fn handle_create_subtitle_job_with_authority(mut req: Request, is_admin: bool) -> Result<Response> {
     let raw_auth_header = req
         .get_header(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -10152,6 +10165,36 @@ struct TranscriptBackfillCandidate {
     cooldown_remaining_secs: Option<u64>,
 }
 
+/// Fastly Compute caps total backend HTTP requests per invocation at 32.
+/// Each backfill candidate uses origin-preferred CAS reads (`kv-origin-api`),
+/// one worker dispatch (`transcoder`), and up to one origin-preferred read for
+/// immediate compensation if dispatch fails synchronously.
+const ADMIN_BACKFILL_MAX_BACKEND_REQUESTS: usize = 32;
+/// Minimum backend requests required to safely start one backfill candidate:
+/// 1 origin read for claim + 1 worker dispatch + 1 origin read reserved for
+/// dispatch-failure compensation.
+const ADMIN_BACKFILL_CANDIDATE_RESERVE_REQUESTS: usize = 3;
+/// Backend requests held back from the claim CAS cap so dispatch + compensation
+/// always retain headroom even if a claim experiences multiple CAS retries.
+const ADMIN_BACKFILL_POST_CLAIM_RESERVE_REQUESTS: usize = 2;
+
+fn admin_backfill_claim_origin_cap(
+    triggered: u32,
+    max_triggers: u32,
+    origin_requests: usize,
+    dispatch_requests: usize,
+) -> Option<usize> {
+    if triggered >= max_triggers {
+        return None;
+    }
+    let used = origin_requests.saturating_add(dispatch_requests);
+    let remaining = ADMIN_BACKFILL_MAX_BACKEND_REQUESTS.checked_sub(used)?;
+    if remaining < ADMIN_BACKFILL_CANDIDATE_RESERVE_REQUESTS {
+        return None;
+    }
+    Some(remaining.saturating_sub(ADMIN_BACKFILL_POST_CLAIM_RESERVE_REQUESTS))
+}
+
 fn backfill_batch_cursor(
     offset: usize,
     end: usize,
@@ -10242,6 +10285,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let mut not_transcribable = 0u32;
     let mut errors = 0u32;
     let mut hit_limit = false;
+    let mut dispatch_requests = 0usize;
     let mut candidates = Vec::new();
     let mut processed_hashes = 0usize;
 
@@ -10302,9 +10346,14 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             return false;
         }
 
-        if triggered >= max_triggers {
+        let Some(claim_origin_cap) = admin_backfill_claim_origin_cap(
+            triggered,
+            max_triggers,
+            crate::kv_origin::request_count(),
+            dispatch_requests,
+        ) else {
             return true;
-        }
+        };
 
         // Preflight authenticated transcription dispatch, revalidate backfill
         // eligibility inside KV CAS (respecting explicit `force_retranscribe`
@@ -10321,10 +10370,12 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             reset_processing,
         });
         blob_update.dispatch_claim_id = Some(claim_id.clone());
+        let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
         match admin_backfill_claim_and_dispatch_with_io(
             &claim_id,
             preflight_authenticated_transcription_dispatch,
             || {
+                let _origin_cap = crate::kv_origin::scope_request_cap(claim_origin_cap);
                 crate::metadata::update_transcript_status_with_observed(
                     hash,
                     TranscriptStatus::Processing,
@@ -10332,6 +10383,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 )
             },
             || {
+                dispatch_requests = dispatch_requests.saturating_add(1);
                 trigger_on_demand_transcription_with_claim(
                     hash,
                     &metadata.owner,
@@ -10343,10 +10395,11 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 )
             },
             |claimed| {
-                let _ = crate::metadata::update_transcript_status_with_observed(
+                let _ = crate::metadata::compensate_transcript_claim_with_observed(
                     hash,
                     TranscriptStatus::Failed,
                     playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
+                    Some((metadata.transcript_status, metadata.transcript_generation)),
                 );
             },
         ) {
@@ -10355,7 +10408,15 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             AdminBackfillDispatchOutcome::SkippedProcessing => already_processing += 1,
             AdminBackfillDispatchOutcome::SkippedCooldown => cooling_down += 1,
             AdminBackfillDispatchOutcome::SkippedOther => {}
-            AdminBackfillDispatchOutcome::Error => errors += 1,
+            AdminBackfillDispatchOutcome::Error => {
+                errors += 1;
+                if crate::kv_origin::budget_exhaustion_count() > budget_exhaustions_before {
+                    // Origin request cap was reached mid-CAS; stop immediately
+                    // with a resumable cursor rather than advancing past
+                    // undispatched candidates.
+                    return true;
+                }
+            }
         }
         false
     };
@@ -20263,6 +20324,168 @@ mod transcoder_origin_tests {
                 "unexpected origin for {fallback:?}"
             );
         }
+    }
+
+    #[test]
+    fn admin_session_regeneration_and_backfill_backend_budget_are_enforced() {
+        // 1. Dashboard regeneration must call `/admin/api/subtitles/jobs` so
+        //    `/admin`-scoped OAuth session cookies authorize forced regeneration
+        //    without widening cookie scope, while anonymous public force
+        //    requests on `/v1/subtitles/jobs` remain rejected with 403.
+        let dashboard_src = include_str!("admin.rs");
+        assert!(
+            dashboard_src.contains("fetch('/admin/api/subtitles/jobs'"),
+            "admin dashboard Regenerate Transcript must target /admin/api/subtitles/jobs"
+        );
+        let blob = crate::blossom::BlobMetadata {
+            archive_storage: None,
+            video_encoding_allowed: true,
+            sha256: "f".repeat(64),
+            size: 1024,
+            mime_type: "video/mp4".to_string(),
+            dim: None,
+            uploaded: "2027-01-15T08:00:00Z".to_string(),
+            owner: "a".repeat(64),
+            status: crate::blossom::BlobStatus::Active,
+            quarantine_hold_ids: Vec::new(),
+            thumbnail: None,
+            moderation: None,
+            transcode_status: None,
+            transcode_error_code: None,
+            transcode_error_message: None,
+            transcode_last_attempt_at: None,
+            transcode_retry_after: None,
+            transcode_attempt_count: 0,
+            transcode_terminal: false,
+            transcode_generation: None,
+            transcript_status: Some(TranscriptStatus::Complete),
+            transcript_error_code: None,
+            transcript_error_message: None,
+            transcript_last_attempt_at: None,
+            transcript_retry_after: None,
+            transcript_attempt_count: 0,
+            transcript_terminal: false,
+            transcript_generation: Some(10),
+            transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
+        };
+        // Verified session-authenticated admin (`is_admin = true`, no Bearer /
+        // Nostr Authorization header) is authorized for forced regeneration.
+        assert!(
+            super::authorize_create_subtitle_job_request(
+                &blob,
+                None,
+                None,
+                true,
+                true,
+                1_800_000_000,
+            )
+            .is_ok(),
+            "session-authenticated admin must be authorized for forced regeneration without Authorization header"
+        );
+        // Anonymous public force request (`is_admin = false`, no header) fails closed with 403.
+        let anon_err = super::authorize_create_subtitle_job_request(
+            &blob,
+            None,
+            None,
+            false,
+            true,
+            1_800_000_000,
+        )
+        .expect_err("anonymous public force request must be rejected");
+        assert!(
+            matches!(anon_err, crate::error::BlossomError::Forbidden(_)),
+            "anonymous public force request must return Forbidden (403), got {anon_err:?}"
+        );
+
+        // 2. Admin backfill combined backend-request budget (32 total ceiling,
+        //    3 reserved per candidate = 1 origin read + 1 dispatch + 1
+        //    compensation origin read):
+        //    Case A: Origin-enabled batch of 20 eligible candidates (`max_triggers = 20`)
+        //    must stop BEFORE exceeding 32 backend requests (at 15 triggered = 30
+        //    backend requests, leaving 2 reserved) and return a resumable cursor.
+        let mut origin_used = 0usize;
+        let mut dispatch_used = 0usize;
+        let mut triggered = 0u32;
+        let mut hit_limit = false;
+        let total_candidates = 20usize;
+        for _ in 0..total_candidates {
+            let Some(_claim_cap) = super::admin_backfill_claim_origin_cap(
+                triggered,
+                20,
+                origin_used,
+                dispatch_used,
+            ) else {
+                hit_limit = true;
+                break;
+            };
+            // Each candidate uses 1 origin read + 1 dispatch request.
+            origin_used += 1;
+            dispatch_used += 1;
+            triggered += 1;
+        }
+        assert!(hit_limit, "20-candidate origin-enabled batch must hit backend budget limit");
+        assert_eq!(triggered, 15);
+        assert!(
+            origin_used + dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS - 2,
+            "must leave >= 2 backend requests reserved, used {}",
+            origin_used + dispatch_used
+        );
+        let (has_more, next_offset) = super::backfill_batch_cursor(0, total_candidates, total_candidates, hit_limit);
+        assert!(has_more);
+        assert_eq!(next_offset, Some(0), "budget-stopped batch must keep resumable cursor at batch offset");
+
+        //    Case B: Batch with CAS retries (4 origin reads per candidate +
+        //    1 dispatch = 5 backend requests per candidate, and final candidate
+        //    fails dispatch synchronously requiring 1 compensation origin read):
+        //    must stop cleanly with a resumable cursor while reserving
+        //    compensation headroom and never exceeding 32 total backend requests.
+        let mut retry_origin_used = 0usize;
+        let mut retry_dispatch_used = 0usize;
+        let mut retry_triggered = 0u32;
+        let mut retry_hit_limit = false;
+        let mut compensated_ok = false;
+        for idx in 0..10usize {
+            let Some(claim_cap) = super::admin_backfill_claim_origin_cap(
+                retry_triggered,
+                20,
+                retry_origin_used,
+                retry_dispatch_used,
+            ) else {
+                retry_hit_limit = true;
+                break;
+            };
+            // Simulate 4 CAS origin reads capped by claim_cap.
+            let cas_reads = 4usize.min(claim_cap);
+            retry_origin_used += cas_reads;
+            if cas_reads < 4 {
+                // Hit claim_cap mid-CAS -> stop with resumable cursor.
+                retry_hit_limit = true;
+                break;
+            }
+            retry_dispatch_used += 1;
+            if idx == 5 {
+                // Synchronous dispatch failure -> compensation uses reserved origin read.
+                retry_origin_used += 1;
+                compensated_ok = true;
+                assert!(
+                    retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
+                    "compensation after CAS retries must stay within 32-backend-request ceiling"
+                );
+            } else {
+                retry_triggered += 1;
+            }
+        }
+        assert!(retry_hit_limit, "CAS-retry batch must stop on backend budget");
+        assert!(compensated_ok, "synchronous dispatch failure must retain compensation budget");
+        assert!(
+            retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
+            "total backend requests ({}) must never exceed 32",
+            retry_origin_used + retry_dispatch_used
+        );
+        let (retry_more, retry_next) = super::backfill_batch_cursor(10, 20, 100, retry_hit_limit);
+        assert!(retry_more);
+        assert_eq!(retry_next, Some(10));
     }
 }
 

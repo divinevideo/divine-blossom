@@ -895,6 +895,13 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
     .expect("must acquire initial lock");
     assert!(storage.objects.lock().await.contains_key(&lock_key));
 
+    struct AbortHandleOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortHandleOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let state_for_finalize = Arc::clone(&state);
     let hash_for_finalize = hash.clone();
     let vtt_for_finalize = vtt_path.clone();
@@ -912,6 +919,7 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
         )
         .await
     });
+    let _finalize_guard = AbortHandleOnDrop(finalize_task.abort_handle());
 
     // Race callback arrival against premature finalizer completion and a hard
     // 5-second bound so a missing callback or early error never hangs the test.

@@ -2406,7 +2406,7 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
 
         async function retriggerTranscript(hash) {
             try {
-                const resp = await fetch('/v1/subtitles/jobs', {
+                const resp = await fetch('/admin/api/subtitles/jobs', {
                     method: 'POST',
                     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
                     body: JSON.stringify({ video_sha256: hash, force: true })
