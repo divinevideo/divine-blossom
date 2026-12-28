@@ -125,6 +125,13 @@ pub struct BlobMetadata {
     /// even when both share the same whole-second timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_dispatch_claim_id: Option<String>,
+    /// Claim ID most recently relinquished by exact-claim-ID compensation
+    /// (`expected_processing_claim_id`), persisted atomically with the
+    /// relinquishment transition so a committed-but-unacknowledged compensation
+    /// write is unambiguously recognizable on retry (even within the same
+    /// second or with no generation/timestamp bump).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_compensated_claim_id: Option<String>,
     /// Separate monotonic watermark for applied non-authoritative contention/
     /// backpressure failures (`transcription_queue_full`, `cooling_down`,
     /// `lock_failed`). Kept distinct from authoritative `transcript_generation`
@@ -1098,6 +1105,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         }
     }
@@ -1301,6 +1309,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         }
     }

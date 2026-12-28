@@ -2157,6 +2157,7 @@ fn copy_transcript_fields(dst: &mut BlobMetadata, src: &BlobMetadata) {
     dst.transcript_terminal = src.transcript_terminal;
     dst.transcript_generation = src.transcript_generation;
     dst.transcript_dispatch_claim_id = src.transcript_dispatch_claim_id.clone();
+    dst.transcript_compensated_claim_id = src.transcript_compensated_claim_id.clone();
     dst.transcript_last_non_authoritative_generation =
         src.transcript_last_non_authoritative_generation;
 }
@@ -2226,8 +2227,15 @@ fn preserve_concurrent_transcript_state_at(
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
+    let existing_compensated_claim_id = existing.transcript_compensated_claim_id.clone();
     preserve_concurrent_transcript_state_fields(next, existing, intent, now_epoch_secs);
     next.transcript_last_non_authoritative_generation = merged_non_auth_gen;
+    if next.transcript_compensated_claim_id.is_none()
+        && next.transcript_status != Some(crate::blossom::TranscriptStatus::Complete)
+        && next.transcript_dispatch_claim_id.is_none()
+    {
+        next.transcript_compensated_claim_id = existing_compensated_claim_id;
+    }
 }
 
 fn preserve_concurrent_transcript_state_fields(
@@ -5928,6 +5936,15 @@ fn apply_transcript_status_mutation(
             metadata.transcript_dispatch_claim_id = update.dispatch_claim_id.clone();
         }
     }
+    if let Some(expected_claim_id) = &update.expected_processing_claim_id {
+        metadata.transcript_compensated_claim_id = Some(expected_claim_id.clone());
+    } else if matches!(
+        status,
+        crate::blossom::TranscriptStatus::Complete
+            | crate::blossom::TranscriptStatus::Processing
+    ) {
+        metadata.transcript_compensated_claim_id = None;
+    }
     if advance_generation {
         if let Some(generation) = update.generation {
             metadata.transcript_generation = Some(generation);
@@ -6278,6 +6295,20 @@ where
                 }
             },
             RawRecoveryDecision::NotMatching(observed) => {
+                // An exact-claim-ID compensation transition atomically persists
+                // `transcript_compensated_claim_id = Some(claim_id)`. Seeing
+                // that exact unique claim ID proves our compensation write
+                // already committed even if its acknowledgement was lost (and
+                // even within the same second or without a generation bump).
+                if update
+                    .expected_processing_claim_id
+                    .as_deref()
+                    .is_some_and(|expected| {
+                        observed.transcript_compensated_claim_id.as_deref() == Some(expected)
+                    })
+                {
+                    return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
+                }
                 let stale_pre_claim = observed_could_be_stale_pre_claim(
                     &observed,
                     pre_claim,

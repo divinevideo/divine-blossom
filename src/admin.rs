@@ -284,6 +284,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
         let mut resp = Response::from_status(StatusCode::OK);

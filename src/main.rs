@@ -4995,6 +4995,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_compensated_claim_id: None,
         transcript_last_non_authoritative_generation: None,
     };
     let _ = put_blob_metadata(&audio_metadata);
@@ -6927,6 +6928,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_compensated_claim_id: None,
         transcript_last_non_authoritative_generation: None,
     };
 
@@ -7463,6 +7465,7 @@ fn publish_upload_service_upload_with_policy(
         transcript_terminal,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_compensated_claim_id: None,
         transcript_last_non_authoritative_generation: None,
     };
 
@@ -10161,6 +10164,7 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_compensated_claim_id: None,
         transcript_last_non_authoritative_generation: None,
     };
 
@@ -18246,6 +18250,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(10),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
 
@@ -18376,6 +18381,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(12),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
 
@@ -18741,6 +18747,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(250),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
         assert!(super::reconcile_contention_failed_job_with_completed_blob(
@@ -18867,6 +18874,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(10),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
 
@@ -19204,6 +19212,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
         assert!(matches!(
@@ -19287,6 +19296,7 @@ mod transcoder_origin_tests {
             transcript_last_attempt_at: Some(now_ts),
             transcript_generation: Some(500),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
             ..blob.clone()
         };
@@ -19461,6 +19471,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(1001),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
         let stored_blob = std::cell::RefCell::new(serde_json::to_string(&worker_blob).unwrap());
@@ -19898,6 +19909,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: gen,
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
 
@@ -20602,6 +20614,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(10),
             transcript_dispatch_claim_id: None,
+            transcript_compensated_claim_id: None,
             transcript_last_non_authoritative_generation: None,
         };
         // Verified session-authenticated admin (`is_admin = true`, no Bearer /
@@ -21480,6 +21493,111 @@ mod transcoder_origin_tests {
             matches!(edge_erased_out, super::AdminBackfillRecoveryOutcome::Erased),
             "explicit JSON null erasure fence on EdgeOnly must clear recovery as Erased"
         );
+
+        // Case F: Committed-but-unacknowledged compensation writes (both
+        // immediate `Failed(dispatch_failed)` with no `last_attempt_at`/gen and
+        // same-second startup `Pending`) persist
+        // `transcript_compensated_claim_id = Some(claim_id)` atomically so
+        // subsequent recovery reads clear cleanly across both `Origin` and
+        // `EdgeOnly` without weakening stale-read protections.
+        for (case_label, comp_status, use_same_second_startup) in [
+            ("immediate Failed(dispatch_failed) lost ack", TranscriptStatus::Failed, false),
+            ("same-second startup Pending lost ack", TranscriptStatus::Pending, true),
+        ] {
+            let lost_ack_claim = "disp_1800000200500_0_99_abcdef0123456789";
+            let mut claimed_record = target_blob.clone();
+            claimed_record.transcript_status = Some(TranscriptStatus::Processing);
+            claimed_record.transcript_last_attempt_at =
+                Some(crate::admin_sweep::format_unix_seconds_iso(now_case_c));
+            claimed_record.transcript_dispatch_claim_id = Some(lost_ack_claim.to_string());
+            let lost_ack_kv = std::cell::RefCell::new((
+                serde_json::to_string(&claimed_record).unwrap(),
+                40u64,
+            ));
+            let comp_update = if use_same_second_startup {
+                super::admin_backfill_startup_recovery_restore_update(
+                    now_case_c, // exact same second as claim_secs (1_800_000_200)
+                    lost_ack_claim.to_string(),
+                )
+            } else {
+                super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    lost_ack_claim.to_string(),
+                )
+            };
+            // Simulate KV committing the compensation write then losing the ack.
+            let lost_ack_res = crate::metadata::recover_transcript_claim_with_io(
+                comp_status,
+                &comp_update,
+                None,
+                || {
+                    let s = lost_ack_kv.borrow();
+                    Ok((
+                        crate::metadata::RecoveryReadSource::Origin,
+                        Some((s.0.clone(), s.1)),
+                    ))
+                },
+                |json, expected_gen, _| {
+                    let mut s = lost_ack_kv.borrow_mut();
+                    assert_eq!(expected_gen, Some(s.1));
+                    s.0 = json;
+                    s.1 += 1;
+                    Err("simulated KV transport error after commit".to_string())
+                },
+                |_| {},
+            );
+            assert!(
+                lost_ack_res.is_err(),
+                "{case_label}: lost ack must propagate error so caller retains token"
+            );
+            let committed_after_lost_ack: crate::blossom::BlobMetadata =
+                serde_json::from_str(&lost_ack_kv.borrow().0).unwrap();
+            assert_eq!(committed_after_lost_ack.transcript_status, Some(comp_status));
+            assert_eq!(committed_after_lost_ack.transcript_dispatch_claim_id, None);
+            assert_eq!(
+                committed_after_lost_ack.transcript_compensated_claim_id.as_deref(),
+                Some(lost_ack_claim)
+            );
+
+            // Subsequent startup recovery recognizes the committed compensation
+            // claim ID on BOTH `Origin` and `EdgeOnly` (even 1,000s later) with
+            // zero writes!
+            for retry_source in [
+                crate::metadata::RecoveryReadSource::Origin,
+                crate::metadata::RecoveryReadSource::EdgeOnly,
+            ] {
+                let retry_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+                    let restore = super::admin_backfill_startup_recovery_restore_update(
+                        now_case_c + 1000,
+                        lost_ack_claim.to_string(),
+                    );
+                    crate::metadata::recover_transcript_claim_with_io(
+                        TranscriptStatus::Pending,
+                        &restore,
+                        None,
+                        || {
+                            let s = lost_ack_kv.borrow();
+                            Ok((retry_source, Some((s.0.clone(), s.1))))
+                        },
+                        |_, _, _| panic!("{case_label}: already-compensated claim must not rewrite"),
+                        |_| {},
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)
+                });
+                match retry_out {
+                    super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                        assert_eq!(obs.transcript_status, Some(comp_status));
+                        assert_eq!(
+                            obs.transcript_compensated_claim_id.as_deref(),
+                            Some(lost_ack_claim)
+                        );
+                    }
+                    other => panic!(
+                        "{case_label} on {retry_source:?} must clear as Recovered, got {other:?}"
+                    ),
+                }
+            }
+        }
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry
         // the full continuation and recovery state (`hash_offset`,
