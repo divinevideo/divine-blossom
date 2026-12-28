@@ -2170,6 +2170,20 @@ fn preserve_concurrent_transcript_state(
     existing: &BlobMetadata,
     allow_reset_failed_to_pending: bool,
 ) {
+    preserve_concurrent_transcript_state_at(
+        next,
+        existing,
+        allow_reset_failed_to_pending,
+        current_generation_ms() / 1000,
+    );
+}
+
+fn preserve_concurrent_transcript_state_at(
+    next: &mut BlobMetadata,
+    existing: &BlobMetadata,
+    allow_reset_failed_to_pending: bool,
+    now_epoch_secs: u64,
+) {
     use crate::blossom::TranscriptStatus;
 
     if existing.transcript_generation > next.transcript_generation {
@@ -2220,11 +2234,14 @@ fn preserve_concurrent_transcript_state(
             Some(TranscriptStatus::Pending) => {
                 // Only permit resetting a non-terminal Failed blob to Pending
                 // when the caller explicitly performed a clean-upload reset on
-                // an unfenced failure at the same generation. Stale Pending
-                // snapshots (and any record with an active/persisted retry
-                // fence) must preserve the live Failed state.
+                // an unfenced (or expired-cooldown) failure at the same
+                // generation. Stale Pending snapshots and any record with a
+                // still-active retry fence must preserve the live Failed state.
+                let active_retry_fence = existing
+                    .transcript_retry_after
+                    .is_some_and(|retry_at| retry_at > now_epoch_secs);
                 if !allow_reset_failed_to_pending
-                    || existing.transcript_retry_after.is_some()
+                    || active_retry_fence
                     || existing.transcript_generation != next.transcript_generation
                 {
                     copy_transcript_fields(next, existing);
@@ -13130,17 +13147,79 @@ mod archive_list_tests {
         assert_eq!(committed_cd.transcript_retry_after, Some(1_800_000_015));
         assert_eq!(committed_cd.transcript_attempt_count, 1);
 
-        // Even with allow_reset_failed_to_pending = true, an active retry fence
-        // is preserved; only an unfenced non-terminal Failed record resets.
+        // Even with allow_reset_failed_to_pending = true, a still-active future
+        // retry fence is preserved, whereas an expired retry deadline on an
+        // otherwise identical non-terminal Failed record at the attempt cap
+        // (and an unfenced Failed record) resets cleanly to Pending.
+        let now = 1_800_000_000u64;
+        let mut capped_future_fence = live_cooldown.clone();
+        capped_future_fence.transcript_attempt_count = 3;
+        capped_future_fence.transcript_retry_after = Some(now + 15);
         let mut fenced_reset = stale_pending.clone();
-        super::preserve_concurrent_transcript_state(&mut fenced_reset, &live_cooldown, true);
+        super::preserve_concurrent_transcript_state_at(
+            &mut fenced_reset,
+            &capped_future_fence,
+            true,
+            now,
+        );
         assert_eq!(fenced_reset.transcript_status, Some(TranscriptStatus::Failed));
-        assert_eq!(fenced_reset.transcript_retry_after, Some(1_800_000_015));
+        assert_eq!(fenced_reset.transcript_attempt_count, 3);
+        assert_eq!(fenced_reset.transcript_retry_after, Some(now + 15));
+
+        let mut capped_expired_fence = capped_future_fence.clone();
+        capped_expired_fence.transcript_retry_after = Some(now - 15);
+        let mut expired_reset = stale_pending.clone();
+        super::preserve_concurrent_transcript_state_at(
+            &mut expired_reset,
+            &capped_expired_fence,
+            true,
+            now,
+        );
+        assert_eq!(expired_reset.transcript_status, Some(TranscriptStatus::Pending));
+        assert_eq!(expired_reset.transcript_attempt_count, 0);
+        assert_eq!(expired_reset.transcript_retry_after, None);
+
+        // Without explicit reset permission (stale snapshot), even an expired
+        // cooldown preserves the live Failed state; terminal Failed and newer
+        // generation also stay protected despite expired retry_after.
+        let mut stale_expired = stale_pending.clone();
+        super::preserve_concurrent_transcript_state_at(
+            &mut stale_expired,
+            &capped_expired_fence,
+            false,
+            now,
+        );
+        assert_eq!(stale_expired.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(stale_expired.transcript_attempt_count, 3);
+
+        let mut terminal_expired = capped_expired_fence.clone();
+        terminal_expired.transcript_terminal = true;
+        let mut terminal_reset = stale_pending.clone();
+        super::preserve_concurrent_transcript_state_at(
+            &mut terminal_reset,
+            &terminal_expired,
+            true,
+            now,
+        );
+        assert_eq!(terminal_reset.transcript_status, Some(TranscriptStatus::Failed));
+        assert!(terminal_reset.transcript_terminal);
+
+        let mut newer_gen_expired = capped_expired_fence.clone();
+        newer_gen_expired.transcript_generation = Some(501);
+        let mut newer_gen_reset = stale_pending.clone();
+        super::preserve_concurrent_transcript_state_at(
+            &mut newer_gen_reset,
+            &newer_gen_expired,
+            true,
+            now,
+        );
+        assert_eq!(newer_gen_reset.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(newer_gen_reset.transcript_generation, Some(501));
 
         let mut unfenced_failed = live_cooldown.clone();
         unfenced_failed.transcript_retry_after = None;
         let mut clean_reset = stale_pending.clone();
-        super::preserve_concurrent_transcript_state(&mut clean_reset, &unfenced_failed, true);
+        super::preserve_concurrent_transcript_state_at(&mut clean_reset, &unfenced_failed, true, now);
         assert_eq!(clean_reset.transcript_status, Some(TranscriptStatus::Pending));
 
         // Unset upload snapshot (originally None, mapped to Pending with
