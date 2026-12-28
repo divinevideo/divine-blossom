@@ -2553,6 +2553,10 @@ async fn process_transcribe(
 
     info!("Starting transcription for {}", hash);
 
+    // Capture a pre-lock generation before attempting GCS lock acquisition so
+    // any non-owner `lock_failed` webhook carries a pre-lock generation rather
+    // than allocating a newer generation after losing lock contention.
+    let pre_lock_generation = next_status_generation();
     let vtt_path = format!("{}/vtt/main.vtt", hash);
     let lock_result = match acquire_transcript_lock(
         &state.gcs_client,
@@ -2564,7 +2568,6 @@ async fn process_transcribe(
     {
         Ok(result) => result,
         Err(error) => {
-            let lock_err_generation = next_status_generation();
             let message = sanitized_transcript_lock_failure(&error);
             send_transcript_status_webhook(
                 &state.config,
@@ -2578,7 +2581,7 @@ async fn process_transcribe(
                 None,
                 Some("lock_failed"),
                 Some(&message),
-                status_event_generation(lock_err_generation, STATUS_EVENT_TERMINAL),
+                status_event_generation(pre_lock_generation, STATUS_EVENT_TERMINAL),
                 false,
             )
             .await;
@@ -3634,41 +3637,6 @@ async fn fetch_transcript_lock_strict(
     Ok(Some((state, object.generation)))
 }
 
-async fn fetch_transcript_lock(
-    client: &GcsClient,
-    bucket: &str,
-    hash: &str,
-) -> Result<Option<(TranscriptLockState, i64)>> {
-    let path = transcript_lock_path(hash);
-    let object = match client
-        .get_object(&GetObjectRequest {
-            bucket: bucket.to_string(),
-            object: path.clone(),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(object) => object,
-        Err(_) => return Ok(None),
-    };
-
-    let raw = client
-        .download_object(
-            &GetObjectRequest {
-                bucket: bucket.to_string(),
-                object: path,
-                ..Default::default()
-            },
-            &DownloadRange::default(),
-        )
-        .await
-        .context("Failed to download transcript lock")?;
-    let state = serde_json::from_slice::<TranscriptLockState>(&raw)
-        .map_err(|e| anyhow!("Failed to parse transcript lock: {}", e))?;
-
-    Ok(Some((state, object.generation)))
-}
-
 async fn write_transcript_lock(
     client: &GcsClient,
     bucket: &str,
@@ -3718,31 +3686,38 @@ async fn delete_transcript_lock(
     Ok(())
 }
 
-async fn acquire_transcript_lock(
-    client: &GcsClient,
-    bucket: &str,
+async fn acquire_transcript_lock_with_io<W, WFut, F, FFut, D, DFut>(
     hash: &str,
     stale_after_secs: u64,
-) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>> {
+    now_secs: u64,
+    mut write_lock: W,
+    fetch_lock: F,
+    delete_lock: D,
+) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>>
+where
+    W: FnMut(TranscriptLockState, Option<i64>) -> WFut,
+    WFut: std::future::Future<Output = Result<TranscriptLockHandle>>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = Result<Option<(TranscriptLockState, i64)>>>,
+    D: FnOnce(TranscriptLockHandle) -> DFut,
+    DFut: std::future::Future<Output = Result<()>>,
+{
     let processing_state = TranscriptLockState {
         status: TranscriptLockStatus::Processing,
-        started_at_epoch_secs: current_epoch_secs(),
+        started_at_epoch_secs: now_secs,
         cooldown_until_epoch_secs: None,
         error_code: None,
     };
 
-    match write_transcript_lock(client, bucket, hash, &processing_state, Some(0)).await {
-        Ok(handle) => return Ok(Ok(handle)),
+    match write_lock(processing_state.clone(), Some(0)).await {
+        Ok(handle) => Ok(Ok(handle)),
         Err(write_error) => {
-            let Some((existing, generation)) = fetch_transcript_lock(client, bucket, hash).await?
-            else {
+            // Strictly propagate transient GCS read errors rather than treating
+            // them as confirmed lock absence.
+            let Some((existing, generation)) = fetch_lock().await? else {
                 return Err(write_error);
             };
-            let action = decide_transcript_lock_action(
-                current_epoch_secs(),
-                Some(&existing),
-                stale_after_secs,
-            );
+            let action = decide_transcript_lock_action(now_secs, Some(&existing), stale_after_secs);
             if action != TranscriptLockAction::ReclaimStaleLock {
                 return Ok(Err(action));
             }
@@ -3751,12 +3726,29 @@ async fn acquire_transcript_lock(
                 path: transcript_lock_path(hash),
                 generation,
             };
-            delete_transcript_lock(client, bucket, &stale_handle).await?;
-            write_transcript_lock(client, bucket, hash, &processing_state, Some(0))
-                .await
-                .map(Ok)
+            delete_lock(stale_handle).await?;
+            write_lock(processing_state, Some(0)).await.map(Ok)
         }
     }
+}
+
+async fn acquire_transcript_lock(
+    client: &GcsClient,
+    bucket: &str,
+    hash: &str,
+    stale_after_secs: u64,
+) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>> {
+    acquire_transcript_lock_with_io(
+        hash,
+        stale_after_secs,
+        current_epoch_secs(),
+        |state, if_gen| async move {
+            write_transcript_lock(client, bucket, hash, &state, if_gen).await
+        },
+        || fetch_transcript_lock_strict(client, bucket, hash),
+        |handle| async move { delete_transcript_lock(client, bucket, &handle).await },
+    )
+    .await
 }
 
 async fn write_transcript_cooldown(
@@ -7608,6 +7600,56 @@ mod tests {
 
         // Confirmed lock absence + confirmed VTT absence -> authorizes callback.
         assert!(is_queue_rejection_unclaimed(|| async { Ok(false) }, || async { Ok(false) }).await);
+    }
+
+    #[tokio::test]
+    async fn disappearing_lock_and_transient_lock_read_failures_do_not_supersede_owner() {
+        let hash = "d".repeat(64);
+
+        // Sequence 1 (disappearing lock): Worker B loses conditional lock create
+        // (HTTP 412), Worker A finishes and deletes the lock before B reads it
+        // (Ok(None)). B propagates write_error; on the edge, non-authoritative
+        // `lock_failed` never advances transcript_generation or downgrades
+        // Complete/Ready state.
+        let disappearing_err = super::acquire_transcript_lock_with_io(
+            &hash,
+            900,
+            1_800_000_000,
+            |_, if_gen| {
+                assert_eq!(if_gen, Some(0));
+                async { Err(anyhow::anyhow!("GCS 412 PreconditionFailed")) }
+            },
+            || async { Ok(None) },
+            |_| async { panic!("delete_lock must not run when lock disappeared") },
+        )
+        .await
+        .expect_err("disappearing lock must return write error");
+        assert!(disappearing_err.to_string().contains("412"));
+
+        // Sequence 2 (transient lock-read failure): Worker B loses conditional
+        // lock create, then fetch_lock_strict encounters a transient GCS 503.
+        // The transient read error must propagate directly instead of being
+        // converted into confirmed lock absence.
+        let read_err = super::acquire_transcript_lock_with_io(
+            &hash,
+            900,
+            1_800_000_000,
+            |_, _| async { Err(anyhow::anyhow!("GCS 412 PreconditionFailed")) },
+            || async { Err(anyhow::anyhow!("Failed to read transcript lock metadata: 503")) },
+            |_| async { panic!("delete_lock must not run on transient read failure") },
+        )
+        .await
+        .expect_err("transient lock read error must propagate");
+        assert!(
+            read_err.to_string().contains("503"),
+            "expected transient read error, got: {read_err}"
+        );
+
+        // Sequence 3 (pre-lock vs post-lock generation): pre_lock_generation is
+        // strictly smaller than an attempt_generation allocated after lock acquisition.
+        let pre_lock = next_status_generation();
+        let post_lock = next_status_generation();
+        assert!(pre_lock < post_lock);
     }
 
     // ---- loop-hallucination guard tests ----

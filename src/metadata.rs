@@ -3751,6 +3751,13 @@ pub enum StatusUpdateOutcome {
     MalformedGeneration {
         stored: Option<u64>,
     },
+    /// A non-authoritative pre-lock or capacity-backpressure failure
+    /// (`transcription_queue_full`, `lock_failed`) was ignored because the
+    /// transcript is already `Complete` or terminally `Failed`.
+    IgnoredNonAuthoritative {
+        incoming: Option<u64>,
+        stored: Option<u64>,
+    },
 }
 
 fn stale_generation(incoming: Option<u64>, stored: Option<u64>) -> bool {
@@ -4960,38 +4967,44 @@ pub struct TranscriptMetadataUpdate {
     pub malformed_generation: bool,
 }
 
+pub(crate) fn is_non_authoritative_transcript_failure(error_code: Option<&str>) -> bool {
+    matches!(error_code, Some("transcription_queue_full" | "lock_failed"))
+}
+
 pub(crate) fn should_advance_transcript_generation(
     status: crate::blossom::TranscriptStatus,
     error_code: Option<&str>,
 ) -> bool {
     !(matches!(status, crate::blossom::TranscriptStatus::Failed)
-        && error_code == Some("transcription_queue_full"))
+        && is_non_authoritative_transcript_failure(error_code))
 }
 
-pub fn update_transcript_status(
-    hash: &str,
+fn apply_transcript_status_mutation(
+    metadata: &mut BlobMetadata,
     status: crate::blossom::TranscriptStatus,
-    update: TranscriptMetadataUpdate,
-) -> Result<StatusUpdateOutcome> {
-    let mut metadata = get_blob_metadata_uncached(hash)?
-        .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
-
+    update: &TranscriptMetadataUpdate,
+) -> Option<StatusUpdateOutcome> {
     if let Some(outcome) = generation_rejection(
         update.generation,
         metadata.transcript_generation,
         update.require_generation_after_versioned,
         update.malformed_generation,
     ) {
-        return Ok(outcome);
+        return Some(outcome);
     }
 
     if matches!(status, crate::blossom::TranscriptStatus::Failed)
-        && update.error_code.as_deref() == Some("transcription_queue_full")
-        && metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+        && is_non_authoritative_transcript_failure(update.error_code.as_deref())
+        && (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+            || (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Failed)
+                && metadata.transcript_terminal))
     {
-        // Capacity backpressure from a rejected duplicate must never downgrade
-        // an already-completed transcript back to Failed.
-        return Ok(StatusUpdateOutcome::Applied);
+        // Pre-lock / capacity-backpressure failures from a non-owner must never
+        // downgrade an already-completed or terminally failed transcript.
+        return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+            incoming: update.generation,
+            stored: metadata.transcript_generation,
+        });
     }
 
     let advance_generation =
@@ -5003,25 +5016,25 @@ pub fn update_transcript_status(
                 metadata.transcript_attempt_count =
                     metadata.transcript_attempt_count.saturating_add(1);
             }
-            metadata.transcript_error_code = update.error_code;
-            metadata.transcript_error_message = update.error_message;
-            metadata.transcript_last_attempt_at = update.last_attempt_at;
+            metadata.transcript_error_code = update.error_code.clone();
+            metadata.transcript_error_message = update.error_message.clone();
+            metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
             metadata.transcript_retry_after = update.retry_after;
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
         }
         crate::blossom::TranscriptStatus::Complete => {
             metadata.transcript_error_code = None;
             metadata.transcript_error_message = None;
-            metadata.transcript_last_attempt_at = update.last_attempt_at;
+            metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
             metadata.transcript_retry_after = None;
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
         }
         crate::blossom::TranscriptStatus::Processing
         | crate::blossom::TranscriptStatus::Pending => {
-            metadata.transcript_error_code = update.error_code;
-            metadata.transcript_error_message = update.error_message;
-            metadata.transcript_last_attempt_at = update.last_attempt_at;
+            metadata.transcript_error_code = update.error_code.clone();
+            metadata.transcript_error_message = update.error_message.clone();
+            metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
             metadata.transcript_retry_after = update.retry_after;
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
         }
@@ -5031,9 +5044,101 @@ pub fn update_transcript_status(
             metadata.transcript_generation = Some(generation);
         }
     }
-    put_blob_metadata(&metadata)?;
+    None
+}
 
-    Ok(StatusUpdateOutcome::Applied)
+fn update_transcript_status_with_io(
+    status: crate::blossom::TranscriptStatus,
+    update: &TranscriptMetadataUpdate,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<Option<StatusUpdateOutcome>, String> {
+    update_json_conditionally_with_io(
+        8,
+        "blob metadata",
+        |current: Option<Option<BlobMetadata>>| {
+            let Some(Some(mut metadata)) = current else {
+                return Ok(ConditionalJsonMutation::Complete(None));
+            };
+            if let Some(outcome) = apply_transcript_status_mutation(&mut metadata, status, update) {
+                return Ok(ConditionalJsonMutation::Complete(Some(outcome)));
+            }
+            Ok(ConditionalJsonMutation::Write {
+                value: Some(metadata),
+                result: Some(StatusUpdateOutcome::Applied),
+                time_to_live: None,
+            })
+        },
+        lookup,
+        write,
+    )
+}
+
+pub fn update_transcript_status(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+) -> Result<StatusUpdateOutcome> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let outcome = with_json_store_io(
+        &key,
+        "blob metadata",
+        JsonRead::EdgeFirst,
+        Some("transcript_status"),
+        None,
+        |lookup, write, _| update_transcript_status_with_io(status, &update, lookup, write),
+    )?
+    .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    if outcome == StatusUpdateOutcome::Applied {
+        invalidate_metadata_cache(hash);
+    }
+    Ok(outcome)
+}
+
+/// Conditionally mutate a persisted subtitle job using KV generation CAS so
+/// concurrent completions or redispatches cannot be clobbered.
+pub fn update_subtitle_job_conditionally<R, F>(job_id: &str, mutate: F) -> Result<Option<R>>
+where
+    F: FnMut(&mut SubtitleJob) -> Option<R>,
+{
+    let key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
+    with_json_store_io(
+        &key,
+        "subtitle job",
+        JsonRead::EdgeFirst,
+        None,
+        None,
+        |lookup, write, _| update_subtitle_job_with_io(mutate, lookup, write),
+    )
+}
+
+pub(crate) fn update_subtitle_job_with_io<R, F>(
+    mut mutate: F,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<Option<R>, String>
+where
+    F: FnMut(&mut SubtitleJob) -> Option<R>,
+{
+    update_json_conditionally_with_io(
+        8,
+        "subtitle job",
+        |current: Option<SubtitleJob>| {
+            let Some(mut job) = current else {
+                return Ok(ConditionalJsonMutation::Complete(None));
+            };
+            let Some(result) = mutate(&mut job) else {
+                return Ok(ConditionalJsonMutation::Complete(None));
+            };
+            Ok(ConditionalJsonMutation::Write {
+                value: job,
+                result: Some(result),
+                time_to_live: None,
+            })
+        },
+        lookup,
+        write,
+    )
 }
 
 /// Get subtitle job by job id
@@ -6128,6 +6233,197 @@ mod tests {
             "video_encoding_allowed": true
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn transcript_status_cas_blocks_non_authoritative_failure_overwriting_concurrent_completion() {
+        use crate::blossom::TranscriptStatus;
+
+        for error_code in ["transcription_queue_full", "lock_failed"] {
+            let mut initial = status_fixture();
+            initial.transcript_status = Some(TranscriptStatus::Processing);
+            initial.transcript_generation = Some(50);
+
+            let mut completed = initial.clone();
+            completed.transcript_status = Some(TranscriptStatus::Complete);
+            completed.transcript_generation = Some(100);
+            completed.transcript_error_code = None;
+            completed.transcript_attempt_count = 0;
+
+            let mut reads = vec![
+                Some((serde_json::to_string(&Some(initial)).unwrap(), 1u64)),
+                Some((serde_json::to_string(&Some(completed.clone())).unwrap(), 2u64)),
+            ]
+            .into_iter();
+            let mut writes = Vec::new();
+            let update = super::TranscriptMetadataUpdate {
+                error_code: Some(error_code.to_string()),
+                error_message: Some("non-owner failure".to_string()),
+                last_attempt_at: Some("2026-12-28T00:00:05Z".to_string()),
+                retry_after: Some(1_800_000_005),
+                terminal: Some(false),
+                increment_attempt_count: error_code == "lock_failed",
+                generation: Some(101),
+                require_generation_after_versioned: true,
+                malformed_generation: false,
+            };
+
+            let outcome = super::update_transcript_status_with_io(
+                TranscriptStatus::Failed,
+                &update,
+                &mut || Ok(reads.next().flatten()),
+                &mut |json, generation, _| {
+                    writes.push((generation, json));
+                    // First write conflicts because completion committed at gen 2.
+                    Ok(false)
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                outcome,
+                Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: Some(101),
+                    stored: Some(100),
+                }),
+                "{error_code} must be ignored after CAS reload sees Complete"
+            );
+            assert_eq!(
+                writes.len(),
+                1,
+                "{error_code} must not attempt a second write after observing Complete"
+            );
+            assert_eq!(writes[0].0, Some(1));
+        }
+    }
+
+    #[test]
+    fn transcript_status_cas_revalidates_stale_generation_after_concurrent_completion() {
+        use crate::blossom::TranscriptStatus;
+
+        let mut initial = status_fixture();
+        initial.transcript_status = Some(TranscriptStatus::Processing);
+        initial.transcript_generation = Some(10);
+
+        let mut completed = initial.clone();
+        completed.transcript_status = Some(TranscriptStatus::Complete);
+        completed.transcript_generation = Some(100);
+
+        let mut reads = vec![
+            Some((serde_json::to_string(&Some(initial)).unwrap(), 1u64)),
+            Some((serde_json::to_string(&Some(completed)).unwrap(), 2u64)),
+        ]
+        .into_iter();
+        let mut write_attempts = 0usize;
+        let stale_failure = super::TranscriptMetadataUpdate {
+            error_code: Some("provider_error".to_string()),
+            error_message: Some("delayed failure".to_string()),
+            last_attempt_at: Some("2026-12-28T00:00:05Z".to_string()),
+            retry_after: None,
+            terminal: Some(false),
+            increment_attempt_count: true,
+            generation: Some(50),
+            require_generation_after_versioned: true,
+            malformed_generation: false,
+        };
+
+        let outcome = super::update_transcript_status_with_io(
+            TranscriptStatus::Failed,
+            &stale_failure,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, generation, _| {
+                write_attempts += 1;
+                assert_eq!(generation, Some(1));
+                Ok(false)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            Some(StatusUpdateOutcome::StaleGeneration {
+                incoming: Some(50),
+                stored: Some(100),
+            })
+        );
+        assert_eq!(write_attempts, 1);
+    }
+
+    #[test]
+    fn non_authoritative_lock_failed_before_completion_does_not_block_authoritative_complete() {
+        use crate::blossom::TranscriptStatus;
+
+        let mut stored = status_fixture();
+        stored.transcript_status = Some(TranscriptStatus::Processing);
+        stored.transcript_generation = Some(50);
+
+        let lock_failed = super::TranscriptMetadataUpdate {
+            error_code: Some("lock_failed".to_string()),
+            error_message: Some("storage unavailable".to_string()),
+            last_attempt_at: Some("2026-12-28T00:00:01Z".to_string()),
+            retry_after: None,
+            terminal: Some(false),
+            increment_attempt_count: true,
+            generation: Some(101),
+            require_generation_after_versioned: true,
+            malformed_generation: false,
+        };
+
+        let state = std::cell::RefCell::new((stored, 1u64));
+        let outcome = super::update_transcript_status_with_io(
+            TranscriptStatus::Failed,
+            &lock_failed,
+            &mut || {
+                let (ref blob, kv_gen) = *state.borrow();
+                Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
+            },
+            &mut |json, generation, _| {
+                let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
+                assert_eq!(generation, Some(*kv_gen));
+                *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                    .unwrap()
+                    .unwrap();
+                *kv_gen += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+        assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Failed));
+        // Non-authoritative lock_failed must NOT advance transcript_generation from 50 to 101.
+        assert_eq!(state.borrow().0.transcript_generation, Some(50));
+
+        // Authoritative lock owner completes with generation 100 (< 101, > 50).
+        let complete = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:00:02Z".to_string()),
+            generation: Some(100),
+            require_generation_after_versioned: true,
+            ..Default::default()
+        };
+        let outcome = super::update_transcript_status_with_io(
+            TranscriptStatus::Complete,
+            &complete,
+            &mut || {
+                let (ref blob, kv_gen) = *state.borrow();
+                Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
+            },
+            &mut |json, generation, _| {
+                let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
+                assert_eq!(generation, Some(*kv_gen));
+                *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                    .unwrap()
+                    .unwrap();
+                *kv_gen += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+        let final_blob = &state.borrow().0;
+        assert_eq!(final_blob.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(final_blob.transcript_generation, Some(100));
+        assert_eq!(final_blob.transcript_attempt_count, 0);
+        assert_eq!(final_blob.transcript_error_code, None);
     }
 
     // Run the production status transaction against a real generation-fenced
