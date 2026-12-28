@@ -5690,7 +5690,19 @@ where
                 Ok(Some(trimmed.to_string()))
             }
         }
-        Some(None) => Ok(None),
+        Some(None) => {
+            // Origin returned 404, which can reflect origin read-after-write
+            // lag for a freshly published mapping already visible at the edge.
+            // Treat contradictory origin-404 / edge-present observations as
+            // retryable rather than silently skipping webhook job reconciliation.
+            if edge_lookup()?.is_some() {
+                return Err(BlossomError::ServiceUnavailable {
+                    message: "Subtitle hash mapping visibility inconsistent; please retry".into(),
+                    retry_after: Some("2".into()),
+                });
+            }
+            Ok(None)
+        }
         None => edge_lookup(),
     }
 }

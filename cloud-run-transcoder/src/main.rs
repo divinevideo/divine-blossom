@@ -2809,21 +2809,21 @@ async fn run_editor_provider_call_with_timeouts(
             .map_err(|e| TranscribeError::Normalize(e.into()))?;
         let state_clone = Arc::clone(state);
         let lang_clone = language.map(str::to_string);
+        let hard_deadline = Instant::now() + openai_hard_timeout;
         match run_transcription_with_completion_aware_permit(
             permit,
             caller_deadline,
             move || async move {
                 let _keep_dir = owned_dir;
-                // Bound the detached OpenAI-compatible HTTP request with
-                // `openai_hard_timeout` (>= caller timeout and lock work
-                // budget) so slow inference holds `permit` until completion
-                // while a permanently stalled connection still releases
-                // capacity in bounded time.
-                transcribe_with_fallback_with_openai_timeout(
+                // Propagate a single absolute `hard_deadline` across retries,
+                // backoff, and fallback so slow inference holds `permit` until
+                // completion while retries/fallback can never outlive the
+                // advertised maximum occupancy ceiling.
+                transcribe_with_fallback_with_deadline(
                     &state_clone,
                     &owned_audio,
                     lang_clone.as_deref(),
-                    Some(openai_hard_timeout),
+                    Some(hard_deadline),
                 )
                 .await
             },
@@ -3549,21 +3549,10 @@ async fn process_transcribe(
     // (600s from lease start) rather than discarding the result at the 90s
     // HTTP caller timeout. `handle_transcribe` bounds synchronous HTTP callers
     // independently via `run_detached_transcribe_with_http_timeout` (202
-    // Accepted), while the detached OpenAI HTTP request uses the remaining
-    // lease work budget so permanently stalled sidecar connections still
-    // release the permit cleanly when the work budget expires.
-    let may_use_openai_compatible = config_may_use_openai_compatible_provider(&state.config);
+    // Accepted), while a single absolute `lock_work_deadline` is propagated
+    // through every retry, backoff sleep, and fallback attempt so no attempt
+    // can outlive the lock work deadline.
     let provider_caller_deadline = lock_work_deadline;
-    let detached_openai_timeout = if may_use_openai_compatible {
-        let remaining_work = lock_work_deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_secs(1));
-        Some(remaining_work.min(openai_detached_hard_timeout(&state.config)))
-    } else {
-        Some(Duration::from_secs(
-            state.config.transcription_request_timeout_secs,
-        ))
-    };
     let state_for_provider = Arc::clone(&state);
     let temp_dir_for_provider = Arc::clone(&temp_dir);
     let audio_path_for_provider = audio_path.clone();
@@ -3574,11 +3563,11 @@ async fn process_transcribe(
         tokio::time::Instant::from_std(provider_caller_deadline),
         move || async move {
             let _keep_temp_dir = temp_dir_for_provider;
-            transcribe_with_fallback_with_openai_timeout(
+            transcribe_with_fallback_with_deadline(
                 &state_for_provider,
                 &audio_path_for_provider,
                 lang_for_provider.as_deref(),
-                detached_openai_timeout,
+                Some(lock_work_deadline),
             )
             .await
         },
@@ -4828,20 +4817,57 @@ async fn transcribe_audio_via_provider_once_with_timeout(
     audio_path: &Path,
     language: Option<&str>,
     provider_override: Option<&str>,
-    openai_request_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderFailure> {
     let provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     match provider {
-        "gemini" => return transcribe_via_gemini(config, audio_path, language).await,
-        "google_stt_v2" => {
-            return transcription_google_stt_v2::transcribe(config, audio_path, language).await
+        "gemini" => {
+            let fut = transcribe_via_gemini(config, audio_path, language);
+            return match request_timeout {
+                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+                    Err(parse_provider_status(
+                        None,
+                        None,
+                        "Gemini transcription request timed out before deadline",
+                        true,
+                    ))
+                }),
+                None => fut.await,
+            };
         }
-        "parakeet" => return transcribe_via_parakeet(config, audio_path, language).await,
+        "google_stt_v2" => {
+            let fut = transcription_google_stt_v2::transcribe(config, audio_path, language);
+            return match request_timeout {
+                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+                    Err(parse_provider_status(
+                        None,
+                        None,
+                        "Google STT v2 transcription request timed out before deadline",
+                        true,
+                    ))
+                }),
+                None => fut.await,
+            };
+        }
+        "parakeet" => {
+            let fut = transcribe_via_parakeet(config, audio_path, language);
+            return match request_timeout {
+                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+                    Err(parse_provider_status(
+                        None,
+                        None,
+                        "Parakeet transcription request timed out before deadline",
+                        true,
+                    ))
+                }),
+                None => fut.await,
+            };
+        }
         _ => {} // fall through to OpenAI multipart path below
     }
 
     // --- OpenAI / local Whisper path ---
-    transcribe_audio_via_openai_once(config, audio_path, language, openai_request_timeout).await
+    transcribe_audio_via_openai_once(config, audio_path, language, request_timeout).await
 }
 
 async fn transcribe_audio_via_provider_once(
@@ -5004,30 +5030,34 @@ async fn transcribe_with_fallback(
     audio_path: &Path,
     language: Option<&str>,
 ) -> std::result::Result<(String, String), ProviderError> {
-    transcribe_with_fallback_with_openai_timeout(
-        state,
-        audio_path,
-        language,
-        Some(Duration::from_secs(
-            state.config.transcription_request_timeout_secs,
-        )),
-    )
-    .await
+    let deadline = Instant::now() + Duration::from_secs(state.config.transcription_request_timeout_secs);
+    transcribe_with_fallback_with_deadline(state, audio_path, language, Some(deadline)).await
 }
 
+#[cfg(test)]
 async fn transcribe_with_fallback_with_openai_timeout(
     state: &AppState,
     audio_path: &Path,
     language: Option<&str>,
     openai_request_timeout: Option<Duration>,
 ) -> std::result::Result<(String, String), ProviderError> {
+    let deadline = openai_request_timeout.map(|d| Instant::now() + d);
+    transcribe_with_fallback_with_deadline(state, audio_path, language, deadline).await
+}
+
+async fn transcribe_with_fallback_with_deadline(
+    state: &AppState,
+    audio_path: &Path,
+    language: Option<&str>,
+    deadline: Option<Instant>,
+) -> std::result::Result<(String, String), ProviderError> {
     let primary = state.config.transcription_provider.clone();
-    match transcribe_audio_via_provider_with_request_timeout(
+    match transcribe_audio_via_provider_with_deadline(
         &state.config,
         audio_path,
         language,
         None,
-        openai_request_timeout,
+        deadline,
     )
     .await
     {
@@ -5039,18 +5069,21 @@ async fn transcribe_with_fallback_with_openai_timeout(
             if !state.config.transcription_fallback_on_provider_error {
                 return Err(err);
             }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(err);
+            }
             warn!(
                 primary = %primary,
                 fallback = %fallback,
                 error = %err,
                 "Primary provider failed; attempting fallback provider",
             );
-            transcribe_audio_via_provider_with_request_timeout(
+            transcribe_audio_via_provider_with_deadline(
                 &state.config,
                 audio_path,
                 language,
                 Some(fallback),
-                openai_request_timeout,
+                deadline,
             )
             .await
             .map(|out| (out, fallback.to_string()))
@@ -5058,7 +5091,7 @@ async fn transcribe_with_fallback_with_openai_timeout(
     }
 }
 
-/// Call a configured transcription provider and return raw response text.
+#[cfg(test)]
 async fn transcribe_audio_via_provider_with_request_timeout(
     config: &Config,
     audio_path: &Path,
@@ -5066,17 +5099,56 @@ async fn transcribe_audio_via_provider_with_request_timeout(
     provider_override: Option<&str>,
     openai_request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderError> {
+    let deadline = openai_request_timeout.map(|d| Instant::now() + d);
+    transcribe_audio_via_provider_with_deadline(
+        config,
+        audio_path,
+        language,
+        provider_override,
+        deadline,
+    )
+    .await
+}
+
+/// Call a configured transcription provider and return raw response text,
+/// recalculating remaining time before every attempt and backoff sleep so
+/// retries and fallbacks never outlive `deadline`.
+async fn transcribe_audio_via_provider_with_deadline(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    provider_override: Option<&str>,
+    deadline: Option<Instant>,
+) -> std::result::Result<String, ProviderError> {
     let effective_provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     let started = Instant::now();
     let mut attempt: u32 = 0;
 
     loop {
+        let attempt_timeout = match deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => Some(rem),
+                _ => {
+                    return Err(ProviderError {
+                        failure: parse_provider_status(
+                            None,
+                            None,
+                            "Transcription provider deadline expired before attempt",
+                            true,
+                        ),
+                        exhausted_retryable: false,
+                        attempts: attempt,
+                    });
+                }
+            },
+            None => None,
+        };
         match transcribe_audio_via_provider_once_with_timeout(
             config,
             audio_path,
             language,
             provider_override,
-            openai_request_timeout,
+            attempt_timeout,
         )
         .await
         {
@@ -5108,7 +5180,10 @@ async fn transcribe_audio_via_provider_with_request_timeout(
                 );
                 let waited_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let next_wait_ms = delay.as_millis().min(u64::MAX as u128) as u64;
-                if waited_ms.saturating_add(next_wait_ms) > config.transcription_retry_total_ms {
+                let exceeds_deadline = deadline.is_some_and(|d| Instant::now() + delay >= d);
+                if waited_ms.saturating_add(next_wait_ms) > config.transcription_retry_total_ms
+                    || exceeds_deadline
+                {
                     return Err(ProviderError {
                         failure,
                         exhausted_retryable: true,
@@ -5139,12 +5214,13 @@ async fn transcribe_audio_via_provider(
     language: Option<&str>,
     provider_override: Option<&str>,
 ) -> std::result::Result<String, ProviderError> {
-    transcribe_audio_via_provider_with_request_timeout(
+    let deadline = Instant::now() + Duration::from_secs(config.transcription_request_timeout_secs);
+    transcribe_audio_via_provider_with_deadline(
         config,
         audio_path,
         language,
         provider_override,
-        Some(Duration::from_secs(config.transcription_request_timeout_secs)),
+        Some(deadline),
     )
     .await
 }
@@ -8909,7 +8985,10 @@ mod tests {
             });
 
             let mut fb_cfg = Config::from_lookup(|_| None);
-            fb_cfg.transcription_provider = "gemini".to_string(); // Fails immediately (no API key)
+            // Parakeet without PARAKEET_ASR_URL fails locally in 0us with no
+            // GCP metadata call (avoiding Azure/Linux IMDS hangs in CI).
+            fb_cfg.transcription_provider = "parakeet".to_string();
+            fb_cfg.parakeet_asr_url = None;
             fb_cfg.transcription_fallback_provider = Some("openai".to_string());
             fb_cfg.transcription_fallback_on_provider_error = true;
             fb_cfg.transcription_model = "Systran/faster-whisper-base".to_string();
@@ -9586,6 +9665,154 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(queue_sem.available_permits(), 2);
         assert_eq!(state.provider_semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_retries_and_fallback_share_single_absolute_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav_path = dir.path().join("deadline.wav");
+        std::fs::write(&wav_path, b"RIFF0000WAVEfmt ").unwrap();
+
+        // 1. Retry path: attempt 1 returns retryable HTTP 503 after 120ms;
+        //    attempt 2 stalls for 1s. With a single 240ms absolute deadline,
+        //    attempt 2 receives only the remaining ~100ms (NOT a fresh 240ms)
+        //    and exits promptly near 240ms with zero third attempt.
+        let retry_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let retry_addr = retry_listener.local_addr().unwrap();
+        let retry_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_attempts_srv = Arc::clone(&retry_attempts);
+        let (stop_retry_tx, stop_retry_rx) = std::sync::mpsc::channel::<()>();
+        let retry_server = thread::spawn(move || {
+            let mut held = Vec::new();
+            retry_listener.set_nonblocking(true).unwrap();
+            while stop_retry_rx.try_recv().is_err() {
+                if let Ok((mut stream, _)) = retry_listener.accept() {
+                    let n = retry_attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    if n == 1 {
+                        thread::sleep(Duration::from_millis(120));
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        // Hold connection open past deadline.
+                        held.push(stream);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(held);
+        });
+
+        let mut retry_cfg = Config::from_lookup(|_| None);
+        retry_cfg.transcription_provider = "openai".to_string();
+        retry_cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+        retry_cfg.transcription_api_url =
+            Some(format!("http://{retry_addr}/v1/audio/transcriptions"));
+        retry_cfg.transcription_max_retries = 3;
+        retry_cfg.transcription_retry_base_ms = 10;
+        retry_cfg.transcription_retry_max_ms = 10;
+        retry_cfg.transcription_retry_total_ms = 5_000;
+
+        let started = Instant::now();
+        let abs_deadline = started + Duration::from_millis(240);
+        let res = super::transcribe_audio_via_provider_with_deadline(
+            &retry_cfg,
+            &wav_path,
+            Some("en"),
+            None,
+            Some(abs_deadline),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let _ = stop_retry_tx.send(());
+        retry_server.join().unwrap();
+
+        assert!(res.is_err(), "stalled retry must fail at absolute deadline");
+        assert_eq!(
+            retry_attempts.load(Ordering::SeqCst),
+            2,
+            "must run initial 503 + bounded retry, never a third attempt after deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(380),
+            "retry must share the 240ms absolute deadline, elapsed={elapsed:?}"
+        );
+
+        // 2. Fallback path: primary fails with non-retryable 400 after 120ms,
+        //    fallback stalls. With the same 240ms absolute deadline, fallback
+        //    only gets the remaining ~120ms and times out near 240ms.
+        let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let fb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fb_hits_srv = Arc::clone(&fb_hits);
+        let (stop_fb_tx, stop_fb_rx) = std::sync::mpsc::channel::<()>();
+        let fb_server = thread::spawn(move || {
+            let mut held = Vec::new();
+            fb_listener.set_nonblocking(true).unwrap();
+            while stop_fb_rx.try_recv().is_err() {
+                if let Ok((mut stream, _)) = fb_listener.accept() {
+                    let n = fb_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    if n == 1 {
+                        thread::sleep(Duration::from_millis(120));
+                        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        held.push(stream);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(held);
+        });
+
+        let mut fb_cfg = Config::from_lookup(|_| None);
+        fb_cfg.transcription_provider = "whisper_primary".to_string();
+        fb_cfg.transcription_fallback_provider = Some("openai".to_string());
+        fb_cfg.transcription_fallback_on_provider_error = true;
+        fb_cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+        fb_cfg.transcription_api_url = Some(format!("http://{fb_addr}/v1/audio/transcriptions"));
+        let gcs_client = google_cloud_storage::client::Client::new(
+            google_cloud_storage::client::ClientConfig::default().anonymous(),
+        );
+        let media_storage = crate::object_storage::MediaStorage::gcs(
+            gcs_client.clone(),
+            fb_cfg.gcs_bucket.clone(),
+        );
+        let fb_state = Arc::new(crate::AppState {
+            gcs_client,
+            media_storage,
+            config: fb_cfg,
+            provider_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+
+        let fb_started = Instant::now();
+        let fb_deadline = fb_started + Duration::from_millis(240);
+        let fb_res = super::transcribe_with_fallback_with_deadline(
+            &fb_state,
+            &wav_path,
+            Some("en"),
+            Some(fb_deadline),
+        )
+        .await;
+        let fb_elapsed = fb_started.elapsed();
+        let _ = stop_fb_tx.send(());
+        fb_server.join().unwrap();
+
+        assert!(fb_res.is_err(), "stalled fallback must fail at absolute deadline");
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
+        assert!(
+            fb_elapsed < Duration::from_millis(380),
+            "fallback must share the 240ms absolute deadline, elapsed={fb_elapsed:?}"
+        );
     }
 
     #[test]
