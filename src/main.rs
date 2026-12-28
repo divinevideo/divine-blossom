@@ -3330,6 +3330,46 @@ fn should_reconcile_duplicate_terminal_subtitle_job(
         })
 }
 
+/// Authorize narrowly scoped completion reconciliation for an explicitly
+/// addressed tracked subtitle job (`job_id` + `dispatch_token` present) when
+/// a `Complete` redelivery hits `StaleGeneration` on `blob:<hash>` because a
+/// newer completion or owner lease-expiry watermark already advanced the blob's
+/// generation while keeping `blob.transcript_status == Some(Complete)`.
+///
+/// Only the explicitly addressed job (never the canonical mapping or unrelated
+/// jobs) is reconciled, strictly when its `video_sha256`, `status == Processing`,
+/// `dispatch_token`, and job-level `last_webhook_generation` permit the
+/// transition; the newer blob generation and canonical mapping stay untouched.
+fn should_reconcile_addressed_stale_complete_subtitle_job(
+    outcome: StatusUpdateOutcome,
+    parsed: &ParsedTranscriptStatusWebhook,
+    committed_blob: Option<&BlobMetadata>,
+) -> bool {
+    matches!(outcome, StatusUpdateOutcome::StaleGeneration { .. })
+        && parsed.status == TranscriptStatus::Complete
+        && parsed.generation.is_some()
+        && parsed.job_id.is_some()
+        && parsed.dispatch_token.is_some()
+        && committed_blob
+            .is_some_and(|blob| blob.transcript_status == Some(TranscriptStatus::Complete))
+}
+
+fn apply_addressed_stale_complete_to_subtitle_job_cas(
+    job: &mut SubtitleJob,
+    sha256: &str,
+    parsed: &ParsedTranscriptStatusWebhook,
+    seen_tokenless_attempt: &mut bool,
+) -> Option<String> {
+    if job.status != SubtitleJobStatus::Processing {
+        return None;
+    }
+    let incoming_token = parsed.dispatch_token.as_deref()?;
+    if job.dispatch_token.as_deref() != Some(incoming_token) {
+        return None;
+    }
+    apply_transcript_webhook_to_subtitle_job_cas(job, sha256, parsed, seen_tokenless_attempt)
+}
+
 /// Authorize token-scoped subtitle-job refund when a tracked non-authoritative
 /// failure webhook (`transcription_queue_full`, `already_processing`,
 /// `cooling_down`, `lock_failed`, `lock_lease_expired`) arrives after the blob
@@ -6230,22 +6270,26 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EagerTranscriptionOutcome {
     Skipped,
+    SkippedPreflight,
     Dispatched,
     SkippedAlreadyClaimedOrTerminal,
     DispatchFailedCompensated,
     ClaimFailed,
 }
 
-fn eagerly_trigger_transcription_with_io<Claim, Dispatch, Compensate, RecordWanted>(
+#[allow(clippy::too_many_arguments)]
+fn eagerly_trigger_transcription_with_io<Preflight, Claim, Dispatch, Compensate, RecordWanted>(
     mime_type: &str,
     transcript_status: Option<TranscriptStatus>,
     is_local_mode: bool,
+    mut preflight: Preflight,
     mut claim_idle: Claim,
     mut dispatch: Dispatch,
     mut compensate: Compensate,
     mut record_wanted: RecordWanted,
 ) -> EagerTranscriptionOutcome
 where
+    Preflight: FnMut() -> bool,
     Claim: FnMut() -> Result<(StatusUpdateOutcome, Option<String>)>,
     Dispatch: FnMut() -> Result<()>,
     Compensate: FnMut(&str),
@@ -6267,6 +6311,16 @@ where
         };
     }
 
+    // Preflight authenticated `verify_existing_vtt` dispatch BEFORE claiming
+    // `Processing` so we never commit an edge claim that cannot receive
+    // queue-rejection recovery when a primary VTT already exists.
+    if !preflight() {
+        if transcript_status.is_none() {
+            record_wanted();
+        }
+        return EagerTranscriptionOutcome::SkippedPreflight;
+    }
+
     // Conditionally claim idle (None | Pending) BEFORE dispatching with a
     // unique `dispatch_claim_id` so:
     // 1. A fast worker webhook (Complete / Processing / Failed) can never be
@@ -6274,7 +6328,8 @@ where
     // 2. Concurrent worker / terminal states are preserved untouched.
     // 3. `transcription_queue_full` and `lock_failed` recognize this edge
     //    claim (non-None `dispatch_claim_id`) and clear it cleanly instead of
-    //    stranding the upload in Processing for 900s.
+    //    stranding the upload in Processing for 900s (including when a primary
+    //    VTT already exists, via authenticated `verify_existing_vtt = true`).
     // 4. Synchronous dispatch failure compensates strictly against this exact
     //    claim ID.
     let claimed_id = match claim_idle() {
@@ -6312,6 +6367,7 @@ fn eagerly_trigger_transcription_if_needed(
         mime_type,
         transcript_status,
         crate::storage::is_local_mode(),
+        preflight_authenticated_transcription_dispatch,
         || {
             let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
             blob_update.now_epoch_secs = Some(now);
@@ -6331,7 +6387,14 @@ fn eagerly_trigger_transcription_if_needed(
             })
         },
         || {
-            let res = trigger_on_demand_transcription(hash, owner, None, None, None);
+            let res = trigger_on_demand_transcription_with_options(
+                hash,
+                owner,
+                None,
+                None,
+                None,
+                true,
+            );
             if let Err(ref error) = res {
                 eprintln!(
                     "[VTT] Failed to eagerly trigger transcription for {}: {}",
@@ -6349,6 +6412,13 @@ fn eagerly_trigger_transcription_if_needed(
         },
         || compiler_output::record_transcript_wanted(hash),
     );
+}
+
+fn upload_clean_transcript_reset_permission(
+    observed_status: Option<TranscriptStatus>,
+    did_reset_to_pending: bool,
+) -> bool {
+    did_reset_to_pending && observed_status == Some(TranscriptStatus::Failed)
 }
 
 /// Moderation API backend name (must match fastly.toml)
@@ -7020,7 +7090,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
             reset_transcript_failure =
-                observed_transcript_status == Some(TranscriptStatus::Failed);
+                upload_clean_transcript_reset_permission(observed_transcript_status, true);
         }
         if !from_compiler && compiler_output::needs_no_transcript(&metadata) {
             // Someone else has this compilation too, so it now gets a transcript.
@@ -10677,7 +10747,16 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             );
             let tracked_non_authoritative_reconcile =
                 should_reconcile_tracked_non_authoritative_on_preserved_blob(outcome, &parsed);
-            if !duplicate_terminal_reconcile && !tracked_non_authoritative_reconcile {
+            let addressed_stale_complete_reconcile =
+                should_reconcile_addressed_stale_complete_subtitle_job(
+                    outcome,
+                    &parsed,
+                    Some(&authoritative_blob),
+                );
+            if !duplicate_terminal_reconcile
+                && !tracked_non_authoritative_reconcile
+                && !addressed_stale_complete_reconcile
+            {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
                 }
@@ -10686,6 +10765,11 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 eprintln!(
                     "[TRANSCRIPT] Reconciling subtitle job for duplicate {:?} webhook {} (gen {:?})",
                     parsed.status, sha256, parsed.generation
+                );
+            } else if addressed_stale_complete_reconcile {
+                eprintln!(
+                    "[TRANSCRIPT] Reconciling explicitly addressed subtitle job {:?} for stale Complete {} (gen {:?})",
+                    parsed.job_id, sha256, parsed.generation
                 );
             } else if tracked_non_authoritative_reconcile {
                 eprintln!(
@@ -10728,12 +10812,21 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 let cas_outcome = update_subtitle_job_conditionally_origin_preferred_status(
                     job_id,
                     |job| {
-                        apply_transcript_webhook_to_subtitle_job_cas(
-                            job,
-                            sha256,
-                            &parsed,
-                            &mut seen_attempt,
-                        )
+                        if addressed_stale_complete_reconcile {
+                            apply_addressed_stale_complete_to_subtitle_job_cas(
+                                job,
+                                sha256,
+                                &parsed,
+                                &mut seen_attempt,
+                            )
+                        } else {
+                            apply_transcript_webhook_to_subtitle_job_cas(
+                                job,
+                                sha256,
+                                &parsed,
+                                &mut seen_attempt,
+                            )
+                        }
                     },
                 )?;
                 if let Some(updated_job_id) =
@@ -10743,7 +10836,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                         && crate::metadata::is_non_authoritative_transcript_failure(
                             parsed.error_code.as_deref(),
                         );
-                    if !is_non_authoritative {
+                    if !is_non_authoritative && !addressed_stale_complete_reconcile {
                         // Add-only backfill so delayed callbacks for a superseded
                         // job_id never overwrite a newer hash-to-job mapping.
                         let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
@@ -10754,8 +10847,12 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             // If an authoritative Complete callback carried an explicit job_id
             // (e.g., lock owner job A) while a concurrent `force: true` job B
             // became canonical and hit lock contention (`already_processing`),
-            // reconcile canonical job B to Ready as well.
-            if matches!(parsed.status, TranscriptStatus::Complete) && parsed.job_id.is_some() {
+            // reconcile canonical job B to Ready as well. Skip for stale-blob
+            // addressed recovery so newer canonical jobs/mappings stay untouched.
+            if matches!(parsed.status, TranscriptStatus::Complete)
+                && parsed.job_id.is_some()
+                && !addressed_stale_complete_reconcile
+            {
                 if let Some(canonical_job_id) = get_subtitle_job_id_by_hash_authoritative(sha256)? {
                     if parsed.job_id.as_deref() != Some(canonical_job_id.as_str()) {
                         let mut seen_canonical = false;
@@ -10776,7 +10873,10 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                 }
             }
 
-            if duplicate_terminal_reconcile || tracked_non_authoritative_reconcile {
+            if duplicate_terminal_reconcile
+                || tracked_non_authoritative_reconcile
+                || addressed_stale_complete_reconcile
+            {
                 if let Some(resp) = generation_ignore_response(outcome, sha256, "TRANSCRIPT") {
                     return Ok(resp);
                 }
@@ -15075,8 +15175,111 @@ mod transcoder_origin_tests {
             None,
             false,
         ));
-        // Stale Complete (gen 100) and duplicate Failed (gen 101) against a Complete
-        // blob are NOT eligible.
+        // Stale Complete (gen 100) is NOT a duplicate-terminal match, BUT when
+        // it carries an explicit job_id + dispatch_token and the authoritative
+        // blob is Complete at a newer watermark (e.g. forced job B completed at
+        // gen 200 or preserved-blob lease_expired advanced watermark to 200),
+        // the explicitly addressed still-Processing job A recovers to Ready
+        // while newer canonical job B and the blob watermark stay untouched.
+        let stale_outcome = crate::metadata::StatusUpdateOutcome::StaleGeneration {
+            incoming: Some(100),
+            stored: Some(200),
+        };
+        let mut newer_complete_blob = committed_blob.clone();
+        newer_complete_blob.transcript_generation = Some(200);
+        assert!(!super::should_reconcile_duplicate_terminal_subtitle_job(
+            stale_outcome,
+            &stale_complete,
+            Some(&newer_complete_blob),
+        ));
+        assert!(super::should_reconcile_addressed_stale_complete_subtitle_job(
+            stale_outcome,
+            &stale_complete,
+            Some(&newer_complete_blob),
+        ));
+        assert!(!super::should_purge_transcript_caches_for_webhook(
+            stale_outcome,
+            TranscriptStatus::Complete,
+            None,
+            false,
+        ));
+        let mut job_a = SubtitleJob {
+            job_id: "sub_reconcile".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            sha256: hash.clone(),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            error_code: None,
+            error_message: None,
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            dispatch_token: Some("disp_1".to_string()),
+            last_webhook_generation: Some(99),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let mut seen_a = false;
+        let recovered_a = super::apply_addressed_stale_complete_to_subtitle_job_cas(
+            &mut job_a,
+            &hash,
+            &stale_complete,
+            &mut seen_a,
+        );
+        assert!(recovered_a.is_some());
+        assert_eq!(job_a.status, SubtitleJobStatus::Ready);
+        assert_eq!(job_a.language.as_deref(), Some("en"));
+        assert_eq!(job_a.dispatch_token, None);
+        assert_eq!(newer_complete_blob.transcript_generation, Some(200));
+
+        // Mismatched dispatch_token or already-Ready job (e.g. canonical job B)
+        // MUST NOT be modified by stale Complete redelivery.
+        let mut job_b_ready = SubtitleJob {
+            job_id: "sub_b".to_string(),
+            status: SubtitleJobStatus::Ready,
+            language: Some("fr".to_string()),
+            dispatch_token: None,
+            last_webhook_generation: Some(200),
+            ..job_a.clone()
+        };
+        let mut seen_b = false;
+        assert!(super::apply_addressed_stale_complete_to_subtitle_job_cas(
+            &mut job_b_ready,
+            &hash,
+            &stale_complete,
+            &mut seen_b,
+        )
+        .is_none());
+        assert_eq!(job_b_ready.language.as_deref(), Some("fr"));
+
+        let mut wrong_token_job = SubtitleJob {
+            job_id: "sub_reconcile".to_string(),
+            status: SubtitleJobStatus::Processing,
+            dispatch_token: Some("disp_other".to_string()),
+            last_webhook_generation: Some(99),
+            ..job_a.clone()
+        };
+        let mut seen_wrong = false;
+        assert!(super::apply_addressed_stale_complete_to_subtitle_job_cas(
+            &mut wrong_token_job,
+            &hash,
+            &stale_complete,
+            &mut seen_wrong,
+        )
+        .is_none());
+        assert_eq!(wrong_token_job.status, SubtitleJobStatus::Processing);
+
+        // Also reject stale Complete when blob is NOT Complete (e.g. Failed).
+        let mut failed_blob = newer_complete_blob.clone();
+        failed_blob.transcript_status = Some(TranscriptStatus::Failed);
+        assert!(!super::should_reconcile_addressed_stale_complete_subtitle_job(
+            stale_outcome,
+            &stale_complete,
+            Some(&failed_blob),
+        ));
         assert!(!super::should_reconcile_duplicate_terminal_subtitle_job(
             crate::metadata::StatusUpdateOutcome::StaleGeneration {
                 incoming: Some(100),
@@ -18419,6 +18622,7 @@ mod transcoder_origin_tests {
                 "video/mp4",
                 None,
                 false,
+                || true,
                 || {
                     let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                     upd.now_epoch_secs = Some(now);
@@ -18500,6 +18704,7 @@ mod transcoder_origin_tests {
                 "video/mp4",
                 None,
                 false,
+                || true,
                 || {
                     let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                     upd.now_epoch_secs = Some(now);
@@ -18538,6 +18743,7 @@ mod transcoder_origin_tests {
             "video/mp4",
             None,
             false,
+            || true,
             || {
                 let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                 upd.now_epoch_secs = Some(now);
@@ -18586,6 +18792,7 @@ mod transcoder_origin_tests {
             "video/mp4",
             None,
             false,
+            || true,
             || {
                 let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
                 upd.now_epoch_secs = Some(now);
@@ -18944,6 +19151,38 @@ mod transcoder_origin_tests {
         );
         assert_eq!(out_err, super::AdminBackfillDispatchOutcome::Error);
         assert_eq!(cas_err_dispatched, 0);
+
+        // 7. Eager upload preflight failure skips claiming Processing (lifting
+        //    compiler exemption via record_wanted instead of stranding an
+        //    unrecoverable claim), and production upload clean-reset permission
+        //    only authorizes reset when observed_status == Some(Failed).
+        let mut wanted_on_preflight = 0usize;
+        let preflight_out = super::eagerly_trigger_transcription_with_io(
+            "video/mp4",
+            None,
+            false,
+            || false,
+            || panic!("must not claim Processing when eager preflight fails"),
+            || panic!("must not dispatch when eager preflight fails"),
+            |_| panic!("must not compensate when eager preflight fails"),
+            || wanted_on_preflight += 1,
+        );
+        assert_eq!(preflight_out, super::EagerTranscriptionOutcome::SkippedPreflight);
+        assert_eq!(wanted_on_preflight, 1);
+
+        assert!(!super::upload_clean_transcript_reset_permission(None, true));
+        assert!(!super::upload_clean_transcript_reset_permission(
+            Some(TranscriptStatus::Pending),
+            true
+        ));
+        assert!(!super::upload_clean_transcript_reset_permission(
+            Some(TranscriptStatus::Failed),
+            false
+        ));
+        assert!(super::upload_clean_transcript_reset_permission(
+            Some(TranscriptStatus::Failed),
+            true
+        ));
     }
 
     #[test]
