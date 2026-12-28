@@ -1,0 +1,175 @@
+// A read-only origin. The writer remains the authority for visibility, including
+// quarantine and audio-only aliases. No catalog snapshot or write credentials needed.
+import type { Blobs } from "./types.ts";
+
+const MAX_ORIGINAL = 24 * 1024 * 1024;
+const common = {
+  "access-control-allow-origin": "*",
+  "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges, X-Sha256",
+  "cache-control": "private, no-store",
+  "cdn-cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "x-blossom-origin": "bunny-read",
+};
+
+function deny(status: number) {
+  return new Response(null, { status, headers: common });
+}
+
+function route(path: string) {
+  const m = /^\/([0-9a-fA-F]{64})(.*)$/.exec(path);
+  if (!m) return;
+  const hash = m[1].toLowerCase();
+  const suffix = m[2];
+  if (suffix === ".jpg" || suffix === "/thumbnail") {
+    return { hash, key: hash + ".jpg", type: "image/jpeg" };
+  }
+  const quality = /^\/(360|480|720|1080)p(\.mp4)?$/.exec(suffix);
+  if (quality) {
+    const ext = quality[2] ? "mp4" : "ts";
+    return {
+      hash,
+      key: hash + "/hls/stream_" + quality[1] + "p." + ext,
+      type: quality[2] ? "video/mp4" : "video/mp2t",
+      fallback: !!quality[2],
+    };
+  }
+  if (/^\/hls\/(?:stream_(?:360|480|720|1080)p\.(?:mp4|ts)|segment_\d+\.ts)$/.test(suffix)) {
+    return { hash, key: hash + suffix, type: suffix.endsWith(".ts") ? "video/mp2t" : "video/mp4" };
+  }
+  if (/^(?:\.(?:mp4|mov|webm|png|jpeg|webp|gif|avif|mp3|m4a|wav|ogg))?$/i.test(suffix)) {
+    return { hash, key: hash, type: "" };
+  }
+}
+
+// Verify a complete original against its content address before slicing. A
+// bucket can contain a newer, unconfirmed version under the same key.
+async function original(blobs: Pick<Blobs, "read">, hash: string, size: number, req: Request) {
+  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ORIGINAL) return deny(503);
+  const res = await blobs.read(hash, new Request(req.url, { signal: req.signal }));
+  if (res.status !== 200 || Number(res.headers.get("content-length")) !== size || !res.body) {
+    await res.body?.cancel();
+    return deny(res.status === 404 ? 404 : 502);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for await (const chunk of res.body) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (
+    offset !== size ||
+    Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+        (b) => b.toString(16).padStart(2, "0"),
+      ).join("") !== hash
+  ) return deny(502);
+  const headers = new Headers({ "content-length": String(size) });
+  const range = /^bytes=(\d*)-(\d*)$/i.exec(req.headers.get("range")?.trim() ?? "");
+  if (!range || (!range[1] && !range[2])) return new Response(bytes, { headers });
+  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+  const end = range[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
+  if (start > end) {
+    return new Response(null, { status: 416, headers: { "content-range": "bytes */" + size } });
+  }
+  headers.set("content-range", "bytes " + start + "-" + end + "/" + size);
+  headers.set("content-length", String(end - start + 1));
+  return new Response(bytes.subarray(start, end + 1), { status: 206, headers });
+}
+
+export function mediaOrigin(
+  policyOrigin: string,
+  blobs: Pick<Blobs, "read">,
+  fetcher: typeof fetch = fetch,
+) {
+  const base = new URL(policyOrigin);
+  if (base.protocol !== "https:" || base.origin !== policyOrigin) {
+    throw new Error("Invalid policy origin");
+  }
+  return async (req: Request): Promise<Response> => {
+    if (req.method !== "GET" && req.method !== "HEAD") return deny(405);
+    const url = new URL(req.url);
+    const media = route(url.pathname);
+    if (!media) return deny(404);
+    const { hash, key } = media;
+    const check = async () => {
+      const res = await fetcher(base.origin + "/" + hash, {
+        method: "HEAD",
+        redirect: "error",
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.status !== 200) return deny([401, 403, 404].includes(res.status) ? res.status : 503);
+      if (res.headers.get("x-sha256") !== hash) return deny(503);
+      return res;
+    };
+    let source: Response | undefined;
+    try {
+      const policy = await check();
+      if (!policy.ok) return policy;
+      const type = policy.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+      const size = Number(policy.headers.get("x-content-length"));
+      if (key !== hash) {
+        source = await blobs.read(key, req);
+        if (media.fallback && type === "video/mp4" && source.status === 404) {
+          await source.body?.cancel();
+          source = undefined;
+        }
+      }
+      const fallback = key !== hash && !source;
+      if (!source) source = await original(blobs, hash, size, req);
+      if (source.status !== 200 && source.status !== 206) {
+        await source.body?.cancel();
+        if (source.status === 416) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              ...common,
+              "content-range": source.headers.get("content-range") ?? "bytes */0",
+            },
+          });
+        }
+        return deny(source.status);
+      }
+      const latest = await check();
+      if (
+        !latest.ok || latest.headers.get("content-type") !== policy.headers.get("content-type") ||
+        latest.headers.get("x-content-length") !== policy.headers.get("x-content-length")
+      ) {
+        await source.body?.cancel();
+        return latest.ok ? deny(503) : latest;
+      }
+      const headers = new Headers(common);
+      for (const name of ["content-length", "content-range"]) {
+        const v = source.headers.get(name);
+        if (v) headers.set(name, v);
+      }
+      headers.set("accept-ranges", "bytes");
+      headers.set("x-sha256", hash);
+      headers.set(
+        "content-type",
+        media.type ||
+          (/^(?:image\/(?:jpeg|png|webp|gif|avif)|(?:video|audio)\/[a-z0-9.+-]+)$/.test(type)
+            ? type
+            : "application/octet-stream"),
+      );
+      if (fallback) headers.set("x-blossom-fallback", "original");
+      if (
+        !url.search && !req.headers.has("authorization") && !fallback &&
+        [policy, latest].every((r) =>
+          /^public, max-age=[1-9]\d*$/.test(r.headers.get("cache-control") ?? "")
+        )
+      ) {
+        headers.set("cache-control", "public, max-age=15");
+        headers.set("cdn-cache-control", "public, max-age=15");
+      }
+      if (req.method === "HEAD") await source.body?.cancel();
+      return new Response(req.method === "HEAD" ? null : source.body, {
+        status: source.status,
+        headers,
+      });
+    } catch {
+      await source?.body?.cancel().catch(() => {});
+      return deny(503);
+    }
+  };
+}
