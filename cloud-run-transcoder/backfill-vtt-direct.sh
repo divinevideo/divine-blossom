@@ -10,6 +10,23 @@ DELAY="${DELAY:-3}"  # seconds between batches (each batch triggers up to 10 tra
 RESET_STALE="${RESET_STALE:-false}"  # set to true to re-trigger stuck "processing" items
 MAX_RETRIES="${MAX_RETRIES:-3}"
 
+validate_admin_url() {
+    python3 - "$ADMIN_URL" <<'PY'
+import sys
+from urllib import parse
+
+parsed = parse.urlsplit(sys.argv[1])
+if parsed.username is not None or parsed.password is not None:
+    print("ERROR: ADMIN_URL must not contain embedded credentials.", file=sys.stderr)
+    raise SystemExit(1)
+if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
+    print("ERROR: ADMIN_URL must be an http(s) base URL without query or fragment.", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+validate_admin_url
+
 # Auth: prefer webhook secret from GCP, fall back to env var or cookie
 if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
     echo "Fetching webhook secret from GCP..."
@@ -104,7 +121,7 @@ consecutive_failures=0
 stalled_recovery_count=0
 
 print_resume_hint() {
-    echo "Resume with: ADMIN_URL=$(printf '%q' "$ADMIN_URL") BATCH_SIZE=$(printf '%q' "$BATCH_SIZE") RESET_STALE=$(printf '%q' "$RESET_STALE") OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+    echo "Resume with: ADMIN_URL=$(printf '%q' "$ADMIN_URL") BATCH_SIZE=$(printf '%q' "$BATCH_SIZE") RESET_STALE=$(printf '%q' "$RESET_STALE") OFFSET=$(printf '%q' "$offset") HASH_OFFSET=$(printf '%q' "$hash_offset") RECOVER_HASH=$(printf '%q' "$recover_hash") RECOVER_CLAIM_ID=$(printf '%q' "$recover_claim_id")" >&2
 }
 
 while true; do

@@ -6555,17 +6555,25 @@ where
         {
             match dispatch() {
                 Ok(()) => AdminBackfillDispatchOutcome::Triggered,
-                Err(_) => match admin_backfill_recover_pending_claim_with_io(|| {
-                    compensate(claim_id, None)
-                }) {
-                    AdminBackfillRecoveryOutcome::Recovered(_)
-                    | AdminBackfillRecoveryOutcome::Erased => AdminBackfillDispatchOutcome::Error,
-                    AdminBackfillRecoveryOutcome::StillPending => {
-                        AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
-                            claim_id: claim_id.to_string(),
+                Err(_) => {
+                    let fence_kv_gen = attempted_kv_gen.get();
+                    match admin_backfill_recover_pending_claim_with_io(|| {
+                        compensate(claim_id, fence_kv_gen)
+                    }) {
+                        AdminBackfillRecoveryOutcome::Recovered(_)
+                        | AdminBackfillRecoveryOutcome::Erased => {
+                            AdminBackfillDispatchOutcome::Error
+                        }
+                        AdminBackfillRecoveryOutcome::StillPending => {
+                            AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                                claim_id: format_admin_backfill_recovery_token(
+                                    claim_id,
+                                    fence_kv_gen,
+                                ),
+                            }
                         }
                     }
-                },
+                }
             }
         }
         Ok((StatusUpdateOutcome::DeferredActiveRetryFence { .. }, _)) => {
@@ -22231,6 +22239,225 @@ mod transcoder_origin_tests {
         }
         assert_eq!(g2f_reads.get(), 2);
         assert_eq!(g2f_kv.borrow().1, 77);
+
+        // G2g: Acknowledged claim (`Ok(Applied)` bumping gen 75 -> 76 over a
+        // worker-written Failed@gen=75 whose timestamp is 10ms newer than
+        // `claim_id`) followed by synchronous dispatch failure:
+        // 1. Immediate recovery receives `attempted_kv_gen = Some(75)`, reads
+        //    stale gen 75, conflicts `if_generation_match(75)` against live
+        //    gen 76, reloads gen 76 (`Processing(claim)`), and relinquishes it!
+        // 2. If immediate recovery fails transiently (e.g. budget exhaustion),
+        //    the emitted continuation token preserves `.g75` so cross-batch
+        //    startup recovery ALSO forces confirmation CAS on stale gen 75 and
+        //    relinquishes gen 76!
+        let g2g_claim = "disp_1800000200600_0_110_aaaaaaaaaaaaaaaa";
+        let g2g_kv = std::cell::RefCell::new((g2f_failed_75_json.clone(), 75u64));
+        let g2g_comp_reads = std::cell::Cell::new(0usize);
+        let g2g_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g2g_claim,
+            || true,
+            |attempted_gen| {
+                let mut upd =
+                    super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now_case_c);
+                upd.playback_admission = Some(
+                    crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                        force_retranscribe: false,
+                        reset_processing: false,
+                    },
+                );
+                upd.dispatch_claim_id = Some(g2g_claim.to_string());
+                Ok(
+                    crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Processing,
+                        &upd,
+                        &mut || {
+                            let s = g2g_kv.borrow();
+                            Ok(Some((s.0.clone(), s.1)))
+                        },
+                        &mut |json, expected_gen, _| {
+                            attempted_gen.set(expected_gen);
+                            let mut s = g2g_kv.borrow_mut();
+                            assert_eq!(expected_gen, Some(s.1));
+                            s.0 = json;
+                            s.1 += 1;
+                            Ok(true)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )
+            },
+            || {
+                Err(crate::error::BlossomError::Internal(
+                    "simulated synchronous dispatch failure after acknowledged claim".into(),
+                ))
+            },
+            |claimed, fence_kv_gen| {
+                assert_eq!(fence_kv_gen, Some(75));
+                let restore = super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    claimed.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Failed,
+                    &restore,
+                    Some(&pre_claim_g_fp),
+                    fence_kv_gen,
+                    || {
+                        let idx = g2g_comp_reads.get();
+                        g2g_comp_reads.set(idx + 1);
+                        if idx == 0 {
+                            Ok((
+                                crate::metadata::RecoveryReadSource::Origin,
+                                Some((g2f_failed_75_json.clone(), 75)),
+                            ))
+                        } else {
+                            let s = g2g_kv.borrow();
+                            Ok((
+                                crate::metadata::RecoveryReadSource::Origin,
+                                Some((s.0.clone(), s.1)),
+                            ))
+                        }
+                    },
+                    |json, expected_gen, _| {
+                        let mut s = g2g_kv.borrow_mut();
+                        if expected_gen != Some(s.1) {
+                            return Ok(false);
+                        }
+                        s.0 = json;
+                        s.1 += 1;
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        );
+        assert_eq!(g2g_out, super::AdminBackfillDispatchOutcome::Error);
+        assert_eq!(g2g_comp_reads.get(), 2);
+        let g2g_final: crate::blossom::BlobMetadata =
+            serde_json::from_str(&g2g_kv.borrow().0).unwrap();
+        assert_eq!(g2g_final.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(g2g_final.transcript_dispatch_claim_id, None);
+        assert_eq!(
+            g2g_final.transcript_compensated_claim_id.as_deref(),
+            Some(g2g_claim)
+        );
+        assert_eq!(g2g_kv.borrow().1, 77);
+
+        // Cross-batch continuation after acknowledged claim + failed dispatch +
+        // failed immediate recovery preserves `.g75` in the token!
+        let g2g_cross_claim = "disp_1800000200600_0_111_bbbbbbbbbbbbbbbb";
+        let g2g_cross_kv = std::cell::RefCell::new((g2f_failed_75_json.clone(), 75u64));
+        let g2g_cross_out = super::admin_backfill_claim_and_dispatch_with_io(
+            g2g_cross_claim,
+            || true,
+            |attempted_gen| {
+                let mut upd =
+                    super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now_case_c);
+                upd.playback_admission = Some(
+                    crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                        force_retranscribe: false,
+                        reset_processing: false,
+                    },
+                );
+                upd.dispatch_claim_id = Some(g2g_cross_claim.to_string());
+                Ok(
+                    crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Processing,
+                        &upd,
+                        &mut || {
+                            let s = g2g_cross_kv.borrow();
+                            Ok(Some((s.0.clone(), s.1)))
+                        },
+                        &mut |json, expected_gen, _| {
+                            attempted_gen.set(expected_gen);
+                            let mut s = g2g_cross_kv.borrow_mut();
+                            s.0 = json;
+                            s.1 += 1;
+                            Ok(true)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )
+            },
+            || Err(crate::error::BlossomError::Internal("dispatch failed".into())),
+            |_, fence_kv_gen| {
+                assert_eq!(fence_kv_gen, Some(75));
+                Err(crate::error::BlossomError::MetadataError(
+                    "KV origin backend request budget exhausted".into(),
+                ))
+            },
+        );
+        let g2g_token = match g2g_cross_out {
+            super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery { claim_id } => {
+                claim_id
+            }
+            other => panic!("expected ErrorNeedsCompensationRecovery, got {other:?}"),
+        };
+        assert_eq!(g2g_token, format!("{g2g_cross_claim}.g75"));
+        let (parsed_g2g_id, parsed_g2g_gen) =
+            super::parse_admin_backfill_recovery_token(&g2g_token).expect("valid token");
+        assert_eq!(parsed_g2g_id, g2g_cross_claim);
+        assert_eq!(parsed_g2g_gen, Some(75));
+        let g2g_startup_reads = std::cell::Cell::new(0usize);
+        let g2g_startup = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::admin_backfill_startup_recovery_restore_update(
+                now_case_c + 5,
+                parsed_g2g_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                None,
+                parsed_g2g_gen,
+                || {
+                    let idx = g2g_startup_reads.get();
+                    g2g_startup_reads.set(idx + 1);
+                    if idx == 0 {
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((g2f_failed_75_json.clone(), 75)),
+                        ))
+                    } else {
+                        let s = g2g_cross_kv.borrow();
+                        Ok((
+                            crate::metadata::RecoveryReadSource::Origin,
+                            Some((s.0.clone(), s.1)),
+                        ))
+                    }
+                },
+                |json, expected_gen, _| {
+                    let mut s = g2g_cross_kv.borrow_mut();
+                    if expected_gen != Some(s.1) {
+                        return Ok(false);
+                    }
+                    s.0 = json;
+                    s.1 += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        match g2g_startup {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Pending));
+                assert_eq!(obs.transcript_dispatch_claim_id, None);
+                assert_eq!(
+                    obs.transcript_compensated_claim_id.as_deref(),
+                    Some(g2g_cross_claim)
+                );
+            }
+            other => panic!(
+                "cross-batch startup recovery after acknowledged claim must relinquish gen 76, got {other:?}"
+            ),
+        }
+        assert_eq!(g2g_startup_reads.get(), 2);
+        assert_eq!(g2g_cross_kv.borrow().1, 77);
 
         // G3: Ambiguous claim where a concurrent worker already completed the
         // blob at a post-claim generation (gen 80 != attempted gen 79) -> never

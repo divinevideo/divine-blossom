@@ -119,6 +119,23 @@ if [[ "$SCOPE" != "recent" && "$SCOPE" != "users" ]]; then
     exit 1
 fi
 
+validate_admin_url() {
+    python3 - "$ADMIN_URL" <<'PY'
+import sys
+from urllib import parse
+
+parsed = parse.urlsplit(sys.argv[1])
+if parsed.username is not None or parsed.password is not None:
+    print("ERROR: ADMIN_URL must not contain embedded credentials.", file=sys.stderr)
+    raise SystemExit(1)
+if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
+    print("ERROR: ADMIN_URL must be an http(s) base URL without query or fragment.", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+validate_admin_url
+
 request_backfill() {
     local offset="$1"
     local hash_offset="$2"

@@ -26,16 +26,16 @@ parsed = parse.urlsplit(raw_url)
 approved_hosts = {"separately-robust-roughy.edgecompute.app", "media.divine.video"}
 loopback_hosts = {"127.0.0.1", "::1", "localhost"}
 if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-    print(f"ERROR: Invalid BACKFILL_VTT_URL (credentials, query, or fragment disallowed): {raw_url}", file=sys.stderr)
+    print("ERROR: Invalid BACKFILL_VTT_URL (embedded credentials, query, or fragment disallowed).", file=sys.stderr)
     raise SystemExit(1)
 if parsed.path != "/admin/api/backfill-vtt":
-    print(f"ERROR: BACKFILL_VTT_URL must target /admin/api/backfill-vtt: {raw_url}", file=sys.stderr)
+    print("ERROR: BACKFILL_VTT_URL must target /admin/api/backfill-vtt.", file=sys.stderr)
     raise SystemExit(1)
 if parsed.scheme == "https" and parsed.hostname in approved_hosts:
     raise SystemExit(0)
 if parsed.scheme == "http" and allow_loopback and parsed.hostname in loopback_hosts:
     raise SystemExit(0)
-print(f"ERROR: Refusing unapproved BACKFILL_VTT_URL: {raw_url}", file=sys.stderr)
+print("ERROR: Refusing unapproved BACKFILL_VTT_URL host or scheme.", file=sys.stderr)
 raise SystemExit(1)
 PY
 }
@@ -124,7 +124,7 @@ STALLED_RECOVERY_COUNT=0
 MAX_CONSECUTIVE_ERRORS="${MAX_CONSECUTIVE_ERRORS:-5}"
 
 print_resume_hint() {
-    echo "Resume with: BACKFILL_VTT_URL=$(printf '%q' "$BACKFILL_VTT_URL") MAX_TRIGGERS=$(printf '%q' "$MAX_TRIGGERS") OFFSET=$OFFSET HASH_OFFSET=$HASH_OFFSET RECOVER_HASH=$RECOVER_HASH RECOVER_CLAIM_ID=$RECOVER_CLAIM_ID" >&2
+    echo "Resume with: BACKFILL_VTT_URL=$(printf '%q' "$BACKFILL_VTT_URL") MAX_TRIGGERS=$(printf '%q' "$MAX_TRIGGERS") OFFSET=$(printf '%q' "$OFFSET") HASH_OFFSET=$(printf '%q' "$HASH_OFFSET") RECOVER_HASH=$(printf '%q' "$RECOVER_HASH") RECOVER_CLAIM_ID=$(printf '%q' "$RECOVER_CLAIM_ID")" >&2
 }
 
 echo "Starting VTT force-verify backfill from offset=$OFFSET hash_offset=$HASH_OFFSET"
