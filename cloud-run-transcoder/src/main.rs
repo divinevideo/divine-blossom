@@ -12218,23 +12218,36 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_lock_contention_notifies_tracked_jobs_with_token_and_cooldown() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
         use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let received_server = Arc::clone(&received);
-        let server = std::thread::spawn(move || {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let _server = AbortOnDrop(tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut header_end = None;
                 let mut content_length: Option<usize> = None;
                 loop {
-                    let n = stream.read(&mut tmp).unwrap();
+                    let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp)).await
+                    else {
+                        break;
+                    };
                     if n == 0 {
                         break;
                     }
@@ -12263,9 +12276,10 @@ mod tests {
                     }
                 }
                 let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.write_all(resp.as_bytes()).await;
             }
-        });
+            let _ = done_tx.send(());
+        }));
 
         let mut cfg = Config::from_lookup(|_| None);
         cfg.transcript_webhook_url = Some(format!("http://{addr}/admin/transcript-status"));
@@ -12329,7 +12343,11 @@ mod tests {
             .await
         );
 
-        server.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .expect("mock webhook server must receive both callbacks within bound")
+            .unwrap();
+        drop(_server);
         let payloads = received.lock().unwrap();
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0]["error_code"], "already_processing");

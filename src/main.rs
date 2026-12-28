@@ -1982,8 +1982,8 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
             )
         },
         |claim_id| {
-            use crate::metadata::update_transcript_status_edge_first_with_observed;
-            let _ = update_transcript_status_edge_first_with_observed(
+            use crate::metadata::compensate_transcript_claim_with_observed;
+            let _ = compensate_transcript_claim_with_observed(
                 hash,
                 TranscriptStatus::Failed,
                 playback_dispatch_failed_restore_update(now, claim_id.to_string()),
@@ -2544,7 +2544,7 @@ fn serve_transcript_by_hash(
                             )
                         },
                         || {
-                            let _ = crate::metadata::update_transcript_status_edge_first_with_observed(
+                            let _ = crate::metadata::compensate_transcript_claim_with_observed(
                                 hash,
                                 TranscriptStatus::Failed,
                                 playback_dispatch_failed_restore_update(now, claim_id),
@@ -18149,6 +18149,51 @@ mod transcoder_origin_tests {
         assert_eq!(restored.transcript_attempt_count, 1);
         assert_eq!(restored.transcript_retry_after, Some(now + 5));
         assert_eq!(restored.transcript_dispatch_claim_id, None);
+
+        // Single-store readable playback on an unversioned Pending blob with an
+        // active retry fence (6s and 900s) MUST reject passive promotion with
+        // zero writes and emit `no-store` (not cacheable) before expiry.
+        for fence_secs in [6u64, 900u64] {
+            let mut fenced_pending = failed_blob.clone();
+            fenced_pending.transcript_status = Some(TranscriptStatus::Pending);
+            fenced_pending.transcript_generation = None;
+            fenced_pending.transcript_error_code = None;
+            fenced_pending.transcript_attempt_count = 0;
+            fenced_pending.transcript_retry_after = Some(now + fence_secs);
+            let fp_json = serde_json::to_string(&Some(fenced_pending.clone())).unwrap();
+            let rec_fenced = super::reconcile_readable_vtt_playback_with_mode_io(
+                &fenced_pending,
+                now + 1,
+                false,
+                || true,
+                || {
+                    matches!(
+                        crate::metadata::update_transcript_status_with_io_and_observed(
+                            TranscriptStatus::Complete,
+                            &super::playback_transcript_observation_update(now + 1),
+                            &mut || Ok(Some((fp_json.clone(), 1))),
+                            &mut |_, _, _| {
+                                panic!(
+                                    "passive backfill must perform zero writes while {fence_secs}s Pending fence is active"
+                                )
+                            },
+                        ),
+                        Ok(Some((crate::metadata::StatusUpdateOutcome::Applied, _)))
+                    )
+                },
+                || panic!("single-store fenced Pending must not trigger worker verification"),
+                || panic!("single-store fenced Pending must not dispatch"),
+                |_| panic!("single-store fenced Pending must not compensate"),
+            );
+            assert_eq!(
+                rec_fenced,
+                super::ReadableVttReconciliation::PassiveBackfillAttempted
+            );
+            assert!(
+                !super::should_cache_readable_vtt_response(&fenced_pending, rec_fenced),
+                "fenced unversioned Pending ({fence_secs}s) must emit no-store before expiry"
+            );
+        }
 
         // Same-second concurrent worker Processing webhook clears
         // transcript_dispatch_claim_id to None while sharing the exact same
