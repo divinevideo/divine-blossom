@@ -20,7 +20,7 @@ if [[ -n "$WEBHOOK_SECRET" ]]; then
     AUTH_HEADER="Authorization: Bearer ${WEBHOOK_SECRET}"
     AUTH_TYPE="Bearer token"
 elif [[ -n "$ADMIN_COOKIE" ]]; then
-    AUTH_HEADER="Cookie: session=${ADMIN_COOKIE}"
+    AUTH_HEADER="Cookie: admin_session=${ADMIN_COOKIE}"
     AUTH_TYPE="session cookie"
 else
     echo "ERROR: Need WEBHOOK_SECRET or ADMIN_COOKIE"
@@ -34,10 +34,10 @@ echo "Batch: ${BATCH_SIZE} users, 10 triggers per call"
 echo "Reset stale: ${RESET_STALE}"
 echo ""
 
-offset=0
-hash_offset=0
-recover_hash=""
-recover_claim_id=""
+offset="${OFFSET:-0}"
+hash_offset="${HASH_OFFSET:-0}"
+recover_hash="${RECOVER_HASH:-}"
+recover_claim_id="${RECOVER_CLAIM_ID:-}"
 total_triggered=0
 total_complete=0
 total_errors=0
@@ -53,36 +53,35 @@ while true; do
     fi
 
     # Use -s (silent) but NOT -f so we can see error bodies
+    set +e
     response=$(curl -s -X POST \
         "$url" \
         -H "${AUTH_HEADER}" \
         --max-time 60 2>&1)
     curl_exit=$?
+    set -e
 
     if [[ $curl_exit -ne 0 ]]; then
         echo "CURL ERROR (exit ${curl_exit})"
         consecutive_failures=$((consecutive_failures + 1))
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
-            echo "  Too many consecutive failures, advancing offset..."
-            offset=$((offset + BATCH_SIZE))
-            hash_offset=0
-            recover_hash=""
-            recover_claim_id=""
-            consecutive_failures=0
-        else
-            echo "  Retrying in ${DELAY}s..."
+            echo "ERROR: Exhausted ${MAX_RETRIES} retries without advancing or dropping continuation state." >&2
+            echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+            exit 1
         fi
+        echo "  Retrying in ${DELAY}s..."
         sleep "$DELAY"
         continue
     fi
 
-    # Check for error responses (503, 401, etc.)
+    # Check for error responses (503, 401, etc.) or malformed payloads
     is_error=$(echo "$response" | python3 -c "
 import sys, json
 try:
     d = json.load(sys.stdin)
-    print('yes' if 'error' in d and 'success' not in d else 'no')
-except:
+    ok = isinstance(d, dict) and 'batch' in d and 'results' in d and 'has_more' in d['batch'] and not ('error' in d and 'success' not in d)
+    print('no' if ok else 'yes')
+except Exception:
     print('yes')
 " 2>/dev/null)
 
@@ -90,15 +89,11 @@ except:
         echo "ERROR: ${response}"
         consecutive_failures=$((consecutive_failures + 1))
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
-            echo "  Too many consecutive failures, advancing offset..."
-            offset=$((offset + BATCH_SIZE))
-            hash_offset=0
-            recover_hash=""
-            recover_claim_id=""
-            consecutive_failures=0
-        else
-            echo "  Retrying in ${DELAY}s..."
+            echo "ERROR: Exhausted ${MAX_RETRIES} retries without advancing or dropping continuation state." >&2
+            echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+            exit 1
         fi
+        echo "  Retrying in ${DELAY}s..."
         sleep "$DELAY"
         continue
     fi

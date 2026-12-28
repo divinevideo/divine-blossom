@@ -8,7 +8,7 @@
 #
 # To resume from a specific offset: OFFSET=500 ./backfill-vtt-force.sh
 
-URL="https://separately-robust-roughy.edgecompute.app/admin/api/backfill-vtt"
+URL="${URL:-https://separately-robust-roughy.edgecompute.app/admin/api/backfill-vtt}"
 
 # Auth: prefer webhook secret from env, fall back to GCP Secret Manager
 if [[ -z "$WEBHOOK_SECRET" ]]; then
@@ -24,14 +24,15 @@ fi
 AUTH="Authorization: Bearer ${WEBHOOK_SECRET}"
 OFFSET=${OFFSET:-0}
 HASH_OFFSET=${HASH_OFFSET:-0}
-RECOVER_HASH=""
-RECOVER_CLAIM_ID=""
+RECOVER_HASH="${RECOVER_HASH:-}"
+RECOVER_CLAIM_ID="${RECOVER_CLAIM_ID:-}"
 LIMIT=1
 MAX_TRIGGERS=${MAX_TRIGGERS:-10}
+RETRY_DELAY=${RETRY_DELAY:-2}
 TOTAL=0
 BATCH=0
 CONSECUTIVE_ERRORS=0
-MAX_CONSECUTIVE_ERRORS=5
+MAX_CONSECUTIVE_ERRORS=${MAX_CONSECUTIVE_ERRORS:-5}
 
 echo "Starting VTT force re-transcription backfill from offset=$OFFSET hash_offset=$HASH_OFFSET"
 echo "Using force_retranscribe=true (overwrites existing VTTs)"
@@ -49,20 +50,27 @@ while true; do
         "$REQ_URL" \
         2>/dev/null)
 
-    # Check for errors
-    if echo "$RESPONSE" | grep -q '"error":"' 2>/dev/null || [ -z "$RESPONSE" ] || echo "$RESPONSE" | grep -q "Service Unavailable"; then
+    # Check for errors or unparseable payloads without ever advancing past or
+    # discarding pending continuation / recovery state.
+    IS_VALID=$(echo "$RESPONSE" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    ok = isinstance(d, dict) and 'batch' in d and 'results' in d and 'has_more' in d['batch'] and 'triggered' in d['results'] and not ('error' in d and 'success' not in d)
+    print('yes' if ok else 'no')
+except Exception:
+    print('no')
+" 2>/dev/null)
+
+    if [ "$IS_VALID" != "yes" ]; then
         CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
         if [ $CONSECUTIVE_ERRORS -ge $MAX_CONSECUTIVE_ERRORS ]; then
-            echo "Errors at offset=$OFFSET hash_offset=$HASH_OFFSET, skipping ahead"
-            OFFSET=$((OFFSET + LIMIT))
-            HASH_OFFSET=0
-            RECOVER_HASH=""
-            RECOVER_CLAIM_ID=""
-            CONSECUTIVE_ERRORS=0
-        else
-            echo "Error at offset=$OFFSET (attempt $CONSECUTIVE_ERRORS/$MAX_CONSECUTIVE_ERRORS), retrying..."
-            sleep 2
+            echo "ERROR: Exhausted $MAX_CONSECUTIVE_ERRORS retries without advancing or dropping continuation state." >&2
+            echo "Resume with: OFFSET=$OFFSET HASH_OFFSET=$HASH_OFFSET RECOVER_HASH=$RECOVER_HASH RECOVER_CLAIM_ID=$RECOVER_CLAIM_ID" >&2
+            exit 1
         fi
+        echo "Error at offset=$OFFSET hash_offset=$HASH_OFFSET (attempt $CONSECUTIVE_ERRORS/$MAX_CONSECUTIVE_ERRORS), retrying..."
+        sleep "$RETRY_DELAY"
         continue
     fi
 
@@ -77,15 +85,6 @@ while true; do
     NEXT_RECOVER_CLAIM_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_claim_id') or '')" 2>/dev/null)
     ERRORS=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['results']['errors'])" 2>/dev/null)
     RESET=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['results'].get('reset_from_processing',0))" 2>/dev/null)
-
-    if [ -z "$TRIGGERED" ]; then
-        echo "Failed to parse response at offset=$OFFSET hash_offset=$HASH_OFFSET"
-        OFFSET=$((OFFSET + LIMIT))
-        HASH_OFFSET=0
-        RECOVER_HASH=""
-        RECOVER_CLAIM_ID=""
-        continue
-    fi
 
     TOTAL=$((TOTAL + TRIGGERED))
     echo "Batch $BATCH (offset=$OFFSET hash_offset=$HASH_OFFSET): triggered=$TRIGGERED reset=$RESET errors=$ERRORS | total=$TOTAL"

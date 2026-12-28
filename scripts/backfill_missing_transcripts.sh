@@ -26,6 +26,8 @@ Options:
   --limit N               Batch size per request (default: 50)
   --offset N              Starting offset within the selected scope (default: 0)
   --hash-offset N         Starting intra-user hash offset for --scope users (default: 0)
+  --recover-hash SHA256   Pending compensation hash from a prior interrupted batch
+  --recover-claim-id ID   Pending compensation claim ID paired with --recover-hash
   --scope recent|users    Enumerate the recent index or the full user index (default: recent)
   --max-triggers N        Max enqueue operations per API request (default: 10)
   --sleep N               Delay in seconds between batches (default: 2)
@@ -60,6 +62,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --hash-offset)
             HASH_OFFSET="${2:?missing value for --hash-offset}"
+            shift 2
+            ;;
+        --recover-hash)
+            RECOVER_HASH="${2:?missing value for --recover-hash}"
+            shift 2
+            ;;
+        --recover-claim-id)
+            RECOVER_CLAIM_ID="${2:?missing value for --recover-claim-id}"
             shift 2
             ;;
         --scope)
@@ -180,9 +190,16 @@ while true; do
     else
         echo "[$(date '+%H:%M:%S')] Processing scope=$SCOPE offset=$OFFSET..."
     fi
-    response="$(request_backfill "$OFFSET" "$HASH_OFFSET" "$RECOVER_HASH" "$RECOVER_CLAIM_ID")"
+    if ! response="$(request_backfill "$OFFSET" "$HASH_OFFSET" "$RECOVER_HASH" "$RECOVER_CLAIM_ID")"; then
+        echo "ERROR: Backfill request failed. Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
+        exit 1
+    fi
 
-    has_more="$(parse_json_field "$response" "data['batch']['has_more']")"
+    if ! has_more="$(parse_json_field "$response" "data['batch']['has_more']" 2>/dev/null)"; then
+        echo "ERROR: Invalid backfill response: $response" >&2
+        echo "Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
+        exit 1
+    fi
     next_offset="$(parse_json_field "$response" "'' if data['batch']['next_offset'] is None else data['batch']['next_offset']")"
     next_hash_offset="$(parse_json_field "$response" "0 if data['batch'].get('next_hash_offset') is None else data['batch']['next_hash_offset']")"
     next_recover_hash="$(parse_json_field "$response" "data['batch'].get('recover_hash') or ''")"

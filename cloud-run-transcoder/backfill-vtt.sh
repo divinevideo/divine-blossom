@@ -8,10 +8,10 @@ ADMIN_URL="${ADMIN_URL:-https://media.divine.video}"
 BATCH_SIZE="${BATCH_SIZE:-50}"
 COOKIE="${ADMIN_COOKIE:?Set ADMIN_COOKIE to your admin session cookie}"
 
-offset=0
-hash_offset=0
-recover_hash=""
-recover_claim_id=""
+offset="${OFFSET:-0}"
+hash_offset="${HASH_OFFSET:-0}"
+recover_hash="${RECOVER_HASH:-}"
+recover_claim_id="${RECOVER_CLAIM_ID:-}"
 total_triggered=0
 total_complete=0
 total_errors=0
@@ -29,9 +29,9 @@ while true; do
         url+="&recover_hash=${recover_hash}&recover_claim_id=${recover_claim_id}"
     fi
 
-    response=$(curl -s -X POST \
+    response=$(curl -sS -X POST \
         "$url" \
-        -H "Cookie: session=${COOKIE}")
+        -H "Cookie: admin_session=${COOKIE}")
 
     # Parse response
     has_more=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch']['has_more'])" 2>/dev/null)
@@ -44,8 +44,9 @@ while true; do
     next_recover_claim_id=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_claim_id') or '')" 2>/dev/null)
 
     if [[ -z "$has_more" ]]; then
-        echo "ERROR: Failed to parse response:"
-        echo "$response"
+        echo "ERROR: Failed to parse response:" >&2
+        echo "$response" >&2
+        echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
         exit 1
     fi
 

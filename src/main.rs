@@ -6470,44 +6470,6 @@ enum AdminBackfillDispatchOutcome {
     ErrorNeedsCompensationRecovery { claim_id: String },
 }
 
-fn admin_backfill_compensation_needs_recovery(
-    claim_id: &str,
-    pre_claim_observed: Option<(Option<TranscriptStatus>, Option<u64>)>,
-    result: &Result<(StatusUpdateOutcome, BlobMetadata)>,
-) -> bool {
-    match result {
-        Ok((StatusUpdateOutcome::Applied, _)) => false,
-        Ok((_, observed)) => {
-            if observed.transcript_status == Some(TranscriptStatus::Processing)
-                && observed.transcript_dispatch_claim_id.as_deref() == Some(claim_id)
-            {
-                return true;
-            }
-            if observed.transcript_terminal
-                || observed.transcript_status == Some(TranscriptStatus::Processing)
-            {
-                return false;
-            }
-            let is_unchanged_pre_claim_complete = observed.transcript_status
-                == Some(TranscriptStatus::Complete)
-                && pre_claim_observed.is_some_and(|(pre_status, pre_gen)| {
-                    pre_status == Some(TranscriptStatus::Complete)
-                        && pre_gen == observed.transcript_generation
-                });
-            if observed.transcript_status == Some(TranscriptStatus::Complete)
-                && !is_unchanged_pre_claim_complete
-            {
-                return false;
-            }
-            pre_claim_observed.is_some_and(|(pre_status, pre_gen)| {
-                pre_status == observed.transcript_status
-                    && pre_gen == observed.transcript_generation
-            })
-        }
-        Err(_) => true,
-    }
-}
-
 #[derive(Debug, Clone)]
 enum AdminBackfillRecoveryOutcome {
     Recovered(BlobMetadata),
@@ -6537,7 +6499,6 @@ where
 
 fn admin_backfill_claim_and_dispatch_with_io<Preflight, Claim, Dispatch, Compensate>(
     claim_id: &str,
-    pre_claim_observed: Option<(Option<TranscriptStatus>, Option<u64>)>,
     preflight: Preflight,
     claim: Claim,
     dispatch: Dispatch,
@@ -6547,7 +6508,7 @@ where
     Preflight: FnOnce() -> bool,
     Claim: FnOnce() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
     Dispatch: FnOnce() -> Result<()>,
-    Compensate: FnOnce(&str) -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+    Compensate: FnOnce(&str) -> Result<crate::metadata::TranscriptClaimRecoveryResult>,
 {
     if !preflight() {
         return AdminBackfillDispatchOutcome::Error;
@@ -6559,20 +6520,16 @@ where
         {
             match dispatch() {
                 Ok(()) => AdminBackfillDispatchOutcome::Triggered,
-                Err(_) => {
-                    let comp_result = compensate(claim_id);
-                    if admin_backfill_compensation_needs_recovery(
-                        claim_id,
-                        pre_claim_observed,
-                        &comp_result,
-                    ) {
+                Err(_) => match admin_backfill_recover_pending_claim_with_io(|| compensate(claim_id))
+                {
+                    AdminBackfillRecoveryOutcome::Recovered(_)
+                    | AdminBackfillRecoveryOutcome::Erased => AdminBackfillDispatchOutcome::Error,
+                    AdminBackfillRecoveryOutcome::StillPending => {
                         AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
                             claim_id: claim_id.to_string(),
                         }
-                    } else {
-                        AdminBackfillDispatchOutcome::Error
                     }
-                }
+                },
             }
         }
         Ok((StatusUpdateOutcome::DeferredActiveRetryFence { .. }, _)) => {
@@ -10604,11 +10561,9 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             reset_processing,
         });
         blob_update.dispatch_claim_id = Some(claim_id.clone());
-        let pre_claim_observed = Some((metadata.transcript_status, metadata.transcript_generation));
         let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
         match admin_backfill_claim_and_dispatch_with_io(
             &claim_id,
-            pre_claim_observed,
             preflight_authenticated_transcription_dispatch,
             || {
                 let _origin_cap = crate::kv_origin::scope_request_cap(claim_origin_cap);
@@ -10636,11 +10591,10 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     dispatch_requests.get(),
                 );
                 let _comp_cap = crate::kv_origin::scope_request_cap(comp_origin_cap);
-                crate::metadata::compensate_transcript_claim_with_observed(
+                crate::metadata::recover_transcript_claim_authoritatively(
                     hash,
                     TranscriptStatus::Failed,
                     playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
-                    pre_claim_observed,
                 )
             },
         ) {
@@ -20414,7 +20368,6 @@ mod transcoder_origin_tests {
             let mut dispatched = 0usize;
             let outcome = super::admin_backfill_claim_and_dispatch_with_io(
                 claim_id,
-                Some((live_blob.transcript_status, live_blob.transcript_generation)),
                 || true,
                 || {
                     let mut upd =
@@ -20513,7 +20466,6 @@ mod transcoder_origin_tests {
         // Preflight failure never claims or dispatches.
         let out_preflight = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-preflight",
-            None,
             || false,
             || panic!("must not claim Processing when preflight fails"),
             || panic!("must not dispatch when preflight fails"),
@@ -20525,7 +20477,6 @@ mod transcoder_origin_tests {
         let mut cas_err_dispatched = 0usize;
         let out_err = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-err",
-            None,
             || true,
             || Err(crate::error::BlossomError::MetadataError("kv error".into())),
             || {
@@ -20823,7 +20774,6 @@ mod transcoder_origin_tests {
                             std::cell::RefCell::new(serde_json::to_string(&current).unwrap());
                         let out = super::admin_backfill_claim_and_dispatch_with_io(
                             &claim_id,
-                            Some((current.transcript_status, current.transcript_generation)),
                             || true,
                             || {
                                 Ok(
@@ -20965,7 +20915,6 @@ mod transcoder_origin_tests {
             || {
                 super::admin_backfill_claim_and_dispatch_with_io(
                     stranded_claim_id,
-                    Some((Some(TranscriptStatus::Pending), None)),
                     || true,
                     || {
                         let _cap = crate::kv_origin::scope_request_cap(claim_cap);
@@ -21025,41 +20974,42 @@ mod transcoder_origin_tests {
                             now_case_c,
                             claimed.to_string(),
                         );
-                        let (outcome, observed) =
-                            crate::metadata::update_transcript_status_with_io_and_observed(
-                                TranscriptStatus::Failed,
-                                &restore,
-                                &mut || {
-                                    let entry = crate::kv_origin::lookup(&target_hash)
-                                        .map_err(|e| e.to_string())?
-                                        .flatten()
-                                        .unwrap();
-                                    Ok(Some((
+                        crate::metadata::recover_transcript_claim_with_io(
+                            TranscriptStatus::Failed,
+                            &restore,
+                            || {
+                                let entry = crate::kv_origin::lookup(&target_hash)
+                                    .map_err(|e| e.to_string())?
+                                    .flatten()
+                                    .unwrap();
+                                Ok((
+                                    crate::metadata::RecoveryReadSource::Origin,
+                                    Some((
                                         String::from_utf8(entry.body).unwrap(),
                                         entry.generation,
-                                    )))
-                                },
-                                &mut |json, expected_gen, _| {
-                                    let mut state = kv_state.borrow_mut();
-                                    if comp_conflicts_left.get() > 0 {
-                                        // Unrelated concurrent metadata write
-                                        // bumps generation without clearing our
-                                        // Processing claim.
-                                        comp_conflicts_left.set(comp_conflicts_left.get() - 1);
-                                        state.1 += 1;
-                                        return Ok(false);
-                                    }
-                                    if expected_gen != Some(state.1) {
-                                        return Ok(false);
-                                    }
-                                    state.0 = json;
+                                    )),
+                                ))
+                            },
+                            |json, expected_gen, _| {
+                                let mut state = kv_state.borrow_mut();
+                                if comp_conflicts_left.get() > 0 {
+                                    // Unrelated concurrent metadata write
+                                    // bumps generation without clearing our
+                                    // Processing claim.
+                                    comp_conflicts_left.set(comp_conflicts_left.get() - 1);
                                     state.1 += 1;
-                                    Ok(true)
-                                },
-                            )
-                            .map_err(crate::error::BlossomError::MetadataError)?
-                            .unwrap();
-                        Ok((outcome, observed))
+                                    return Ok(false);
+                                }
+                                if expected_gen != Some(state.1) {
+                                    return Ok(false);
+                                }
+                                state.0 = json;
+                                state.1 += 1;
+                                Ok(true)
+                            },
+                            |_| {},
+                        )
+                        .map_err(crate::error::BlossomError::MetadataError)
                     },
                 )
             },
@@ -21267,6 +21217,83 @@ mod transcoder_origin_tests {
                 panic!("completed blob must clear recovery as Recovered, got {other:?}")
             }
         }
+
+        // Case D: Immediate compensation on an expired `Processing(old-claim)`
+        // reclaimed via `reset_processing=true`: if synchronous dispatch fails
+        // and immediate compensation encounters origin 404 with the stale old
+        // `Processing(old-claim)` edge snapshot, immediate compensation MUST
+        // return `ErrorNeedsCompensationRecovery { claim_id: new_claim }`
+        // instead of misinterpreting the stale old Processing record as a newer
+        // supersession and discarding the recovery token.
+        let mut stale_expired_processing = target_blob.clone();
+        stale_expired_processing.transcript_status = Some(TranscriptStatus::Processing);
+        stale_expired_processing.transcript_last_attempt_at =
+            Some("2027-01-15T08:00:00Z".to_string());
+        stale_expired_processing.transcript_dispatch_claim_id =
+            Some("bf-expired-old-claim".to_string());
+        let stale_old_proc_json = serde_json::to_string(&stale_expired_processing).unwrap();
+        let reclaimed_store = std::cell::RefCell::new(stale_old_proc_json.clone());
+        let new_reclaim_id = "bf-reclaimed-new-claim";
+        let reclaim_out = super::admin_backfill_claim_and_dispatch_with_io(
+            new_reclaim_id,
+            || true,
+            || {
+                let mut upd =
+                    super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now_case_c); // > 60s past 1_800_000_000
+                upd.playback_admission = Some(
+                    crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                        force_retranscribe: false,
+                        reset_processing: true,
+                    },
+                );
+                upd.dispatch_claim_id = Some(new_reclaim_id.to_string());
+                Ok(
+                    crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Processing,
+                        &upd,
+                        &mut || Ok(Some((reclaimed_store.borrow().clone(), 20))),
+                        &mut |json, _, _| {
+                            *reclaimed_store.borrow_mut() = json;
+                            Ok(true)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )
+            },
+            || {
+                Err(crate::error::BlossomError::Internal(
+                    "simulated dispatch error after reset_processing reclaim".into(),
+                ))
+            },
+            |claimed| {
+                let restore = super::playback_dispatch_failed_restore_update(
+                    now_case_c,
+                    claimed.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Failed,
+                    &restore,
+                    || {
+                        Ok((
+                            crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
+                            Some((stale_old_proc_json.clone(), 20)),
+                        ))
+                    },
+                    |_, _, _| panic!("stale old Processing snapshot must not write"),
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            },
+        );
+        assert_eq!(
+            reclaim_out,
+            super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                claim_id: new_reclaim_id.to_string(),
+            },
+            "stale pre-claim Processing after reset_processing + origin 404 must preserve recovery token"
+        );
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry
         // the full continuation and recovery state (`hash_offset`,

@@ -2094,8 +2094,14 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
             status.style.color = isError ? '#ff8a80' : '#888';
         }
 
+        let transcriptBackfillCursor = null;
+
         async function backfillPendingTranscripts() {
-            if (!confirm('Queue transcript generation for pending media across all users?')) {
+            const resuming = transcriptBackfillCursor !== null;
+            const confirmMsg = resuming
+                ? `Resume transcript backfill from offset ${transcriptBackfillCursor.offset} (hash ${transcriptBackfillCursor.hashOffset})?`
+                : 'Queue transcript generation for pending media across all users?';
+            if (!confirm(confirmMsg)) {
                 return;
             }
 
@@ -2108,10 +2114,10 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 cooling_down: 0,
                 errors: 0
             };
-            let offset = 0;
-            let hashOffset = 0;
-            let recoverHash = '';
-            let recoverClaimId = '';
+            let offset = resuming ? transcriptBackfillCursor.offset : 0;
+            let hashOffset = resuming ? transcriptBackfillCursor.hashOffset : 0;
+            let recoverHash = resuming ? transcriptBackfillCursor.recoverHash : '';
+            let recoverClaimId = resuming ? transcriptBackfillCursor.recoverClaimId : '';
             let batchCount = 0;
 
             button.disabled = true;
@@ -2154,6 +2160,7 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                     );
 
                     if (!batch.has_more || batch.next_offset === null || batch.next_offset === undefined) {
+                        transcriptBackfillCursor = null;
                         break;
                     }
 
@@ -2164,20 +2171,33 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                             : Number(batch.next_hash_offset);
                     recoverHash = batch.recover_hash || '';
                     recoverClaimId = batch.recover_claim_id || '';
+                    transcriptBackfillCursor = {
+                        offset,
+                        hashOffset,
+                        recoverHash,
+                        recoverClaimId,
+                    };
                     await new Promise(resolve => setTimeout(resolve, 250));
                 }
 
-                if (batchCount >= 250) {
+                if (batchCount >= 250 && transcriptBackfillCursor !== null) {
                     setTranscriptBackfillStatus(
-                        'Transcript backfill paused after 250 batches. Run it again to continue.',
+                        `Transcript backfill paused after 250 batches at offset ${transcriptBackfillCursor.offset} (hash ${transcriptBackfillCursor.hashOffset}). Run it again to continue.`,
                         true
                     );
                 } else {
+                    transcriptBackfillCursor = null;
                     setTranscriptBackfillStatus(
                         `Transcript backfill queued ${totals.triggered} blobs. Processing ${totals.already_processing}, complete ${totals.already_complete}, cooldown ${totals.cooling_down}, errors ${totals.errors}.`
                     );
                 }
             } catch (e) {
+                transcriptBackfillCursor = {
+                    offset,
+                    hashOffset,
+                    recoverHash,
+                    recoverClaimId,
+                };
                 setTranscriptBackfillStatus('', false);
                 showError(e.message);
             } finally {
