@@ -1198,14 +1198,14 @@ fn openai_detached_hard_timeout(config: &Config) -> Duration {
     )
 }
 
-/// Guards edge-supplied subtitle job associations (`job_id`, `dispatch_token`)
-/// and `verify_existing_vtt` on `POST /transcribe` with
-/// `Authorization: Bearer <WEBHOOK_SECRET>`.
+/// Guards edge-supplied subtitle job associations (`job_id`, `dispatch_token`),
+/// explicit language hints (`lang`), and `verify_existing_vtt` on
+/// `POST /transcribe` with `Authorization: Bearer <WEBHOOK_SECRET>`.
 ///
 /// Plain `{hash, owner}` requests (e.g. from `divine-upload-server`) remain
 /// accepted without this header; any request setting trusted job/verification
-/// fields fails closed (503 when `WEBHOOK_SECRET` is unset/blank, 401 when
-/// missing or wrong).
+/// or language-hint fields fails closed (503 when `WEBHOOK_SECRET` is
+/// unset/blank, 401 when missing or wrong).
 fn authorize_transcribe_trusted_fields(
     config: &Config,
     headers: &axum::http::HeaderMap,
@@ -1213,6 +1213,7 @@ fn authorize_transcribe_trusted_fields(
 ) -> std::result::Result<(), Response> {
     if request.job_id.is_none()
         && request.dispatch_token.is_none()
+        && request.lang.is_none()
         && !request.verify_existing_vtt
     {
         return Ok(());
@@ -1543,11 +1544,17 @@ fn spawn_queue_rejection_recovery(
     });
 }
 
-async fn run_detached_transcribe<T, F, Fut>(
+enum DetachedTranscribeOutcome<T> {
+    Completed(Result<T>),
+    StillProcessing,
+}
+
+async fn run_detached_transcribe_with_http_timeout<T, F, Fut>(
     force: bool,
     queue_semaphore: &Arc<Semaphore>,
+    http_wait_timeout: Option<Duration>,
     job: F,
-) -> std::result::Result<Result<T>, Response>
+) -> std::result::Result<DetachedTranscribeOutcome<T>, Response>
 where
     T: Send + 'static,
     F: FnOnce() -> Fut,
@@ -1572,15 +1579,48 @@ where
     };
     let future = job();
     // Detach execution from the caller's HTTP connection lifetime so
-    // fire-and-forget callers (like Fastly `send_async`) closing the socket do
-    // not abort mid-flight transcription, leak GCS locks, or drop
+    // fire-and-forget callers (like Fastly `send_async`) closing the socket—or
+    // synchronous callers hitting `http_wait_timeout`—do not abort mid-flight
+    // transcription, release the GCS lock prematurely, or drop
     // `provider_semaphore` while the local Whisper sidecar is still computing.
-    let result = await_repair(async move {
+    let handle = tokio::spawn(async move {
         let _queue_permit = queue_permit;
         future.await
-    })
-    .await;
-    Ok(result)
+    });
+    match http_wait_timeout {
+        Some(limit) => match tokio::time::timeout(limit, handle).await {
+            Ok(Ok(result)) => Ok(DetachedTranscribeOutcome::Completed(result)),
+            Ok(Err(e)) => Ok(DetachedTranscribeOutcome::Completed(Err(anyhow!(
+                "Transcription task stopped: {}",
+                e
+            )))),
+            Err(_) => Ok(DetachedTranscribeOutcome::StillProcessing),
+        },
+        None => match handle.await {
+            Ok(result) => Ok(DetachedTranscribeOutcome::Completed(result)),
+            Err(e) => Ok(DetachedTranscribeOutcome::Completed(Err(anyhow!(
+                "Transcription task stopped: {}",
+                e
+            )))),
+        },
+    }
+}
+
+#[cfg(test)]
+async fn run_detached_transcribe<T, F, Fut>(
+    force: bool,
+    queue_semaphore: &Arc<Semaphore>,
+    job: F,
+) -> std::result::Result<Result<T>, Response>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    match run_detached_transcribe_with_http_timeout(force, queue_semaphore, None, job).await? {
+        DetachedTranscribeOutcome::Completed(result) => Ok(result),
+        DetachedTranscribeOutcome::StillProcessing => unreachable!("unbounded wait cannot time out"),
+    }
 }
 
 async fn handle_transcribe(
@@ -1593,8 +1633,9 @@ async fn handle_transcribe(
     if let Err(rejection) = authorize_transcode_repair(&state.config, &headers, request.force) {
         return rejection;
     }
-    // Trusted edge-supplied job associations (`job_id`, `dispatch_token`) and
-    // `verify_existing_vtt` require `Authorization: Bearer <WEBHOOK_SECRET>`.
+    // Trusted edge-supplied job associations (`job_id`, `dispatch_token`),
+    // explicit language hints (`lang`), and `verify_existing_vtt` require
+    // `Authorization: Bearer <WEBHOOK_SECRET>`.
     if let Err(rejection) = authorize_transcribe_trusted_fields(&state.config, &headers, &request) {
         return rejection;
     }
@@ -1610,10 +1651,15 @@ async fn handle_transcribe(
         verify_existing_vtt: request.verify_existing_vtt,
     };
     let hash_for_sound = request.hash.to_lowercase();
+    let hash_for_accepted = hash_for_sound.clone();
+    let http_wait_timeout = (!request.force).then(|| {
+        Duration::from_secs(state.config.transcription_request_timeout_secs)
+    });
     let sound_state = state.clone();
-    let result = match run_detached_transcribe(
+    let outcome = match run_detached_transcribe_with_http_timeout(
         request.force,
         detached_transcribe_queue_semaphore(),
+        http_wait_timeout,
         || {
             // Start sound classification only after admission succeeds so shed
             // requests do not launch unbounded background audio downloads.
@@ -1623,7 +1669,7 @@ async fn handle_transcribe(
     )
     .await
     {
-        Ok(result) => result,
+        Ok(outcome) => outcome,
         Err(rejection) => {
             spawn_queue_rejection_recovery(
                 rejection_state,
@@ -1633,9 +1679,21 @@ async fn handle_transcribe(
             return rejection;
         }
     };
-    match result {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(e) => {
+    match outcome {
+        DetachedTranscribeOutcome::Completed(Ok(response)) => {
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        DetachedTranscribeOutcome::StillProcessing => (
+            StatusCode::ACCEPTED,
+            Json(TranscribeResponse {
+                vtt_path: format!("{hash_for_accepted}/vtt/main.vtt"),
+                hash: hash_for_accepted,
+                status: "processing".to_string(),
+                transcript_confidence: None,
+            }),
+        )
+            .into_response(),
+        DetachedTranscribeOutcome::Completed(Err(e)) => {
             error!("Transcribe error: {:#}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3169,13 +3227,21 @@ async fn process_transcribe(
                 ),
                 Ok(false) => unreachable!(),
             };
+            // Cache validation never ran inference or verified `requested_lang`
+            // against the cached VTT, so omit `language` on cache-hit `complete`
+            // webhooks to preserve established transcript language metadata.
+            let cache_webhook_lang = if status == "complete" {
+                None
+            } else {
+                requested_lang.as_deref()
+            };
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
                 status,
                 job_id.as_deref(),
                 dispatch_token.as_deref(),
-                requested_lang.as_deref(),
+                cache_webhook_lang,
                 None,
                 None,
                 None,
@@ -3478,21 +3544,21 @@ async fn process_transcribe(
         "Calling transcription provider",
     );
 
+    // The detached by-hash pipeline owns the GCS transcript lock and must
+    // consume slow successful Whisper inference through `lock_work_deadline`
+    // (600s from lease start) rather than discarding the result at the 90s
+    // HTTP caller timeout. `handle_transcribe` bounds synchronous HTTP callers
+    // independently via `run_detached_transcribe_with_http_timeout` (202
+    // Accepted), while the detached OpenAI HTTP request uses the remaining
+    // lease work budget so permanently stalled sidecar connections still
+    // release the permit cleanly when the work budget expires.
     let may_use_openai_compatible = config_may_use_openai_compatible_provider(&state.config);
-    let provider_caller_deadline = if may_use_openai_compatible {
-        let request_deadline =
-            Instant::now() + Duration::from_secs(state.config.transcription_request_timeout_secs);
-        lock_work_deadline.min(request_deadline)
-    } else {
-        lock_work_deadline
-    };
+    let provider_caller_deadline = lock_work_deadline;
     let detached_openai_timeout = if may_use_openai_compatible {
-        // Hold the HTTP socket and provider_permit open up to the bounded hard
-        // ceiling (`max(request_timeout, TRANSCRIPT_LOCK_WORK_BUDGET_SECS)`) so
-        // slow legitimate local Whisper inference completes without overlapping
-        // queued jobs, while a permanently dead sidecar connection still
-        // releases capacity in bounded time.
-        Some(openai_detached_hard_timeout(&state.config))
+        let remaining_work = lock_work_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1));
+        Some(remaining_work.min(openai_detached_hard_timeout(&state.config)))
     } else {
         Some(Duration::from_secs(
             state.config.transcription_request_timeout_secs,
@@ -3533,17 +3599,10 @@ async fn process_transcribe(
                     hash, lock_error
                 );
             }
-            let (error_code, message) = if Instant::now() >= lock_work_deadline {
-                (
-                    "lock_lease_expired",
-                    "Transcript lock work budget expired during provider inference",
-                )
-            } else {
-                (
-                    "provider_timeout",
-                    "Transcription provider request timed out while local inference remains bounded",
-                )
-            };
+            let (error_code, message) = (
+                "lock_lease_expired",
+                "Transcript lock work budget expired during provider inference",
+            );
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
@@ -9303,6 +9362,18 @@ mod tests {
                 }
             },
             super::TranscodeRequest {
+                lang: Some("zz".to_string()),
+                ..super::TranscodeRequest {
+                    hash: "a".repeat(64),
+                    force: false,
+                    owner: None,
+                    job_id: None,
+                    lang: None,
+                    dispatch_token: None,
+                    verify_existing_vtt: false,
+                }
+            },
+            super::TranscodeRequest {
                 verify_existing_vtt: true,
                 ..super::TranscodeRequest {
                     hash: "a".repeat(64),
@@ -9379,6 +9450,142 @@ mod tests {
         .await;
         assert!(deleted.load(Ordering::SeqCst));
         assert!(notified.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn detached_by_hash_consumes_slow_whisper_after_http_timeout_and_excludes_same_hash() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav_path = dir.path().join("slow.wav");
+        std::fs::write(&wav_path, b"RIFF0000WAVEfmt ").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider_calls_srv = Arc::clone(&provider_calls);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            provider_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            // Complete strictly AFTER the 70ms HTTP caller timeout, well
+            // inside the 5s detached work budget.
+            thread::sleep(Duration::from_millis(220));
+            let body = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nslow whisper succeeded\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut cfg = Config::from_lookup(|_| None);
+        cfg.transcription_provider = "openai".to_string();
+        cfg.transcription_model = "Systran/faster-whisper-base".to_string();
+        cfg.transcription_api_url = Some(format!("http://{addr}/v1/audio/transcriptions"));
+        cfg.transcription_request_timeout_secs = 1;
+        cfg.transcription_max_in_flight = 2;
+
+        let gcs_client = google_cloud_storage::client::Client::new(
+            google_cloud_storage::client::ClientConfig::default().anonymous(),
+        );
+        let media_storage = crate::object_storage::MediaStorage::gcs(
+            gcs_client.clone(),
+            cfg.gcs_bucket.clone(),
+        );
+        let state = Arc::new(crate::AppState {
+            gcs_client,
+            media_storage,
+            config: cfg,
+            provider_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+        });
+
+        let queue_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let publish_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = Arc::new(tokio::sync::Notify::new());
+
+        let state_bg = Arc::clone(&state);
+        let lock_bg = Arc::clone(&lock_held);
+        let publish_bg = Arc::clone(&publish_count);
+        let finished_bg = Arc::clone(&finished);
+        let wav_bg = wav_path.clone();
+
+        let http_outcome = super::run_detached_transcribe_with_http_timeout(
+            false,
+            &queue_sem,
+            Some(Duration::from_millis(70)),
+            move || async move {
+                lock_bg.store(true, Ordering::SeqCst);
+                let permit = state_bg
+                    .provider_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let work_deadline = Instant::now() + Duration::from_secs(5);
+                let remaining = work_deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1));
+                let st2 = Arc::clone(&state_bg);
+                let res = super::run_transcription_with_completion_aware_permit(
+                    permit,
+                    tokio::time::Instant::from_std(work_deadline),
+                    move || async move {
+                        super::transcribe_with_fallback_with_openai_timeout(
+                            &st2,
+                            &wav_bg,
+                            Some("en"),
+                            Some(remaining),
+                        )
+                        .await
+                    },
+                )
+                .await;
+                let (vtt, used) = res
+                    .expect("detached pipeline must consume slow provider result within work budget")
+                    .expect("slow provider must succeed");
+                assert_eq!(used, "openai");
+                assert!(vtt.contains("slow whisper succeeded"));
+                publish_bg.fetch_add(1, Ordering::SeqCst);
+                lock_bg.store(false, Ordering::SeqCst);
+                finished_bg.notify_one();
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await
+        .expect("detached queue must admit job");
+
+        // 1. HTTP caller returns StillProcessing (202 Accepted) promptly at ~70ms.
+        assert!(matches!(
+            http_outcome,
+            super::DetachedTranscribeOutcome::StillProcessing
+        ));
+        // 2. While Whisper is still computing after the HTTP caller timeout,
+        //    the lock is STILL held so a concurrent same-hash request sees
+        //    AlreadyProcessing and cannot start duplicate inference!
+        assert!(
+            lock_held.load(Ordering::SeqCst),
+            "GCS lock must remain held past HTTP timeout until slow Whisper finishes"
+        );
+        assert_eq!(publish_count.load(Ordering::SeqCst), 0);
+
+        // 3. Wait for detached task to finish publishing and release lock + permits.
+        tokio::time::timeout(Duration::from_secs(5), finished.notified())
+            .await
+            .expect("detached pipeline must finish publishing");
+        server.join().unwrap();
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert!(!lock_held.load(Ordering::SeqCst));
+        // Permit release happens right after future finishes; yield once.
+        tokio::task::yield_now().await;
+        assert_eq!(queue_sem.available_permits(), 2);
+        assert_eq!(state.provider_semaphore.available_permits(), 2);
     }
 
     #[test]

@@ -5007,6 +5007,11 @@ pub struct TranscriptMetadataUpdate {
     /// active retry deadline on any status, processing freshness, and mode)
     /// inside every CAS iteration before transitioning to `Processing`.
     pub playback_admission: Option<PlaybackTranscriptAdmissionMode>,
+    /// When set on a non-authoritative `dispatch_failed` compensation write,
+    /// apply ONLY if the live blob is still in `Processing` with this exact
+    /// `transcript_last_attempt_at` timestamp (so a delayed undo can never
+    /// overwrite a concurrent completion, failure, or newer dispatch).
+    pub expected_processing_last_attempt_at: Option<String>,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5032,6 +5037,7 @@ pub(crate) fn is_non_authoritative_transcript_failure(error_code: Option<&str>) 
                 | "lock_lease_expired"
                 | "already_processing"
                 | "cooling_down"
+                | "dispatch_failed"
         )
     )
 }
@@ -5066,6 +5072,17 @@ fn apply_transcript_status_mutation(
     .then_some(metadata.transcript_retry_after)
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
+
+    if let Some(expected_ts) = &update.expected_processing_last_attempt_at {
+        if metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
+            || metadata.transcript_last_attempt_at.as_deref() != Some(expected_ts.as_str())
+        {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+    }
 
     if let Some(mode) = update.playback_admission {
         // Revalidate full playback eligibility against the live blob inside
@@ -5576,6 +5593,24 @@ pub fn get_blob_metadata_authoritative(hash: &str) -> Result<Option<BlobMetadata
         }
         Some(None) => Ok(None),
         None => get_blob_metadata_uncached(hash),
+    }
+}
+
+/// Read a subtitle job record directly from KV origin when origin lookups are
+/// configured, falling back to edge KV when origin is unconfigured. Used by
+/// job-ID polling whenever edge KV returns `None` or an apparently expired
+/// `Processing` record so a lagging edge replica never reports a false 404 or
+/// false timeout for a newly created or already-`Ready` job.
+pub fn get_subtitle_job_authoritative(job_id: &str) -> Result<Option<SubtitleJob>> {
+    let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
+    match crate::kv_origin::lookup(&job_key)? {
+        Some(Some(job_entry)) => {
+            let job: SubtitleJob = serde_json::from_slice(&job_entry.body)
+                .map_err(|e| BlossomError::MetadataError(format!("Failed to parse subtitle job: {}", e)))?;
+            Ok(Some(job))
+        }
+        Some(None) => Ok(None),
+        None => get_subtitle_job(job_id),
     }
 }
 
