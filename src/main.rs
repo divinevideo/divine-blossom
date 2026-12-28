@@ -1923,6 +1923,19 @@ fn preflight_authenticated_transcription_dispatch() -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn preflight_authenticated_transcription_dispatch_edge_first() -> bool {
+    if crate::storage::is_local_mode() {
+        return true;
+    }
+    if !crate::request_bindings::can_read_secret("webhook_secret") {
+        return false;
+    }
+    crate::request_bindings::secret("webhook_secret")
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> ReadableVttReconciliation {
     let now = unix_timestamp_secs();
     let require_verified_replica = crate::storage::derived_media_uses_replicated_storage();
@@ -1930,11 +1943,11 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
         metadata,
         now,
         require_verified_replica,
-        preflight_authenticated_transcription_dispatch,
+        preflight_authenticated_transcription_dispatch_edge_first,
         || {
-            use crate::metadata::update_transcript_status_with_observed;
+            use crate::metadata::update_transcript_status_edge_first_with_observed;
             matches!(
-                update_transcript_status_with_observed(
+                update_transcript_status_edge_first_with_observed(
                     hash,
                     TranscriptStatus::Complete,
                     playback_transcript_observation_update(now),
@@ -1943,19 +1956,23 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
             )
         },
         || {
-            use crate::metadata::update_transcript_status_with_observed;
+            use crate::metadata::update_transcript_status_edge_first_with_observed;
             let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
             blob_update.now_epoch_secs = Some(now);
             blob_update.playback_admission =
                 Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
             blob_update.allow_idle_verification = require_verified_replica;
             blob_update.dispatch_claim_id = Some(next_dispatch_token(0));
-            update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
+            update_transcript_status_edge_first_with_observed(
+                hash,
+                TranscriptStatus::Processing,
+                blob_update,
+            )
         },
         || trigger_on_demand_transcription_with_options(hash, &metadata.owner, None, None, None, true),
         |claim_id| {
-            use crate::metadata::update_transcript_status_with_observed;
-            let _ = update_transcript_status_with_observed(
+            use crate::metadata::update_transcript_status_edge_first_with_observed;
+            let _ = update_transcript_status_edge_first_with_observed(
                 hash,
                 TranscriptStatus::Failed,
                 playback_dispatch_failed_restore_update(now, claim_id.to_string()),
@@ -2494,7 +2511,7 @@ fn serve_transcript_by_hash(
                         now,
                         retry_after_secs,
                         || {
-                            crate::metadata::update_transcript_status_with_observed(
+                            crate::metadata::update_transcript_status_edge_first_with_observed(
                                 hash,
                                 TranscriptStatus::Processing,
                                 blob_update,
@@ -2511,7 +2528,7 @@ fn serve_transcript_by_hash(
                             )
                         },
                         || {
-                            let _ = crate::metadata::update_transcript_status_with_observed(
+                            let _ = crate::metadata::update_transcript_status_edge_first_with_observed(
                                 hash,
                                 TranscriptStatus::Failed,
                                 playback_dispatch_failed_restore_update(now, claim_id),

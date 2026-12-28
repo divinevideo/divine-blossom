@@ -10679,6 +10679,15 @@ mod tests {
         let primary_hits = Arc::new(AtomicUsize::new(0));
         let fallback_hits = Arc::new(AtomicUsize::new(0));
 
+        // Total deadline 1200ms, min_dispatch_budget 400ms (800ms headroom before
+        // Attempt 1 so slow CI runners never miss the initial dispatch). The mock
+        // primary server deterministically waits until just past (deadline - min_budget)
+        // before returning 503, leaving ~380ms > 0 (and >> 10ms retry delay) but
+        // strictly below min_budget so both retry AND fallback are blocked.
+        let min_budget = Duration::from_millis(400);
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let respond_at = (deadline - min_budget) + Duration::from_millis(20);
+
         let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let primary_addr = primary_listener.local_addr().unwrap();
         let primary_hits_srv = Arc::clone(&primary_hits);
@@ -10691,7 +10700,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
-                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(respond_at)).await;
                     let _ = sock
                         .write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
@@ -10748,13 +10757,6 @@ mod tests {
             config,
             provider_semaphore: Arc::new(Semaphore::new(1)),
         });
-        // Total deadline 240ms, min_dispatch_budget 170ms:
-        // - Attempt 1 starts with ~240ms >= 170ms -> allowed.
-        // - Attempt 1 returns 503 after ~90ms, leaving ~150ms > 0 (and > 10ms
-        //   retry delay) but < 170ms min_dispatch_budget -> retry AND fallback
-        //   must BOTH be blocked without sending a second HTTP request.
-        let deadline = Instant::now() + Duration::from_millis(240);
-        let min_budget = Duration::from_millis(170);
         let res = super::transcribe_with_fallback_with_deadline_and_min_budget(
             &state,
             &audio_path,

@@ -5787,6 +5787,19 @@ pub fn update_transcript_status_with_observed(
     update_transcript_status_with_read_mode(hash, status, update, JsonRead::OriginPreferred)
 }
 
+/// Update transcript status using edge-first generation-checked CAS and return
+/// the observed `BlobMetadata`. Used by secret-budget-constrained playback
+/// paths (such as translated `.vtt?lang=...` requests after B2+GCS fallback
+/// reads, which already spend 5 secrets) so admission never fails on the
+/// 6th secret (`kv_origin_read_token`) while still failing closed on conflicts.
+pub fn update_transcript_status_edge_first_with_observed(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+) -> Result<(StatusUpdateOutcome, BlobMetadata)> {
+    update_transcript_status_with_read_mode(hash, status, update, JsonRead::EdgeFirst)
+}
+
 pub fn update_transcript_status(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
