@@ -2488,23 +2488,30 @@ fn subtitle_job_should_redispatch(job: &SubtitleJob, now_epoch_secs: u64) -> boo
 
 /// CAS-aware wrapper around [`apply_transcript_webhook_to_subtitle_job`].
 ///
-/// For non-authoritative failures (`transcription_queue_full`, `lock_failed`),
-/// any KV CAS conflict means another writer concurrently transitioned the
-/// subtitle job (e.g. completed it to `Ready` or redispatched a fresh
-/// `Processing` attempt). Abort immediately instead of overwriting the newer
-/// attempt. Authoritative `Complete` / `Failed` webhooks retry CAS normally.
+/// For non-authoritative failures (`transcription_queue_full`, `lock_failed`,
+/// `lock_lease_expired`):
+/// - When the persisted job carries a `dispatch_token`, CAS reloads revalidate
+///   `(status == Processing, job_id, dispatch_token, last_webhook_generation)`.
+///   A concurrent `processing` update for the **same** active dispatch token
+///   retries and applies the refund cleanly, while a concurrent `Ready` commit
+///   or superseding redispatch (different token) aborts.
+/// - For legacy tokenless jobs (`dispatch_token == None`), any CAS conflict
+///   aborts to avoid overwriting an untokened concurrent transition.
+/// Authoritative `Complete` / `Failed` webhooks retry CAS normally.
 fn apply_transcript_webhook_to_subtitle_job_cas(
     job: &mut SubtitleJob,
     sha256: &str,
     parsed: &ParsedTranscriptStatusWebhook,
-    seen_attempt: &mut bool,
+    seen_tokenless_attempt: &mut bool,
 ) -> Option<String> {
     let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
         && crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref());
-    if is_non_authoritative && *seen_attempt {
-        return None;
+    if is_non_authoritative && job.dispatch_token.is_none() {
+        if *seen_tokenless_attempt {
+            return None;
+        }
+        *seen_tokenless_attempt = true;
     }
-    *seen_attempt = true;
     apply_transcript_webhook_to_subtitle_job(job, sha256, parsed).then(|| job.job_id.clone())
 }
 
@@ -2601,6 +2608,7 @@ fn apply_transcript_webhook_to_subtitle_job(
                 job,
                 parsed.error_code.clone(),
                 parsed.error_message.clone(),
+                parsed.retry_after_epoch_secs,
             );
             job.dispatch_token = None;
         }
@@ -2620,6 +2628,7 @@ fn apply_subtitle_job_failure(
     job: &mut SubtitleJob,
     error_code: Option<String>,
     error_message: Option<String>,
+    retry_after_epoch_secs: Option<u64>,
 ) {
     let non_authoritative =
         crate::metadata::is_non_authoritative_transcript_failure(error_code.as_deref());
@@ -2631,9 +2640,16 @@ fn apply_subtitle_job_failure(
     if non_authoritative {
         // Refund the dispatch increment so capacity backpressure and pre-lock /
         // lease-expiry non-owner failures do not burn the job's inference-attempt
-        // budget or strand it in the poison queue.
+        // budget or strand it in the poison queue. Honor any worker-supplied
+        // retry_after (e.g. remaining preserved GCS lock lease) so retries do
+        // not prematurely claim a doomed Processing job while fenced.
         job.attempt_count = job.attempt_count.saturating_sub(1);
-        job.next_retry_at_unix = Some(unix_timestamp_secs() + 5);
+        let min_retry_at = unix_timestamp_secs() + 5;
+        job.next_retry_at_unix = Some(
+            retry_after_epoch_secs
+                .map(|ts| ts.max(min_retry_at))
+                .unwrap_or(min_retry_at),
+        );
         return;
     }
 
@@ -2648,7 +2664,12 @@ fn apply_subtitle_job_failure(
         job.next_retry_at_unix = None;
     } else {
         let delay = subtitle_backoff_seconds(job.attempt_count);
-        job.next_retry_at_unix = Some(unix_timestamp_secs() + delay);
+        let default_retry_at = unix_timestamp_secs() + delay;
+        job.next_retry_at_unix = Some(
+            retry_after_epoch_secs
+                .map(|ts| ts.max(default_retry_at))
+                .unwrap_or(default_retry_at),
+        );
     }
 }
 
@@ -2690,6 +2711,7 @@ fn record_subtitle_job_dispatch_failure_step(
         job,
         Some("dispatch_failed".to_string()),
         Some(error_message.to_string()),
+        None,
     );
     job.dispatch_token = None;
     Some(job.clone())
@@ -11917,6 +11939,7 @@ mod transcoder_origin_tests {
                 &mut job,
                 Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE.to_string()),
                 Some("transcription queue full".to_string()),
+                None,
             );
             assert_eq!(job.status, SubtitleJobStatus::Failed);
             assert_eq!(job.attempt_count, 0);
@@ -12198,6 +12221,53 @@ mod transcoder_origin_tests {
                 );
                 assert_eq!(write_attempts, 0);
             }
+
+            // Case 2c: Same-token CAS conflict (e.g. delayed `processing` callback
+            // updated updated_at on the SAME active dispatch_token between read
+            // gen 1 and conditional write). Reload still carries the matching
+            // active dispatch_token, so CAS retries and commits the refund!
+            let mut same_token_updated = initial_processing.clone();
+            same_token_updated.updated_at = "2026-12-28T00:00:02Z".to_string();
+            let mut reads = vec![
+                Some((serde_json::to_string(&initial_processing).unwrap(), 1u64)),
+                Some((serde_json::to_string(&same_token_updated).unwrap(), 2u64)),
+            ]
+            .into_iter();
+            let mut attempts = 0usize;
+            let mut committed: Option<SubtitleJob> = None;
+            let mut seen_tokenless = false;
+            let updated = crate::metadata::update_subtitle_job_with_io(
+                |job| {
+                    super::apply_transcript_webhook_to_subtitle_job_cas(
+                        job,
+                        &hash,
+                        &webhook,
+                        &mut seen_tokenless,
+                    )
+                },
+                &mut || Ok(reads.next().flatten()),
+                &mut |json, generation, _| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        assert_eq!(generation, Some(1));
+                        return Ok(false);
+                    }
+                    assert_eq!(generation, Some(2));
+                    committed = Some(serde_json::from_str(&json).unwrap());
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                updated.as_deref(),
+                Some("sub_cas"),
+                "{error_code} must retry and apply refund on same-token CAS conflict"
+            );
+            assert_eq!(attempts, 2);
+            let committed = committed.expect("same-token conflict must commit refund on retry");
+            assert_eq!(committed.status, SubtitleJobStatus::Failed);
+            assert_eq!(committed.attempt_count, 0);
+            assert_eq!(committed.dispatch_token, None);
         }
 
         // Case 3: Authoritative Complete still retries CAS after a conflict and commits Ready.
@@ -12569,6 +12639,75 @@ mod transcoder_origin_tests {
             &unversioned_failed
         ));
         assert_eq!(legacy_ready.status, SubtitleJobStatus::Ready);
+    }
+
+    #[test]
+    fn subtitle_job_honors_preserved_lock_retry_after_and_blocks_premature_redispatch() {
+        let hash = "f".repeat(64);
+        let now = super::unix_timestamp_secs();
+        let preserved_lease_end = now + 185; // 180s remaining lock lease + 5s buffer
+
+        let mut job = SubtitleJob {
+            job_id: "sub_preserved".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_preserved".to_string()),
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        let lease_expired_webhook = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: Some("sub_preserved".to_string()),
+            dispatch_token: Some("disp_preserved".to_string()),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            retry_after_epoch_secs: Some(preserved_lease_end),
+            error_code: Some("lock_lease_expired".to_string()),
+            error_message: Some("publication budget expired".to_string()),
+            terminal: false,
+            generation: Some(200),
+            malformed_generation: false,
+        };
+
+        assert!(apply_transcript_webhook_to_subtitle_job(
+            &mut job,
+            &hash,
+            &lease_expired_webhook
+        ));
+        assert_eq!(job.status, SubtitleJobStatus::Failed);
+        assert_eq!(job.attempt_count, 0);
+        assert!(
+            job.next_retry_at_unix.unwrap() >= preserved_lease_end,
+            "next_retry_at_unix must honor worker-supplied remaining preserved lease"
+        );
+
+        // Premature retries during the preserved 180s lock window (e.g. +5s, +179s)
+        // must NOT claim a doomed Processing job that the worker would reject with
+        // already_processing.
+        assert!(!subtitle_job_should_redispatch(&job, now + 5));
+        assert!(!subtitle_job_should_redispatch(
+            &job,
+            preserved_lease_end - 1
+        ));
+        // Once the preserved lock has expired, redispatch is permitted.
+        assert!(subtitle_job_should_redispatch(
+            &job,
+            job.next_retry_at_unix.unwrap()
+        ));
     }
 
     #[test]

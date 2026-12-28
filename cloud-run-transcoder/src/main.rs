@@ -2595,10 +2595,20 @@ impl std::fmt::Display for AmbiguousPublishLeaseExpired {
 impl std::error::Error for AmbiguousPublishLeaseExpired {}
 
 fn should_release_transcript_lock_after_publish(result: &Result<TranscribeResponse>) -> bool {
-    !result
-        .as_ref()
-        .err()
-        .is_some_and(|err| err.downcast_ref::<AmbiguousPublishLeaseExpired>().is_some())
+    !result.as_ref().err().is_some_and(|err| {
+        err.downcast_ref::<AmbiguousPublishLeaseExpired>().is_some()
+            || object_storage::is_ambiguous_media_write(err)
+    })
+}
+
+/// Retry delay (in seconds) covering the remaining preserved 900s lock lease
+/// plus a 5-second buffer so the next edge retry lands strictly after the
+/// preserved lock becomes reclaimable.
+fn preserved_lock_retry_after_secs(lease_started_at: Instant, now: Instant) -> u64 {
+    let elapsed = now.saturating_duration_since(lease_started_at).as_secs();
+    TRANSCRIPT_LOCK_LEASE_SECS
+        .saturating_sub(elapsed)
+        .saturating_add(5)
 }
 
 #[derive(Debug)]
@@ -2758,12 +2768,19 @@ async fn process_transcribe(
     match cached {
         Ok(false) => {}
         result => {
-            if matches!(result, Err(LeaseBoundedPublishError::LeaseExpired(_))) {
-                // Preserve lock exclusion for the remaining lease window (180s >
-                // CONTROL_TIMEOUT) so any ambiguous in-flight backup PUT settles
-                // before another worker can reclaim the lock.
+            let preserve_lock = match &result {
+                Err(LeaseBoundedPublishError::LeaseExpired(_)) => true,
+                Err(LeaseBoundedPublishError::Storage(error)) => {
+                    object_storage::is_ambiguous_media_write(error)
+                }
+                Ok(_) => false,
+            };
+            if preserve_lock {
+                // Preserve lock exclusion for the remaining lease window so any
+                // ambiguous in-flight backup PUT settles before another worker
+                // can reclaim the lock.
                 warn!(
-                    "Preserving transcript cache lock for {} after backup-repair lease timeout",
+                    "Preserving transcript cache lock for {} after ambiguous backup-repair failure",
                     hash
                 );
             } else if let Err(error) = delete_transcript_lock(
@@ -2775,18 +2792,20 @@ async fn process_transcribe(
             {
                 warn!("Failed to release transcript cache lock: {error:#}");
             }
+            let retry_after_for_preserved =
+                preserved_lock_retry_after_secs(transcript_lock.lease_started_at, Instant::now());
             let (status, error_code, retry_after, error_message) = match &result {
                 Ok(true) => ("complete", None, None, None),
                 Err(LeaseBoundedPublishError::LeaseExpired(message)) => (
                     "failed",
                     Some("lock_lease_expired"),
-                    Some(5),
+                    Some(retry_after_for_preserved),
                     Some(message.clone()),
                 ),
                 Err(LeaseBoundedPublishError::Storage(error)) => (
                     "failed",
                     Some("cache_validation_failed"),
-                    None,
+                    preserve_lock.then_some(retry_after_for_preserved),
                     Some(format!("Transcript cache validation failed: {error:#}")),
                 ),
                 Ok(false) => unreachable!(),
@@ -2894,7 +2913,7 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
-            Some(lock_publish_deadline),
+            Some(transcript_lock.lease_started_at),
         )
         .await;
         if should_release_transcript_lock_after_publish(&result) {
@@ -3004,7 +3023,7 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
-            Some(lock_publish_deadline),
+            Some(transcript_lock.lease_started_at),
         )
         .await;
         if should_release_transcript_lock_after_publish(&result) {
@@ -3422,7 +3441,7 @@ async fn process_transcribe(
         parsed_vtt,
         &vtt_path,
         attempt_generation,
-        Some(lock_publish_deadline),
+        Some(transcript_lock.lease_started_at),
     )
     .await;
     if should_release_transcript_lock_after_publish(&result) {
@@ -5712,8 +5731,10 @@ async fn finalize_transcript(
     parsed_vtt: ParsedVtt,
     vtt_path: &str,
     attempt_generation: u64,
-    publish_deadline: Option<Instant>,
+    lease_started_at: Option<Instant>,
 ) -> Result<TranscribeResponse> {
+    let publish_deadline =
+        lease_started_at.map(|started| started + Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS));
     if let Err(err) = run_within_lock_publish_budget(
         publish_deadline,
         "VTT upload and backup verification",
@@ -5721,16 +5742,20 @@ async fn finalize_transcript(
     )
     .await
     {
+        let preserved_retry_after =
+            lease_started_at.map(|started| preserved_lock_retry_after_secs(started, Instant::now()));
         let (error_code, retry_after, error_message, return_err) = match err {
             LeaseBoundedPublishError::LeaseExpired(message) => (
                 "lock_lease_expired",
-                Some(5),
+                Some(preserved_retry_after.unwrap_or(TRANSCRIPT_LOCK_LEASE_SECS)),
                 message.clone(),
                 anyhow::Error::new(AmbiguousPublishLeaseExpired(message)),
             ),
             LeaseBoundedPublishError::Storage(e) => {
-                let message = e.to_string();
-                ("upload_failed", None, message, e)
+                let message = format!("{e:#}");
+                let retry_after = object_storage::is_ambiguous_media_write(&e)
+                    .then(|| preserved_retry_after.unwrap_or(TRANSCRIPT_LOCK_LEASE_SECS));
+                ("upload_failed", retry_after, message, e)
             }
         };
         send_transcript_status_webhook(
@@ -8083,7 +8108,7 @@ mod tests {
                 &hash,
                 super::TRANSCRIPT_LOCK_LEASE_SECS,
                 1_800_000_000 + super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS + 1,
-                move |state, if_gen| {
+                move |_state, if_gen| {
                     let store = Arc::clone(&store_w);
                     let path = path.clone();
                     async move {
@@ -8189,6 +8214,131 @@ mod tests {
         assert_eq!(
             committed_vtts.lock().unwrap().last().copied(),
             Some("worker_b_authoritative_vtt")
+        );
+
+        // 3. Inner storage-level AmbiguousMediaWrite timeout fires BEFORE the
+        //    outer 720s publication deadline expires, while the remote PUT
+        //    survives cancellation. The typed AmbiguousMediaWrite marker must
+        //    survive anyhow context wrapping, preserve the lock, advertise a
+        //    retry_after covering the remaining 900s lease, and fence out a
+        //    competing worker during the remaining lease window.
+        let inner_started = Instant::now();
+        let inner_retry = super::preserved_lock_retry_after_secs(
+            inner_started,
+            inner_started + Duration::from_secs(130),
+        );
+        assert!(
+            inner_retry >= super::TRANSCRIPT_LOCK_LEASE_SECS - 130 + 5,
+            "retry_after must cover remaining preserved lease, got {inner_retry}s"
+        );
+        let outer_retry = super::preserved_lock_retry_after_secs(
+            inner_started,
+            inner_started + Duration::from_secs(super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS),
+        );
+        assert!(
+            outer_retry >= super::TRANSCRIPT_LOCK_LEASE_SECS - super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS + 5,
+            "outer-timeout retry_after must cover remaining 180s lease, got {outer_retry}s"
+        );
+
+        let inner_store: Arc<Mutex<Option<(super::TranscriptLockState, i64)>>> = Arc::new(
+            Mutex::new(Some((
+                super::TranscriptLockState {
+                    status: super::TranscriptLockStatus::Processing,
+                    started_at_epoch_secs: 1_800_000_000,
+                    cooldown_until_epoch_secs: None,
+                    error_code: None,
+                },
+                10,
+            ))),
+        );
+        let inner_remote_commits: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let commits_for_remote = Arc::clone(&inner_remote_commits);
+        let remote_handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let remote_slot_clone = Arc::clone(&remote_handle_slot);
+
+        // Outer deadline is generously unexpired (60s), while the inner storage
+        // client times out after 20ms with AmbiguousMediaWrite.
+        use anyhow::Context as _;
+        let inner_err = super::run_within_lock_publish_budget(
+            Some(Instant::now() + Duration::from_secs(60)),
+            "VTT upload and backup verification",
+            async move {
+                let remote = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    commits_for_remote
+                        .lock()
+                        .unwrap()
+                        .push("inner_timeout_surviving_remote_put");
+                });
+                *remote_slot_clone.lock().unwrap() = Some(remote);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<(), _>(anyhow::Error::new(
+                    crate::object_storage::AmbiguousMediaWrite(
+                        "B2 media headers timed out; write outcome may be unconfirmed".into(),
+                    ),
+                ))
+                .with_context(|| "Failed to store transcript eeee/vtt/main.vtt")
+            },
+        )
+        .await
+        .expect_err("inner storage timeout must fail");
+        let storage_err = match inner_err {
+            super::LeaseBoundedPublishError::Storage(e) => e,
+            super::LeaseBoundedPublishError::LeaseExpired(m) => {
+                panic!("expected inner Storage error before outer deadline, got LeaseExpired: {m}")
+            }
+        };
+        assert!(
+            crate::object_storage::is_ambiguous_media_write(&storage_err),
+            "AmbiguousMediaWrite must survive .with_context() wrapping"
+        );
+        assert!(
+            !super::should_release_transcript_lock_after_publish(&Err(storage_err)),
+            "inner storage AmbiguousMediaWrite must preserve the transcript lock"
+        );
+        // Competing worker attempting acquisition at t = 130s (< 900s) is fenced out.
+        let fenced_inner = {
+            let store_w = Arc::clone(&inner_store);
+            let store_f = Arc::clone(&inner_store);
+            let path = lock_path.clone();
+            super::acquire_transcript_lock_with_io(
+                &hash,
+                super::TRANSCRIPT_LOCK_LEASE_SECS,
+                1_800_000_130,
+                move |_, if_gen| {
+                    let store = Arc::clone(&store_w);
+                    let path = path.clone();
+                    async move {
+                        let guard = store.lock().unwrap();
+                        if if_gen == Some(0) && guard.is_some() {
+                            return Err(anyhow::anyhow!("GCS 412"));
+                        }
+                        Ok(super::TranscriptLockHandle {
+                            path,
+                            generation: 11,
+                            lease_started_at: Instant::now(),
+                        })
+                    }
+                },
+                move || {
+                    let store = Arc::clone(&store_f);
+                    async move { Ok(store.lock().unwrap().clone()) }
+                },
+                |_| async { panic!("must not delete preserved lock before lease expiry") },
+            )
+            .await
+            .unwrap()
+        };
+        assert!(matches!(
+            fenced_inner,
+            Err(super::TranscriptLockAction::AlreadyProcessing)
+        ));
+        // Surviving remote PUT finishes settling cleanly while Worker B is fenced out.
+        remote_handle_slot.lock().unwrap().take().unwrap().await.unwrap();
+        assert_eq!(
+            *inner_remote_commits.lock().unwrap(),
+            vec!["inner_timeout_surviving_remote_put"]
         );
     }
 
@@ -10100,7 +10250,7 @@ async fn upload_transcript_to_storage(
             None,
         )
         .await
-        .map_err(|error| anyhow!("Failed to store transcript {key}: {error:#}"))?;
+        .with_context(|| format!("Failed to store transcript {key}"))?;
     info!("Uploaded transcript {}", key);
     Ok(())
 }

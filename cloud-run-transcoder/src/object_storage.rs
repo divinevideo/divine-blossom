@@ -33,6 +33,25 @@ pub(crate) const REQUIRED_HLS_FILES: [&str; 5] = [
 ];
 pub(crate) const OPTIONAL_HLS_FILES: [&str; 2] = ["stream_720p.mp4", "stream_480p.mp4"];
 
+/// Typed marker for a storage write whose remote commit outcome is unconfirmed
+/// (e.g. client timeout, post-dispatch transport failure, or server 408/5xx).
+/// Callers holding a lease must preserve exclusion until the lease expires
+/// rather than releasing the lock while the remote PUT may still settle.
+#[derive(Debug)]
+pub struct AmbiguousMediaWrite(pub String);
+
+impl std::fmt::Display for AmbiguousMediaWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousMediaWrite {}
+
+pub fn is_ambiguous_media_write(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<AmbiguousMediaWrite>())
+}
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const B2_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1369,8 +1388,24 @@ impl MediaStorage {
                     ),
                 )
                 .await
-                .context("GCS media write deadline; outcome unconfirmed")?;
-                let object = result.map_err(|_| anyhow!("GCS media write failed"))?;
+                .map_err(|_| {
+                    anyhow::Error::new(AmbiguousMediaWrite(
+                        "GCS media write deadline; outcome unconfirmed".into(),
+                    ))
+                })?;
+                let object = result.map_err(|err| {
+                    if matches!(
+                        err,
+                        google_cloud_storage::http::Error::Response(ref resp)
+                            if write_rejected(resp.code)
+                    ) {
+                        anyhow!("GCS media write failed")
+                    } else {
+                        anyhow::Error::new(AmbiguousMediaWrite(
+                            "GCS media write failed; outcome unconfirmed".into(),
+                        ))
+                    }
+                })?;
                 from_gcs(bucket, key, object)?.reference
             }
             Backend::B2 { .. } => {
@@ -1387,6 +1422,12 @@ impl MediaStorage {
                     custom: &custom,
                 })?;
                 let response = send_b2_request(request).await?;
+                if !response.status().is_success() && !write_rejected(response.status().as_u16()) {
+                    return Err(anyhow::Error::new(AmbiguousMediaWrite(format!(
+                        "B2 media storage returned HTTP {}; write outcome may be unconfirmed",
+                        response.status().as_u16()
+                    ))));
+                }
                 successful(response.status())?;
                 let (_, bucket) = self.provider_bucket();
                 ObjectRef {
@@ -1618,11 +1659,15 @@ async fn send_b2_request_classified(
         Ok(Err(error)) if error.is_connect() => Err(B2SendError::Connect(anyhow!(
             "B2 media connection failed before request dispatch"
         ))),
-        Ok(Err(_)) => Err(B2SendError::Transport(anyhow!(
-            "B2 media transport failed; write outcome may be unconfirmed"
+        Ok(Err(_)) => Err(B2SendError::Transport(anyhow::Error::new(
+            AmbiguousMediaWrite(
+                "B2 media transport failed; write outcome may be unconfirmed".into(),
+            ),
         ))),
-        Err(_) => Err(B2SendError::Timeout(anyhow!(
-            "B2 media headers timed out; write outcome may be unconfirmed"
+        Err(_) => Err(B2SendError::Timeout(anyhow::Error::new(
+            AmbiguousMediaWrite(
+                "B2 media headers timed out; write outcome may be unconfirmed".into(),
+            ),
         ))),
     }
 }
