@@ -156,7 +156,10 @@ Policy writes first persist a distinct per-attempt intent in
 `b2-cdn-purge:v1:{hash}:{attempt}`. Prepared intents survive an interrupted
 mutation; committed intents survive failed eviction. Prepared or foreign records
 are not automatically cleared. A checked purge must succeed before a committed
-intent can be marked cleared, and a receipt is bound to its exact attempt.
+intent can be marked cleared, and a receipt is bound to its exact attempt. Once
+cleared, the intent is archived under `b2-cdn-cleared:v1:{hash}:{attempt}` and
+removed from `b2-cdn-purge:v1:` so durable cleared evidence does not accumulate
+inside the active drain scan prefix.
 Missing records do not imply acknowledgement. Every URL and service-key request
 in both rounds must return2xx. A URL404 does not establish that a retained host
 is unbound or that eviction happened, even when all service-key requests succeed.

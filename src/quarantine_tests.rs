@@ -782,7 +782,20 @@ fn bunny_pilot_age_gate_eviction_retries() {
         }
         assert_eq!(intent_state(), "committed");
     }
-    assert_eq!(intent_state(), "cleared");
+    assert!(matches!(
+        store.lookup(key),
+        Err(fastly::kv_store::KVStoreError::ItemNotFound)
+    ));
+    let archived_key = key.replacen("b2-cdn-purge:v1:", "b2-cdn-cleared:v1:", 1);
+    let archived: serde_json::Value = serde_json::from_str(
+        &store
+            .lookup(&archived_key)
+            .unwrap()
+            .take_body()
+            .into_string(),
+    )
+    .unwrap();
+    assert_eq!(archived["state"], "cleared");
 
     meter("unrelated");
     // Unenrolled hashes must not acquire or interfere with shared mirror gates.
@@ -855,7 +868,20 @@ fn bunny_legacy_canonical_fallback() {
             1,
             "the other valid purge credential must finish both rounds"
         );
-        assert_eq!(state(), "cleared");
+        assert!(matches!(
+            store.lookup(&records.keys()[0]),
+            Err(fastly::kv_store::KVStoreError::ItemNotFound)
+        ));
+        let archived_key = records.keys()[0].replacen("b2-cdn-purge:v1:", "b2-cdn-cleared:v1:", 1);
+        let archived: serde_json::Value = serde_json::from_str(
+            &store
+                .lookup(&archived_key)
+                .unwrap()
+                .take_body()
+                .into_string(),
+        )
+        .unwrap();
+        assert_eq!(archived["state"], "cleared");
         assert!(matches!(
             store.lookup(&format!("canonical-purge-priority:v1:{hash}")),
             Err(fastly::kv_store::KVStoreError::ItemNotFound)
@@ -1724,5 +1750,18 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
     assert_eq!(second_body["result"], 1);
     assert_eq!(second_body["errors"], 0);
     assert_eq!(second_body["pending"], 0);
-    assert_eq!(intent_state(), "cleared");
+    assert!(matches!(
+        store.lookup(key),
+        Err(fastly::kv_store::KVStoreError::ItemNotFound)
+    ));
+    let archived_key = key.replacen("b2-cdn-purge:v1:", "b2-cdn-cleared:v1:", 1);
+    let archived: serde_json::Value = serde_json::from_str(
+        &store
+            .lookup(&archived_key)
+            .unwrap()
+            .take_body()
+            .into_string(),
+    )
+    .unwrap();
+    assert_eq!(archived["state"], "cleared");
 }
