@@ -1039,6 +1039,112 @@ async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_p
         "failed lock deletion must advertise remaining lease as retry_after fence, got: {:?}",
         del_fail_status
     );
+
+    // 4. Consistent remaining-lease fencing across semaphore exhaustion,
+    //    cache validation failure, and provider failure (both failed DELETE
+    //    and failed cooldown replacement): whenever lock cleanup cannot be
+    //    confirmed, `release_transcript_lock_or_lease_fence` / cache validation /
+    //    exhausted-provider cooldown replacement advertises >= remaining lease.
+    let fence_fail_storage = StorageDouble::new().await;
+    let fence_fail_lock = acquire_transcript_lock(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for cleanup-failure fence tests");
+    fence_fail_storage
+        .objects
+        .lock()
+        .await
+        .insert("__fail_lock_delete".into(), (vec![], 1));
+
+    // 4a. Semaphore exhaustion (base_retry_after = Some(5)) upgrades to >= remaining lease.
+    let sem_retry = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        &fence_fail_lock,
+        Some(5),
+        "provider semaphore lease expiry",
+    )
+    .await;
+    assert!(
+        sem_retry.is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock DELETE after semaphore exhaustion must fence for remaining lease, got: {sem_retry:?}"
+    );
+
+    // 4b. Non-retryable provider failure (base_retry_after = None) upgrades to >= remaining lease.
+    let prov_retry = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &hash,
+        &fence_fail_lock,
+        None,
+        "provider failure",
+    )
+    .await;
+    assert!(
+        prov_retry.is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "failed lock DELETE after provider failure must fence for remaining lease, got: {prov_retry:?}"
+    );
+
+    // 4c. Cache validation failure (non-ambiguous 403 on VTT stat) with failed
+    //     lock DELETE advertises `cache_validation_failed` with >= remaining lease.
+    let cache_origin = object_storage::tests::Origin::start().await;
+    cache_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+    let (cache_state, mut cache_rx, cache_hook_task) =
+        review360_status_state(&fence_fail_storage, cache_origin.store()).await;
+    // Remove previous lock so process_transcribe can acquire its own lock, then
+    // keep __fail_lock_delete armed so cleanup fails after 403 cache validation!
+    fence_fail_storage.objects.lock().await.remove(&lock_key);
+    let mut cache_req = transcribe_request();
+    cache_req.job_id = None;
+    cache_req.dispatch_token = None;
+    assert!(process_transcribe(cache_state, cache_req).await.is_err());
+    cache_hook_task.abort();
+    assert!(
+        fence_fail_storage.objects.lock().await.contains_key(&lock_key),
+        "lock must survive failed DELETE on cache_validation_failed"
+    );
+    let cache_status = cache_rx.try_recv().unwrap();
+    assert_eq!(cache_status["status"], "failed");
+    assert_eq!(cache_status["error_code"], "cache_validation_failed");
+    assert!(
+        cache_status["retry_after"]
+            .as_u64()
+            .is_some_and(|s| s >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "cache_validation_failed with failed lock DELETE must fence for remaining lease, got: {:?}",
+        cache_status
+    );
+
+    // 4d. When lock DELETE succeeds, normal short retry_after (Some(5) / None) is preserved.
+    fence_fail_storage
+        .objects
+        .lock()
+        .await
+        .remove("__fail_lock_delete");
+    let clean_lock = acquire_transcript_lock(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &"b".repeat(64),
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire clean lock");
+    let clean_sem = release_transcript_lock_or_lease_fence(
+        &fence_fail_storage.state.gcs_client,
+        &fence_fail_storage.state.config.gcs_bucket,
+        &"b".repeat(64),
+        &clean_lock,
+        Some(5),
+        "clean semaphore expiry",
+    )
+    .await;
+    assert_eq!(clean_sem, Some(5));
 }
 
 #[tokio::test]

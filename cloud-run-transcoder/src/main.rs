@@ -622,6 +622,17 @@ struct ProviderFailure {
     kind: ProviderFailureKind,
 }
 
+impl ProviderFailure {
+    fn work_budget_exhausted(message: impl Into<String>) -> Self {
+        Self {
+            status_code: None,
+            retry_after: None,
+            body: message.into(),
+            kind: ProviderFailureKind::WorkBudgetExhausted,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ProviderError {
     failure: ProviderFailure,
@@ -3382,6 +3393,7 @@ async fn process_transcribe(
                 }
                 Ok(_) => false,
             };
+            let mut lock_survived = preserve_lock;
             if preserve_lock {
                 // Preserve lock exclusion for the remaining lease window so any
                 // ambiguous in-flight backup PUT settles before another worker
@@ -3398,6 +3410,7 @@ async fn process_transcribe(
             .await
             {
                 warn!("Failed to release transcript cache lock: {error:#}");
+                lock_survived = true;
             }
             let retry_after_for_preserved =
                 preserved_lock_retry_after_secs(transcript_lock.lease_started_at, Instant::now());
@@ -3412,7 +3425,7 @@ async fn process_transcribe(
                 Err(LeaseBoundedPublishError::Storage(error)) => (
                     "failed",
                     Some("cache_validation_failed"),
-                    preserve_lock.then_some(retry_after_for_preserved),
+                    lock_survived.then_some(retry_after_for_preserved),
                     Some(format!("Transcript cache validation failed: {error:#}")),
                 ),
                 Ok(false) => unreachable!(),
@@ -3596,18 +3609,15 @@ async fn process_transcribe(
                 Some(1),
             );
         }
-        if let Err(lock_error) = delete_transcript_lock(
+        let retry_after = release_transcript_lock_or_lease_fence(
             &state.gcs_client,
             &state.config.gcs_bucket,
+            &hash,
             &transcript_lock,
+            None,
+            "audio extraction failure",
         )
-        .await
-        {
-            warn!(
-                "Failed to release transcript lock for {}: {}",
-                hash, lock_error
-            );
-        }
+        .await;
         send_transcript_status_webhook(
             &state.config,
             &hash,
@@ -3618,7 +3628,7 @@ async fn process_transcribe(
             None,
             None,
             None,
-            None,
+            retry_after,
             Some(error_code),
             Some(&error_message),
             status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -3705,18 +3715,15 @@ async fn process_transcribe(
     {
         Ok(permit) => permit,
         Err(error) => {
-            if let Err(lock_error) = delete_transcript_lock(
+            let retry_after = release_transcript_lock_or_lease_fence(
                 &state.gcs_client,
                 &state.config.gcs_bucket,
+                &hash,
                 &transcript_lock,
+                Some(5),
+                "provider semaphore lease expiry",
             )
-            .await
-            {
-                warn!(
-                    "Failed to release transcript lock for {} after lease expiry: {}",
-                    hash, lock_error
-                );
-            }
+            .await;
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
@@ -3727,7 +3734,7 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                Some(5),
+                retry_after,
                 Some("lock_lease_expired"),
                 Some(&error.to_string()),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -3846,22 +3853,15 @@ async fn process_transcribe(
     {
         Ok(Ok(pair)) => pair,
         Err(_) => {
-            let mut timeout_retry_after = Some(5u64);
-            if let Err(lock_error) = delete_transcript_lock(
+            let timeout_retry_after = release_transcript_lock_or_lease_fence(
                 &state.gcs_client,
                 &state.config.gcs_bucket,
+                &hash,
                 &transcript_lock,
+                Some(5),
+                "outer provider timeout",
             )
-            .await
-            {
-                warn!(
-                    "Failed to release transcript lock for {} after provider timeout: {}",
-                    hash, lock_error
-                );
-                let remaining_lease =
-                    preserved_lock_retry_after_secs(transcript_lock.lease_started_at, Instant::now());
-                timeout_retry_after = Some(remaining_lease.max(5));
-            }
+            .await;
             let dispatched = provider_dispatched.load(std::sync::atomic::Ordering::SeqCst);
             let (error_code, message) = outer_provider_timeout_failure_classification(dispatched);
             send_transcript_status_webhook(
@@ -3898,42 +3898,51 @@ async fn process_transcribe(
                     Some(e.attempts),
                 );
             }
-            let (effective_retry_after, explicit_retry_after_epoch_secs) = if e.exhausted_retryable {
-                let retry_after = effective_exhausted_provider_cooldown(&e, &state.config);
-                let retry_after_secs = retry_after.as_secs().max(1);
-                let cooldown_until_epoch_secs =
-                    current_epoch_secs().saturating_add(retry_after_secs);
-                if let Err(lock_error) = write_transcript_cooldown_until(
-                    &state.gcs_client,
-                    &state.config.gcs_bucket,
-                    &hash,
-                    &transcript_lock,
-                    cooldown_until_epoch_secs,
-                    error_code,
-                )
-                .await
-                {
-                    warn!(
-                        "Failed to persist transcript cooldown for {}: {}",
-                        hash, lock_error
-                    );
-                }
-                (Some(retry_after), Some(cooldown_until_epoch_secs))
-            } else {
-                if let Err(lock_error) = delete_transcript_lock(
-                    &state.gcs_client,
-                    &state.config.gcs_bucket,
-                    &transcript_lock,
-                )
-                .await
-                {
-                    warn!(
-                        "Failed to release transcript lock for {}: {}",
-                        hash, lock_error
-                    );
-                }
-                (e.retry_after(), None)
-            };
+            let (effective_retry_after_secs, explicit_retry_after_epoch_secs) =
+                if e.exhausted_retryable {
+                    let retry_after = effective_exhausted_provider_cooldown(&e, &state.config);
+                    let mut retry_after_secs = retry_after.as_secs().max(1);
+                    let mut cooldown_until_epoch_secs =
+                        current_epoch_secs().saturating_add(retry_after_secs);
+                    if let Err(lock_error) = write_transcript_cooldown_until(
+                        &state.gcs_client,
+                        &state.config.gcs_bucket,
+                        &hash,
+                        &transcript_lock,
+                        cooldown_until_epoch_secs,
+                        error_code,
+                    )
+                    .await
+                    {
+                        warn!(
+                            "Failed to persist transcript cooldown for {}: {}",
+                            hash, lock_error
+                        );
+                        // Cooldown replacement failed so the original
+                        // Processing lock may still survive in GCS; fence
+                        // retries for at least the remaining lock lease so
+                        // playback never strands on AlreadyProcessing.
+                        let lease_fence = preserved_lock_retry_after_secs(
+                            transcript_lock.lease_started_at,
+                            Instant::now(),
+                        );
+                        retry_after_secs = retry_after_secs.max(lease_fence);
+                        cooldown_until_epoch_secs = cooldown_until_epoch_secs
+                            .max(current_epoch_secs().saturating_add(lease_fence));
+                    }
+                    (Some(retry_after_secs), Some(cooldown_until_epoch_secs))
+                } else {
+                    let retry_after_secs = release_transcript_lock_or_lease_fence(
+                        &state.gcs_client,
+                        &state.config.gcs_bucket,
+                        &hash,
+                        &transcript_lock,
+                        e.retry_after().map(|d| d.as_secs().max(1)),
+                        "provider failure",
+                    )
+                    .await;
+                    (retry_after_secs, None)
+                };
             send_transcript_status_webhook_with_retry_deadline(
                 &state.config,
                 &hash,
@@ -3944,7 +3953,7 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                effective_retry_after.map(|duration| duration.as_secs().max(1)),
+                effective_retry_after_secs,
                 explicit_retry_after_epoch_secs,
                 Some(error_code),
                 Some(&e.to_string()),
@@ -3974,18 +3983,15 @@ async fn process_transcribe(
                 parsed
             }
             Err(e) => {
-                if let Err(lock_error) = delete_transcript_lock(
+                let retry_after = release_transcript_lock_or_lease_fence(
                     &state.gcs_client,
                     &state.config.gcs_bucket,
+                    &hash,
                     &transcript_lock,
+                    None,
+                    "normalize_failed",
                 )
-                .await
-                {
-                    warn!(
-                        "Failed to release transcript lock for {}: {}",
-                        hash, lock_error
-                    );
-                }
+                .await;
                 send_transcript_status_webhook(
                     &state.config,
                     &hash,
@@ -3996,7 +4002,7 @@ async fn process_transcribe(
                     None,
                     None,
                     None,
-                    None,
+                    retry_after,
                     Some("normalize_failed"),
                     Some(&e.to_string()),
                     status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -4022,18 +4028,15 @@ async fn process_transcribe(
                 ParsedVtt::empty(audio_analysis.duration_ms)
             }
             Err(e) => {
-                if let Err(lock_error) = delete_transcript_lock(
+                let retry_after = release_transcript_lock_or_lease_fence(
                     &state.gcs_client,
                     &state.config.gcs_bucket,
+                    &hash,
                     &transcript_lock,
+                    None,
+                    "normalize_failed",
                 )
-                .await
-                {
-                    warn!(
-                        "Failed to release transcript lock for {}: {}",
-                        hash, lock_error
-                    );
-                }
+                .await;
                 send_transcript_status_webhook(
                     &state.config,
                     &hash,
@@ -4044,7 +4047,7 @@ async fn process_transcribe(
                     None,
                     None,
                     None,
-                    None,
+                    retry_after,
                     Some("normalize_failed"),
                     Some(&e.to_string()),
                     status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -4748,6 +4751,32 @@ async fn delete_transcript_lock_with_timeout(
     Ok(())
 }
 
+/// Release the generation-owned transcript lock and compute the effective
+/// `retry_after` duration to advertise on a failure webhook: if deletion
+/// succeeds, returns `base_retry_after`; if deletion fails (leaving the
+/// processing lock potentially alive in GCS), returns at least the remaining
+/// lock lease so playback cannot prematurely dispatch against
+/// `AlreadyProcessing` and strand for 900s.
+async fn release_transcript_lock_or_lease_fence(
+    client: &GcsClient,
+    bucket: &str,
+    hash: &str,
+    transcript_lock: &TranscriptLockHandle,
+    base_retry_after: Option<u64>,
+    context: &str,
+) -> Option<u64> {
+    if let Err(lock_error) = delete_transcript_lock(client, bucket, transcript_lock).await {
+        warn!(
+            "Failed to release transcript lock for {} ({}): {}",
+            hash, context, lock_error
+        );
+        let lease_fence =
+            preserved_lock_retry_after_secs(transcript_lock.lease_started_at, Instant::now());
+        return Some(base_retry_after.map_or(lease_fence, |base| base.max(lease_fence)));
+    }
+    base_retry_after
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fail_locked_transcript_setup(
     state: &AppState,
@@ -4760,9 +4789,12 @@ async fn fail_locked_transcript_setup(
     error_code: &str,
     error_message: &str,
 ) {
+    let lease_started_at = transcript_lock.lease_started_at;
     fail_locked_transcript_setup_with_io(
         || delete_transcript_lock(&state.gcs_client, &state.config.gcs_bucket, transcript_lock),
-        || {
+        |lock_release_failed| {
+            let retry_after = lock_release_failed
+                .then(|| preserved_lock_retry_after_secs(lease_started_at, Instant::now()));
             send_transcript_status_webhook(
                 &state.config,
                 hash,
@@ -4773,7 +4805,7 @@ async fn fail_locked_transcript_setup(
                 None,
                 None,
                 None,
-                None,
+                retry_after,
                 Some(error_code),
                 Some(error_message),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -4792,16 +4824,20 @@ async fn fail_locked_transcript_setup_with_io<DelF, DelFut, HookF, HookFut>(
 ) where
     DelF: FnOnce() -> DelFut,
     DelFut: std::future::Future<Output = Result<()>>,
-    HookF: FnOnce() -> HookFut,
+    HookF: FnOnce(bool) -> HookFut,
     HookFut: std::future::Future<Output = ()>,
 {
-    if let Err(lock_error) = delete_lock().await {
-        warn!(
-            "Failed to release transcript lock for {}: {}",
-            hash, lock_error
-        );
-    }
-    send_webhook().await;
+    let lock_release_failed = match delete_lock().await {
+        Ok(()) => false,
+        Err(lock_error) => {
+            warn!(
+                "Failed to release transcript lock for {}: {}",
+                hash, lock_error
+            );
+            true
+        }
+    };
+    send_webhook(lock_release_failed).await;
 }
 
 fn tracked_lock_contention_callback_params(
@@ -5242,6 +5278,8 @@ async fn transcribe_audio_via_openai_once_with_budget(
     min_dispatch_budget: Duration,
 ) -> std::result::Result<String, ProviderFailure> {
     let attempt_deadline = request_timeout.map(|d| Instant::now() + d);
+    let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatched_for_inner = Arc::clone(&dispatched);
     let inner = async move {
         let api_url = if local {
             &config.local_asr_url
@@ -5335,11 +5373,8 @@ async fn transcribe_audio_via_openai_once_with_budget(
             Some(d) => match d.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => Some(rem),
                 _ => {
-                    return Err(parse_provider_status(
-                        None,
-                        None,
-                        "Transcription deadline expired during request preparation",
-                        true,
+                    return Err(ProviderFailure::work_budget_exhausted(
+                        "Transcription deadline expired during request preparation before provider dispatch",
                     ));
                 }
             },
@@ -5355,6 +5390,7 @@ async fn transcribe_audio_via_openai_once_with_budget(
             request = request.timeout(timeout);
         }
 
+        dispatched_for_inner.store(true, std::sync::atomic::Ordering::SeqCst);
         mark_provider_inference_dispatched();
         let response = request.send().await.map_err(|e| {
             parse_provider_request_error(None, None, "Failed to call transcription provider", &e)
@@ -5402,12 +5438,18 @@ async fn transcribe_audio_via_openai_once_with_budget(
         Some(d) => tokio::time::timeout_at(tokio::time::Instant::from_std(d), inner)
             .await
             .unwrap_or_else(|_| {
-                Err(parse_provider_status(
-                    None,
-                    None,
-                    "Transcription provider request timed out at hard deadline",
-                    true,
-                ))
+                if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(parse_provider_status(
+                        None,
+                        None,
+                        "Transcription provider request timed out at hard deadline",
+                        true,
+                    ))
+                } else {
+                    Err(ProviderFailure::work_budget_exhausted(
+                        "Transcription work budget expired during request preparation before provider dispatch",
+                    ))
+                }
             }),
         None => inner.await,
     }
@@ -10355,14 +10397,17 @@ mod tests {
     async fn fail_locked_transcript_setup_releases_lock_and_notifies_webhook() {
         let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_failed_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let d = Arc::clone(&deleted);
         let n = Arc::clone(&notified);
+        let sf = Arc::clone(&saw_failed_delete);
         super::fail_locked_transcript_setup_with_io(
             || async move {
                 d.store(true, Ordering::SeqCst);
                 Ok(())
             },
-            || async move {
+            |lock_release_failed| async move {
+                sf.store(lock_release_failed, Ordering::SeqCst);
                 n.store(true, Ordering::SeqCst);
             },
             &"7".repeat(64),
@@ -10370,6 +10415,21 @@ mod tests {
         .await;
         assert!(deleted.load(Ordering::SeqCst));
         assert!(notified.load(Ordering::SeqCst));
+        assert!(!saw_failed_delete.load(Ordering::SeqCst));
+
+        // When lock deletion fails, setup notification receives lock_release_failed = true
+        // so it fences retries for the remaining lock lease.
+        let saw_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let se = Arc::clone(&saw_err);
+        super::fail_locked_transcript_setup_with_io(
+            || async move { Err(anyhow::anyhow!("gcs 503")) },
+            |lock_release_failed| async move {
+                se.store(lock_release_failed, Ordering::SeqCst);
+            },
+            &"7".repeat(64),
+        )
+        .await;
+        assert!(saw_err.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -11068,6 +11128,64 @@ mod tests {
             "lock_lease_expired"
         );
         stall_srv.abort();
+
+        // 5b. Inner OpenAI deadline expiring DURING asynchronous request
+        //     preparation (before `.send()` is ever called) MUST classify as
+        //     zero-attempt `WorkBudgetExhausted` (`lock_lease_expired`, 0
+        //     attempts consumed, 0 HTTP requests sent) rather than consuming a
+        //     genuine `provider_timeout` attempt.
+        let prep_stall_hits = Arc::new(AtomicUsize::new(0));
+        let prep_stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prep_stall_addr = prep_stall_listener.local_addr().unwrap();
+        let prep_stall_hits_srv = Arc::clone(&prep_stall_hits);
+        let prep_stall_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = prep_stall_listener.accept().await {
+                prep_stall_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+        let mut prep_stall_cfg = Config::from_lookup(|_| None);
+        prep_stall_cfg.transcription_provider = "openai".to_string();
+        prep_stall_cfg.transcription_api_url =
+            Some(format!("http://{prep_stall_addr}/v1/audio/transcriptions"));
+        prep_stall_cfg.transcription_max_retries = 0;
+        let prep_stall_entries = Arc::new(AtomicUsize::new(0));
+        let prep_stall_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+            .scope(
+                super::TestPrepDelayState {
+                    delay: Duration::from_millis(300),
+                    sleep_until_on_entry: None,
+                    entries: Arc::clone(&prep_stall_entries),
+                },
+                async {
+                    super::transcribe_audio_via_provider_with_deadline_and_min_budget(
+                        &prep_stall_cfg,
+                        &audio_path,
+                        Some("en"),
+                        None,
+                        Some(Instant::now() + Duration::from_millis(120)),
+                        Duration::from_millis(20),
+                    )
+                    .await
+                },
+            )
+            .await
+            .unwrap_err();
+        prep_stall_srv.abort();
+        assert_eq!(
+            prep_stall_hits.load(Ordering::SeqCst),
+            0,
+            "preparation stall beyond inner deadline must issue zero HTTP requests"
+        );
+        assert_eq!(prep_stall_entries.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            prep_stall_err.failure.kind,
+            ProviderFailureKind::WorkBudgetExhausted
+        );
+        assert_eq!(prep_stall_err.error_code(), "lock_lease_expired");
+        assert_eq!(prep_stall_err.attempts, 0);
+        assert!(!prep_stall_err.exhausted_retryable);
 
         // 4. Zero-attempt pre-dispatch work-budget refusal classifies as
         //    non-authoritative `lock_lease_expired` (0 attempts burned,
