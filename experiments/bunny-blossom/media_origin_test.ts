@@ -83,7 +83,7 @@ Deno.test("deny before opening storage and recheck before releasing bytes", asyn
     }
   }
 });
-Deno.test("quality paths keep transport formats, no shared fallback, auth or query caching", async () => {
+Deno.test("quality paths keep transport formats, no shared auth or query caching", async () => {
   for (
     const [suffix, key] of [
       ["/720p", "/hls/stream_720p.ts"],
@@ -100,7 +100,7 @@ Deno.test("quality paths keep transport formats, no shared fallback, auth or que
   }
   for (
     const r of [
-      await fixture(undefined, "abc", true).serve(request("/720p.mp4")),
+      await fixture(undefined, "abc", true).serve(request("/480p.mp4")),
       await fixture().serve(request("?x")),
       await fixture().serve(request("", { headers: { authorization: "test" } })),
     ]
@@ -109,6 +109,51 @@ Deno.test("quality paths keep transport formats, no shared fallback, auth or que
     eq(r.headers.get("cache-control"), "private, no-store");
   }
 });
+Deno.test("a missing public 720p MP4 briefly shares the verified original under the parent tag", async () => {
+  for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=1-2" } }]) {
+    const f = fixture(undefined, "abc", true);
+    const r = await f.serve(request("/720p.mp4", init));
+    eq(f.keys.join(), [hash + "/hls/stream_720p.mp4", hash].join());
+    eq(f.checks(), 2);
+    eq(r.status, init.headers ? 206 : 200);
+    eq(r.headers.get("x-blossom-fallback"), "original");
+    eq(r.headers.get("cache-control"), "public, max-age=0, s-maxage=60, must-revalidate");
+    eq(r.headers.get("cdn-cache-control"), "public, max-age=60");
+    eq(r.headers.get("cdn-tag"), hash);
+    eq(r.headers.get("content-range"), init.headers ? "bytes 1-2/3" : null);
+    eq(await r.text(), init.method ? "" : init.headers ? "bc" : "abc");
+  }
+});
+
+Deno.test("short MP4 caching requires an anonymous canonical request, verified bytes and both public checks", async () => {
+  const path = "/720p.mp4";
+  const missing = () => fixture(undefined, "abc", true);
+  const pub = "public, max-age=86400";
+  const priv = "private, no-store";
+  for (
+    const [r, status] of [
+      [await missing().serve(request(path + "?token=test")), 200],
+      [await missing().serve(request(path, { headers: { authorization: "viewer" } })), 200],
+      [await missing().serve(request(path, { headers: { cookie: "viewer" } })), 200],
+      [
+        await missing().serve(new Request("https://media.example/" + hash.toUpperCase() + path)),
+        200,
+      ],
+      [await fixture(undefined, "abc", true, [pub, priv]).serve(request(path)), 200],
+      [await fixture(undefined, "abc", true, [priv, pub]).serve(request(path)), 200],
+      [await fixture([200, 404], "abc", true).serve(request(path)), 404],
+      [await fixture(undefined, "xyz", true).serve(request(path)), 502],
+      [await missing().serve(request(path, { headers: { range: "bytes=4-" } })), 416],
+      [await missing().serve(request("/hls/stream_720p.mp4")), 404],
+    ] as const
+  ) {
+    eq(r.status, status);
+    eq(r.headers.get("cache-control"), "private, no-store");
+    eq(r.headers.get("cdn-cache-control"), "no-store");
+    eq(r.headers.get("cdn-tag"), null);
+  }
+});
+
 Deno.test("empty renditions cannot be cached, MP4 falls back to verified original", async () => {
   for (const status of [200, 416] as const) {
     const r = await fixture(undefined, "abc", status).serve(request("/720p.mp4"));
@@ -209,6 +254,7 @@ Deno.test("verified originals outlive replaceable derivatives under the same pur
         ".jpg",
         "/thumbnail",
         "/480p.mp4",
+        "/720p.mp4",
         "/720p",
         "/hls/segment_1.ts",
         "/hls/stream_480p.mp4",
@@ -233,7 +279,7 @@ Deno.test("uncacheable requests, failed checks and private policy never permit s
       await fixture().serve(request("", { headers: { authorization: "viewer" } })),
       await fixture().serve(request("", { headers: { cookie: "session=viewer" } })),
       await fixture().serve(new Request("https://media.example/" + hash.toUpperCase())),
-      await fixture(undefined, "abc", true).serve(request("/720p.mp4")),
+      await fixture(undefined, "abc", true).serve(request("/720p.mp4?version=1")),
       await fixture([200, 404]).serve(request()),
       await fixture(undefined, "abc", false, ["public, max-age=86400", "private, no-store"]).serve(
         request(),
