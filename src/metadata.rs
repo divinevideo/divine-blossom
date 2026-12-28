@@ -4967,8 +4967,17 @@ pub struct TranscriptMetadataUpdate {
     pub malformed_generation: bool,
 }
 
+pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("disp_{}_{}_{}", current_generation_ms(), attempt_count, seq)
+}
+
 pub(crate) fn is_non_authoritative_transcript_failure(error_code: Option<&str>) -> bool {
-    matches!(error_code, Some("transcription_queue_full" | "lock_failed"))
+    matches!(
+        error_code,
+        Some("transcription_queue_full" | "lock_failed" | "lock_lease_expired")
+    )
 }
 
 pub(crate) fn should_advance_transcript_generation(
@@ -5192,6 +5201,26 @@ pub fn set_subtitle_job_id_for_hash(hash: &str, job_id: &str) -> Result<()> {
         BlossomError::MetadataError(format!("Failed to store subtitle hash mapping: {}", e))
     })?;
     Ok(())
+}
+
+/// Set subtitle job id mapping for a media hash only if no mapping exists yet.
+/// Prevents delayed callbacks for a superseded job from overwriting a newer
+/// hash-to-job mapping.
+pub fn set_subtitle_job_id_for_hash_if_absent(hash: &str, job_id: &str) -> Result<bool> {
+    let store = open_store()?;
+    let key = subtitle_hash_key(hash);
+    match store
+        .build_insert()
+        .mode(InsertMode::Add)
+        .execute(&key, job_id.to_string())
+    {
+        Ok(()) => Ok(true),
+        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+        Err(e) => Err(BlossomError::MetadataError(format!(
+            "Failed to store subtitle hash mapping: {}",
+            e
+        ))),
+    }
 }
 
 /// Get subtitle job by media hash
@@ -6239,7 +6268,11 @@ mod tests {
     fn transcript_status_cas_blocks_non_authoritative_failure_overwriting_concurrent_completion() {
         use crate::blossom::TranscriptStatus;
 
-        for error_code in ["transcription_queue_full", "lock_failed"] {
+        for error_code in [
+            "transcription_queue_full",
+            "lock_failed",
+            "lock_lease_expired",
+        ] {
             let mut initial = status_fixture();
             initial.transcript_status = Some(TranscriptStatus::Processing);
             initial.transcript_generation = Some(50);
@@ -6363,33 +6396,40 @@ mod tests {
             last_attempt_at: Some("2026-12-28T00:00:01Z".to_string()),
             retry_after: None,
             terminal: Some(false),
-            increment_attempt_count: true,
+            increment_attempt_count: false,
             generation: Some(101),
             require_generation_after_versioned: true,
             malformed_generation: false,
         };
 
         let state = std::cell::RefCell::new((stored, 1u64));
-        let outcome = super::update_transcript_status_with_io(
-            TranscriptStatus::Failed,
-            &lock_failed,
-            &mut || {
-                let (ref blob, kv_gen) = *state.borrow();
-                Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
-            },
-            &mut |json, generation, _| {
-                let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
-                assert_eq!(generation, Some(*kv_gen));
-                *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
-                    .unwrap()
-                    .unwrap();
-                *kv_gen += 1;
-                Ok(true)
-            },
-        )
-        .unwrap();
-        assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+        // Replaying the same non-authoritative lock_failed callback 5 times
+        // (exceeding DERIVATIVE_MAX_ATTEMPTS = 3) must neither burn the
+        // inference retry budget nor advance transcript_generation past 50.
+        for _ in 0..5 {
+            let outcome = super::update_transcript_status_with_io(
+                TranscriptStatus::Failed,
+                &lock_failed,
+                &mut || {
+                    let (ref blob, kv_gen) = *state.borrow();
+                    Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
+                },
+                &mut |json, generation, _| {
+                    let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
+                    assert_eq!(generation, Some(*kv_gen));
+                    *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                        .unwrap()
+                        .unwrap();
+                    *kv_gen += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+        }
         assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(state.borrow().0.transcript_attempt_count, 0);
+        assert!(!state.borrow().0.transcript_terminal);
         // Non-authoritative lock_failed must NOT advance transcript_generation from 50 to 101.
         assert_eq!(state.borrow().0.transcript_generation, Some(50));
 

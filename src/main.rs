@@ -64,11 +64,12 @@ use crate::metadata::{
     get_blob_metadata_uncached, get_blob_refs, get_quarantine_holds, get_subtitle_job,
     get_subtitle_job_by_hash, get_subtitle_job_id_by_hash, get_tombstone, get_vanish_blobs,
     get_vanish_audit_state, list_blobs_with_metadata, mark_vanish_audit_authorized_delivered,
-    mark_vanish_for_operation, open_store, put_audio_mapping, put_auth_event, put_blob_metadata,
-    put_subtitle_job, refresh_vanish_audit_state, remove_from_audio_source_refs,
-    remove_from_user_index, set_subtitle_job_id_for_hash, start_vanish_blob_lookup,
-    update_blob_status, update_stats_on_add, update_subtitle_job_conditionally,
-    StatusUpdateOutcome, TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
+    mark_vanish_for_operation, next_dispatch_token, open_store, put_audio_mapping, put_auth_event,
+    put_blob_metadata, put_subtitle_job, refresh_vanish_audit_state,
+    remove_from_audio_source_refs, remove_from_user_index, set_subtitle_job_id_for_hash,
+    set_subtitle_job_id_for_hash_if_absent, start_vanish_blob_lookup, update_blob_status,
+    update_stats_on_add, update_subtitle_job_conditionally, StatusUpdateOutcome,
+    TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
 use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
@@ -1718,6 +1719,7 @@ struct ParsedTranscriptStatusWebhook {
     sha256: String,
     status: TranscriptStatus,
     job_id: Option<String>,
+    dispatch_token: Option<String>,
     language: Option<String>,
     duration_ms: Option<u64>,
     cue_count: Option<u32>,
@@ -1870,6 +1872,7 @@ fn parse_transcript_status_webhook_payload(
         sha256,
         status,
         job_id: payload["job_id"].as_str().map(|s| s.to_string()),
+        dispatch_token: payload["dispatch_token"].as_str().map(|s| s.to_string()),
         language: payload["language"].as_str().map(|s| s.to_string()),
         duration_ms: payload["duration_ms"].as_u64(),
         cue_count: payload["cue_count"].as_u64().map(|value| value as u32),
@@ -2213,7 +2216,7 @@ fn serve_transcript_by_hash(
                         TranscriptStatus::Processing,
                         edge_transcript_metadata_update_now(TranscriptStatus::Processing),
                     );
-                    let _ = trigger_on_demand_transcription(hash, &metadata.owner, None, None);
+                    let _ = trigger_on_demand_transcription(hash, &metadata.owner, None, None, None);
 
                     let mut resp = Response::from_status(StatusCode::ACCEPTED);
                     resp.set_header("Retry-After", retry_after_secs.to_string());
@@ -2508,10 +2511,12 @@ fn apply_transcript_webhook_to_subtitle_job_cas(
 /// Apply a transcript status webhook to a persisted `SubtitleJob`. Returns
 /// `true` if `job` was modified and should be saved.
 ///
-/// Non-authoritative failures (`transcription_queue_full`, `lock_failed`) are
-/// scoped strictly to the matching tracked `Processing` job
-/// (`parsed.job_id == Some(job.job_id)`) so jobless playback failures cannot
-/// mutate or refund an unrelated subtitle job, and never overwrite a `Ready` job.
+/// Non-authoritative failures (`transcription_queue_full`, `lock_failed`,
+/// `lock_lease_expired`) are scoped strictly to the matching tracked
+/// `Processing` job (`parsed.job_id == Some(job.job_id)`) AND matching
+/// `dispatch_token` (when persisted on the job) so jobless playback failures
+/// and delayed callbacks from an earlier attempt cannot mutate or refund a
+/// newer dispatch, and never overwrite a `Ready` job.
 fn apply_transcript_webhook_to_subtitle_job(
     job: &mut SubtitleJob,
     sha256: &str,
@@ -2522,6 +2527,8 @@ fn apply_transcript_webhook_to_subtitle_job(
     {
         if job.status != SubtitleJobStatus::Processing
             || parsed.job_id.as_deref() != Some(job.job_id.as_str())
+            || (job.dispatch_token.is_some()
+                && parsed.dispatch_token.as_deref() != job.dispatch_token.as_deref())
         {
             return false;
         }
@@ -2552,6 +2559,7 @@ fn apply_transcript_webhook_to_subtitle_job(
             job.next_retry_at_unix = None;
             job.error_code = None;
             job.error_message = None;
+            job.dispatch_token = None;
         }
         TranscriptStatus::Failed => {
             apply_subtitle_job_failure(
@@ -2559,6 +2567,7 @@ fn apply_transcript_webhook_to_subtitle_job(
                 parsed.error_code.clone(),
                 parsed.error_message.clone(),
             );
+            job.dispatch_token = None;
         }
     }
     true
@@ -2598,14 +2607,51 @@ fn apply_subtitle_job_failure(
     }
 }
 
-fn dispatch_subtitle_job(job: &mut SubtitleJob, owner: &str) -> Result<()> {
+fn claim_subtitle_job_for_redispatch_step(
+    job: &mut SubtitleJob,
+    now_epoch_secs: u64,
+    now_iso: &str,
+    dispatch_token: &str,
+    last_observed: &mut Option<SubtitleJob>,
+) -> Option<SubtitleJob> {
+    let mut candidate = job.clone();
+    let _ = reconcile_stale_processing_subtitle_job(&mut candidate, now_epoch_secs);
+    if !subtitle_job_should_redispatch(&candidate, now_epoch_secs) {
+        *last_observed = Some(job.clone());
+        return None;
+    }
+    *job = candidate;
     job.status = SubtitleJobStatus::Processing;
-    job.updated_at = current_timestamp();
+    job.updated_at = now_iso.to_string();
     job.attempt_count = job.attempt_count.saturating_add(1);
     job.next_retry_at_unix = None;
     job.error_code = None;
     job.error_message = None;
-    put_subtitle_job(job)?;
+    job.dispatch_token = Some(dispatch_token.to_string());
+    Some(job.clone())
+}
+
+fn record_subtitle_job_dispatch_failure_step(
+    job: &mut SubtitleJob,
+    expected_dispatch_token: &str,
+    error_message: &str,
+) -> Option<SubtitleJob> {
+    if job.status != SubtitleJobStatus::Processing
+        || job.dispatch_token.as_deref() != Some(expected_dispatch_token)
+    {
+        return None;
+    }
+    apply_subtitle_job_failure(
+        job,
+        Some("dispatch_failed".to_string()),
+        Some(error_message.to_string()),
+    );
+    job.dispatch_token = None;
+    Some(job.clone())
+}
+
+fn trigger_claimed_subtitle_job_dispatch(job: &mut SubtitleJob, owner: &str) -> Result<()> {
+    let expected_token = job.dispatch_token.clone().unwrap_or_default();
     let _ = crate::metadata::update_transcript_status(
         &job.video_sha256,
         TranscriptStatus::Processing,
@@ -2622,18 +2668,32 @@ fn dispatch_subtitle_job(job: &mut SubtitleJob, owner: &str) -> Result<()> {
         owner,
         Some(&job.job_id),
         lang_for_provider,
+        job.dispatch_token.as_deref(),
     ) {
         Ok(()) => Ok(()),
         Err(e) => {
-            apply_subtitle_job_failure(
-                job,
-                Some("dispatch_failed".to_string()),
-                Some(e.to_string()),
-            );
-            let _ = put_subtitle_job(job);
+            let err_msg = e.to_string();
+            if let Ok(Some(updated)) = update_subtitle_job_conditionally(&job.job_id, |current| {
+                record_subtitle_job_dispatch_failure_step(current, &expected_token, &err_msg)
+            }) {
+                *job = updated;
+            }
             Err(e)
         }
     }
+}
+
+fn dispatch_subtitle_job(job: &mut SubtitleJob, owner: &str) -> Result<()> {
+    let token = next_dispatch_token(job.attempt_count.saturating_add(1));
+    job.status = SubtitleJobStatus::Processing;
+    job.updated_at = current_timestamp();
+    job.attempt_count = job.attempt_count.saturating_add(1);
+    job.next_retry_at_unix = None;
+    job.error_code = None;
+    job.error_message = None;
+    job.dispatch_token = Some(token);
+    put_subtitle_job(job)?;
+    trigger_claimed_subtitle_job_dispatch(job, owner)
 }
 
 /// POST /v1/subtitles/jobs
@@ -2659,15 +2719,31 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     }
 
     if !create_req.force {
-        if let Some(mut existing) = get_subtitle_job_by_hash(&hash)? {
+        if let Some(existing_job_id) = get_subtitle_job_id_by_hash(&hash)? {
             let now = unix_timestamp_secs();
-            let _ = reconcile_stale_processing_subtitle_job(&mut existing, now);
-            if subtitle_job_should_redispatch(&existing, now) {
-                let _ = dispatch_subtitle_job(&mut existing, &metadata.owner);
+            let now_iso = current_timestamp();
+            let dispatch_token = next_dispatch_token(0);
+            let mut last_observed: Option<SubtitleJob> = None;
+            let claimed = update_subtitle_job_conditionally(&existing_job_id, |current| {
+                claim_subtitle_job_for_redispatch_step(
+                    current,
+                    now,
+                    &now_iso,
+                    &dispatch_token,
+                    &mut last_observed,
+                )
+            })?;
+            if let Some(mut claimed_job) = claimed {
+                let _ = trigger_claimed_subtitle_job_dispatch(&mut claimed_job, &metadata.owner);
+                let mut resp = json_response(StatusCode::OK, &claimed_job);
+                add_cors_headers(&mut resp);
+                return Ok(resp);
             }
-            let mut resp = json_response(StatusCode::OK, &existing);
-            add_cors_headers(&mut resp);
-            return Ok(resp);
+            if let Some(observed_job) = last_observed {
+                let mut resp = json_response(StatusCode::OK, &observed_job);
+                add_cors_headers(&mut resp);
+                return Ok(resp);
+            }
         }
     }
 
@@ -2690,6 +2766,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             next_retry_at_unix: None,
             error_code: None,
             error_message: None,
+            dispatch_token: None,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -2721,6 +2798,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         next_retry_at_unix: None,
         error_code: None,
         error_message: None,
+        dispatch_token: None,
         created_at: current_timestamp(),
         updated_at: current_timestamp(),
     };
@@ -2837,6 +2915,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
             next_retry_at_unix: None,
             error_code: None,
             error_message: None,
+            dispatch_token: None,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -4296,6 +4375,7 @@ fn trigger_on_demand_transcription(
     owner: &str,
     job_id: Option<&str>,
     lang: Option<&str>,
+    dispatch_token: Option<&str>,
 ) -> Result<()> {
     if crate::storage::is_local_mode() {
         eprintln!("[VTT][LOCAL] Stubbing transcription for {}", hash);
@@ -4318,6 +4398,7 @@ fn trigger_on_demand_transcription(
             if let Ok(Some(mut job)) = crate::metadata::get_subtitle_job(id) {
                 job.status = crate::blossom::SubtitleJobStatus::Ready;
                 job.text_track_url = Some(format!("/{}.vtt", hash));
+                job.dispatch_token = None;
                 let _ = crate::metadata::put_subtitle_job(&job);
             }
         }
@@ -4336,6 +4417,9 @@ fn trigger_on_demand_transcription(
     }
     if let Some(language) = lang {
         payload["lang"] = serde_json::json!(language);
+    }
+    if let Some(token) = dispatch_token {
+        payload["dispatch_token"] = serde_json::json!(token);
     }
     let body = payload.to_string();
 
@@ -4377,7 +4461,7 @@ fn eagerly_trigger_transcription_if_needed(
         return;
     }
 
-    match trigger_on_demand_transcription(hash, owner, None, None) {
+    match trigger_on_demand_transcription(hash, owner, None, None, None) {
         Ok(()) => {
             if !crate::storage::is_local_mode() {
                 let _ = crate::metadata::update_transcript_status(
@@ -8045,7 +8129,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         metadata.transcript_status = Some(TranscriptStatus::Processing);
         let _ = put_blob_metadata(&metadata);
 
-        match trigger_on_demand_transcription(hash, &metadata.owner, None, None) {
+        match trigger_on_demand_transcription(hash, &metadata.owner, None, None, None) {
             Ok(_) => triggered += 1,
             Err(_) => errors += 1,
         }
@@ -8639,7 +8723,9 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             retry_after: parsed.retry_after_epoch_secs,
             terminal: Some(parsed.terminal),
             increment_attempt_count: matches!(parsed.status, TranscriptStatus::Failed)
-                && !is_transcript_backpressure_error(parsed.error_code.as_deref()),
+                && !crate::metadata::is_non_authoritative_transcript_failure(
+                    parsed.error_code.as_deref(),
+                ),
             generation: parsed.generation,
             require_generation_after_versioned: derivative_generation_guard_enabled(),
             malformed_generation: parsed.malformed_generation,
@@ -8674,7 +8760,15 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                     )
                 })?;
                 if let Some(updated_job_id) = updated {
-                    set_subtitle_job_id_for_hash(sha256, &updated_job_id)?;
+                    let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
+                        && crate::metadata::is_non_authoritative_transcript_failure(
+                            parsed.error_code.as_deref(),
+                        );
+                    if !is_non_authoritative {
+                        // Add-only backfill so delayed callbacks for a superseded
+                        // job_id never overwrite a newer hash-to-job mapping.
+                        let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
+                    }
                 }
             }
 
@@ -11760,6 +11854,7 @@ mod transcoder_origin_tests {
             next_retry_at_unix: None,
             error_code: None,
             error_message: None,
+            dispatch_token: None,
             created_at: "2026-12-28T00:00:00Z".to_string(),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
@@ -11830,6 +11925,7 @@ mod transcoder_origin_tests {
             sha256: hash.clone(),
             status: TranscriptStatus::Failed,
             job_id: None,
+            dispatch_token: None,
             language: None,
             duration_ms: None,
             cue_count: None,
@@ -11848,12 +11944,14 @@ mod transcoder_origin_tests {
         assert_eq!(genuine_failed.attempt_count, 2);
         assert_eq!(genuine_failed.error_code.as_deref(), Some("provider_error"));
 
-        // Matching tracked Processing job DOES get refunded cleanly.
+        // Matching tracked Processing job (with matching dispatch_token) DOES get refunded cleanly.
         let mut tracked_processing = job.clone();
         tracked_processing.status = SubtitleJobStatus::Processing;
         tracked_processing.attempt_count = 2;
+        tracked_processing.dispatch_token = Some("disp_A".to_string());
         let matching_backpressure = ParsedTranscriptStatusWebhook {
             job_id: Some("sub_test".to_string()),
+            dispatch_token: Some("disp_A".to_string()),
             ..jobless_backpressure.clone()
         };
         assert!(apply_transcript_webhook_to_subtitle_job(
@@ -11874,9 +11972,9 @@ mod transcoder_origin_tests {
         ));
         assert_eq!(ready_job.status, SubtitleJobStatus::Ready);
 
-        // Queue-full backpressure and pre-lock failures must never advance
-        // transcript_generation so a non-owner failure cannot cause an
-        // authoritative worker's completion to be discarded as stale.
+        // Queue-full backpressure, pre-lock failures, and lock lease expiry must
+        // never advance transcript_generation so a non-owner failure cannot cause
+        // an authoritative worker's completion to be discarded as stale.
         assert!(!crate::metadata::should_advance_transcript_generation(
             TranscriptStatus::Failed,
             Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE),
@@ -11884,6 +11982,10 @@ mod transcoder_origin_tests {
         assert!(!crate::metadata::should_advance_transcript_generation(
             TranscriptStatus::Failed,
             Some("lock_failed"),
+        ));
+        assert!(!crate::metadata::should_advance_transcript_generation(
+            TranscriptStatus::Failed,
+            Some("lock_lease_expired"),
         ));
         assert!(crate::metadata::should_advance_transcript_generation(
             TranscriptStatus::Failed,
@@ -11913,15 +12015,21 @@ mod transcoder_origin_tests {
             next_retry_at_unix: None,
             error_code: None,
             error_message: None,
+            dispatch_token: Some("disp_attempt_1".to_string()),
             created_at: "2026-12-28T00:00:00Z".to_string(),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
 
-        for error_code in [TRANSCRIPT_BACKPRESSURE_ERROR_CODE, "lock_failed"] {
+        for error_code in [
+            TRANSCRIPT_BACKPRESSURE_ERROR_CODE,
+            "lock_failed",
+            "lock_lease_expired",
+        ] {
             let webhook = ParsedTranscriptStatusWebhook {
                 sha256: hash.clone(),
                 status: TranscriptStatus::Failed,
                 job_id: Some("sub_cas".to_string()),
+                dispatch_token: Some("disp_attempt_1".to_string()),
                 language: None,
                 duration_ms: None,
                 cue_count: None,
@@ -11937,6 +12045,7 @@ mod transcoder_origin_tests {
             // and conditional write. CAS conflict forces reload of Ready -> aborts.
             let mut concurrent_ready = initial_processing.clone();
             concurrent_ready.status = SubtitleJobStatus::Ready;
+            concurrent_ready.dispatch_token = None;
             concurrent_ready.text_track_url = Some(format!("https://media.divine.video/{hash}.vtt"));
 
             let mut reads = vec![
@@ -11970,7 +12079,8 @@ mod transcoder_origin_tests {
             // (even within the same second!) between initial read (gen 1) and
             // conditional write. CAS conflict must abort instead of refunding or
             // clobbering the new Processing attempt.
-            let concurrent_redispatch = initial_processing.clone();
+            let mut concurrent_redispatch = initial_processing.clone();
+            concurrent_redispatch.dispatch_token = Some("disp_attempt_2".to_string());
             let mut reads = vec![
                 Some((serde_json::to_string(&initial_processing).unwrap(), 1u64)),
                 Some((serde_json::to_string(&concurrent_redispatch).unwrap(), 2u64)),
@@ -12000,6 +12110,44 @@ mod transcoder_origin_tests {
                 "{error_code} must abort after concurrent redispatch conflict"
             );
             assert_eq!(write_attempts, 1);
+
+            // Case 2b: Fresh dispatch B is ALREADY visible on the VERY FIRST lookup
+            // before attempt A's delayed callback arrives (no CAS conflict!).
+            // Mismatched (or absent) dispatch_token must reject with ZERO writes.
+            for delayed_token in [Some("disp_attempt_1".to_string()), None] {
+                let delayed_webhook = ParsedTranscriptStatusWebhook {
+                    dispatch_token: delayed_token,
+                    ..webhook.clone()
+                };
+                let mut reads = vec![Some((
+                    serde_json::to_string(&concurrent_redispatch).unwrap(),
+                    2u64,
+                ))]
+                .into_iter();
+                let mut write_attempts = 0usize;
+                let mut seen_attempt = false;
+                let updated = crate::metadata::update_subtitle_job_with_io(
+                    |job| {
+                        super::apply_transcript_webhook_to_subtitle_job_cas(
+                            job,
+                            &hash,
+                            &delayed_webhook,
+                            &mut seen_attempt,
+                        )
+                    },
+                    &mut || Ok(reads.next().flatten()),
+                    &mut |_, _, _| {
+                        write_attempts += 1;
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    updated, None,
+                    "{error_code} for old attempt must not fail newer dispatch visible on first read"
+                );
+                assert_eq!(write_attempts, 0);
+            }
         }
 
         // Case 3: Authoritative Complete still retries CAS after a conflict and commits Ready.
@@ -12007,6 +12155,7 @@ mod transcoder_origin_tests {
             sha256: hash.clone(),
             status: TranscriptStatus::Complete,
             job_id: Some("sub_cas".to_string()),
+            dispatch_token: Some("disp_attempt_1".to_string()),
             language: Some("en".to_string()),
             duration_ms: Some(6000),
             cue_count: Some(2),
@@ -12052,6 +12201,91 @@ mod transcoder_origin_tests {
         let committed_job = committed_job.expect("Complete must commit after CAS retry");
         assert_eq!(committed_job.status, SubtitleJobStatus::Ready);
         assert_eq!(committed_job.cue_count, Some(2));
+        assert_eq!(committed_job.dispatch_token, None);
+    }
+
+    #[test]
+    fn subtitle_job_redispatch_cas_preserves_concurrent_completion_and_guards_dispatch_errors() {
+        let hash = "c".repeat(64);
+        let started_epoch = super::transcript_attempt_epoch_secs("2026-12-28T00:00:00Z").unwrap();
+        let now_epoch = started_epoch + SUBTITLE_JOB_STALE_PROCESSING_SECS + 5;
+        let expired_processing = SubtitleJob {
+            job_id: "sub_redispatch".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_old".to_string()),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        // Interleaving: POST reads expired Processing (gen 1); completion webhook
+        // commits Ready (gen 2) before POST's conditional write lands. CAS reloads
+        // Ready, aborts redispatch, and returns the Ready job without overwriting.
+        let mut concurrent_ready = expired_processing.clone();
+        concurrent_ready.status = SubtitleJobStatus::Ready;
+        concurrent_ready.dispatch_token = None;
+        concurrent_ready.text_track_url = Some(format!("https://media.divine.video/{hash}.vtt"));
+
+        let mut reads = vec![
+            Some((serde_json::to_string(&expired_processing).unwrap(), 1u64)),
+            Some((serde_json::to_string(&concurrent_ready).unwrap(), 2u64)),
+        ]
+        .into_iter();
+        let mut write_attempts = 0usize;
+        let mut last_observed: Option<SubtitleJob> = None;
+        let claimed = crate::metadata::update_subtitle_job_with_io(
+            |job| {
+                super::claim_subtitle_job_for_redispatch_step(
+                    job,
+                    now_epoch,
+                    "2026-12-28T00:15:05Z",
+                    "disp_new",
+                    &mut last_observed,
+                )
+            },
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, generation, _| {
+                write_attempts += 1;
+                assert_eq!(generation, Some(1));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(claimed.is_none(), "redispatch must not claim Ready job");
+        assert_eq!(write_attempts, 1);
+        assert_eq!(
+            last_observed.expect("must return observed Ready job").status,
+            SubtitleJobStatus::Ready
+        );
+
+        // Dispatch-error CAS guard must never overwrite Ready or a newer dispatch token.
+        let mut writes = 0usize;
+        let mut reads = vec![Some((
+            serde_json::to_string(&concurrent_ready).unwrap(),
+            2u64,
+        ))]
+        .into_iter();
+        let updated = crate::metadata::update_subtitle_job_with_io(
+            |job| super::record_subtitle_job_dispatch_failure_step(job, "disp_new", "network err"),
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(updated.is_none());
+        assert_eq!(writes, 0);
     }
 
     #[test]

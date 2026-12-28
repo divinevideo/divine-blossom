@@ -479,6 +479,9 @@ struct TranscodeRequest {
     /// Optional requested language code
     #[serde(default)]
     lang: Option<String>,
+    /// Optional per-dispatch attempt token propagated back in transcript webhooks
+    #[serde(default)]
+    dispatch_token: Option<String>,
 }
 
 // Audio extraction request
@@ -1138,6 +1141,15 @@ fn repair_outcome<T>(result: Result<T>, release: Result<()>) -> Result<(T, Optio
     }
 }
 
+/// GCS transcript lock lease duration before another worker may reclaim it.
+const TRANSCRIPT_LOCK_LEASE_SECS: u64 = 900;
+/// Maximum elapsed time after lock acquisition to acquire a provider permit
+/// and complete provider inference. Leaves 300s before lock reclaim.
+const TRANSCRIPT_LOCK_WORK_BUDGET_SECS: u64 = 600;
+/// Hard deadline after lock acquisition beyond which VTT publication aborts.
+/// Leaves 150s before the 900s lock becomes reclaimable.
+const TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS: u64 = 750;
+
 /// Maximum number of detached ordinary `/transcribe` jobs queued or running in
 /// memory at once. Bounds memory under bursty fire-and-forget traffic (e.g.
 /// Fastly `send_async`) while allowing jobs to finish after caller disconnect.
@@ -1170,6 +1182,7 @@ async fn notify_queue_rejection_if_unclaimed(
     config: &Config,
     hash: &str,
     job_id: Option<&str>,
+    dispatch_token: Option<&str>,
     lang: Option<&str>,
     attempt_generation: u64,
     has_existing_transcript: bool,
@@ -1183,6 +1196,7 @@ async fn notify_queue_rejection_if_unclaimed(
         hash,
         "failed",
         job_id,
+        dispatch_token,
         lang,
         None,
         None,
@@ -1241,6 +1255,7 @@ fn spawn_queue_rejection_recovery(
         return;
     };
     let job_id = request.job_id.clone();
+    let dispatch_token = request.dispatch_token.clone();
     let lang = request.lang.clone();
     tokio::spawn(async move {
         let _notify_permit = notify_permit;
@@ -1259,7 +1274,11 @@ fn spawn_queue_rejection_recovery(
                 .await
                 {
                     Ok(Some((lock_state, _))) => Ok(matches!(
-                        decide_transcript_lock_action(now_epoch_secs, Some(&lock_state), 900),
+                        decide_transcript_lock_action(
+                            now_epoch_secs,
+                            Some(&lock_state),
+                            TRANSCRIPT_LOCK_LEASE_SECS,
+                        ),
                         TranscriptLockAction::AlreadyProcessing | TranscriptLockAction::CoolingDown
                     )),
                     Ok(None) => Ok(false),
@@ -1292,6 +1311,7 @@ fn spawn_queue_rejection_recovery(
                 &state.config,
                 &hash,
                 job_id.as_deref(),
+                dispatch_token.as_deref(),
                 lang.as_deref(),
                 attempt_generation,
                 false,
@@ -1360,6 +1380,7 @@ async fn handle_transcribe(
         force: request.force,
         job_id: request.job_id.clone(),
         lang: request.lang.clone(),
+        dispatch_token: request.dispatch_token.clone(),
     };
     let hash_for_sound = request.hash.to_lowercase();
     let sound_state = state.clone();
@@ -2538,12 +2559,35 @@ async fn transcribe_audio_file(
     Ok((parsed_vtt, used_provider))
 }
 
+async fn acquire_provider_permit_within_lease(
+    provider_semaphore: &Arc<Semaphore>,
+    work_deadline: Instant,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let now = Instant::now();
+    let Some(remaining) = work_deadline.checked_duration_since(now) else {
+        return Err(anyhow!(
+            "Transcript lock work budget expired before acquiring provider permit"
+        ));
+    };
+    tokio::time::timeout(remaining, provider_semaphore.clone().acquire_owned())
+        .await
+        .map_err(|_| {
+            anyhow!("Transcript lock work budget expired while waiting for provider permit")
+        })?
+        .map_err(|e| anyhow!("Provider semaphore closed: {}", e))
+}
+
+fn is_within_lock_publish_budget(publish_deadline: Instant, now: Instant) -> bool {
+    now < publish_deadline
+}
+
 async fn process_transcribe(
     state: Arc<AppState>,
     request: TranscodeRequest,
 ) -> Result<TranscribeResponse> {
     let hash = request.hash.to_lowercase();
     let job_id = request.job_id.clone();
+    let dispatch_token = request.dispatch_token.clone();
     let requested_lang = request.lang.clone();
 
     // Validate hash format
@@ -2562,7 +2606,7 @@ async fn process_transcribe(
         &state.gcs_client,
         &state.config.gcs_bucket,
         &hash,
-        900,
+        TRANSCRIPT_LOCK_LEASE_SECS,
     )
     .await
     {
@@ -2574,6 +2618,7 @@ async fn process_transcribe(
                 &hash,
                 "failed",
                 job_id.as_deref(),
+                dispatch_token.as_deref(),
                 requested_lang.as_deref(),
                 None,
                 None,
@@ -2618,6 +2663,11 @@ async fn process_transcribe(
             unreachable!("acquire_transcript_lock resolves start/reclaim internally")
         }
     };
+    let lock_acquired_at = Instant::now();
+    let lock_work_deadline =
+        lock_acquired_at + Duration::from_secs(TRANSCRIPT_LOCK_WORK_BUDGET_SECS);
+    let lock_publish_deadline =
+        lock_acquired_at + Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
     // Allocate the authoritative attempt generation only after establishing
     // GCS lock ownership so a pre-acquisition queue-rejection callback from a
     // duplicate request can never supersede this admitted worker.
@@ -2675,6 +2725,7 @@ async fn process_transcribe(
                 &hash,
                 status,
                 job_id.as_deref(),
+                dispatch_token.as_deref(),
                 requested_lang.as_deref(),
                 None,
                 None,
@@ -2701,6 +2752,7 @@ async fn process_transcribe(
         &hash,
         "processing",
         job_id.as_deref(),
+        dispatch_token.as_deref(),
         requested_lang.as_deref(),
         None,
         None,
@@ -2735,6 +2787,7 @@ async fn process_transcribe(
             &hash,
             "failed",
             job_id.as_deref(),
+            dispatch_token.as_deref(),
             requested_lang.as_deref(),
             None,
             None,
@@ -2754,11 +2807,39 @@ async fn process_transcribe(
             "Skipping provider call for {} because the source has no audio stream",
             hash
         );
+        if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
+            let _ = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await;
+            let message = "Transcript lock lease budget expired before publishing empty VTT";
+            send_transcript_status_webhook(
+                &state.config,
+                &hash,
+                "failed",
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                None,
+                None,
+                None,
+                Some(5),
+                Some("lock_lease_expired"),
+                Some(message),
+                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                false,
+            )
+            .await;
+            return Err(anyhow!(message));
+        }
         let parsed_vtt = ParsedVtt::empty(0);
         let result = finalize_transcript(
             &state,
             &hash,
             job_id.as_deref(),
+            dispatch_token.as_deref(),
             requested_lang.as_deref(),
             parsed_vtt,
             &vtt_path,
@@ -2815,6 +2896,7 @@ async fn process_transcribe(
             &hash,
             "failed",
             job_id.as_deref(),
+            dispatch_token.as_deref(),
             requested_lang.as_deref(),
             None,
             None,
@@ -2854,11 +2936,39 @@ async fn process_transcribe(
         // NOTE: Silence guard is intentional dead-end for fallback. We never
         // call another provider for clearly-silent audio, even if a fallback
         // is configured.
+        if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
+            let _ = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await;
+            let message = "Transcript lock lease budget expired before publishing silent VTT";
+            send_transcript_status_webhook(
+                &state.config,
+                &hash,
+                "failed",
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                None,
+                None,
+                None,
+                Some(5),
+                Some("lock_lease_expired"),
+                Some(message),
+                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                false,
+            )
+            .await;
+            return Err(anyhow!(message));
+        }
         let parsed_vtt = ParsedVtt::empty(audio_analysis.duration_ms);
         let result = finalize_transcript(
             &state,
             &hash,
             job_id.as_deref(),
+            dispatch_token.as_deref(),
             requested_lang.as_deref(),
             parsed_vtt,
             &vtt_path,
@@ -2881,12 +2991,46 @@ async fn process_transcribe(
     }
 
     let provider_wait_started = Instant::now();
-    let provider_permit = state
-        .provider_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|e| anyhow!("Provider semaphore closed: {}", e))?;
+    let provider_permit = match acquire_provider_permit_within_lease(
+        &state.provider_semaphore,
+        lock_work_deadline,
+    )
+    .await
+    {
+        Ok(permit) => permit,
+        Err(error) => {
+            if let Err(lock_error) = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to release transcript lock for {} after lease expiry: {}",
+                    hash, lock_error
+                );
+            }
+            send_transcript_status_webhook(
+                &state.config,
+                &hash,
+                "failed",
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                None,
+                None,
+                None,
+                Some(5),
+                Some("lock_lease_expired"),
+                Some(&error.to_string()),
+                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                false,
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let provider_wait_ms = provider_wait_started
         .elapsed()
         .as_millis()
@@ -2916,75 +3060,114 @@ async fn process_transcribe(
         "Calling transcription provider",
     );
 
-    let (raw_output, used_provider) =
-        match transcribe_with_fallback(&state, &audio_path, requested_lang.as_deref()).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                drop(provider_permit);
-                let error_code = e.error_code();
-                if e.exhausted_retryable {
-                    report_derivative_failure_to_sentry(
-                        "divine-transcoder",
-                        "transcript",
-                        &hash,
-                        error_code,
-                        &e.to_string(),
-                        false,
-                        None,
-                        request.owner.as_deref(),
-                        Some(e.attempts),
-                    );
-                }
-                if e.exhausted_retryable {
-                    let retry_after = e.retry_after().unwrap_or_else(|| {
-                        Duration::from_millis(state.config.transcription_retry_max_ms)
-                    });
-                    if let Err(lock_error) = write_transcript_cooldown(
-                        &state.gcs_client,
-                        &state.config.gcs_bucket,
-                        &hash,
-                        &transcript_lock,
-                        retry_after,
-                        error_code,
-                    )
-                    .await
-                    {
-                        warn!(
-                            "Failed to persist transcript cooldown for {}: {}",
-                            hash, lock_error
-                        );
-                    }
-                } else if let Err(lock_error) = delete_transcript_lock(
+    let (raw_output, used_provider) = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(lock_work_deadline),
+        transcribe_with_fallback(&state, &audio_path, requested_lang.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Err(_) => {
+            drop(provider_permit);
+            if let Err(lock_error) = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to release transcript lock for {} after provider lease timeout: {}",
+                    hash, lock_error
+                );
+            }
+            let message = "Transcript lock work budget expired during provider inference";
+            send_transcript_status_webhook(
+                &state.config,
+                &hash,
+                "failed",
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                None,
+                None,
+                None,
+                Some(5),
+                Some("lock_lease_expired"),
+                Some(message),
+                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                false,
+            )
+            .await;
+            return Err(anyhow!(message));
+        }
+        Ok(Err(e)) => {
+            drop(provider_permit);
+            let error_code = e.error_code();
+            if e.exhausted_retryable {
+                report_derivative_failure_to_sentry(
+                    "divine-transcoder",
+                    "transcript",
+                    &hash,
+                    error_code,
+                    &e.to_string(),
+                    false,
+                    None,
+                    request.owner.as_deref(),
+                    Some(e.attempts),
+                );
+            }
+            if e.exhausted_retryable {
+                let retry_after = e.retry_after().unwrap_or_else(|| {
+                    Duration::from_millis(state.config.transcription_retry_max_ms)
+                });
+                if let Err(lock_error) = write_transcript_cooldown(
                     &state.gcs_client,
                     &state.config.gcs_bucket,
+                    &hash,
                     &transcript_lock,
+                    retry_after,
+                    error_code,
                 )
                 .await
                 {
                     warn!(
-                        "Failed to release transcript lock for {}: {}",
+                        "Failed to persist transcript cooldown for {}: {}",
                         hash, lock_error
                     );
                 }
-                send_transcript_status_webhook(
-                    &state.config,
-                    &hash,
-                    "failed",
-                    job_id.as_deref(),
-                    requested_lang.as_deref(),
-                    None,
-                    None,
-                    None,
-                    e.retry_after().map(|duration| duration.as_secs().max(1)),
-                    Some(error_code),
-                    Some(&e.to_string()),
-                    status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
-                    false,
-                )
-                .await;
-                return Err(e.into());
+            } else if let Err(lock_error) = delete_transcript_lock(
+                &state.gcs_client,
+                &state.config.gcs_bucket,
+                &transcript_lock,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to release transcript lock for {}: {}",
+                    hash, lock_error
+                );
             }
-        };
+            send_transcript_status_webhook(
+                &state.config,
+                &hash,
+                "failed",
+                job_id.as_deref(),
+                dispatch_token.as_deref(),
+                requested_lang.as_deref(),
+                None,
+                None,
+                None,
+                e.retry_after().map(|duration| duration.as_secs().max(1)),
+                Some(error_code),
+                Some(&e.to_string()),
+                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                false,
+            )
+            .await;
+            return Err(e.into());
+        }
+    };
     drop(provider_permit);
 
     let mut stt_v2_timing_mode: Option<transcription_google_stt_v2::ParseTimingMode> = None;
@@ -3022,6 +3205,7 @@ async fn process_transcribe(
                     &hash,
                     "failed",
                     job_id.as_deref(),
+                    dispatch_token.as_deref(),
                     requested_lang.as_deref(),
                     None,
                     None,
@@ -3069,6 +3253,7 @@ async fn process_transcribe(
                     &hash,
                     "failed",
                     job_id.as_deref(),
+                    dispatch_token.as_deref(),
                     requested_lang.as_deref(),
                     None,
                     None,
@@ -3189,10 +3374,45 @@ async fn process_transcribe(
         );
     }
 
+    if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
+        if let Err(lock_error) = delete_transcript_lock(
+            &state.gcs_client,
+            &state.config.gcs_bucket,
+            &transcript_lock,
+        )
+        .await
+        {
+            warn!(
+                "Failed to release expired transcript lock for {}: {}",
+                hash, lock_error
+            );
+        }
+        let message = "Transcript lock lease budget expired before publishing VTT";
+        send_transcript_status_webhook(
+            &state.config,
+            &hash,
+            "failed",
+            job_id.as_deref(),
+            dispatch_token.as_deref(),
+            requested_lang.as_deref(),
+            None,
+            None,
+            None,
+            Some(5),
+            Some("lock_lease_expired"),
+            Some(message),
+            status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+            false,
+        )
+        .await;
+        return Err(anyhow!(message));
+    }
+
     let result = finalize_transcript(
         &state,
         &hash,
         job_id.as_deref(),
+        dispatch_token.as_deref(),
         requested_lang.as_deref(),
         parsed_vtt,
         &vtt_path,
@@ -5457,6 +5677,7 @@ async fn finalize_transcript(
     state: &AppState,
     hash: &str,
     job_id: Option<&str>,
+    dispatch_token: Option<&str>,
     requested_lang: Option<&str>,
     parsed_vtt: ParsedVtt,
     vtt_path: &str,
@@ -5470,6 +5691,7 @@ async fn finalize_transcript(
             hash,
             "failed",
             job_id,
+            dispatch_token,
             requested_lang,
             Some(parsed_vtt.duration_ms),
             Some(parsed_vtt.cue_count),
@@ -5489,6 +5711,7 @@ async fn finalize_transcript(
         hash,
         "complete",
         job_id,
+        dispatch_token,
         parsed_vtt.language.as_deref().or(requested_lang),
         Some(parsed_vtt.duration_ms),
         Some(parsed_vtt.cue_count),
@@ -7459,18 +7682,45 @@ mod tests {
 
         // Concurrent completed transcript -> must NOT emit failed callback.
         assert!(
-            !notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, true, false)
-                .await
+            !notify_queue_rejection_if_unclaimed(
+                &cfg,
+                &hash,
+                Some("sub_1"),
+                Some("disp_1"),
+                Some("en"),
+                10,
+                true,
+                false
+            )
+            .await
         );
         // Concurrent active lock/cooldown -> must NOT emit failed callback.
         assert!(
-            !notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, false, true)
-                .await
+            !notify_queue_rejection_if_unclaimed(
+                &cfg,
+                &hash,
+                Some("sub_1"),
+                Some("disp_1"),
+                Some("en"),
+                10,
+                false,
+                true
+            )
+            .await
         );
-        // Unclaimed job -> emits retryable failed webhook carrying job_id and retry_after.
+        // Unclaimed job -> emits retryable failed webhook carrying job_id, dispatch_token, and retry_after.
         assert!(
-            notify_queue_rejection_if_unclaimed(&cfg, &hash, Some("sub_1"), Some("en"), 10, false, false)
-                .await
+            notify_queue_rejection_if_unclaimed(
+                &cfg,
+                &hash,
+                Some("sub_1"),
+                Some("disp_1"),
+                Some("en"),
+                10,
+                false,
+                false
+            )
+            .await
         );
 
         server.join().unwrap();
@@ -7479,6 +7729,7 @@ mod tests {
         assert_eq!(payloads[0]["sha256"], hash);
         assert_eq!(payloads[0]["status"], "failed");
         assert_eq!(payloads[0]["job_id"], "sub_1");
+        assert_eq!(payloads[0]["dispatch_token"], "disp_1");
         assert_eq!(payloads[0]["error_code"], "transcription_queue_full");
         assert_eq!(payloads[0]["retry_after"], 5);
         assert!(payloads[0].get("terminal").is_none());
@@ -7650,6 +7901,64 @@ mod tests {
         let pre_lock = next_status_generation();
         let post_lock = next_status_generation();
         assert!(pre_lock < post_lock);
+    }
+
+    #[tokio::test]
+    async fn saturated_provider_aborts_before_lock_lease_expiry_and_allows_competing_lock() {
+        // Verify lease-budget invariants leave substantial headroom before the
+        // 900s GCS lock becomes reclaimable.
+        assert!(super::TRANSCRIPT_LOCK_WORK_BUDGET_SECS < super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
+        assert!(super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS < super::TRANSCRIPT_LOCK_LEASE_SECS);
+
+        // Saturate both provider permits and verify a queued worker waiting for
+        // a permit aborts cleanly once its work_deadline elapses, never running
+        // inference or publishing VTT after lease expiry.
+        let provider_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let _p1 = provider_sem.clone().acquire_owned().await.unwrap();
+        let _p2 = provider_sem.clone().acquire_owned().await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let err = super::acquire_provider_permit_within_lease(&provider_sem, deadline)
+            .await
+            .expect_err("saturated provider wait must abort at lock work deadline");
+        assert!(
+            err.to_string().contains("work budget expired"),
+            "unexpected error: {err}"
+        );
+
+        // Publish deadline guard rejects expired leases and accepts active ones.
+        let now = Instant::now();
+        assert!(!super::is_within_lock_publish_budget(now, now));
+        assert!(super::is_within_lock_publish_budget(
+            now + Duration::from_secs(1),
+            now
+        ));
+
+        // After the timed-out worker releases its lock (or after lease expiry),
+        // a competing worker acquires exclusive lock ownership cleanly.
+        let hash = "e".repeat(64);
+        let lock_path = format!("{hash}/vtt/.lock");
+        let competing = super::acquire_transcript_lock_with_io(
+            &hash,
+            super::TRANSCRIPT_LOCK_LEASE_SECS,
+            1_800_000_000,
+            |_, if_gen| {
+                assert_eq!(if_gen, Some(0));
+                let path = lock_path.clone();
+                async move {
+                    Ok(super::TranscriptLockHandle {
+                        path,
+                        generation: 42,
+                    })
+                }
+            },
+            || async { panic!("fetch_lock not needed when conditional create succeeds") },
+            |_| async { panic!("delete_lock not needed") },
+        )
+        .await
+        .unwrap()
+        .expect("competing worker must acquire lock");
+        assert_eq!(competing.generation, 42);
     }
 
     // ---- loop-hallucination guard tests ----
@@ -11447,11 +11756,13 @@ fn classify_invalid_media_error(
 }
 
 /// Send transcript status update to the Fastly edge webhook.
+#[allow(clippy::too_many_arguments)]
 async fn send_transcript_status_webhook(
     config: &Config,
     hash: &str,
     status: &str,
     job_id: Option<&str>,
+    dispatch_token: Option<&str>,
     language: Option<&str>,
     duration_ms: Option<u64>,
     cue_count: Option<u32>,
@@ -11479,6 +11790,9 @@ async fn send_transcript_status_webhook(
     });
     if let Some(id) = job_id {
         payload["job_id"] = serde_json::json!(id);
+    }
+    if let Some(token) = dispatch_token {
+        payload["dispatch_token"] = serde_json::json!(token);
     }
     if let Some(lang) = language {
         payload["language"] = serde_json::json!(lang);

@@ -218,6 +218,7 @@ fn transcribe_request() -> TranscodeRequest {
         owner: None,
         job_id: None,
         lang: None,
+        dispatch_token: None,
     }
 }
 
@@ -804,6 +805,7 @@ async fn review360_failed_output_status_retains_sanitized_cause_chain() {
     assert!(finalize_transcript(
         &state,
         &"a".repeat(64),
+        None,
         None,
         None,
         ParsedVtt::empty(1),
