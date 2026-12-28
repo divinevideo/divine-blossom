@@ -6511,23 +6511,27 @@ fn admin_backfill_compensation_needs_recovery(
 #[derive(Debug, Clone)]
 enum AdminBackfillRecoveryOutcome {
     Recovered(BlobMetadata),
+    Erased,
     StillPending,
 }
 
 fn admin_backfill_recover_pending_claim_with_io<Recover>(
-    claim_id: &str,
     recover: Recover,
 ) -> AdminBackfillRecoveryOutcome
 where
-    Recover: FnOnce(&str) -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+    Recover: FnOnce() -> Result<crate::metadata::TranscriptClaimRecoveryResult>,
 {
-    let result = recover(claim_id);
-    if admin_backfill_compensation_needs_recovery(claim_id, None, &result) {
-        AdminBackfillRecoveryOutcome::StillPending
-    } else if let Ok((_, observed)) = result {
-        AdminBackfillRecoveryOutcome::Recovered(observed)
-    } else {
-        AdminBackfillRecoveryOutcome::StillPending
+    match recover() {
+        Ok(
+            crate::metadata::TranscriptClaimRecoveryResult::Relinquished(observed)
+            | crate::metadata::TranscriptClaimRecoveryResult::AlreadySuperseded(observed),
+        ) => AdminBackfillRecoveryOutcome::Recovered(observed),
+        Ok(crate::metadata::TranscriptClaimRecoveryResult::Erased) => {
+            AdminBackfillRecoveryOutcome::Erased
+        }
+        Ok(crate::metadata::TranscriptClaimRecoveryResult::Inconclusive) | Err(_) => {
+            AdminBackfillRecoveryOutcome::StillPending
+        }
     }
 }
 
@@ -10469,24 +10473,27 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let mut processed_hashes = 0usize;
     let mut pending_recovery: Option<(String, String)> = None;
     let mut recovered_blob: Option<BlobMetadata> = None;
+    let mut erased_recovery_hash: Option<String> = None;
 
     if let Some((ref hash, ref claim_id)) = startup_recovery {
         let comp_origin_cap = admin_backfill_compensation_origin_cap(
             crate::kv_origin::request_count(),
             dispatch_requests.get(),
         );
-        let recovery_outcome = admin_backfill_recover_pending_claim_with_io(claim_id, |claimed| {
+        let recovery_outcome = admin_backfill_recover_pending_claim_with_io(|| {
             let _comp_cap = crate::kv_origin::scope_request_cap(comp_origin_cap);
-            crate::metadata::compensate_transcript_claim_with_observed(
+            crate::metadata::recover_transcript_claim_authoritatively(
                 hash,
                 TranscriptStatus::Pending,
-                eager_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
-                None,
+                eager_dispatch_failed_restore_update(now_epoch_secs, claim_id.clone()),
             )
         });
         match recovery_outcome {
             AdminBackfillRecoveryOutcome::Recovered(observed) => {
                 recovered_blob = Some(observed);
+            }
+            AdminBackfillRecoveryOutcome::Erased => {
+                erased_recovery_hash = Some(hash.clone());
             }
             AdminBackfillRecoveryOutcome::StillPending => {
                 errors += 1;
@@ -10499,6 +10506,9 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let startup_recovery_failed = pending_recovery.is_some();
 
     let mut process_hash = |hash: &str| -> bool {
+        if erased_recovery_hash.as_deref() == Some(hash) {
+            return false;
+        }
         let metadata = match recovered_blob
             .as_ref()
             .filter(|recovered| recovered.sha256 == hash)
@@ -21074,102 +21084,194 @@ mod transcoder_origin_tests {
             Some(stranded_claim_id)
         );
 
-        // Batch 2 starts with a fresh 32-backend-request budget and runs
-        // exact-claim-ID startup recovery FIRST, relinquishing the undispatched
-        // Processing claim to Pending so the candidate is immediately
-        // re-admissible without waiting 900s (or even 5s).
+        // Batch 2a: If KV origin returns HTTP 404 (read-after-write lag) and
+        // edge KV still returns a stale pre-claim `Pending` snapshot, startup
+        // recovery MUST return `StillPending` (preserving the recovery token
+        // rather than discarding it).
         crate::kv_origin::reset_request_count();
-        let recovery_out = super::admin_backfill_recover_pending_claim_with_io(
-            stranded_claim_id,
-            |claimed| {
-                let restore = super::eager_dispatch_failed_restore_update(
-                    now_case_c + 2,
-                    claimed.to_string(),
-                );
-                let (outcome, observed) =
-                    crate::metadata::update_transcript_status_with_io_and_observed(
-                        TranscriptStatus::Pending,
-                        &restore,
-                        &mut || {
-                            let s = kv_state.borrow();
-                            Ok(Some((s.0.clone(), s.1)))
-                        },
-                        &mut |json, expected_gen, _| {
-                            let mut state = kv_state.borrow_mut();
-                            if expected_gen != Some(state.1) {
-                                return Ok(false);
-                            }
-                            state.0 = json;
-                            state.1 += 1;
-                            Ok(true)
-                        },
-                    )
-                    .map_err(crate::error::BlossomError::MetadataError)?
-                    .unwrap();
-                Ok((outcome, observed))
-            },
+        let stale_pending_json = serde_json::to_string(&target_blob).unwrap();
+        let stale_origin_404_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::eager_dispatch_failed_restore_update(
+                now_case_c + 1,
+                stranded_claim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                || {
+                    Ok((
+                        crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
+                        Some((stale_pending_json.clone(), 10)),
+                    ))
+                },
+                |_, _, _| panic!("stale pre-claim Pending must not trigger write"),
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        assert!(
+            matches!(
+                stale_origin_404_recovery,
+                super::AdminBackfillRecoveryOutcome::StillPending
+            ),
+            "origin 404 + stale pre-claim edge snapshot must remain StillPending"
         );
+
+        // Origin 404 + missing edge key (no explicit `"null"` erasure fence)
+        // must ALSO stay `StillPending` rather than assuming erasure.
+        let inconclusive_missing_recovery =
+            super::admin_backfill_recover_pending_claim_with_io(|| {
+                let restore = super::eager_dispatch_failed_restore_update(
+                    now_case_c + 1,
+                    stranded_claim_id.to_string(),
+                );
+                crate::metadata::recover_transcript_claim_with_io(
+                    TranscriptStatus::Pending,
+                    &restore,
+                    || {
+                        Ok((
+                            crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
+                            None,
+                        ))
+                    },
+                    |_, _, _| panic!("missing key must not trigger write"),
+                    |_| {},
+                )
+                .map_err(crate::error::BlossomError::MetadataError)
+            });
+        assert!(
+            matches!(
+                inconclusive_missing_recovery,
+                super::AdminBackfillRecoveryOutcome::StillPending
+            ),
+            "origin 404 without explicit null erasure fence must stay StillPending"
+        );
+
+        // Batch 2b: Once the live `Processing(claim_id)` claim becomes visible,
+        // startup recovery relinquishes it to `Pending` via generation-checked
+        // CAS (clearing `transcript_dispatch_claim_id` without a 5s cooldown).
+        crate::kv_origin::reset_request_count();
+        let recovery_out = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::eager_dispatch_failed_restore_update(
+                now_case_c + 2,
+                stranded_claim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                || {
+                    let s = kv_state.borrow();
+                    Ok((
+                        crate::metadata::RecoveryReadSource::Origin,
+                        Some((s.0.clone(), s.1)),
+                    ))
+                },
+                |json, expected_gen, _| {
+                    let mut state = kv_state.borrow_mut();
+                    if expected_gen != Some(state.1) {
+                        return Ok(false);
+                    }
+                    state.0 = json;
+                    state.1 += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
         let recovered_meta = match recovery_out {
             super::AdminBackfillRecoveryOutcome::Recovered(meta) => meta,
-            super::AdminBackfillRecoveryOutcome::StillPending => {
-                panic!("startup recovery with fresh budget must relinquish stranded claim")
+            other => {
+                panic!(
+                    "startup recovery with fresh budget must relinquish stranded claim, got {other:?}"
+                )
             }
         };
         assert_eq!(recovered_meta.transcript_status, Some(TranscriptStatus::Pending));
         assert_eq!(recovered_meta.transcript_dispatch_claim_id, None);
         assert_eq!(recovered_meta.transcript_retry_after, None);
 
+        // Explicit JSON `"null"` erasure fence clears recovery cleanly without
+        // recreating metadata so erased targets never cause an infinite loop.
+        let mut erase_writes = 0usize;
+        let erased_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::eager_dispatch_failed_restore_update(
+                now_case_c + 2,
+                stranded_claim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                || {
+                    Ok((
+                        crate::metadata::RecoveryReadSource::Origin,
+                        Some(("null".to_string(), 99)),
+                    ))
+                },
+                |_, _, _| {
+                    erase_writes += 1;
+                    Ok(true)
+                },
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
+        assert!(
+            matches!(erased_recovery, super::AdminBackfillRecoveryOutcome::Erased),
+            "authoritative JSON null erasure fence must clear recovery as Erased"
+        );
+        assert_eq!(erase_writes, 0, "erased target must never recreate metadata");
+
         // If startup recovery itself errors transiently, it returns StillPending
         // so the caller retains (recover_hash, recover_claim_id) and cursor.
-        let failed_recovery = super::admin_backfill_recover_pending_claim_with_io(
-            stranded_claim_id,
-            |_| Err(crate::error::BlossomError::MetadataError("transient".into())),
-        );
+        let failed_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
+            Err(crate::error::BlossomError::MetadataError("transient".into()))
+        });
         assert!(matches!(
             failed_recovery,
             super::AdminBackfillRecoveryOutcome::StillPending
         ));
 
         // If a concurrent worker already completed the blob before Batch 2 ran
-        // startup recovery, exact-claim-ID recovery is a zero-write no-op.
+        // startup recovery, authoritative origin proves supersession with zero
+        // writes and preserves `Complete`.
         let mut concurrent_complete = recovered_meta.clone();
         concurrent_complete.transcript_status = Some(TranscriptStatus::Complete);
         concurrent_complete.transcript_generation = Some(999);
         let complete_json = serde_json::to_string(&concurrent_complete).unwrap();
-        let noop_recovery = super::admin_backfill_recover_pending_claim_with_io(
-            stranded_claim_id,
-            |claimed| {
-                let restore = super::eager_dispatch_failed_restore_update(
-                    now_case_c + 3,
-                    claimed.to_string(),
-                );
-                let (outcome, observed) =
-                    crate::metadata::update_transcript_status_with_io_and_observed(
-                        TranscriptStatus::Pending,
-                        &restore,
-                        &mut || Ok(Some((complete_json.clone(), 50))),
-                        &mut |_, _, _| {
-                            panic!("exact-claim-ID recovery must never overwrite Complete")
-                        },
-                    )
-                    .map_err(crate::error::BlossomError::MetadataError)?
-                    .unwrap();
-                Ok((outcome, observed))
-            },
-        );
+        let noop_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
+            let restore = super::eager_dispatch_failed_restore_update(
+                now_case_c + 3,
+                stranded_claim_id.to_string(),
+            );
+            crate::metadata::recover_transcript_claim_with_io(
+                TranscriptStatus::Pending,
+                &restore,
+                || {
+                    Ok((
+                        crate::metadata::RecoveryReadSource::Origin,
+                        Some((complete_json.clone(), 50)),
+                    ))
+                },
+                |_, _, _| panic!("exact-claim-ID recovery must never overwrite Complete"),
+                |_| {},
+            )
+            .map_err(crate::error::BlossomError::MetadataError)
+        });
         match noop_recovery {
             super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
                 assert_eq!(obs.transcript_status, Some(TranscriptStatus::Complete));
                 assert_eq!(obs.transcript_generation, Some(999));
             }
-            super::AdminBackfillRecoveryOutcome::StillPending => {
-                panic!("completed blob must not keep pending recovery active")
+            other => {
+                panic!("completed blob must clear recovery as Recovered, got {other:?}")
             }
         }
 
-        // Backfill CLI script must preserve numeric next_offset=0, propagate
-        // intra-user next_hash_offset, and forward pending recover_hash /
-        // recover_claim_id to the next batch.
+        // Backfill callers (admin dashboard + all backfill scripts) must carry
+        // the full continuation and recovery state (`hash_offset`,
+        // `next_hash_offset`, `recover_hash`, `recover_claim_id`) and preserve
+        // numeric `next_offset = 0`.
         let backfill_script = include_str!("../scripts/backfill_missing_transcripts.sh");
         assert!(
             backfill_script.contains("'' if data['batch']['next_offset'] is None else data['batch']['next_offset']"),
@@ -21183,6 +21285,27 @@ mod transcoder_origin_tests {
             backfill_script.contains("recover_hash") && backfill_script.contains("recover_claim_id"),
             "backfill_missing_transcripts.sh must forward recover_hash and recover_claim_id across batches"
         );
+        let admin_dashboard_src = include_str!("admin.rs");
+        assert!(
+            admin_dashboard_src.contains("hash_offset")
+                && admin_dashboard_src.contains("next_hash_offset")
+                && admin_dashboard_src.contains("recover_hash")
+                && admin_dashboard_src.contains("recover_claim_id"),
+            "admin dashboard backfillTranscripts() must propagate hash_offset, next_hash_offset, recover_hash, and recover_claim_id"
+        );
+        for (name, script) in [
+            ("backfill-vtt.sh", include_str!("../cloud-run-transcoder/backfill-vtt.sh")),
+            ("backfill-vtt-direct.sh", include_str!("../cloud-run-transcoder/backfill-vtt-direct.sh")),
+            ("backfill-vtt-force.sh", include_str!("../cloud-run-transcoder/backfill-vtt-force.sh")),
+        ] {
+            assert!(
+                script.contains("hash_offset")
+                    && script.contains("next_hash_offset")
+                    && script.contains("recover_hash")
+                    && script.contains("recover_claim_id"),
+                "{name} must propagate hash_offset, next_hash_offset, recover_hash, and recover_claim_id"
+            );
+        }
     }
 }
 

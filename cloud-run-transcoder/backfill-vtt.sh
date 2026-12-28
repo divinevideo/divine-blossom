@@ -9,6 +9,9 @@ BATCH_SIZE="${BATCH_SIZE:-50}"
 COOKIE="${ADMIN_COOKIE:?Set ADMIN_COOKIE to your admin session cookie}"
 
 offset=0
+hash_offset=0
+recover_hash=""
+recover_claim_id=""
 total_triggered=0
 total_complete=0
 total_errors=0
@@ -19,10 +22,15 @@ echo "Batch size: $BATCH_SIZE"
 echo ""
 
 while true; do
-    echo "[$(date '+%H:%M:%S')] Processing users at offset $offset..."
+    echo "[$(date '+%H:%M:%S')] Processing users at offset $offset hash_offset $hash_offset..."
+
+    url="${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&hash_offset=${hash_offset}&limit=${BATCH_SIZE}"
+    if [[ -n "$recover_hash" && -n "$recover_claim_id" ]]; then
+        url+="&recover_hash=${recover_hash}&recover_claim_id=${recover_claim_id}"
+    fi
 
     response=$(curl -s -X POST \
-        "${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&limit=${BATCH_SIZE}" \
+        "$url" \
         -H "Cookie: session=${COOKIE}")
 
     # Parse response
@@ -30,7 +38,10 @@ while true; do
     triggered=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['triggered'])" 2>/dev/null)
     complete=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['already_complete'])" 2>/dev/null)
     errors=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['errors'])" 2>/dev/null)
-    next_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch']['next_offset']; print(r if r else '')" 2>/dev/null)
+    next_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_offset'); print('' if r is None else r)" 2>/dev/null)
+    next_hash_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_hash_offset'); print(0 if r is None else r)" 2>/dev/null)
+    next_recover_hash=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_hash') or '')" 2>/dev/null)
+    next_recover_claim_id=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_claim_id') or '')" 2>/dev/null)
 
     if [[ -z "$has_more" ]]; then
         echo "ERROR: Failed to parse response:"
@@ -49,6 +60,9 @@ while true; do
     fi
 
     offset=$next_offset
+    hash_offset=$next_hash_offset
+    recover_hash=$next_recover_hash
+    recover_claim_id=$next_recover_claim_id
 
     # Small delay between batches to avoid overwhelming the transcoder
     sleep 2

@@ -2109,6 +2109,9 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 errors: 0
             };
             let offset = 0;
+            let hashOffset = 0;
+            let recoverHash = '';
+            let recoverClaimId = '';
             let batchCount = 0;
 
             button.disabled = true;
@@ -2119,7 +2122,18 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                 while (batchCount < 250) {
                     setTranscriptBackfillStatus(`Scanning transcript backlog... batch ${batchCount + 1}`);
 
-                    const resp = await fetch(`/admin/api/backfill-vtt?offset=${offset}&limit=50&scope=users&max_triggers=10`, {
+                    const params = new URLSearchParams({
+                        offset: String(offset),
+                        hash_offset: String(hashOffset),
+                        limit: '50',
+                        scope: 'users',
+                        max_triggers: '10',
+                    });
+                    if (recoverHash && recoverClaimId) {
+                        params.set('recover_hash', recoverHash);
+                        params.set('recover_claim_id', recoverClaimId);
+                    }
+                    const resp = await fetch(`/admin/api/backfill-vtt?${params.toString()}`, {
                         method: 'POST',
                         headers: authHeaders()
                     });
@@ -2144,6 +2158,12 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                     }
 
                     offset = Number(batch.next_offset);
+                    hashOffset =
+                        batch.next_hash_offset === null || batch.next_hash_offset === undefined
+                            ? 0
+                            : Number(batch.next_hash_offset);
+                    recoverHash = batch.recover_hash || '';
+                    recoverClaimId = batch.recover_claim_id || '';
                     await new Promise(resolve => setTimeout(resolve, 250));
                 }
 

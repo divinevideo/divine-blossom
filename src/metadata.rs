@@ -6087,6 +6087,225 @@ where
     Ok(last_result)
 }
 
+/// Source of a KV metadata read during exact-claim-ID startup recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryReadSource {
+    /// Entry returned directly by KV origin (`Ok(Some(Some(entry)))`).
+    Origin,
+    /// KV origin is configured but returned HTTP 404 (`Ok(Some(None))`), so
+    /// edge KV was inspected as fallback; a non-matching snapshot here may be
+    /// stale pre-claim state and must remain `Inconclusive`.
+    EdgeAfterOriginNotFound,
+    /// KV origin is not configured (`Ok(None)`); edge KV is the sole store.
+    EdgeOnly,
+}
+
+/// Outcome of authoritative exact-claim-ID startup recovery.
+#[derive(Debug, Clone)]
+pub enum TranscriptClaimRecoveryResult {
+    /// Our exact `claim_id` was relinquished via generation-conditional CAS
+    /// and the committed blob metadata is returned.
+    Relinquished(BlobMetadata),
+    /// An authoritative read proved our `claim_id` is no longer live (for
+    /// example, completed, failed, or taken over by another claim/worker).
+    AlreadySuperseded(BlobMetadata),
+    /// An explicit JSON `"null"` erasure fence (or confirmed deletion when KV
+    /// origin is unconfigured) was observed; no metadata was recreated.
+    Erased,
+    /// Recovery could not prove relinquishment or supersession (for example,
+    /// KV origin returned 404 and edge KV still returned a non-matching
+    /// pre-claim snapshot, or CAS/origin errored). Keep `(hash, claim_id)`.
+    Inconclusive,
+}
+
+enum RawRecoveryDecision {
+    Relinquished(BlobMetadata),
+    NotMatching(BlobMetadata),
+    Erased,
+    Missing,
+}
+
+pub(crate) fn recover_transcript_claim_with_io<Lookup, Write, Sleep>(
+    status: crate::blossom::TranscriptStatus,
+    update: &TranscriptMetadataUpdate,
+    mut lookup: Lookup,
+    mut write: Write,
+    mut sleep: Sleep,
+) -> std::result::Result<TranscriptClaimRecoveryResult, String>
+where
+    Lookup: FnMut() -> std::result::Result<(RecoveryReadSource, Option<(String, u64)>), String>,
+    Write: FnMut(String, Option<u64>, Option<Duration>) -> std::result::Result<bool, String>,
+    Sleep: FnMut(Duration),
+{
+    let mut edge_only_attempt = 0usize;
+    loop {
+        let last_source = std::cell::Cell::new(RecoveryReadSource::EdgeOnly);
+        let decision = update_json_conditionally_with_io(
+            8,
+            "blob metadata",
+            |current: Option<Option<BlobMetadata>>| match current {
+                None => Ok(ConditionalJsonMutation::Complete(
+                    RawRecoveryDecision::Missing,
+                )),
+                Some(None) => Ok(ConditionalJsonMutation::Complete(
+                    RawRecoveryDecision::Erased,
+                )),
+                Some(Some(mut metadata)) => {
+                    match apply_transcript_status_mutation(&mut metadata, status, update) {
+                        TranscriptMutationDecision::Write(StatusUpdateOutcome::Applied) => {
+                            let committed = metadata.clone();
+                            Ok(ConditionalJsonMutation::Write {
+                                value: Some(metadata),
+                                result: RawRecoveryDecision::Relinquished(committed),
+                                time_to_live: None,
+                            })
+                        }
+                        TranscriptMutationDecision::Write(_) => {
+                            let committed = metadata.clone();
+                            Ok(ConditionalJsonMutation::Write {
+                                value: Some(metadata),
+                                result: RawRecoveryDecision::NotMatching(committed),
+                                time_to_live: None,
+                            })
+                        }
+                        TranscriptMutationDecision::Complete(_) => Ok(
+                            ConditionalJsonMutation::Complete(RawRecoveryDecision::NotMatching(
+                                metadata,
+                            )),
+                        ),
+                    }
+                }
+            },
+            &mut || {
+                let (source, entry) = lookup()?;
+                last_source.set(source);
+                Ok(entry)
+            },
+            &mut write,
+        )?;
+
+        let source = last_source.get();
+        match decision {
+            RawRecoveryDecision::Relinquished(committed) => {
+                return Ok(TranscriptClaimRecoveryResult::Relinquished(committed));
+            }
+            RawRecoveryDecision::Erased => {
+                return Ok(TranscriptClaimRecoveryResult::Erased);
+            }
+            RawRecoveryDecision::Missing => {
+                return Ok(match source {
+                    RecoveryReadSource::EdgeOnly => TranscriptClaimRecoveryResult::Erased,
+                    RecoveryReadSource::Origin | RecoveryReadSource::EdgeAfterOriginNotFound => {
+                        TranscriptClaimRecoveryResult::Inconclusive
+                    }
+                });
+            }
+            RawRecoveryDecision::NotMatching(observed) => match source {
+                RecoveryReadSource::Origin => {
+                    return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
+                }
+                RecoveryReadSource::EdgeAfterOriginNotFound => {
+                    return Ok(TranscriptClaimRecoveryResult::Inconclusive);
+                }
+                RecoveryReadSource::EdgeOnly => {
+                    edge_only_attempt += 1;
+                    if observed.transcript_terminal
+                        || edge_only_attempt >= EDGE_COMPENSATION_MAX_ATTEMPTS
+                    {
+                        return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
+                    }
+                    sleep(EDGE_COMPENSATION_RETRY_DELAY);
+                }
+            },
+        }
+    }
+}
+
+/// Authoritatively recover an undispatched `Processing` claim across batches.
+/// Distinguishes a proven relinquishment or authoritative origin supersession,
+/// an explicit JSON `"null"` erasure fence (clearing recovery without
+/// recreating metadata), and an inconclusive origin-404 stale edge fallback
+/// (preserving the recovery token so the undispatched claim is never dropped).
+pub fn recover_transcript_claim_authoritatively(
+    hash: &str,
+    status: crate::blossom::TranscriptStatus,
+    update: TranscriptMetadataUpdate,
+) -> Result<TranscriptClaimRecoveryResult> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let store = open_store()?;
+    let result = recover_transcript_claim_with_io(
+        status,
+        &update,
+        || match crate::kv_origin::lookup(&key) {
+            Ok(Some(Some(entry))) => {
+                let body = String::from_utf8(entry.body)
+                    .map_err(|_| "Invalid UTF-8 for blob metadata".to_string())?;
+                Ok((RecoveryReadSource::Origin, Some((body, entry.generation))))
+            }
+            Ok(Some(None)) => {
+                let edge = match observe_kv(KvOperation::Lookup, store.lookup(&key)) {
+                    Ok(mut lookup) => {
+                        let generation = lookup.current_generation();
+                        Ok(Some((lookup.take_body().into_string(), generation)))
+                    }
+                    Err(KVStoreError::ItemNotFound) => Ok(None),
+                    Err(error) => Err(format!("Failed to load blob metadata: {error}")),
+                }?;
+                Ok((RecoveryReadSource::EdgeAfterOriginNotFound, edge))
+            }
+            Ok(None) => {
+                let edge = match observe_kv(KvOperation::Lookup, store.lookup(&key)) {
+                    Ok(mut lookup) => {
+                        let generation = lookup.current_generation();
+                        Ok(Some((lookup.take_body().into_string(), generation)))
+                    }
+                    Err(KVStoreError::ItemNotFound) => Ok(None),
+                    Err(error) => Err(format!("Failed to load blob metadata: {error}")),
+                }?;
+                Ok((RecoveryReadSource::EdgeOnly, edge))
+            }
+            Err(error) => Err(format!("Failed to load blob metadata: {error}")),
+        },
+        |value, generation, time_to_live| {
+            let insert = || {
+                let builder = match generation {
+                    Some(generation) => store.build_insert().if_generation_match(generation),
+                    None => store.build_insert().mode(InsertMode::Add),
+                };
+                match time_to_live {
+                    Some(ttl) => builder.time_to_live(ttl),
+                    None => builder,
+                }
+            };
+            let written = retry_throttled_write(|| insert().execute(&key, value.as_str()));
+            match observe_kv(
+                if generation.is_some() {
+                    KvOperation::InsertCas
+                } else {
+                    KvOperation::InsertAdd
+                },
+                written,
+            ) {
+                Ok(()) => Ok(true),
+                Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+                Err(KVStoreError::TooManyRequests) => {
+                    Err("Rate limited storing blob metadata: TooManyRequests".to_string())
+                }
+                Err(error) => Err(format!("Failed to store blob metadata: {error}")),
+            }
+        },
+        std::thread::sleep,
+    )
+    .map_err(BlossomError::MetadataError)?;
+    if matches!(
+        result,
+        TranscriptClaimRecoveryResult::Relinquished(_) | TranscriptClaimRecoveryResult::Erased
+    ) {
+        invalidate_metadata_cache(hash);
+    }
+    Ok(result)
+}
+
 /// Relinquish an undispatched playback `Processing` claim using
 /// `OriginPreferred` reads whenever the request secret budget allows
 /// `kv_origin_read_token`, falling back to bounded edge-first revalidation on

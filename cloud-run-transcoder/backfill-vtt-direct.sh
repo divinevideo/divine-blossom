@@ -35,6 +35,9 @@ echo "Reset stale: ${RESET_STALE}"
 echo ""
 
 offset=0
+hash_offset=0
+recover_hash=""
+recover_claim_id=""
 total_triggered=0
 total_complete=0
 total_errors=0
@@ -42,11 +45,16 @@ total_processing=0
 consecutive_failures=0
 
 while true; do
-    echo -n "[$(date '+%H:%M:%S')] offset=${offset} "
+    echo -n "[$(date '+%H:%M:%S')] offset=${offset} hash_offset=${hash_offset} "
+
+    url="${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&hash_offset=${hash_offset}&limit=${BATCH_SIZE}&reset_processing=${RESET_STALE}"
+    if [[ -n "$recover_hash" && -n "$recover_claim_id" ]]; then
+        url+="&recover_hash=${recover_hash}&recover_claim_id=${recover_claim_id}"
+    fi
 
     # Use -s (silent) but NOT -f so we can see error bodies
     response=$(curl -s -X POST \
-        "${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&limit=${BATCH_SIZE}&reset_processing=${RESET_STALE}" \
+        "$url" \
         -H "${AUTH_HEADER}" \
         --max-time 60 2>&1)
     curl_exit=$?
@@ -57,6 +65,9 @@ while true; do
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
             echo "  Too many consecutive failures, advancing offset..."
             offset=$((offset + BATCH_SIZE))
+            hash_offset=0
+            recover_hash=""
+            recover_claim_id=""
             consecutive_failures=0
         else
             echo "  Retrying in ${DELAY}s..."
@@ -81,6 +92,9 @@ except:
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
             echo "  Too many consecutive failures, advancing offset..."
             offset=$((offset + BATCH_SIZE))
+            hash_offset=0
+            recover_hash=""
+            recover_claim_id=""
             consecutive_failures=0
         else
             echo "  Retrying in ${DELAY}s..."
@@ -93,12 +107,14 @@ except:
 
     # Parse response fields
     has_more=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch']['has_more'])")
-    next_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_offset'); print(r if r is not None else '')")
+    next_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_offset'); print('' if r is None else r)")
+    next_hash_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_hash_offset'); print(0 if r is None else r)")
+    next_recover_hash=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_hash') or '')")
+    next_recover_claim_id=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_claim_id') or '')")
     triggered=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['triggered'])")
     complete=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['already_complete'])")
     processing=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results'].get('already_processing', 0))")
     errors=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results'].get('errors', 0))")
-    hit_limit=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results'].get('hit_trigger_limit', False))")
 
     total_triggered=$((total_triggered + triggered))
     total_complete=$((total_complete + complete))
@@ -107,20 +123,15 @@ except:
 
     echo "triggered=${triggered} complete=${complete} processing=${processing} errors=${errors}"
 
-    # If we hit the trigger limit, re-run same offset to catch remaining videos
-    # (already-triggered items are now "Processing" and will be skipped)
-    if [[ "$hit_limit" == "True" ]]; then
-        echo "  → more videos at this offset, re-scanning..."
-        sleep "$DELAY"
-        continue
-    fi
-
-    # Move to next batch of users
+    # Stop when the server reports no remaining batches
     if [[ "$has_more" == "False" ]] || [[ -z "$next_offset" ]]; then
         break
     fi
 
     offset=$next_offset
+    hash_offset=$next_hash_offset
+    recover_hash=$next_recover_hash
+    recover_claim_id=$next_recover_claim_id
     sleep "$DELAY"
 done
 
