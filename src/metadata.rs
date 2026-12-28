@@ -3353,7 +3353,11 @@ pub(crate) fn get_vanish_blobs(pubkey: &str) -> Result<Vec<String>> {
 ///
 /// This is only a scheduling hint. The normal wave still checks ownership,
 /// derived audio, physical absence and the purge acknowledgement.
-fn prioritize_vanish_retries(hashes: &mut [String], mut ready: impl FnMut(&str) -> bool) {
+fn prioritize_vanish_retries(
+    hashes: &mut [String],
+    mut ready: impl FnMut(&str) -> bool,
+    audio: impl Fn(&str) -> Result<Option<String>>,
+) {
     const RETRY_PROBES: usize = 7;
     if hashes.len() <= RETRY_PROBES + 1 {
         return;
@@ -3362,10 +3366,18 @@ fn prioritize_vanish_retries(hashes: &mut [String], mut ready: impl FnMut(&str) 
     let start = end - RETRY_PROBES;
     let mut promoted = 0;
     for i in start..end {
-        if ready(&hashes[i]) {
-            hashes[start + promoted..=i].rotate_right(1);
-            promoted += 1;
+        if !ready(&hashes[i]) {
+            continue;
         }
+        // Two acknowledged sources with unfinished audio could otherwise
+        // alternate forever, consuming the sole physical wave on every call.
+        match audio(&hashes[i]) {
+            Ok(None) => {}
+            Ok(Some(hash)) if ready(&hash) => {}
+            _ => continue,
+        }
+        hashes[start + promoted..=i].rotate_right(1);
+        promoted += 1;
     }
     // Shift the untouched prefix only once, regardless of the list size.
     hashes[..start + promoted].rotate_right(promoted);
@@ -3401,7 +3413,9 @@ fn merged_user_blobs(pubkey: &str, erasing: bool) -> Result<Vec<String>> {
         } else {
             &mut hashes
         };
-        prioritize_vanish_retries(leading, crate::storage::vanish_complete);
+        prioritize_vanish_retries(leading, crate::storage::vanish_complete, |hash| {
+            get_audio_mapping(hash).map(|mapping| mapping.map(|audio| audio.audio_sha256))
+        });
     }
     hashes.extend(extra);
     let mut seen = HashSet::new();
@@ -13341,16 +13355,49 @@ mod tests {
         assert_eq!(hashes[0], original[7]);
 
         let mut probes = 0;
-        super::prioritize_vanish_retries(&mut hashes, |hash| {
-            probes += 1;
-            hash == retries[0] || hash == retries[3] || hash == retries[6]
-        });
+        super::prioritize_vanish_retries(
+            &mut hashes,
+            |hash| {
+                probes += 1;
+                hash == retries[0] || hash == retries[3] || hash == retries[6]
+            },
+            |_| Ok(None),
+        );
         assert_eq!(probes, 7);
         assert_eq!(&hashes[..2], &[retries[0].clone(), retries[3].clone()]);
-        assert_eq!(&hashes[2..2 + original.len() - retries.len()], &original[7..]);
+        let untouched = &original[retries.len()..];
+        assert_eq!(&hashes[2..2 + untouched.len()], untouched);
         assert_eq!(hashes.last(), retries.last());
         hashes.sort();
         assert_eq!(hashes, original);
+    }
+
+    #[test]
+    fn vanish_unfinished_derived_audio_cannot_displace_untouched_entries() {
+        let mut hashes: Vec<_> = (0..20).map(|i| format!("{i:064x}")).collect();
+        let original = hashes.clone();
+        let audio = "a".repeat(64);
+        for _ in 0..2 {
+            super::prioritize_vanish_retries(
+                &mut hashes,
+                |hash| original[17..].iter().any(|item| item == hash),
+                |hash| {
+                    if hash == original[17] {
+                        Err(super::BlossomError::MetadataError("unavailable".into()))
+                    } else {
+                        Ok(Some(audio.clone()))
+                    }
+                },
+            );
+            assert_eq!(hashes[0], original[0]);
+            hashes[18..].rotate_left(1);
+        }
+        super::prioritize_vanish_retries(
+            &mut hashes,
+            |hash| hash == original[18] || hash == audio,
+            |_| Ok(Some(audio.clone())),
+        );
+        assert_eq!(hashes[0], original[18]);
     }
 
     #[test]
@@ -13358,7 +13405,7 @@ mod tests {
         for size in [0, 1, 2, 7, 8, 9, 100] {
             let mut hashes: Vec<_> = (0..size).map(|i| format!("{i:064x}")).collect();
             let original = hashes.clone();
-            super::prioritize_vanish_retries(&mut hashes, |_| false);
+            super::prioritize_vanish_retries(&mut hashes, |_| false, |_| unreachable!());
             assert_eq!(hashes, original);
         }
     }
