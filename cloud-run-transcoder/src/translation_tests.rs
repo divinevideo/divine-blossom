@@ -932,3 +932,96 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
         "no selected cache/media/STT source access"
     );
 }
+
+#[tokio::test]
+async fn paid_fallback_is_fail_closed_across_workers() {
+    let storage = StorageDouble::new().await;
+    let state = &storage.state;
+    assert!(!crate::caption_inference::reserve(state, 0, 42).await);
+    assert!(storage.objects.lock().await.is_empty());
+    let claim = || crate::caption_inference::reserve(state, 1, 42);
+    let (a, b) = tokio::join!(claim(), claim());
+    assert_ne!(a, b);
+    assert!(!claim().await);
+    assert!(crate::caption_inference::reserve(state, 1, 43).await);
+    for (body, _) in storage.objects.lock().await.values_mut() {
+        *body = b"invalid".to_vec();
+    }
+    assert!(!crate::caption_inference::reserve(state, 2, 42).await);
+    storage
+        .objects
+        .lock()
+        .await
+        .insert("__fail_transcript_lock".into(), (vec![], 1));
+    assert!(!crate::caption_inference::reserve(state, 2, 44).await);
+}
+
+#[tokio::test]
+async fn local_translation_preserves_timing_and_reuses_publication() {
+    let mut storage = StorageDouble::new().await;
+    storage.source(SOURCE).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let cfg = &mut Arc::get_mut(&mut storage.state).unwrap().config;
+    cfg.translation_provider = "local".into();
+    cfg.local_translation_model = Some("test".into());
+    cfg.local_translation_url = Some(url);
+    let app = Router::new().route("/v1/chat/completions", axum::routing::post(
+        |headers: axum::http::HeaderMap, Json(data): Json<serde_json::Value>| async move {
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(data["model"], "test");
+            assert_eq!(data["messages"][1]["content"], r#"["Hello"]"#);
+            Json(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":r#"{"translations":["Olá & oi"]}"#}}]}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = process_translate(storage.state.clone(), request(SOURCE))
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(result.status, "complete");
+    let uploaded = storage.objects.lock().await[&result.vtt_path].0.clone();
+    let content = String::from_utf8(uploaded).unwrap();
+    assert!(content.contains("Machine-translated by local inference"));
+    assert!(content.contains("00:00:00.000 --> 00:00:01.000\nOlá &amp; oi"));
+    assert_eq!(
+        process_translate(storage.state.clone(), request(SOURCE))
+            .await
+            .unwrap()
+            .status,
+        "already_exists"
+    );
+}
+
+#[tokio::test]
+async fn asr_shadow_cannot_replace_primary_or_spend_fallback() {
+    let mut storage = StorageDouble::new().await;
+    let cfg = &mut Arc::get_mut(&mut storage.state).unwrap().config;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    cfg.transcription_provider = "openai".into();
+    cfg.transcription_api_url = Some(format!("{url}/primary"));
+    cfg.local_asr_shadow = true;
+    cfg.local_asr_url = Some(format!("{url}/shadow"));
+    cfg.local_asr_model = Some("test".into());
+    cfg.transcription_fallback_provider = Some("gemini".into());
+    cfg.gemini_fallback_daily_limit = 1;
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let app = Router::new()
+        .route("/primary", axum::routing::post(|| async { "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nPrimary\n" }))
+        .route("/shadow", axum::routing::post(move || async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Json(serde_json::json!({"segments":[{"start":0,"end":1,"text":"Shadow"}]}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (result, provider) = transcribe_with_fallback(&storage.state, file.path(), None).await.unwrap();
+    server.abort();
+    assert_eq!(provider, "openai");
+    assert!(result.contains("Primary"));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(storage.objects.lock().await.is_empty());
+}

@@ -192,7 +192,7 @@ async fn process_translate(
     request: TranslateRequest,
 ) -> Result<TranslateResponse> {
     process_translate_with(state.clone(), request, move |lang, texts| async move {
-        translation_google_v3::translate_texts(&state.config, &lang, &texts).await
+        local_translation::translate(&state.config, &lang, &texts).await
     })
     .await
 }
@@ -310,7 +310,12 @@ where
                 return Ok(response("failed", 0));
             }
         };
-        let rendered = translation_google_v3::render_vtt(&cues, &translated, &lang)?;
+        let rendered = translation_google_v3::render_vtt(
+            &cues,
+            &translated,
+            &lang,
+            state.config.translation_provider == "local",
+        )?;
         state
             .media_storage
             .put_verified(
