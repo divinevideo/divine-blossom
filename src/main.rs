@@ -10195,14 +10195,22 @@ fn admin_backfill_claim_origin_cap(
     Some(remaining.saturating_sub(ADMIN_BACKFILL_POST_CLAIM_RESERVE_REQUESTS))
 }
 
-fn backfill_batch_cursor(
-    offset: usize,
+fn admin_backfill_compensation_origin_cap(
+    origin_requests: usize,
+    dispatch_requests: usize,
+) -> usize {
+    ADMIN_BACKFILL_MAX_BACKEND_REQUESTS
+        .saturating_sub(origin_requests.saturating_add(dispatch_requests))
+}
+
+fn backfill_batch_cursor_at(
+    resume_offset: usize,
     end: usize,
     total: usize,
     hit_trigger_limit: bool,
 ) -> (bool, Option<usize>) {
-    if hit_trigger_limit && offset < total {
-        return (true, Some(offset));
+    if hit_trigger_limit && resume_offset < total {
+        return (true, Some(resume_offset));
     }
 
     if end < total {
@@ -10210,6 +10218,15 @@ fn backfill_batch_cursor(
     }
 
     (false, None)
+}
+
+fn backfill_batch_cursor(
+    offset: usize,
+    end: usize,
+    total: usize,
+    hit_trigger_limit: bool,
+) -> (bool, Option<usize>) {
+    backfill_batch_cursor_at(offset, end, total, hit_trigger_limit)
 }
 
 fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
@@ -10285,7 +10302,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let mut not_transcribable = 0u32;
     let mut errors = 0u32;
     let mut hit_limit = false;
-    let mut dispatch_requests = 0usize;
+    let dispatch_requests = std::cell::Cell::new(0usize);
     let mut candidates = Vec::new();
     let mut processed_hashes = 0usize;
 
@@ -10309,7 +10326,13 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             Some(TranscriptStatus::Complete) => {
                 reset_count += 1;
             }
-            Some(TranscriptStatus::Processing) if !reset_processing => {
+            Some(TranscriptStatus::Processing)
+                if !reset_processing
+                    || crate::metadata::is_recently_dispatched_processing(
+                        &metadata,
+                        now_epoch_secs,
+                    ) =>
+            {
                 already_processing += 1;
                 return false;
             }
@@ -10350,7 +10373,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             triggered,
             max_triggers,
             crate::kv_origin::request_count(),
-            dispatch_requests,
+            dispatch_requests.get(),
         ) else {
             return true;
         };
@@ -10383,7 +10406,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 )
             },
             || {
-                dispatch_requests = dispatch_requests.saturating_add(1);
+                dispatch_requests.set(dispatch_requests.get().saturating_add(1));
                 trigger_on_demand_transcription_with_claim(
                     hash,
                     &metadata.owner,
@@ -10395,6 +10418,11 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 )
             },
             |claimed| {
+                let comp_origin_cap = admin_backfill_compensation_origin_cap(
+                    crate::kv_origin::request_count(),
+                    dispatch_requests.get(),
+                );
+                let _comp_cap = crate::kv_origin::scope_request_cap(comp_origin_cap);
                 let _ = crate::metadata::compensate_transcript_claim_with_observed(
                     hash,
                     TranscriptStatus::Failed,
@@ -10431,17 +10459,20 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             &[] as &[String]
         };
 
-        for hash in hashes_to_process {
+        let mut resume_offset = offset;
+        for (idx, hash) in hashes_to_process.iter().enumerate() {
             if hit_limit {
                 break;
             }
             if process_hash(hash) {
                 hit_limit = true;
+                resume_offset = offset + idx;
                 break;
             }
         }
 
-        let (has_more, next_offset) = backfill_batch_cursor(offset, end, total_hashes, hit_limit);
+        let (has_more, next_offset) =
+            backfill_batch_cursor_at(resume_offset, end, total_hashes, hit_limit);
 
         (has_more, next_offset, None)
     } else {
@@ -10454,7 +10485,8 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             &[] as &[String]
         };
 
-        for pubkey in pubkeys_to_process {
+        let mut resume_offset = offset;
+        for (user_idx, pubkey) in pubkeys_to_process.iter().enumerate() {
             if hit_limit {
                 break;
             }
@@ -10466,12 +10498,14 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                 }
                 if process_hash(&hash) {
                     hit_limit = true;
+                    resume_offset = offset + user_idx;
                     break;
                 }
             }
         }
 
-        let (has_more, next_offset) = backfill_batch_cursor(offset, end, total_users, hit_limit);
+        let (has_more, next_offset) =
+            backfill_batch_cursor_at(resume_offset, end, total_users, hit_limit);
 
         (has_more, next_offset, Some(pubkeys_to_process.len()))
     };
@@ -20403,13 +20437,18 @@ mod transcoder_origin_tests {
         //    compensation origin read):
         //    Case A: Origin-enabled batch of 20 eligible candidates (`max_triggers = 20`)
         //    must stop BEFORE exceeding 32 backend requests (at 15 triggered = 30
-        //    backend requests, leaving 2 reserved) and return a resumable cursor.
+        //    backend requests, leaving 2 reserved), advance recent-scope cursor
+        //    to Some(15) for guaranteed forward progress even with
+        //    reset_processing + force_retranscribe, and keep users-scope cursor
+        //    at Some(0) while recently-dispatched (< 60s) Processing items are
+        //    skipped on retry.
         let mut origin_used = 0usize;
         let mut dispatch_used = 0usize;
         let mut triggered = 0u32;
         let mut hit_limit = false;
+        let mut stopped_idx = 0usize;
         let total_candidates = 20usize;
-        for _ in 0..total_candidates {
+        for idx in 0..total_candidates {
             let Some(_claim_cap) = super::admin_backfill_claim_origin_cap(
                 triggered,
                 20,
@@ -20417,6 +20456,7 @@ mod transcoder_origin_tests {
                 dispatch_used,
             ) else {
                 hit_limit = true;
+                stopped_idx = idx;
                 break;
             };
             // Each candidate uses 1 origin read + 1 dispatch request.
@@ -20426,25 +20466,84 @@ mod transcoder_origin_tests {
         }
         assert!(hit_limit, "20-candidate origin-enabled batch must hit backend budget limit");
         assert_eq!(triggered, 15);
+        assert_eq!(stopped_idx, 15);
         assert!(
             origin_used + dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS - 2,
             "must leave >= 2 backend requests reserved, used {}",
             origin_used + dispatch_used
         );
-        let (has_more, next_offset) = super::backfill_batch_cursor(0, total_candidates, total_candidates, hit_limit);
-        assert!(has_more);
-        assert_eq!(next_offset, Some(0), "budget-stopped batch must keep resumable cursor at batch offset");
+        // Recent-scope cursor advances strictly to 15 (no re-processing 0..15).
+        let (has_more_recent, next_offset_recent) =
+            super::backfill_batch_cursor_at(stopped_idx, total_candidates, total_candidates, hit_limit);
+        assert!(has_more_recent);
+        assert_eq!(next_offset_recent, Some(15));
+        // Users-scope cursor preserves 0 when stopping mid-first-user, AND
+        // recently-dispatched Processing (< 60s) is skipped even under
+        // reset_processing + force_retranscribe so the resumed user makes
+        // forward progress without re-admitting 0..15!
+        let (has_more_users, next_offset_users) =
+            super::backfill_batch_cursor_at(0, 1, 1, hit_limit);
+        assert!(has_more_users);
+        assert_eq!(next_offset_users, Some(0));
+        let mut just_dispatched = blob.clone();
+        just_dispatched.transcript_status = Some(TranscriptStatus::Processing);
+        just_dispatched.transcript_last_attempt_at = Some("2027-01-15T08:00:00Z".to_string());
+        just_dispatched.transcript_dispatch_claim_id = Some("bf-prev-batch".to_string());
+        assert!(crate::metadata::is_recently_dispatched_processing(
+            &just_dispatched,
+            1_800_000_005,
+        ));
+        assert!(!crate::metadata::is_recently_dispatched_processing(
+            &just_dispatched,
+            1_800_000_065,
+        ));
+        let jd_json = serde_json::to_string(&Some(just_dispatched.clone())).unwrap();
+        let mut reset_and_force_upd =
+            super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        reset_and_force_upd.now_epoch_secs = Some(1_800_000_005);
+        reset_and_force_upd.playback_admission =
+            Some(crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                force_retranscribe: true,
+                reset_processing: true,
+            });
+        reset_and_force_upd.dispatch_claim_id = Some("bf-resumed-batch".to_string());
+        let (jd_out, _) = crate::metadata::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &reset_and_force_upd,
+            &mut || Ok(Some((jd_json.clone(), 1))),
+            &mut |_, _, _| {
+                panic!("recently dispatched (<60s) Processing must not be re-admitted by reset_processing")
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            jd_out,
+            crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        // Once >= 60s old (genuinely stuck), reset_processing DOES re-admit it.
+        reset_and_force_upd.now_epoch_secs = Some(1_800_000_065);
+        let (stuck_out, _) = crate::metadata::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &reset_and_force_upd,
+            &mut || Ok(Some((jd_json.clone(), 1))),
+            &mut |_, _, _| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stuck_out, crate::metadata::StatusUpdateOutcome::Applied);
 
-        //    Case B: Batch with CAS retries (4 origin reads per candidate +
-        //    1 dispatch = 5 backend requests per candidate, and final candidate
-        //    fails dispatch synchronously requiring 1 compensation origin read):
-        //    must stop cleanly with a resumable cursor while reserving
-        //    compensation headroom and never exceeding 32 total backend requests.
+        //    Case B: Batch with CAS retries AND repeated compensation CAS
+        //    conflicts: `admin_backfill_compensation_origin_cap` caps
+        //    compensation's 8-attempt CAS loop to the remaining budget so even
+        //    reaching 30 backend requests before a synchronous dispatch failure
+        //    with repeated compensation conflicts NEVER exceeds 32 backend
+        //    requests.
         let mut retry_origin_used = 0usize;
         let mut retry_dispatch_used = 0usize;
         let mut retry_triggered = 0u32;
         let mut retry_hit_limit = false;
-        let mut compensated_ok = false;
+        let mut compensation_conflicts_bounded = false;
         for idx in 0..10usize {
             let Some(claim_cap) = super::admin_backfill_claim_origin_cap(
                 retry_triggered,
@@ -20459,33 +20558,54 @@ mod transcoder_origin_tests {
             let cas_reads = 4usize.min(claim_cap);
             retry_origin_used += cas_reads;
             if cas_reads < 4 {
-                // Hit claim_cap mid-CAS -> stop with resumable cursor.
                 retry_hit_limit = true;
                 break;
             }
             retry_dispatch_used += 1;
             if idx == 5 {
-                // Synchronous dispatch failure -> compensation uses reserved origin read.
-                retry_origin_used += 1;
-                compensated_ok = true;
+                // Synchronous dispatch failure at 29/32 backend requests:
+                // simulate an 8-attempt compensation CAS experiencing repeated
+                // conflicts capped by `admin_backfill_compensation_origin_cap`.
+                let comp_cap = super::admin_backfill_compensation_origin_cap(
+                    retry_origin_used,
+                    retry_dispatch_used,
+                );
+                assert!(comp_cap >= 1, "compensation must always have >= 1 reserved request");
+                let mut comp_attempts = 0usize;
+                for _ in 0..8 {
+                    if comp_attempts >= comp_cap {
+                        break;
+                    }
+                    retry_origin_used += 1;
+                    comp_attempts += 1;
+                }
+                compensation_conflicts_bounded = true;
                 assert!(
                     retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
-                    "compensation after CAS retries must stay within 32-backend-request ceiling"
+                    "capped compensation conflicts must never exceed 32 backend requests, got {}",
+                    retry_origin_used + retry_dispatch_used
                 );
             } else {
                 retry_triggered += 1;
             }
         }
         assert!(retry_hit_limit, "CAS-retry batch must stop on backend budget");
-        assert!(compensated_ok, "synchronous dispatch failure must retain compensation budget");
+        assert!(
+            compensation_conflicts_bounded,
+            "synchronous dispatch failure must bound compensation CAS conflicts"
+        );
         assert!(
             retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
             "total backend requests ({}) must never exceed 32",
             retry_origin_used + retry_dispatch_used
         );
-        let (retry_more, retry_next) = super::backfill_batch_cursor(10, 20, 100, retry_hit_limit);
-        assert!(retry_more);
-        assert_eq!(retry_next, Some(10));
+        // Backfill CLI script must preserve numeric next_offset=0 instead of
+        // treating 0 as falsy empty string.
+        let backfill_script = include_str!("../scripts/backfill_missing_transcripts.sh");
+        assert!(
+            backfill_script.contains("'' if data['batch']['next_offset'] is None else data['batch']['next_offset']"),
+            "backfill_missing_transcripts.sh must preserve numeric next_offset=0"
+        );
     }
 }
 

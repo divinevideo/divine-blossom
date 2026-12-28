@@ -165,7 +165,7 @@ while true; do
     response="$(request_backfill "$OFFSET")"
 
     has_more="$(parse_json_field "$response" "data['batch']['has_more']")"
-    next_offset="$(parse_json_field "$response" "data['batch']['next_offset'] or ''")"
+    next_offset="$(parse_json_field "$response" "'' if data['batch']['next_offset'] is None else data['batch']['next_offset']")"
     processed_hashes="$(parse_json_field "$response" "data['batch'].get('processed_hashes', 0)")"
     triggered="$(parse_json_field "$response" "data['results']['triggered']")"
     already_processing="$(parse_json_field "$response" "data['results']['already_processing']")"

@@ -5302,6 +5302,27 @@ pub struct TranscriptMetadataUpdate {
     pub webhook_claim_id: Option<String>,
 }
 
+/// Minimum age (in seconds) before `AdminBackfill { reset_processing: true }`
+/// will treat an active `Processing` record as stuck and re-trigger it.
+/// Prevents a budget-stopped backfill batch from re-admitting candidates that
+/// were just dispatched seconds earlier in the same run (guaranteeing forward
+/// progress even when both `reset_processing` and `force_retranscribe` are set).
+pub(crate) const ADMIN_BACKFILL_FRESH_PROCESSING_GUARD_SECS: u64 = 60;
+
+pub(crate) fn is_recently_dispatched_processing(
+    metadata: &BlobMetadata,
+    now_epoch_secs: u64,
+) -> bool {
+    metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+        && metadata
+            .transcript_last_attempt_at
+            .as_deref()
+            .and_then(crate::transcript_attempt_epoch_secs)
+            .is_some_and(|started| {
+                now_epoch_secs.saturating_sub(started) < ADMIN_BACKFILL_FRESH_PROCESSING_GUARD_SECS
+            })
+}
+
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5418,7 +5439,7 @@ fn apply_transcript_status_mutation(
                 );
             }
             if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
-                && !reset_processing
+                && (!reset_processing || is_recently_dispatched_processing(metadata, now_epoch_secs))
             {
                 return TranscriptMutationDecision::Complete(
                     StatusUpdateOutcome::IgnoredNonAuthoritative {
