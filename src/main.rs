@@ -2511,20 +2511,30 @@ fn apply_transcript_webhook_to_subtitle_job_cas(
 /// Apply a transcript status webhook to a persisted `SubtitleJob`. Returns
 /// `true` if `job` was modified and should be saved.
 ///
-/// Non-authoritative failures (`transcription_queue_full`, `lock_failed`,
-/// `lock_lease_expired`) are scoped strictly to the matching tracked
-/// `Processing` job (`parsed.job_id == Some(job.job_id)`) AND matching
-/// `dispatch_token` (when persisted on the job) so jobless playback failures
-/// and delayed callbacks from an earlier attempt cannot mutate or refund a
-/// newer dispatch, and never overwrite a `Ready` job.
+/// - Authoritative callbacks compare `parsed.generation` against the persisted
+///   `job.last_webhook_generation` inside the subtitle-job CAS so an older
+///   `processing` or `failed` callback that passed blob validation earlier can
+///   never regress a concurrently committed `Ready` job (or any newer state).
+/// - Non-authoritative failures (`transcription_queue_full`, `lock_failed`,
+///   `lock_lease_expired`) are scoped strictly to the matching tracked
+///   `Processing` job (`parsed.job_id == Some(job.job_id)`) AND matching
+///   `dispatch_token` (when persisted on the job), never advance
+///   `last_webhook_generation`, and never overwrite a `Ready` job.
 fn apply_transcript_webhook_to_subtitle_job(
     job: &mut SubtitleJob,
     sha256: &str,
     parsed: &ParsedTranscriptStatusWebhook,
 ) -> bool {
-    if matches!(parsed.status, TranscriptStatus::Failed)
-        && crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref())
-    {
+    let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
+        && crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref());
+
+    if let (Some(incoming), Some(stored)) = (parsed.generation, job.last_webhook_generation) {
+        if incoming <= stored {
+            return false;
+        }
+    }
+
+    if is_non_authoritative {
         if job.status != SubtitleJobStatus::Processing
             || parsed.job_id.as_deref() != Some(job.job_id.as_str())
             || (job.dispatch_token.is_some()
@@ -2532,6 +2542,19 @@ fn apply_transcript_webhook_to_subtitle_job(
         {
             return false;
         }
+    } else if job.status == SubtitleJobStatus::Ready
+        && matches!(
+            parsed.status,
+            TranscriptStatus::Pending | TranscriptStatus::Processing
+        )
+    {
+        // Backward-compatible protection for legacy Ready records without a
+        // persisted last_webhook_generation: delayed Pending/Processing
+        // callbacks must never regress Ready.
+        return false;
+    } else if job.status == SubtitleJobStatus::Ready && parsed.generation.is_none() {
+        // Unversioned callbacks must not regress an already-Ready job.
+        return false;
     }
 
     job.updated_at = current_timestamp();
@@ -2570,6 +2593,14 @@ fn apply_transcript_webhook_to_subtitle_job(
             job.dispatch_token = None;
         }
     }
+    if crate::metadata::should_advance_transcript_generation(
+        parsed.status,
+        parsed.error_code.as_deref(),
+    ) {
+        if let Some(generation) = parsed.generation {
+            job.last_webhook_generation = Some(generation);
+        }
+    }
     true
 }
 
@@ -2578,15 +2609,17 @@ fn apply_subtitle_job_failure(
     error_code: Option<String>,
     error_message: Option<String>,
 ) {
-    let backpressure = is_transcript_backpressure_error(error_code.as_deref());
+    let non_authoritative =
+        crate::metadata::is_non_authoritative_transcript_failure(error_code.as_deref());
     job.status = SubtitleJobStatus::Failed;
     job.updated_at = current_timestamp();
     job.error_code = error_code;
     job.error_message = error_message;
 
-    if backpressure {
-        // Refund the dispatch increment so capacity backpressure does not burn
-        // the job's inference-attempt budget or strand it in the poison queue.
+    if non_authoritative {
+        // Refund the dispatch increment so capacity backpressure and pre-lock /
+        // lease-expiry non-owner failures do not burn the job's inference-attempt
+        // budget or strand it in the poison queue.
         job.attempt_count = job.attempt_count.saturating_sub(1);
         job.next_retry_at_unix = Some(unix_timestamp_secs() + 5);
         return;
@@ -2767,6 +2800,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             error_code: None,
             error_message: None,
             dispatch_token: None,
+            last_webhook_generation: None,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -2799,6 +2833,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         error_code: None,
         error_message: None,
         dispatch_token: None,
+        last_webhook_generation: None,
         created_at: current_timestamp(),
         updated_at: current_timestamp(),
     };
@@ -2916,6 +2951,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
             error_code: None,
             error_message: None,
             dispatch_token: None,
+            last_webhook_generation: None,
             created_at: current_timestamp(),
             updated_at: current_timestamp(),
         };
@@ -11855,6 +11891,7 @@ mod transcoder_origin_tests {
             error_code: None,
             error_message: None,
             dispatch_token: None,
+            last_webhook_generation: None,
             created_at: "2026-12-28T00:00:00Z".to_string(),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
@@ -12016,6 +12053,7 @@ mod transcoder_origin_tests {
             error_code: None,
             error_message: None,
             dispatch_token: Some("disp_attempt_1".to_string()),
+            last_webhook_generation: None,
             created_at: "2026-12-28T00:00:00Z".to_string(),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
@@ -12224,6 +12262,7 @@ mod transcoder_origin_tests {
             error_code: None,
             error_message: None,
             dispatch_token: Some("disp_old".to_string()),
+            last_webhook_generation: None,
             created_at: "2026-12-28T00:00:00Z".to_string(),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
@@ -12286,6 +12325,202 @@ mod transcoder_origin_tests {
         .unwrap();
         assert!(updated.is_none());
         assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn non_authoritative_failures_refund_tracked_job_budget_and_dedup_duplicate_callbacks() {
+        let hash = "d".repeat(64);
+        for error_code in [
+            TRANSCRIPT_BACKPRESSURE_ERROR_CODE,
+            "lock_failed",
+            "lock_lease_expired",
+        ] {
+            // Start with 1 genuine prior inference failure recorded.
+            let mut job = SubtitleJob {
+                job_id: "sub_budget".to_string(),
+                video_sha256: hash.clone(),
+                status: SubtitleJobStatus::Failed,
+                text_track_url: None,
+                language: Some("en".to_string()),
+                duration_ms: None,
+                cue_count: None,
+                sha256: hash.clone(),
+                attempt_count: 1,
+                max_attempts: SUBTITLE_MAX_ATTEMPTS,
+                next_retry_at_unix: Some(1_700_000_000),
+                error_code: Some("provider_error".to_string()),
+                error_message: Some("genuine prior failure".to_string()),
+                dispatch_token: None,
+                last_webhook_generation: Some(50),
+                created_at: "2026-12-28T00:00:00Z".to_string(),
+                updated_at: "2026-12-28T00:00:00Z".to_string(),
+            };
+
+            // Five distinct dispatches all hitting the non-authoritative failure
+            // (with duplicate callback delivery for each) must preserve the 1
+            // genuine failure count, never reach SUBTITLE_MAX_ATTEMPTS, and
+            // remain redispatchable.
+            for round in 1..=5u32 {
+                let token = format!("disp_{error_code}_{round}");
+                job.status = SubtitleJobStatus::Processing;
+                job.attempt_count = job.attempt_count.saturating_add(1);
+                job.dispatch_token = Some(token.clone());
+                job.next_retry_at_unix = None;
+
+                let callback = ParsedTranscriptStatusWebhook {
+                    sha256: hash.clone(),
+                    status: TranscriptStatus::Failed,
+                    job_id: Some("sub_budget".to_string()),
+                    dispatch_token: Some(token),
+                    language: None,
+                    duration_ms: None,
+                    cue_count: None,
+                    retry_after_epoch_secs: Some(1_800_000_005),
+                    error_code: Some(error_code.to_string()),
+                    error_message: Some("non-owner failure".to_string()),
+                    terminal: false,
+                    generation: Some(100 + u64::from(round)),
+                    malformed_generation: false,
+                };
+
+                assert!(
+                    apply_transcript_webhook_to_subtitle_job(&mut job, &hash, &callback),
+                    "first delivery for {error_code} round {round} must apply"
+                );
+                assert_eq!(job.status, SubtitleJobStatus::Failed);
+                assert_eq!(job.attempt_count, 1, "genuine prior failure must remain counted");
+                assert_eq!(job.dispatch_token, None);
+                assert_eq!(
+                    job.last_webhook_generation,
+                    Some(50),
+                    "{error_code} must not advance last_webhook_generation"
+                );
+                let retry_at = job.next_retry_at_unix.expect("must set retry_after");
+                assert!(subtitle_job_should_redispatch(&job, retry_at));
+
+                // Duplicate delivery of the exact same callback must be ignored
+                // and must NOT double-refund attempt_count down to 0.
+                assert!(
+                    !apply_transcript_webhook_to_subtitle_job(&mut job, &hash, &callback),
+                    "duplicate delivery for {error_code} round {round} must be ignored"
+                );
+                assert_eq!(job.attempt_count, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn subtitle_job_generation_guard_blocks_delayed_authoritative_callbacks_regressing_ready() {
+        let hash = "e".repeat(64);
+        let processing_job = SubtitleJob {
+            job_id: "sub_gen".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("disp_1".to_string()),
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        // Step 1: Complete (gen 101) commits Ready and persists last_webhook_generation = Some(101).
+        let complete = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Complete,
+            job_id: Some("sub_gen".to_string()),
+            dispatch_token: Some("disp_1".to_string()),
+            language: Some("en".to_string()),
+            duration_ms: Some(5000),
+            cue_count: Some(3),
+            retry_after_epoch_secs: None,
+            error_code: None,
+            error_message: None,
+            terminal: false,
+            generation: Some(101),
+            malformed_generation: false,
+        };
+        let mut ready_job = processing_job.clone();
+        assert!(apply_transcript_webhook_to_subtitle_job(
+            &mut ready_job,
+            &hash,
+            &complete
+        ));
+        assert_eq!(ready_job.status, SubtitleJobStatus::Ready);
+        assert_eq!(ready_job.last_webhook_generation, Some(101));
+
+        // Step 2: Delayed `processing` (gen 100) AND delayed authoritative `failed`
+        // (gen 99) resume after their blob updates succeeded earlier; Ready is
+        // already visible on the FIRST subtitle-job lookup (no CAS conflict).
+        // Both must be rejected with ZERO writes.
+        let delayed_processing = ParsedTranscriptStatusWebhook {
+            status: TranscriptStatus::Processing,
+            generation: Some(100),
+            ..complete.clone()
+        };
+        let delayed_failed = ParsedTranscriptStatusWebhook {
+            status: TranscriptStatus::Failed,
+            error_code: Some("provider_error".to_string()),
+            error_message: Some("old attempt failed".to_string()),
+            generation: Some(99),
+            ..complete.clone()
+        };
+        for delayed in [&delayed_processing, &delayed_failed] {
+            let mut reads = vec![Some((serde_json::to_string(&ready_job).unwrap(), 2u64))]
+                .into_iter();
+            let mut writes = 0usize;
+            let mut seen_attempt = false;
+            let updated = crate::metadata::update_subtitle_job_with_io(
+                |job| {
+                    super::apply_transcript_webhook_to_subtitle_job_cas(
+                        job,
+                        &hash,
+                        delayed,
+                        &mut seen_attempt,
+                    )
+                },
+                &mut || Ok(reads.next().flatten()),
+                &mut |_, _, _| {
+                    writes += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                updated, None,
+                "delayed {:?} (gen {:?}) must not regress Ready (gen 101)",
+                delayed.status, delayed.generation
+            );
+            assert_eq!(writes, 0);
+        }
+
+        // Backward-compatible legacy Ready job (last_webhook_generation == None)
+        // must also reject delayed Processing and unversioned Failed callbacks.
+        let mut legacy_ready = ready_job;
+        legacy_ready.last_webhook_generation = None;
+        assert!(!apply_transcript_webhook_to_subtitle_job(
+            &mut legacy_ready,
+            &hash,
+            &delayed_processing
+        ));
+        let unversioned_failed = ParsedTranscriptStatusWebhook {
+            generation: None,
+            ..delayed_failed
+        };
+        assert!(!apply_transcript_webhook_to_subtitle_job(
+            &mut legacy_ready,
+            &hash,
+            &unversioned_failed
+        ));
+        assert_eq!(legacy_ready.status, SubtitleJobStatus::Ready);
     }
 
     #[test]

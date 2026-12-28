@@ -630,6 +630,10 @@ enum TranscriptLockAction {
 struct TranscriptLockHandle {
     path: String,
     generation: i64,
+    /// Monotonic instant captured when the persisted `started_at_epoch_secs`
+    /// was computed (before lock creation/reclamation) so slow lock writes
+    /// never erode the safety margin before the 900s lease becomes reclaimable.
+    lease_started_at: Instant,
 }
 
 impl ProviderError {
@@ -1143,12 +1147,14 @@ fn repair_outcome<T>(result: Result<T>, release: Result<()>) -> Result<(T, Optio
 
 /// GCS transcript lock lease duration before another worker may reclaim it.
 const TRANSCRIPT_LOCK_LEASE_SECS: u64 = 900;
-/// Maximum elapsed time after lock acquisition to acquire a provider permit
+/// Maximum elapsed time from persisted lease start to acquire a provider permit
 /// and complete provider inference. Leaves 300s before lock reclaim.
 const TRANSCRIPT_LOCK_WORK_BUDGET_SECS: u64 = 600;
-/// Hard deadline after lock acquisition beyond which VTT publication aborts.
-/// Leaves 150s before the 900s lock becomes reclaimable.
-const TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS: u64 = 750;
+/// Hard deadline from persisted lease start bounding ALL storage publication
+/// (primary PUT, verification, and required backup repair). Leaves 180s
+/// (> object_storage::CONTROL_TIMEOUT = 120s) before the 900s lock becomes
+/// reclaimable so even an ambiguous in-flight PUT settles well before reclaim.
+const TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS: u64 = 720;
 
 /// Maximum number of detached ordinary `/transcribe` jobs queued or running in
 /// memory at once. Bounds memory under bursty fire-and-forget traffic (e.g.
@@ -2577,8 +2583,35 @@ async fn acquire_provider_permit_within_lease(
         .map_err(|e| anyhow!("Provider semaphore closed: {}", e))
 }
 
-fn is_within_lock_publish_budget(publish_deadline: Instant, now: Instant) -> bool {
-    now < publish_deadline
+#[derive(Debug)]
+enum LeaseBoundedPublishError {
+    LeaseExpired(String),
+    Storage(anyhow::Error),
+}
+
+async fn run_within_lock_publish_budget<T, Fut>(
+    publish_deadline: Option<Instant>,
+    operation: &'static str,
+    future: Fut,
+) -> std::result::Result<T, LeaseBoundedPublishError>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let Some(deadline) = publish_deadline else {
+        return future.await.map_err(LeaseBoundedPublishError::Storage);
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(LeaseBoundedPublishError::LeaseExpired(format!(
+            "Transcript lock publication budget expired before {operation}"
+        )));
+    };
+    match tokio::time::timeout(remaining, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(LeaseBoundedPublishError::Storage(error)),
+        Err(_) => Err(LeaseBoundedPublishError::LeaseExpired(format!(
+            "Transcript lock publication budget expired during {operation}"
+        ))),
+    }
 }
 
 async fn process_transcribe(
@@ -2663,11 +2696,10 @@ async fn process_transcribe(
             unreachable!("acquire_transcript_lock resolves start/reclaim internally")
         }
     };
-    let lock_acquired_at = Instant::now();
     let lock_work_deadline =
-        lock_acquired_at + Duration::from_secs(TRANSCRIPT_LOCK_WORK_BUDGET_SECS);
+        transcript_lock.lease_started_at + Duration::from_secs(TRANSCRIPT_LOCK_WORK_BUDGET_SECS);
     let lock_publish_deadline =
-        lock_acquired_at + Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
+        transcript_lock.lease_started_at + Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
     // Allocate the authoritative attempt generation only after establishing
     // GCS lock ownership so a pre-acquisition queue-rejection callback from a
     // duplicate request can never supersede this admitted worker.
@@ -2690,11 +2722,16 @@ async fn process_transcribe(
                 );
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(LeaseBoundedPublishError::Storage(error)),
         };
         if let Some(object) = object {
-            state.media_storage.ensure_required_backup(&object).await?;
-            Ok::<_, anyhow::Error>(true)
+            run_within_lock_publish_budget(
+                Some(lock_publish_deadline),
+                "transcript backup repair",
+                state.media_storage.ensure_required_backup(&object),
+            )
+            .await?;
+            Ok::<_, LeaseBoundedPublishError>(true)
         } else {
             Ok(false)
         }
@@ -2712,10 +2749,18 @@ async fn process_transcribe(
             {
                 warn!("Failed to release transcript cache lock: {error:#}");
             }
-            let (status, error_message) = match &result {
-                Ok(true) => ("complete", None),
-                Err(error) => (
+            let (status, error_code, retry_after, error_message) = match &result {
+                Ok(true) => ("complete", None, None, None),
+                Err(LeaseBoundedPublishError::LeaseExpired(message)) => (
                     "failed",
+                    Some("lock_lease_expired"),
+                    Some(5),
+                    Some(message.clone()),
+                ),
+                Err(LeaseBoundedPublishError::Storage(error)) => (
+                    "failed",
+                    Some("cache_validation_failed"),
+                    None,
                     Some(format!("Transcript cache validation failed: {error:#}")),
                 ),
                 Ok(false) => unreachable!(),
@@ -2730,14 +2775,20 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                None,
-                error_message.as_ref().map(|_| "cache_validation_failed"),
+                retry_after,
+                error_code,
                 error_message.as_deref(),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
                 false,
             )
             .await;
-            result?;
+            match result {
+                Ok(_) => {}
+                Err(LeaseBoundedPublishError::LeaseExpired(message)) => {
+                    return Err(anyhow!(message))
+                }
+                Err(LeaseBoundedPublishError::Storage(error)) => return Err(error),
+            }
             return Ok(TranscribeResponse {
                 hash,
                 status: "already_exists".into(),
@@ -2807,33 +2858,6 @@ async fn process_transcribe(
             "Skipping provider call for {} because the source has no audio stream",
             hash
         );
-        if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
-            let _ = delete_transcript_lock(
-                &state.gcs_client,
-                &state.config.gcs_bucket,
-                &transcript_lock,
-            )
-            .await;
-            let message = "Transcript lock lease budget expired before publishing empty VTT";
-            send_transcript_status_webhook(
-                &state.config,
-                &hash,
-                "failed",
-                job_id.as_deref(),
-                dispatch_token.as_deref(),
-                requested_lang.as_deref(),
-                None,
-                None,
-                None,
-                Some(5),
-                Some("lock_lease_expired"),
-                Some(message),
-                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
-                false,
-            )
-            .await;
-            return Err(anyhow!(message));
-        }
         let parsed_vtt = ParsedVtt::empty(0);
         let result = finalize_transcript(
             &state,
@@ -2844,6 +2868,7 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
+            Some(lock_publish_deadline),
         )
         .await;
         if let Err(lock_error) = delete_transcript_lock(
@@ -2936,33 +2961,6 @@ async fn process_transcribe(
         // NOTE: Silence guard is intentional dead-end for fallback. We never
         // call another provider for clearly-silent audio, even if a fallback
         // is configured.
-        if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
-            let _ = delete_transcript_lock(
-                &state.gcs_client,
-                &state.config.gcs_bucket,
-                &transcript_lock,
-            )
-            .await;
-            let message = "Transcript lock lease budget expired before publishing silent VTT";
-            send_transcript_status_webhook(
-                &state.config,
-                &hash,
-                "failed",
-                job_id.as_deref(),
-                dispatch_token.as_deref(),
-                requested_lang.as_deref(),
-                None,
-                None,
-                None,
-                Some(5),
-                Some("lock_lease_expired"),
-                Some(message),
-                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
-                false,
-            )
-            .await;
-            return Err(anyhow!(message));
-        }
         let parsed_vtt = ParsedVtt::empty(audio_analysis.duration_ms);
         let result = finalize_transcript(
             &state,
@@ -2973,6 +2971,7 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
+            Some(lock_publish_deadline),
         )
         .await;
         if let Err(lock_error) = delete_transcript_lock(
@@ -3374,40 +3373,6 @@ async fn process_transcribe(
         );
     }
 
-    if !is_within_lock_publish_budget(lock_publish_deadline, Instant::now()) {
-        if let Err(lock_error) = delete_transcript_lock(
-            &state.gcs_client,
-            &state.config.gcs_bucket,
-            &transcript_lock,
-        )
-        .await
-        {
-            warn!(
-                "Failed to release expired transcript lock for {}: {}",
-                hash, lock_error
-            );
-        }
-        let message = "Transcript lock lease budget expired before publishing VTT";
-        send_transcript_status_webhook(
-            &state.config,
-            &hash,
-            "failed",
-            job_id.as_deref(),
-            dispatch_token.as_deref(),
-            requested_lang.as_deref(),
-            None,
-            None,
-            None,
-            Some(5),
-            Some("lock_lease_expired"),
-            Some(message),
-            status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
-            false,
-        )
-        .await;
-        return Err(anyhow!(message));
-    }
-
     let result = finalize_transcript(
         &state,
         &hash,
@@ -3417,6 +3382,7 @@ async fn process_transcribe(
         parsed_vtt,
         &vtt_path,
         attempt_generation,
+        Some(lock_publish_deadline),
     )
     .await;
     if let Err(lock_error) = delete_transcript_lock(
@@ -3863,6 +3829,7 @@ async fn write_transcript_lock(
     hash: &str,
     state: &TranscriptLockState,
     if_generation_match: Option<i64>,
+    lease_started_at: Instant,
 ) -> Result<TranscriptLockHandle> {
     let path = transcript_lock_path(hash);
     let mut media = Media::new(path.clone());
@@ -3886,6 +3853,7 @@ async fn write_transcript_lock(
     Ok(TranscriptLockHandle {
         path,
         generation: upload.generation,
+        lease_started_at,
     })
 }
 
@@ -3922,6 +3890,7 @@ where
     D: FnOnce(TranscriptLockHandle) -> DFut,
     DFut: std::future::Future<Output = Result<()>>,
 {
+    let lease_started_at = Instant::now();
     let processing_state = TranscriptLockState {
         status: TranscriptLockStatus::Processing,
         started_at_epoch_secs: now_secs,
@@ -3930,7 +3899,10 @@ where
     };
 
     match write_lock(processing_state.clone(), Some(0)).await {
-        Ok(handle) => Ok(Ok(handle)),
+        Ok(mut handle) => {
+            handle.lease_started_at = lease_started_at;
+            Ok(Ok(handle))
+        }
         Err(write_error) => {
             // Strictly propagate transient GCS read errors rather than treating
             // them as confirmed lock absence.
@@ -3945,9 +3917,17 @@ where
             let stale_handle = TranscriptLockHandle {
                 path: transcript_lock_path(hash),
                 generation,
+                lease_started_at,
             };
             delete_lock(stale_handle).await?;
-            write_lock(processing_state, Some(0)).await.map(Ok)
+            // Anchor the reclaimed lock's local deadline to the exact instant
+            // before the reclaim write so slow stale deletion never eats into
+            // the new lease's safety margin, while keeping lease_started_at <=
+            // the persisted started_at_epoch_secs.
+            let reclaim_started_at = Instant::now();
+            let mut reclaimed = write_lock(processing_state, Some(0)).await?;
+            reclaimed.lease_started_at = lease_started_at.min(reclaim_started_at);
+            Ok(Ok(reclaimed))
         }
     }
 }
@@ -3958,12 +3938,13 @@ async fn acquire_transcript_lock(
     hash: &str,
     stale_after_secs: u64,
 ) -> Result<std::result::Result<TranscriptLockHandle, TranscriptLockAction>> {
+    let started_at = Instant::now();
     acquire_transcript_lock_with_io(
         hash,
         stale_after_secs,
         current_epoch_secs(),
         |state, if_gen| async move {
-            write_transcript_lock(client, bucket, hash, &state, if_gen).await
+            write_transcript_lock(client, bucket, hash, &state, if_gen, started_at).await
         },
         || fetch_transcript_lock_strict(client, bucket, hash),
         |handle| async move { delete_transcript_lock(client, bucket, &handle).await },
@@ -3994,6 +3975,7 @@ async fn write_transcript_cooldown(
         hash,
         &cooldown_state,
         Some(handle.generation),
+        handle.lease_started_at,
     )
     .await?;
     Ok(())
@@ -5673,6 +5655,7 @@ fn is_loop_hallucination(text: &str) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_transcript(
     state: &AppState,
     hash: &str,
@@ -5682,10 +5665,27 @@ async fn finalize_transcript(
     parsed_vtt: ParsedVtt,
     vtt_path: &str,
     attempt_generation: u64,
+    publish_deadline: Option<Instant>,
 ) -> Result<TranscribeResponse> {
-    if let Err(e) =
-        upload_transcript_to_storage(&state.media_storage, hash, &parsed_vtt.content).await
+    if let Err(err) = run_within_lock_publish_budget(
+        publish_deadline,
+        "VTT upload and backup verification",
+        upload_transcript_to_storage(&state.media_storage, hash, &parsed_vtt.content),
+    )
+    .await
     {
+        let (error_code, retry_after, error_message, return_err) = match err {
+            LeaseBoundedPublishError::LeaseExpired(message) => (
+                "lock_lease_expired",
+                Some(5),
+                message.clone(),
+                anyhow!(message),
+            ),
+            LeaseBoundedPublishError::Storage(e) => {
+                let message = e.to_string();
+                ("upload_failed", None, message, e)
+            }
+        };
         send_transcript_status_webhook(
             &state.config,
             hash,
@@ -5696,14 +5696,14 @@ async fn finalize_transcript(
             Some(parsed_vtt.duration_ms),
             Some(parsed_vtt.cue_count),
             parsed_vtt.confidence,
-            None,
-            Some("upload_failed"),
-            Some(&e.to_string()),
+            retry_after,
+            Some(error_code),
+            Some(&error_message),
             status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
             false,
         )
         .await;
-        return Err(e);
+        return Err(return_err);
     }
 
     send_transcript_status_webhook(
@@ -7904,61 +7904,189 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saturated_provider_aborts_before_lock_lease_expiry_and_allows_competing_lock() {
-        // Verify lease-budget invariants leave substantial headroom before the
-        // 900s GCS lock becomes reclaimable.
-        assert!(super::TRANSCRIPT_LOCK_WORK_BUDGET_SECS < super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
-        assert!(super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS < super::TRANSCRIPT_LOCK_LEASE_SECS);
+    async fn saturated_provider_and_delayed_publication_abort_before_lock_reclaim() {
+        use std::sync::Mutex;
 
-        // Saturate both provider permits and verify a queued worker waiting for
-        // a permit aborts cleanly once its work_deadline elapses, never running
-        // inference or publishing VTT after lease expiry.
+        // Verify lease-budget invariants leave > object_storage::CONTROL_TIMEOUT (120s)
+        // between publication abort and the 900s GCS lock reclaim window.
+        assert!(super::TRANSCRIPT_LOCK_WORK_BUDGET_SECS < super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS);
+        assert!(
+            super::TRANSCRIPT_LOCK_LEASE_SECS - super::TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS >= 180
+        );
+
+        // 1. Saturated provider permits abort at work_deadline before running inference.
         let provider_sem = Arc::new(tokio::sync::Semaphore::new(2));
         let _p1 = provider_sem.clone().acquire_owned().await.unwrap();
         let _p2 = provider_sem.clone().acquire_owned().await.unwrap();
-
-        let deadline = Instant::now() + Duration::from_millis(40);
-        let err = super::acquire_provider_permit_within_lease(&provider_sem, deadline)
-            .await
-            .expect_err("saturated provider wait must abort at lock work deadline");
-        assert!(
-            err.to_string().contains("work budget expired"),
-            "unexpected error: {err}"
-        );
-
-        // Publish deadline guard rejects expired leases and accepts active ones.
-        let now = Instant::now();
-        assert!(!super::is_within_lock_publish_budget(now, now));
-        assert!(super::is_within_lock_publish_budget(
-            now + Duration::from_secs(1),
-            now
-        ));
-
-        // After the timed-out worker releases its lock (or after lease expiry),
-        // a competing worker acquires exclusive lock ownership cleanly.
-        let hash = "e".repeat(64);
-        let lock_path = format!("{hash}/vtt/.lock");
-        let competing = super::acquire_transcript_lock_with_io(
-            &hash,
-            super::TRANSCRIPT_LOCK_LEASE_SECS,
-            1_800_000_000,
-            |_, if_gen| {
-                assert_eq!(if_gen, Some(0));
-                let path = lock_path.clone();
-                async move {
-                    Ok(super::TranscriptLockHandle {
-                        path,
-                        generation: 42,
-                    })
-                }
-            },
-            || async { panic!("fetch_lock not needed when conditional create succeeds") },
-            |_| async { panic!("delete_lock not needed") },
+        let err = super::acquire_provider_permit_within_lease(
+            &provider_sem,
+            Instant::now() + Duration::from_millis(40),
         )
         .await
-        .unwrap()
-        .expect("competing worker must acquire lock");
-        assert_eq!(competing.generation, 42);
+        .expect_err("saturated provider wait must abort at lock work deadline");
+        assert!(err.to_string().contains("work budget expired"));
+
+        // 2. Interleaving test on shared mock lock + object store:
+        //    - Worker A acquires lock (gen 1) with lease_started_at anchored BEFORE slow write.
+        //    - Worker A enters publication with a tight publish deadline and a slow
+        //      primary+backup write; run_within_lock_publish_budget cancels it BEFORE
+        //      the backup write can commit.
+        //    - After the 900s lease expires, Worker B reclaims the stale lock (gen 1 -> gen 2)
+        //      and publishes VTT cleanly.
+        //    - Worker A's late conditional lock delete (if_generation_match = 1) fails
+        //      against gen 2 and leaves Worker B's lock and published VTT intact.
+        let hash = "e".repeat(64);
+        let lock_path = format!("{hash}/vtt/.lock");
+        let shared_lock: Arc<Mutex<Option<(super::TranscriptLockState, i64)>>> =
+            Arc::new(Mutex::new(None));
+        let next_gen = Arc::new(std::sync::atomic::AtomicI64::new(1));
+        let committed_vtts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let before_worker_a_acquire = Instant::now();
+        let lock_a = {
+            let store = Arc::clone(&shared_lock);
+            let gens = Arc::clone(&next_gen);
+            let path = lock_path.clone();
+            super::acquire_transcript_lock_with_io(
+                &hash,
+                super::TRANSCRIPT_LOCK_LEASE_SECS,
+                1_800_000_000,
+                move |state, if_gen| {
+                    let store = Arc::clone(&store);
+                    let gens = Arc::clone(&gens);
+                    let path = path.clone();
+                    async move {
+                        // Simulate slow lock creation: lease_started_at must remain
+                        // anchored to BEFORE this write, not after it finishes.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let mut guard = store.lock().unwrap();
+                        if if_gen == Some(0) && guard.is_some() {
+                            return Err(anyhow::anyhow!("GCS 412"));
+                        }
+                        let g = gens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        *guard = Some((state, g));
+                        Ok(super::TranscriptLockHandle {
+                            path,
+                            generation: g,
+                            lease_started_at: Instant::now(),
+                        })
+                    }
+                },
+                || async { Ok(None) },
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap()
+            .expect("Worker A acquires lock gen 1")
+        };
+        assert_eq!(lock_a.generation, 1);
+        assert!(
+            lock_a.lease_started_at <= before_worker_a_acquire + Duration::from_millis(15),
+            "lease_started_at must be anchored before the slow 30ms lock write"
+        );
+
+        // Worker A starts a slow publication whose backup step would run past its deadline.
+        let vtts_for_a = Arc::clone(&committed_vtts);
+        let pub_err = super::run_within_lock_publish_budget(
+            Some(lock_a.lease_started_at + Duration::from_millis(70)),
+            "VTT upload and backup verification",
+            async move {
+                // Slow primary + backup exceeds remaining budget -> must be cancelled.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                vtts_for_a.lock().unwrap().push("worker_a_expired_vtt");
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("delayed publication must abort at publish deadline");
+        assert!(matches!(
+            pub_err,
+            super::LeaseBoundedPublishError::LeaseExpired(_)
+        ));
+        assert!(
+            committed_vtts.lock().unwrap().is_empty(),
+            "aborted Worker A must not commit delayed backup write"
+        );
+
+        // Worker B arrives after the 900s lease expires and reclaims gen 1 -> gen 2.
+        let lock_b = {
+            let store_w = Arc::clone(&shared_lock);
+            let store_f = Arc::clone(&shared_lock);
+            let store_d = Arc::clone(&shared_lock);
+            let gens = Arc::clone(&next_gen);
+            let path = lock_path.clone();
+            super::acquire_transcript_lock_with_io(
+                &hash,
+                super::TRANSCRIPT_LOCK_LEASE_SECS,
+                1_800_000_000 + super::TRANSCRIPT_LOCK_LEASE_SECS + 1,
+                move |state, if_gen| {
+                    let store = Arc::clone(&store_w);
+                    let gens = Arc::clone(&gens);
+                    let path = path.clone();
+                    async move {
+                        let mut guard = store.lock().unwrap();
+                        if if_gen == Some(0) && guard.is_some() {
+                            return Err(anyhow::anyhow!("GCS 412"));
+                        }
+                        let g = gens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        *guard = Some((state, g));
+                        Ok(super::TranscriptLockHandle {
+                            path,
+                            generation: g,
+                            lease_started_at: Instant::now(),
+                        })
+                    }
+                },
+                move || {
+                    let store = Arc::clone(&store_f);
+                    async move { Ok(store.lock().unwrap().clone()) }
+                },
+                move |stale_handle| {
+                    let store = Arc::clone(&store_d);
+                    async move {
+                        let mut guard = store.lock().unwrap();
+                        if guard.as_ref().map(|(_, g)| *g) == Some(stale_handle.generation) {
+                            *guard = None;
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("GCS 412"))
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap()
+            .expect("Worker B must reclaim stale lock gen 1")
+        };
+        assert_eq!(lock_b.generation, 2);
+
+        // Worker A's late conditional lock delete (if_generation_match = 1) cannot delete gen 2.
+        {
+            let guard = shared_lock.lock().unwrap();
+            assert_ne!(
+                guard.as_ref().map(|(_, g)| *g),
+                Some(lock_a.generation),
+                "conditional delete for gen 1 must not match reclaimed gen 2"
+            );
+            assert_eq!(guard.as_ref().map(|(_, g)| *g), Some(2));
+        }
+
+        // Worker B publishes cleanly within its own publish budget.
+        let vtts_for_b = Arc::clone(&committed_vtts);
+        super::run_within_lock_publish_budget(
+            Some(lock_b.lease_started_at + Duration::from_secs(5)),
+            "VTT upload and backup verification",
+            async move {
+                vtts_for_b.lock().unwrap().push("worker_b_authoritative_vtt");
+                Ok(())
+            },
+        )
+        .await
+        .expect("Worker B must publish within its lease");
+        assert_eq!(
+            *committed_vtts.lock().unwrap(),
+            vec!["worker_b_authoritative_vtt"]
+        );
     }
 
     // ---- loop-hallucination guard tests ----

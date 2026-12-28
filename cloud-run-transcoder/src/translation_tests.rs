@@ -810,7 +810,8 @@ async fn review360_failed_output_status_retains_sanitized_cause_chain() {
         None,
         ParsedVtt::empty(1),
         &format!("{}/vtt/main.vtt", "a".repeat(64)),
-        1
+        1,
+        None
     )
     .await
     .is_err());

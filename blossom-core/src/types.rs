@@ -410,6 +410,8 @@ pub struct SubtitleJob {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_webhook_generation: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
 }
