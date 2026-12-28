@@ -1,31 +1,86 @@
 #!/bin/bash
 # ABOUTME: Backfill VTT transcripts for all videos missing them
-# ABOUTME: Uses Fastly admin API to scan KV metadata + trigger Cloud Run transcriber
+# ABOUTME: Uses Fastly admin API to scan KV metadata + trigger transcoder transcription
 
-set -e
+set -euo pipefail
 
 ADMIN_URL="${ADMIN_URL:-https://media.divine.video}"
 BATCH_SIZE="${BATCH_SIZE:-50}"
 DELAY="${DELAY:-3}"  # seconds between batches (each batch triggers up to 10 transcriptions)
 RESET_STALE="${RESET_STALE:-false}"  # set to true to re-trigger stuck "processing" items
-MAX_RETRIES=3
+MAX_RETRIES="${MAX_RETRIES:-3}"
 
 # Auth: prefer webhook secret from GCP, fall back to env var or cookie
-if [[ -z "$WEBHOOK_SECRET" ]]; then
+if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
     echo "Fetching webhook secret from GCP..."
     WEBHOOK_SECRET=$(gcloud secrets versions access latest --secret=webhook_secret --project=rich-compiler-479518-d2 2>/dev/null || true)
 fi
 
-if [[ -n "$WEBHOOK_SECRET" ]]; then
+if [[ -n "${WEBHOOK_SECRET:-}" ]]; then
     AUTH_HEADER="Authorization: Bearer ${WEBHOOK_SECRET}"
     AUTH_TYPE="Bearer token"
-elif [[ -n "$ADMIN_COOKIE" ]]; then
+elif [[ -n "${ADMIN_COOKIE:-}" ]]; then
     AUTH_HEADER="Cookie: admin_session=${ADMIN_COOKIE}"
     AUTH_TYPE="session cookie"
 else
-    echo "ERROR: Need WEBHOOK_SECRET or ADMIN_COOKIE"
+    echo "ERROR: Need WEBHOOK_SECRET or ADMIN_COOKIE" >&2
     exit 1
 fi
+
+validate_and_parse_response() {
+    printf '%s' "$1" | python3 -c '
+import json
+import sys
+
+def is_nonneg_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+
+if not isinstance(d, dict) or d.get("success") is not True:
+    raise SystemExit(1)
+batch = d.get("batch")
+results = d.get("results")
+if not isinstance(batch, dict) or not isinstance(results, dict):
+    raise SystemExit(1)
+has_more = batch.get("has_more")
+if not isinstance(has_more, bool):
+    raise SystemExit(1)
+next_offset = batch.get("next_offset")
+if has_more and not is_nonneg_int(next_offset):
+    raise SystemExit(1)
+if next_offset is not None and not is_nonneg_int(next_offset):
+    raise SystemExit(1)
+next_hash_offset = batch.get("next_hash_offset")
+if next_hash_offset is not None and not is_nonneg_int(next_hash_offset):
+    raise SystemExit(1)
+rec_hash = batch.get("recover_hash") or ""
+rec_claim = batch.get("recover_claim_id") or ""
+if not isinstance(rec_hash, str) or not isinstance(rec_claim, str) or bool(rec_hash) != bool(rec_claim):
+    raise SystemExit(1)
+for key in ("triggered", "already_complete"):
+    if not is_nonneg_int(results.get(key)):
+        raise SystemExit(1)
+processing = results.get("already_processing", 0)
+errors = results.get("errors", 0)
+if not is_nonneg_int(processing) or not is_nonneg_int(errors):
+    raise SystemExit(1)
+print("\t".join([
+    "True" if has_more else "False",
+    "" if next_offset is None else str(next_offset),
+    "0" if next_hash_offset is None else str(next_hash_offset),
+    rec_hash,
+    rec_claim,
+    str(results["triggered"]),
+    str(results["already_complete"]),
+    str(processing),
+    str(errors),
+]))
+'
+}
 
 echo "=== VTT Transcript Backfill ==="
 echo "Server: ${ADMIN_URL}"
@@ -43,6 +98,11 @@ total_complete=0
 total_errors=0
 total_processing=0
 consecutive_failures=0
+stalled_recovery_count=0
+
+print_resume_hint() {
+    echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+}
 
 while true; do
     echo -n "[$(date '+%H:%M:%S')] offset=${offset} hash_offset=${hash_offset} "
@@ -52,7 +112,6 @@ while true; do
         url+="&recover_hash=${recover_hash}&recover_claim_id=${recover_claim_id}"
     fi
 
-    # Use -s (silent) but NOT -f so we can see error bodies
     set +e
     response=$(curl -s -X POST \
         "$url" \
@@ -66,7 +125,7 @@ while true; do
         consecutive_failures=$((consecutive_failures + 1))
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
             echo "ERROR: Exhausted ${MAX_RETRIES} retries without advancing or dropping continuation state." >&2
-            echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+            print_resume_hint
             exit 1
         fi
         echo "  Retrying in ${DELAY}s..."
@@ -74,23 +133,12 @@ while true; do
         continue
     fi
 
-    # Check for error responses (503, 401, etc.) or malformed payloads
-    is_error=$(echo "$response" | python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    ok = isinstance(d, dict) and 'batch' in d and 'results' in d and 'has_more' in d['batch'] and not ('error' in d and 'success' not in d)
-    print('no' if ok else 'yes')
-except Exception:
-    print('yes')
-" 2>/dev/null)
-
-    if [[ "$is_error" == "yes" ]]; then
+    if ! parsed=$(validate_and_parse_response "$response"); then
         echo "ERROR: ${response}"
         consecutive_failures=$((consecutive_failures + 1))
         if [[ $consecutive_failures -ge $MAX_RETRIES ]]; then
             echo "ERROR: Exhausted ${MAX_RETRIES} retries without advancing or dropping continuation state." >&2
-            echo "Resume with: OFFSET=${offset} HASH_OFFSET=${hash_offset} RECOVER_HASH=${recover_hash} RECOVER_CLAIM_ID=${recover_claim_id}" >&2
+            print_resume_hint
             exit 1
         fi
         echo "  Retrying in ${DELAY}s..."
@@ -100,16 +148,7 @@ except Exception:
 
     consecutive_failures=0
 
-    # Parse response fields
-    has_more=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch']['has_more'])")
-    next_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_offset'); print('' if r is None else r)")
-    next_hash_offset=$(echo "$response" | python3 -c "import sys,json; r=json.load(sys.stdin)['batch'].get('next_hash_offset'); print(0 if r is None else r)")
-    next_recover_hash=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_hash') or '')")
-    next_recover_claim_id=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['batch'].get('recover_claim_id') or '')")
-    triggered=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['triggered'])")
-    complete=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results']['already_complete'])")
-    processing=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results'].get('already_processing', 0))")
-    errors=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['results'].get('errors', 0))")
+    IFS=$'\t' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id triggered complete processing errors <<< "$parsed"
 
     total_triggered=$((total_triggered + triggered))
     total_complete=$((total_complete + complete))
@@ -119,8 +158,19 @@ except Exception:
     echo "triggered=${triggered} complete=${complete} processing=${processing} errors=${errors}"
 
     # Stop when the server reports no remaining batches
-    if [[ "$has_more" == "False" ]] || [[ -z "$next_offset" ]]; then
+    if [[ "$has_more" == "False" ]]; then
         break
+    fi
+
+    if [[ -n "$next_recover_hash" && "$next_recover_hash" == "$recover_hash" && "$next_recover_claim_id" == "$recover_claim_id" && "$next_offset" == "$offset" && "$next_hash_offset" == "$hash_offset" ]]; then
+        stalled_recovery_count=$((stalled_recovery_count + 1))
+        if [[ $stalled_recovery_count -ge $MAX_RETRIES ]]; then
+            echo "ERROR: Startup recovery remained inconclusive after ${stalled_recovery_count} consecutive attempts." >&2
+            print_resume_hint
+            exit 1
+        fi
+    else
+        stalled_recovery_count=0
     fi
 
     offset=$next_offset
@@ -137,5 +187,5 @@ echo "Already complete: ${total_complete}"
 echo "Already processing: ${total_processing}"
 echo "Errors: ${total_errors}"
 echo ""
-echo "Transcriptions run async on Cloud Run (~30-60s each)."
+echo "Transcriptions run async on the transcoder worker."
 echo "VTTs will appear at https://media.divine.video/{hash}.vtt as they complete."

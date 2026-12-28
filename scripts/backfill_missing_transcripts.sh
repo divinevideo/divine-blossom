@@ -12,6 +12,7 @@ RECOVER_HASH=""
 RECOVER_CLAIM_ID=""
 LIMIT=50
 MAX_TRIGGERS="${MAX_TRIGGERS:-10}"
+MAX_RECOVERY_RETRIES="${MAX_RECOVERY_RETRIES:-3}"
 SLEEP_SECONDS="${SLEEP_SECONDS:-2}"
 DRY_RUN=false
 RESET_PROCESSING=false
@@ -142,10 +143,81 @@ request_backfill() {
     curl "${curl_args[@]}"
 }
 
-parse_json_field() {
+validate_and_parse_response() {
     local json="$1"
-    local expression="$2"
-    printf '%s' "$json" | python3 -c "import json,sys; data=json.load(sys.stdin); print(${expression})"
+    printf '%s' "$json" | python3 -c '
+import json
+import sys
+
+def is_nonneg_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+try:
+    data = json.load(sys.stdin)
+except Exception as exc:
+    print(f"invalid JSON: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+if not isinstance(data, dict) or data.get("success") is not True:
+    print("response missing success=true", file=sys.stderr)
+    raise SystemExit(1)
+batch = data.get("batch")
+results = data.get("results")
+if not isinstance(batch, dict) or not isinstance(results, dict):
+    print("response missing batch or results object", file=sys.stderr)
+    raise SystemExit(1)
+has_more = batch.get("has_more")
+if not isinstance(has_more, bool):
+    print("batch.has_more must be boolean", file=sys.stderr)
+    raise SystemExit(1)
+next_offset = batch.get("next_offset")
+if has_more and not is_nonneg_int(next_offset):
+    print("batch.next_offset must be a non-negative integer when has_more=true", file=sys.stderr)
+    raise SystemExit(1)
+if next_offset is not None and not is_nonneg_int(next_offset):
+    print("batch.next_offset must be null or non-negative integer", file=sys.stderr)
+    raise SystemExit(1)
+next_hash_offset = batch.get("next_hash_offset")
+if next_hash_offset is not None and not is_nonneg_int(next_hash_offset):
+    print("batch.next_hash_offset must be null or non-negative integer", file=sys.stderr)
+    raise SystemExit(1)
+recover_hash = batch.get("recover_hash") or ""
+recover_claim_id = batch.get("recover_claim_id") or ""
+if not isinstance(recover_hash, str) or not isinstance(recover_claim_id, str):
+    print("recovery fields must be strings or null", file=sys.stderr)
+    raise SystemExit(1)
+if bool(recover_hash) != bool(recover_claim_id):
+    print("incomplete recovery continuation pair", file=sys.stderr)
+    raise SystemExit(1)
+for key in ("triggered", "already_processing", "already_complete", "errors"):
+    if not is_nonneg_int(results.get(key)):
+        print(f"results.{key} must be a non-negative integer", file=sys.stderr)
+        raise SystemExit(1)
+cooling_down = results.get("cooling_down", 0)
+processed_hashes = batch.get("processed_hashes", 0)
+if not is_nonneg_int(cooling_down) or not is_nonneg_int(processed_hashes):
+    print("cooling_down/processed_hashes must be non-negative integers", file=sys.stderr)
+    raise SystemExit(1)
+
+fields = [
+    "True" if has_more else "False",
+    "" if next_offset is None else str(next_offset),
+    "0" if next_hash_offset is None else str(next_hash_offset),
+    recover_hash,
+    recover_claim_id,
+    str(processed_hashes),
+    str(results["triggered"]),
+    str(results["already_processing"]),
+    str(results["already_complete"]),
+    str(cooling_down),
+    str(results["errors"]),
+]
+print("\t".join(fields))
+'
+}
+
+print_resume_hint() {
+    echo "Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
 }
 
 print_candidates() {
@@ -176,6 +248,7 @@ total_duplicates=0
 total_complete=0
 total_cooling_down=0
 total_errors=0
+stalled_recovery_count=0
 
 echo "=== Transcript backfill ==="
 echo "Server: $ADMIN_URL"
@@ -191,25 +264,18 @@ while true; do
         echo "[$(date '+%H:%M:%S')] Processing scope=$SCOPE offset=$OFFSET..."
     fi
     if ! response="$(request_backfill "$OFFSET" "$HASH_OFFSET" "$RECOVER_HASH" "$RECOVER_CLAIM_ID")"; then
-        echo "ERROR: Backfill request failed. Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
+        echo "ERROR: Backfill request failed." >&2
+        print_resume_hint
         exit 1
     fi
 
-    if ! has_more="$(parse_json_field "$response" "data['batch']['has_more']" 2>/dev/null)"; then
+    if ! parsed="$(validate_and_parse_response "$response")"; then
         echo "ERROR: Invalid backfill response: $response" >&2
-        echo "Resume with: --offset $OFFSET --hash-offset $HASH_OFFSET${RECOVER_HASH:+ --recover-hash $RECOVER_HASH --recover-claim-id $RECOVER_CLAIM_ID}" >&2
+        print_resume_hint
         exit 1
     fi
-    next_offset="$(parse_json_field "$response" "'' if data['batch']['next_offset'] is None else data['batch']['next_offset']")"
-    next_hash_offset="$(parse_json_field "$response" "0 if data['batch'].get('next_hash_offset') is None else data['batch']['next_hash_offset']")"
-    next_recover_hash="$(parse_json_field "$response" "data['batch'].get('recover_hash') or ''")"
-    next_recover_claim_id="$(parse_json_field "$response" "data['batch'].get('recover_claim_id') or ''")"
-    processed_hashes="$(parse_json_field "$response" "data['batch'].get('processed_hashes', 0)")"
-    triggered="$(parse_json_field "$response" "data['results']['triggered']")"
-    already_processing="$(parse_json_field "$response" "data['results']['already_processing']")"
-    already_complete="$(parse_json_field "$response" "data['results']['already_complete']")"
-    cooling_down="$(parse_json_field "$response" "data['results'].get('cooling_down', 0)")"
-    errors="$(parse_json_field "$response" "data['results']['errors']")"
+
+    IFS=$'\t' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id processed_hashes triggered already_processing already_complete cooling_down errors <<< "$parsed"
 
     total_triggered=$((total_triggered + triggered))
     total_duplicates=$((total_duplicates + already_processing))
@@ -225,8 +291,19 @@ while true; do
         print_candidates "$response"
     fi
 
-    if [[ "$has_more" == "False" || -z "$next_offset" || "$DRY_RUN" == "true" ]]; then
+    if [[ "$has_more" == "False" || "$DRY_RUN" == "true" ]]; then
         break
+    fi
+
+    if [[ -n "$next_recover_hash" && "$next_recover_hash" == "$RECOVER_HASH" && "$next_recover_claim_id" == "$RECOVER_CLAIM_ID" && "$next_offset" == "$OFFSET" && "$next_hash_offset" == "$HASH_OFFSET" ]]; then
+        stalled_recovery_count=$((stalled_recovery_count + 1))
+        if [[ "$stalled_recovery_count" -ge "$MAX_RECOVERY_RETRIES" ]]; then
+            echo "ERROR: Startup recovery remained inconclusive after ${stalled_recovery_count} consecutive attempts." >&2
+            print_resume_hint
+            exit 1
+        fi
+    else
+        stalled_recovery_count=0
     fi
 
     OFFSET="$next_offset"

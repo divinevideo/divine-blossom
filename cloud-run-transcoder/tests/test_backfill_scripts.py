@@ -286,6 +286,7 @@ global.fetch = async (url) => {{
         return {{
             ok: true,
             json: async () => ({{
+                success: true,
                 batch: {{
                     has_more: true,
                     next_offset: 0,
@@ -301,6 +302,7 @@ global.fetch = async (url) => {{
         return {{
             ok: true,
             json: async () => ({{
+                success: true,
                 batch: {{
                     has_more: true,
                     next_offset: 0,
@@ -315,6 +317,7 @@ global.fetch = async (url) => {{
     return {{
         ok: true,
         json: async () => ({{
+            success: true,
             batch: {{ has_more: false, next_offset: null }},
             results: {{ triggered: 1 }},
         }}),
@@ -342,6 +345,210 @@ global.fetch = async (url) => {{
         self.assertEqual(params["hash_offset"], "250")
         self.assertEqual(params["recover_hash"], RECOVER_HASH)
         self.assertEqual(params["recover_claim_id"], RECOVER_CLAIM_ID)
+
+    def test_inconclusive_startup_recovery_bounds_retries_across_all_shell_callers(self):
+        stalled = _batch_response(
+            has_more=True,
+            next_offset=0,
+            next_hash_offset=13,
+            recover_hash=RECOVER_HASH,
+            recover_claim_id=RECOVER_CLAIM_ID,
+            triggered=0,
+            errors=1,
+        )
+        # 1 initial handoff + 3 stalled inconclusive recovery responses (never reaches 5th).
+        responses_template = [stalled, stalled, stalled, stalled, _batch_response(has_more=False, next_offset=None)]
+
+        cases = [
+            (
+                "backfill-vtt-direct.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-direct.sh")],
+                lambda url: {"ADMIN_URL": url, "WEBHOOK_SECRET": "sec", "DELAY": "0", "MAX_RETRIES": "3"},
+                f"OFFSET=0 HASH_OFFSET=13 RECOVER_HASH={RECOVER_HASH} RECOVER_CLAIM_ID={RECOVER_CLAIM_ID}",
+            ),
+            (
+                "backfill-vtt-force.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                lambda url: {
+                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "WEBHOOK_SECRET": "sec",
+                    "RETRY_DELAY": "0",
+                    "MAX_CONSECUTIVE_ERRORS": "3",
+                },
+                f"OFFSET=0 HASH_OFFSET=13 RECOVER_HASH={RECOVER_HASH} RECOVER_CLAIM_ID={RECOVER_CLAIM_ID}",
+            ),
+            (
+                "backfill-vtt.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
+                lambda url: {"ADMIN_URL": url, "ADMIN_COOKIE": "c", "DELAY": "0", "MAX_RECOVERY_RETRIES": "3"},
+                f"OFFSET=0 HASH_OFFSET=13 RECOVER_HASH={RECOVER_HASH} RECOVER_CLAIM_ID={RECOVER_CLAIM_ID}",
+            ),
+            (
+                "backfill_missing_transcripts.sh",
+                [
+                    "bash",
+                    str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
+                    "--scope",
+                    "users",
+                    "--sleep",
+                    "0",
+                ],
+                lambda url: {"ADMIN_URL": url, "ADMIN_BEARER_TOKEN": "tok", "MAX_RECOVERY_RETRIES": "3"},
+                f"--offset 0 --hash-offset 13 --recover-hash {RECOVER_HASH} --recover-claim-id {RECOVER_CLAIM_ID}",
+            ),
+        ]
+
+        for name, cmd, env_fn, expected_hint in cases:
+            with self.subTest(caller=name), _MockBackfillServer(responses_template) as srv:
+                env = os.environ.copy()
+                env.update(env_fn(srv.url))
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(proc.returncode, 0, f"{name} must exit nonzero on stalled recovery")
+                self.assertEqual(len(srv.requests), 4, f"{name} must stop after 3 stalled retries")
+                self.assertIn(expected_hint, proc.stderr, f"{name} must print resumable cursor")
+
+    def test_malformed_and_inconsistent_responses_preserve_resumable_state_in_all_callers(self):
+        # 1. backfill-vtt.sh under set -e prints resume hint to stderr on invalid JSON after recovery token.
+        with _MockBackfillServer(
+            [
+                _batch_response(
+                    has_more=True,
+                    next_offset=0,
+                    next_hash_offset=9,
+                    recover_hash=RECOVER_HASH,
+                    recover_claim_id=RECOVER_CLAIM_ID,
+                ),
+                (200, "{truncated"),
+            ]
+        ) as srv:
+            env = os.environ.copy()
+            env.update({"ADMIN_URL": srv.url, "ADMIN_COOKIE": "c", "DELAY": "0"})
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(
+                f"OFFSET=0 HASH_OFFSET=9 RECOVER_HASH={RECOVER_HASH} RECOVER_CLAIM_ID={RECOVER_CLAIM_ID}",
+                proc.stderr,
+            )
+
+        # 2. All 4 shell callers reject `has_more=true` with `next_offset=null` instead of reporting completion.
+        bad_continuation = _batch_response(has_more=True, next_offset=None)
+        shell_callers = [
+            (
+                "backfill-vtt.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
+                lambda url: {"ADMIN_URL": url, "ADMIN_COOKIE": "c", "DELAY": "0"},
+                [bad_continuation],
+            ),
+            (
+                "backfill-vtt-direct.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-direct.sh")],
+                lambda url: {"ADMIN_URL": url, "WEBHOOK_SECRET": "sec", "DELAY": "0", "MAX_RETRIES": "1"},
+                [bad_continuation],
+            ),
+            (
+                "backfill-vtt-force.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                lambda url: {
+                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "WEBHOOK_SECRET": "sec",
+                    "RETRY_DELAY": "0",
+                    "MAX_CONSECUTIVE_ERRORS": "1",
+                },
+                [bad_continuation],
+            ),
+            (
+                "backfill_missing_transcripts.sh",
+                ["bash", str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"), "--scope", "users", "--sleep", "0"],
+                lambda url: {"ADMIN_URL": url, "ADMIN_BEARER_TOKEN": "tok"},
+                [bad_continuation],
+            ),
+        ]
+        for name, cmd, env_fn, responses in shell_callers:
+            with self.subTest(bad_continuation=name), _MockBackfillServer(responses) as srv:
+                env = os.environ.copy()
+                env.update(env_fn(srv.url))
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"{name} must reject has_more=true with next_offset=null",
+                )
+
+        # 3. Admin dashboard preserves transcriptBackfillCursor on truncated 200 JSON (never clears or reports completion).
+        admin_rs = (REPO_ROOT / "src/admin.rs").read_text(encoding="utf-8")
+        start = admin_rs.index("let transcriptBackfillCursor = null;")
+        end = admin_rs.index("async function loadTabContent(", start)
+        fn_src = admin_rs[start:end]
+        node_harness = f"""
+const urls = [];
+const errors = [];
+let callNum = 0;
+global.confirm = () => true;
+global.setTimeout = (fn) => {{ fn(); return 0; }};
+global.document = {{
+    getElementById: () => ({{ textContent: '', style: {{}}, disabled: false }}),
+}};
+function setTranscriptBackfillStatus() {{}}
+function authHeaders() {{ return {{}}; }}
+function showError(msg) {{ errors.push(msg); }}
+global.fetch = async (url) => {{
+    urls.push(url);
+    callNum += 1;
+    if (callNum === 1) {{
+        return {{
+            ok: true,
+            json: async () => ({{
+                success: true,
+                batch: {{
+                    has_more: true,
+                    next_offset: 0,
+                    next_hash_offset: 11,
+                    recover_hash: "{RECOVER_HASH}",
+                    recover_claim_id: "{RECOVER_CLAIM_ID}",
+                }},
+                results: {{ triggered: 1 }},
+            }}),
+        }};
+    }}
+    if (callNum === 2) {{
+        return {{
+            ok: true,
+            json: async () => {{ throw new SyntaxError('Unexpected end of JSON input'); }},
+        }};
+    }}
+    return {{
+        ok: true,
+        json: async () => ({{
+            success: true,
+            batch: {{ has_more: false, next_offset: null }},
+            results: {{ triggered: 1 }},
+        }}),
+    }};
+}};
+{fn_src}
+(async () => {{
+    await backfillPendingTranscripts();
+    await backfillPendingTranscripts();
+    console.log(JSON.stringify({{ errors, resumed: urls[2], cursorAfterDone: transcriptBackfillCursor }}));
+}})();
+"""
+        proc = subprocess.run(["node", "-e", node_harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(len(res["errors"]), 1)
+        parsed = urllib.parse.urlparse(res["resumed"])
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        self.assertEqual(params["offset"], "0")
+        self.assertEqual(params["hash_offset"], "11")
+        self.assertEqual(params["recover_hash"], RECOVER_HASH)
+        self.assertEqual(params["recover_claim_id"], RECOVER_CLAIM_ID)
+        self.assertIsNone(res["cursorAfterDone"])
 
 
 if __name__ == "__main__":

@@ -2119,6 +2119,7 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
             let recoverHash = resuming ? transcriptBackfillCursor.recoverHash : '';
             let recoverClaimId = resuming ? transcriptBackfillCursor.recoverClaimId : '';
             let batchCount = 0;
+            let stalledRecoveryCount = 0;
 
             button.disabled = true;
             button.style.opacity = '0.6';
@@ -2143,11 +2144,48 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                         method: 'POST',
                         headers: authHeaders()
                     });
-                    const data = await resp.json().catch(() => ({}));
-                    if (!resp.ok) throw new Error(data.error || 'Failed to backfill transcripts');
+                    if (!resp.ok) {
+                        const errData = await resp.json().catch(() => ({}));
+                        throw new Error(errData.error || `Failed to backfill transcripts (HTTP ${resp.status})`);
+                    }
+                    const data = await resp.json();
+                    if (
+                        !data ||
+                        typeof data !== 'object' ||
+                        data.success !== true ||
+                        !data.batch ||
+                        typeof data.batch !== 'object' ||
+                        typeof data.batch.has_more !== 'boolean' ||
+                        !data.results ||
+                        typeof data.results !== 'object'
+                    ) {
+                        throw new Error('Malformed backfill response');
+                    }
 
-                    const results = data.results || {};
-                    const batch = data.batch || {};
+                    const results = data.results;
+                    const batch = data.batch;
+                    const hasRecHash = typeof batch.recover_hash === 'string' && batch.recover_hash.length > 0;
+                    const hasRecClaim = typeof batch.recover_claim_id === 'string' && batch.recover_claim_id.length > 0;
+                    if (hasRecHash !== hasRecClaim) {
+                        throw new Error('Incomplete recovery continuation in backfill response');
+                    }
+                    if (
+                        batch.has_more &&
+                        (batch.next_offset === null ||
+                            batch.next_offset === undefined ||
+                            !Number.isInteger(batch.next_offset) ||
+                            batch.next_offset < 0)
+                    ) {
+                        throw new Error('Missing or invalid next_offset in backfill response');
+                    }
+                    if (
+                        batch.next_hash_offset !== null &&
+                        batch.next_hash_offset !== undefined &&
+                        (!Number.isInteger(batch.next_hash_offset) || batch.next_hash_offset < 0)
+                    ) {
+                        throw new Error('Invalid next_hash_offset in backfill response');
+                    }
+
                     totals.triggered += results.triggered || 0;
                     totals.already_processing += results.already_processing || 0;
                     totals.already_complete += results.already_complete || 0;
@@ -2159,24 +2197,44 @@ const ADMIN_HTML: &str = r#"<!DOCTYPE html>
                         `Queued ${totals.triggered}, processing ${totals.already_processing}, complete ${totals.already_complete}, cooldown ${totals.cooling_down}, errors ${totals.errors}`
                     );
 
-                    if (!batch.has_more || batch.next_offset === null || batch.next_offset === undefined) {
+                    if (!batch.has_more) {
                         transcriptBackfillCursor = null;
                         break;
                     }
 
-                    offset = Number(batch.next_offset);
-                    hashOffset =
+                    const nextOffset = batch.next_offset;
+                    const nextHashOffset =
                         batch.next_hash_offset === null || batch.next_hash_offset === undefined
                             ? 0
-                            : Number(batch.next_hash_offset);
-                    recoverHash = batch.recover_hash || '';
-                    recoverClaimId = batch.recover_claim_id || '';
+                            : batch.next_hash_offset;
+                    const nextRecoverHash = hasRecHash ? batch.recover_hash : '';
+                    const nextRecoverClaimId = hasRecClaim ? batch.recover_claim_id : '';
+                    const stalledRecovery =
+                        Boolean(nextRecoverHash) &&
+                        nextRecoverHash === recoverHash &&
+                        nextRecoverClaimId === recoverClaimId &&
+                        nextOffset === offset &&
+                        nextHashOffset === hashOffset;
+                    offset = nextOffset;
+                    hashOffset = nextHashOffset;
+                    recoverHash = nextRecoverHash;
+                    recoverClaimId = nextRecoverClaimId;
                     transcriptBackfillCursor = {
                         offset,
                         hashOffset,
                         recoverHash,
                         recoverClaimId,
                     };
+                    if (stalledRecovery) {
+                        stalledRecoveryCount += 1;
+                        if (stalledRecoveryCount >= 3) {
+                            throw new Error(
+                                `Recovery did not complete after ${stalledRecoveryCount} attempts at offset ${offset} (hash ${hashOffset}). Retry to resume.`
+                            );
+                        }
+                    } else {
+                        stalledRecoveryCount = 0;
+                    }
                     await new Promise(resolve => setTimeout(resolve, 250));
                 }
 

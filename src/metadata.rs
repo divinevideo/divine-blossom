@@ -6087,7 +6087,73 @@ where
     Ok(last_result)
 }
 
-/// Source of a KV metadata read during exact-claim-ID startup recovery.
+/// Pre-claim transcript state captured immediately before committing an edge
+/// `Processing` claim so recovery never mistakes a stale pre-claim read (even
+/// from KV origin or persistent edge lag) for post-claim supersession.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreClaimRecoveryFingerprint {
+    pub status: Option<crate::blossom::TranscriptStatus>,
+    pub generation: Option<u64>,
+    pub last_attempt_at: Option<String>,
+    pub dispatch_claim_id: Option<String>,
+}
+
+impl PreClaimRecoveryFingerprint {
+    pub fn from_metadata(metadata: &BlobMetadata) -> Self {
+        Self {
+            status: metadata.transcript_status,
+            generation: metadata.transcript_generation,
+            last_attempt_at: metadata.transcript_last_attempt_at.clone(),
+            dispatch_claim_id: metadata.transcript_dispatch_claim_id.clone(),
+        }
+    }
+
+    pub fn matches(&self, observed: &BlobMetadata) -> bool {
+        self.status == observed.transcript_status
+            && self.generation == observed.transcript_generation
+            && self.last_attempt_at == observed.transcript_last_attempt_at
+            && self.dispatch_claim_id == observed.transcript_dispatch_claim_id
+    }
+}
+
+fn dispatch_claim_timestamp_ms(claim_id: &str) -> Option<u64> {
+    claim_id
+        .strip_prefix("disp_")
+        .and_then(|rest| rest.split('_').next())
+        .and_then(|ms| ms.parse::<u64>().ok())
+}
+
+fn observed_could_be_stale_pre_claim(
+    observed: &BlobMetadata,
+    pre_claim: Option<&PreClaimRecoveryFingerprint>,
+    expected_claim_id: Option<&str>,
+) -> bool {
+    if pre_claim.is_some_and(|fp| fp.matches(observed)) {
+        return true;
+    }
+    if let Some(claim_ms) = expected_claim_id.and_then(dispatch_claim_timestamp_ms) {
+        let claim_secs = claim_ms / 1000;
+        let has_gen_at_or_after = observed
+            .transcript_generation
+            .is_some_and(|gen| gen >= claim_ms);
+        let has_attempt_at_or_after = observed
+            .transcript_last_attempt_at
+            .as_deref()
+            .and_then(crate::transcript_attempt_epoch_secs)
+            .is_some_and(|ts| ts >= claim_secs);
+        let has_claim_at_or_after = observed
+            .transcript_dispatch_claim_id
+            .as_deref()
+            .and_then(dispatch_claim_timestamp_ms)
+            .is_some_and(|ms| ms >= claim_ms);
+        if !has_gen_at_or_after && !has_attempt_at_or_after && !has_claim_at_or_after {
+            return true;
+        }
+    }
+    false
+}
+
+/// Source of a KV metadata read during exact-claim-ID recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryReadSource {
     /// Entry returned directly by KV origin (`Ok(Some(Some(entry)))`).
@@ -6100,7 +6166,7 @@ pub(crate) enum RecoveryReadSource {
     EdgeOnly,
 }
 
-/// Outcome of authoritative exact-claim-ID startup recovery.
+/// Outcome of authoritative exact-claim-ID recovery.
 #[derive(Debug, Clone)]
 pub enum TranscriptClaimRecoveryResult {
     /// Our exact `claim_id` was relinquished via generation-conditional CAS
@@ -6113,8 +6179,8 @@ pub enum TranscriptClaimRecoveryResult {
     /// origin is unconfigured) was observed; no metadata was recreated.
     Erased,
     /// Recovery could not prove relinquishment or supersession (for example,
-    /// KV origin returned 404 and edge KV still returned a non-matching
-    /// pre-claim snapshot, or CAS/origin errored). Keep `(hash, claim_id)`.
+    /// KV origin returned 404, origin or edge returned a stale pre-claim
+    /// snapshot, or CAS/origin errored). Keep `(hash, claim_id)`.
     Inconclusive,
 }
 
@@ -6128,6 +6194,7 @@ enum RawRecoveryDecision {
 pub(crate) fn recover_transcript_claim_with_io<Lookup, Write, Sleep>(
     status: crate::blossom::TranscriptStatus,
     update: &TranscriptMetadataUpdate,
+    pre_claim: Option<&PreClaimRecoveryFingerprint>,
     mut lookup: Lookup,
     mut write: Write,
     mut sleep: Sleep,
@@ -6200,42 +6267,59 @@ where
                     }
                 });
             }
-            RawRecoveryDecision::NotMatching(observed) => match source {
-                RecoveryReadSource::Origin => {
-                    return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
-                }
-                RecoveryReadSource::EdgeAfterOriginNotFound => {
-                    return Ok(TranscriptClaimRecoveryResult::Inconclusive);
-                }
-                RecoveryReadSource::EdgeOnly => {
-                    edge_only_attempt += 1;
-                    if observed.transcript_terminal
-                        || edge_only_attempt >= EDGE_COMPENSATION_MAX_ATTEMPTS
-                    {
-                        return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
+            RawRecoveryDecision::NotMatching(observed) => {
+                let stale_pre_claim = observed_could_be_stale_pre_claim(
+                    &observed,
+                    pre_claim,
+                    update.expected_processing_claim_id.as_deref(),
+                );
+                match source {
+                    RecoveryReadSource::Origin => {
+                        return Ok(if stale_pre_claim {
+                            TranscriptClaimRecoveryResult::Inconclusive
+                        } else {
+                            TranscriptClaimRecoveryResult::AlreadySuperseded(observed)
+                        });
                     }
-                    sleep(EDGE_COMPENSATION_RETRY_DELAY);
+                    RecoveryReadSource::EdgeAfterOriginNotFound => {
+                        return Ok(TranscriptClaimRecoveryResult::Inconclusive);
+                    }
+                    RecoveryReadSource::EdgeOnly => {
+                        edge_only_attempt += 1;
+                        if !stale_pre_claim
+                            && (observed.transcript_terminal
+                                || edge_only_attempt >= EDGE_COMPENSATION_MAX_ATTEMPTS)
+                        {
+                            return Ok(TranscriptClaimRecoveryResult::AlreadySuperseded(observed));
+                        }
+                        if edge_only_attempt >= EDGE_COMPENSATION_MAX_ATTEMPTS {
+                            return Ok(TranscriptClaimRecoveryResult::Inconclusive);
+                        }
+                        sleep(EDGE_COMPENSATION_RETRY_DELAY);
+                    }
                 }
-            },
+            }
         }
     }
 }
 
-/// Authoritatively recover an undispatched `Processing` claim across batches.
-/// Distinguishes a proven relinquishment or authoritative origin supersession,
-/// an explicit JSON `"null"` erasure fence (clearing recovery without
-/// recreating metadata), and an inconclusive origin-404 stale edge fallback
-/// (preserving the recovery token so the undispatched claim is never dropped).
+/// Authoritatively recover an undispatched `Processing` claim.
+/// Distinguishes a proven relinquishment or post-claim supersession, an
+/// explicit JSON `"null"` erasure fence (clearing recovery without recreating
+/// metadata), and stale pre-claim reads (from origin lag, origin 404 edge
+/// fallback, or persistent edge-only lag) which remain `Inconclusive`.
 pub fn recover_transcript_claim_authoritatively(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
     update: TranscriptMetadataUpdate,
+    pre_claim: Option<&PreClaimRecoveryFingerprint>,
 ) -> Result<TranscriptClaimRecoveryResult> {
     let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
     let store = open_store()?;
     let result = recover_transcript_claim_with_io(
         status,
         &update,
+        pre_claim,
         || match crate::kv_origin::lookup(&key) {
             Ok(Some(Some(entry))) => {
                 let body = String::from_utf8(entry.body)

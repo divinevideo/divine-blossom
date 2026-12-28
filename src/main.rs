@@ -10318,6 +10318,18 @@ where
     (has_more, next_offset, next_hash_offset, hit_limit)
 }
 
+fn admin_backfill_startup_recovery_restore_update(
+    now_epoch_secs: u64,
+    expected_processing_claim_id: String,
+) -> TranscriptMetadataUpdate {
+    TranscriptMetadataUpdate {
+        last_attempt_at: Some(crate::admin_sweep::format_unix_seconds_iso(now_epoch_secs)),
+        now_epoch_secs: Some(now_epoch_secs),
+        expected_processing_claim_id: Some(expected_processing_claim_id),
+        ..TranscriptMetadataUpdate::default()
+    }
+}
+
 fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     // Accept webhook secret (same as transcoder uses) OR admin session
     let webhook_ok = fastly::secret_store::SecretStore::open("blossom_secrets")
@@ -10442,7 +10454,8 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             crate::metadata::recover_transcript_claim_authoritatively(
                 hash,
                 TranscriptStatus::Pending,
-                eager_dispatch_failed_restore_update(now_epoch_secs, claim_id.clone()),
+                admin_backfill_startup_recovery_restore_update(now_epoch_secs, claim_id.clone()),
+                None,
             )
         });
         match recovery_outcome {
@@ -10561,6 +10574,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             reset_processing,
         });
         blob_update.dispatch_claim_id = Some(claim_id.clone());
+        let pre_claim_fp = crate::metadata::PreClaimRecoveryFingerprint::from_metadata(&metadata);
         let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
         match admin_backfill_claim_and_dispatch_with_io(
             &claim_id,
@@ -10595,6 +10609,7 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     hash,
                     TranscriptStatus::Failed,
                     playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
+                    Some(&pre_claim_fp),
                 )
             },
         ) {
@@ -20974,9 +20989,12 @@ mod transcoder_origin_tests {
                             now_case_c,
                             claimed.to_string(),
                         );
+                        let pre_claim_fp =
+                            crate::metadata::PreClaimRecoveryFingerprint::from_metadata(&target_blob);
                         crate::metadata::recover_transcript_claim_with_io(
                             TranscriptStatus::Failed,
                             &restore,
+                            Some(&pre_claim_fp),
                             || {
                                 let entry = crate::kv_origin::lookup(&target_hash)
                                     .map_err(|e| e.to_string())?
@@ -21041,13 +21059,14 @@ mod transcoder_origin_tests {
         crate::kv_origin::reset_request_count();
         let stale_pending_json = serde_json::to_string(&target_blob).unwrap();
         let stale_origin_404_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
-            let restore = super::eager_dispatch_failed_restore_update(
+            let restore = super::admin_backfill_startup_recovery_restore_update(
                 now_case_c + 1,
                 stranded_claim_id.to_string(),
             );
             crate::metadata::recover_transcript_claim_with_io(
                 TranscriptStatus::Pending,
                 &restore,
+                None,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
@@ -21071,13 +21090,14 @@ mod transcoder_origin_tests {
         // must ALSO stay `StillPending` rather than assuming erasure.
         let inconclusive_missing_recovery =
             super::admin_backfill_recover_pending_claim_with_io(|| {
-                let restore = super::eager_dispatch_failed_restore_update(
+                let restore = super::admin_backfill_startup_recovery_restore_update(
                     now_case_c + 1,
                     stranded_claim_id.to_string(),
                 );
                 crate::metadata::recover_transcript_claim_with_io(
                     TranscriptStatus::Pending,
                     &restore,
+                    None,
                     || {
                         Ok((
                             crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
@@ -21102,13 +21122,14 @@ mod transcoder_origin_tests {
         // CAS (clearing `transcript_dispatch_claim_id` without a 5s cooldown).
         crate::kv_origin::reset_request_count();
         let recovery_out = super::admin_backfill_recover_pending_claim_with_io(|| {
-            let restore = super::eager_dispatch_failed_restore_update(
+            let restore = super::admin_backfill_startup_recovery_restore_update(
                 now_case_c + 2,
                 stranded_claim_id.to_string(),
             );
             crate::metadata::recover_transcript_claim_with_io(
                 TranscriptStatus::Pending,
                 &restore,
+                None,
                 || {
                     let s = kv_state.borrow();
                     Ok((
@@ -21145,13 +21166,14 @@ mod transcoder_origin_tests {
         // recreating metadata so erased targets never cause an infinite loop.
         let mut erase_writes = 0usize;
         let erased_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
-            let restore = super::eager_dispatch_failed_restore_update(
+            let restore = super::admin_backfill_startup_recovery_restore_update(
                 now_case_c + 2,
                 stranded_claim_id.to_string(),
             );
             crate::metadata::recover_transcript_claim_with_io(
                 TranscriptStatus::Pending,
                 &restore,
+                None,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::Origin,
@@ -21187,16 +21209,17 @@ mod transcoder_origin_tests {
         // writes and preserves `Complete`.
         let mut concurrent_complete = recovered_meta.clone();
         concurrent_complete.transcript_status = Some(TranscriptStatus::Complete);
-        concurrent_complete.transcript_generation = Some(999);
+        concurrent_complete.transcript_generation = Some((now_case_c + 3) * 1000);
         let complete_json = serde_json::to_string(&concurrent_complete).unwrap();
         let noop_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
-            let restore = super::eager_dispatch_failed_restore_update(
+            let restore = super::admin_backfill_startup_recovery_restore_update(
                 now_case_c + 3,
                 stranded_claim_id.to_string(),
             );
             crate::metadata::recover_transcript_claim_with_io(
                 TranscriptStatus::Pending,
                 &restore,
+                None,
                 || {
                     Ok((
                         crate::metadata::RecoveryReadSource::Origin,
@@ -21211,89 +21234,118 @@ mod transcoder_origin_tests {
         match noop_recovery {
             super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
                 assert_eq!(obs.transcript_status, Some(TranscriptStatus::Complete));
-                assert_eq!(obs.transcript_generation, Some(999));
+                assert_eq!(obs.transcript_generation, Some((now_case_c + 3) * 1000));
             }
             other => {
                 panic!("completed blob must clear recovery as Recovered, got {other:?}")
             }
         }
 
-        // Case D: Immediate compensation on an expired `Processing(old-claim)`
-        // reclaimed via `reset_processing=true`: if synchronous dispatch fails
-        // and immediate compensation encounters origin 404 with the stale old
-        // `Processing(old-claim)` edge snapshot, immediate compensation MUST
-        // return `ErrorNeedsCompensationRecovery { claim_id: new_claim }`
-        // instead of misinterpreting the stale old Processing record as a newer
-        // supersession and discarding the recovery token.
+        // Case D: Immediate compensation AND startup recovery on an expired
+        // `Processing(old-claim)` reclaimed via `reset_processing=true`:
+        // returning the stale pre-claim `Processing(old-claim)` snapshot MUST
+        // preserve the recovery token across ALL three read sources (origin
+        // 404 edge fallback, stale successful origin read, and persistent
+        // edge-only lag), while genuine post-claim completion clears recovery.
         let mut stale_expired_processing = target_blob.clone();
         stale_expired_processing.transcript_status = Some(TranscriptStatus::Processing);
         stale_expired_processing.transcript_last_attempt_at =
             Some("2027-01-15T08:00:00Z".to_string());
         stale_expired_processing.transcript_dispatch_claim_id =
-            Some("bf-expired-old-claim".to_string());
+            Some("disp_1800000000000_0_1_0000000000000001".to_string());
         let stale_old_proc_json = serde_json::to_string(&stale_expired_processing).unwrap();
-        let reclaimed_store = std::cell::RefCell::new(stale_old_proc_json.clone());
-        let new_reclaim_id = "bf-reclaimed-new-claim";
-        let reclaim_out = super::admin_backfill_claim_and_dispatch_with_io(
-            new_reclaim_id,
-            || true,
-            || {
-                let mut upd =
-                    super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
-                upd.now_epoch_secs = Some(now_case_c); // > 60s past 1_800_000_000
-                upd.playback_admission = Some(
-                    crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
-                        force_retranscribe: false,
-                        reset_processing: true,
-                    },
-                );
-                upd.dispatch_claim_id = Some(new_reclaim_id.to_string());
-                Ok(
-                    crate::metadata::update_transcript_status_with_io_and_observed(
-                        TranscriptStatus::Processing,
-                        &upd,
-                        &mut || Ok(Some((reclaimed_store.borrow().clone(), 20))),
-                        &mut |json, _, _| {
-                            *reclaimed_store.borrow_mut() = json;
-                            Ok(true)
+        let stale_old_proc_fp =
+            crate::metadata::PreClaimRecoveryFingerprint::from_metadata(&stale_expired_processing);
+        let new_reclaim_id = "disp_1800000200000_0_2_0000000000000002";
+        for source in [
+            crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
+            crate::metadata::RecoveryReadSource::Origin,
+            crate::metadata::RecoveryReadSource::EdgeOnly,
+        ] {
+            let reclaimed_store = std::cell::RefCell::new(stale_old_proc_json.clone());
+            let reclaim_out = super::admin_backfill_claim_and_dispatch_with_io(
+                new_reclaim_id,
+                || true,
+                || {
+                    let mut upd =
+                        super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                    upd.now_epoch_secs = Some(now_case_c); // > 60s past 1_800_000_000
+                    upd.playback_admission = Some(
+                        crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                            force_retranscribe: false,
+                            reset_processing: true,
                         },
+                    );
+                    upd.dispatch_claim_id = Some(new_reclaim_id.to_string());
+                    Ok(
+                        crate::metadata::update_transcript_status_with_io_and_observed(
+                            TranscriptStatus::Processing,
+                            &upd,
+                            &mut || Ok(Some((reclaimed_store.borrow().clone(), 20))),
+                            &mut |json, _, _| {
+                                *reclaimed_store.borrow_mut() = json;
+                                Ok(true)
+                            },
+                        )
+                        .unwrap()
+                        .unwrap(),
                     )
-                    .unwrap()
-                    .unwrap(),
-                )
-            },
-            || {
-                Err(crate::error::BlossomError::Internal(
-                    "simulated dispatch error after reset_processing reclaim".into(),
-                ))
-            },
-            |claimed| {
-                let restore = super::playback_dispatch_failed_restore_update(
-                    now_case_c,
-                    claimed.to_string(),
+                },
+                || {
+                    Err(crate::error::BlossomError::Internal(
+                        "simulated dispatch error after reset_processing reclaim".into(),
+                    ))
+                },
+                |claimed| {
+                    let restore = super::playback_dispatch_failed_restore_update(
+                        now_case_c,
+                        claimed.to_string(),
+                    );
+                    crate::metadata::recover_transcript_claim_with_io(
+                        TranscriptStatus::Failed,
+                        &restore,
+                        Some(&stale_old_proc_fp),
+                        || Ok((source, Some((stale_old_proc_json.clone(), 20)))),
+                        |_, _, _| panic!("stale old Processing snapshot must not write"),
+                        |_| {},
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)
+                },
+            );
+            assert_eq!(
+                reclaim_out,
+                super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                    claim_id: new_reclaim_id.to_string(),
+                },
+                "stale pre-claim Processing from {source:?} must preserve recovery token"
+            );
+
+            // Startup recovery (without pre-claim fingerprint in memory) MUST
+            // ALSO keep the recovery token when origin/edge still returns stale
+            // pre-claim `Processing(old-claim)` predating `new_reclaim_id`.
+            let startup_stale = super::admin_backfill_recover_pending_claim_with_io(|| {
+                let restore = super::admin_backfill_startup_recovery_restore_update(
+                    now_case_c + 2,
+                    new_reclaim_id.to_string(),
                 );
                 crate::metadata::recover_transcript_claim_with_io(
-                    TranscriptStatus::Failed,
+                    TranscriptStatus::Pending,
                     &restore,
-                    || {
-                        Ok((
-                            crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
-                            Some((stale_old_proc_json.clone(), 20)),
-                        ))
-                    },
-                    |_, _, _| panic!("stale old Processing snapshot must not write"),
+                    None,
+                    || Ok((source, Some((stale_old_proc_json.clone(), 20)))),
+                    |_, _, _| panic!("stale old Processing snapshot must not write on startup"),
                     |_| {},
                 )
                 .map_err(crate::error::BlossomError::MetadataError)
-            },
-        );
-        assert_eq!(
-            reclaim_out,
-            super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
-                claim_id: new_reclaim_id.to_string(),
-            },
-            "stale pre-claim Processing after reset_processing + origin 404 must preserve recovery token"
-        );
+            });
+            assert!(
+                matches!(
+                    startup_stale,
+                    super::AdminBackfillRecoveryOutcome::StillPending
+                ),
+                "startup recovery reading stale pre-claim Processing from {source:?} must stay StillPending"
+            );
+        }
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry
         // the full continuation and recovery state (`hash_offset`,
@@ -21301,11 +21353,11 @@ mod transcoder_origin_tests {
         // numeric `next_offset = 0`.
         let backfill_script = include_str!("../scripts/backfill_missing_transcripts.sh");
         assert!(
-            backfill_script.contains("'' if data['batch']['next_offset'] is None else data['batch']['next_offset']"),
+            backfill_script.contains("\"\" if next_offset is None else str(next_offset)"),
             "backfill_missing_transcripts.sh must preserve numeric next_offset=0"
         );
         assert!(
-            backfill_script.contains("0 if data['batch'].get('next_hash_offset') is None else data['batch']['next_hash_offset']"),
+            backfill_script.contains("\"0\" if next_hash_offset is None else str(next_hash_offset)"),
             "backfill_missing_transcripts.sh must propagate intra-user next_hash_offset"
         );
         assert!(
