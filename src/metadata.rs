@@ -2165,15 +2165,36 @@ fn copy_transcript_fields(dst: &mut BlobMetadata, src: &BlobMetadata) {
 /// before a same-generation `Pending -> Processing -> Failed` transition leave
 /// `allow_reset_failed_to_pending = false` and never erase the live failure or
 /// retry fence.
+/// Explicit transcript mutation intent for whole-record `blob:<hash>` writes.
+///
+/// Unrelated whole-record updates (moderation status, delete/vanish, metadata
+/// enrichment, or duplicate uploads that did not change transcript state) use
+/// `PreserveLive` so a stale carried-forward `Failed`/`Processing`/`Pending`
+/// snapshot can never undo a concurrent clean-upload reset or inflate a live
+/// attempt count. Only explicit upload-service transcript transitions pass
+/// `RecordUploadFailure` or `ResetFailedToPending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WholeRecordTranscriptIntent {
+    /// Preserve all live transcript fields from `existing` whenever `existing`
+    /// has any `transcript_status`, allowing only lifting a compiler-exempt
+    /// `None` record to `Some(Pending)`.
+    PreserveLive,
+    /// Caller intentionally recorded an upload-service transcript failure.
+    RecordUploadFailure,
+    /// Clean upload intentionally reset an observed non-terminal `Failed`
+    /// record at the same generation to `Pending`.
+    ResetFailedToPending,
+}
+
 fn preserve_concurrent_transcript_state(
     next: &mut BlobMetadata,
     existing: &BlobMetadata,
-    allow_reset_failed_to_pending: bool,
+    intent: WholeRecordTranscriptIntent,
 ) {
     preserve_concurrent_transcript_state_at(
         next,
         existing,
-        allow_reset_failed_to_pending,
+        intent,
         current_generation_ms() / 1000,
     );
 }
@@ -2181,81 +2202,67 @@ fn preserve_concurrent_transcript_state(
 fn preserve_concurrent_transcript_state_at(
     next: &mut BlobMetadata,
     existing: &BlobMetadata,
-    allow_reset_failed_to_pending: bool,
+    intent: WholeRecordTranscriptIntent,
     now_epoch_secs: u64,
 ) {
     use crate::blossom::TranscriptStatus;
 
-    if existing.transcript_generation > next.transcript_generation {
-        copy_transcript_fields(next, existing);
-        return;
+    match intent {
+        WholeRecordTranscriptIntent::PreserveLive => {
+            // Unrelated whole-record mutations never alter an existing
+            // transcript lifecycle state; only lifting an exempt `None` record
+            // to `Some(Pending)` is permitted.
+            if existing.transcript_status.is_some()
+                || next.transcript_status != Some(TranscriptStatus::Pending)
+            {
+                copy_transcript_fields(next, existing);
+            }
+            return;
+        }
+        WholeRecordTranscriptIntent::ResetFailedToPending => {
+            // Only permit resetting a non-terminal Failed blob to Pending when
+            // the live record is still non-terminal Failed at the same
+            // generation with no active retry fence.
+            let active_retry_fence = existing
+                .transcript_retry_after
+                .is_some_and(|retry_at| retry_at > now_epoch_secs);
+            if next.transcript_status != Some(TranscriptStatus::Pending)
+                || existing.transcript_status != Some(TranscriptStatus::Failed)
+                || existing.transcript_terminal
+                || active_retry_fence
+                || existing.transcript_generation != next.transcript_generation
+            {
+                copy_transcript_fields(next, existing);
+            }
+            return;
+        }
+        WholeRecordTranscriptIntent::RecordUploadFailure => {}
     }
 
-    if matches!(
-        existing.transcript_status,
-        Some(TranscriptStatus::Complete) | Some(TranscriptStatus::Processing)
-    ) {
-        copy_transcript_fields(next, existing);
-        return;
-    }
-
-    // Whole-record upload metadata writes never intentionally transition an
-    // existing blob into `Processing` or `Complete`. If `next` still carries
-    // a stale `Processing` claim (or `Complete`) read before a same-generation
-    // recovery transition moved `existing` to `Failed` (retry fence /
-    // cooling_down / queue_full) or `Pending` (eager dispatch rollback), keep
-    // the live record's transcript state intact.
-    if matches!(
-        next.transcript_status,
-        Some(TranscriptStatus::Complete) | Some(TranscriptStatus::Processing)
-    ) {
-        copy_transcript_fields(next, existing);
-        return;
-    }
-
-    if existing.transcript_status == Some(TranscriptStatus::Failed) && existing.transcript_terminal
+    // `RecordUploadFailure`: never regress a newer generation, Complete,
+    // Processing, or terminal Failed record, and never apply a non-Failed
+    // snapshot through this intent.
+    if existing.transcript_generation > next.transcript_generation
+        || next.transcript_status != Some(TranscriptStatus::Failed)
+        || matches!(
+            existing.transcript_status,
+            Some(TranscriptStatus::Complete) | Some(TranscriptStatus::Processing)
+        )
+        || (existing.transcript_status == Some(TranscriptStatus::Failed)
+            && existing.transcript_terminal)
     {
         copy_transcript_fields(next, existing);
         return;
     }
 
     if existing.transcript_status == Some(TranscriptStatus::Failed) {
-        match next.transcript_status {
-            None => copy_transcript_fields(next, existing),
-            Some(TranscriptStatus::Failed) => {
-                next.transcript_terminal |= existing.transcript_terminal;
-                next.transcript_attempt_count = next
-                    .transcript_attempt_count
-                    .max(existing.transcript_attempt_count);
-                if existing.transcript_retry_after > next.transcript_retry_after {
-                    next.transcript_retry_after = existing.transcript_retry_after;
-                }
-            }
-            Some(TranscriptStatus::Pending) => {
-                // Only permit resetting a non-terminal Failed blob to Pending
-                // when the caller explicitly performed a clean-upload reset on
-                // an unfenced (or expired-cooldown) failure at the same
-                // generation. Stale Pending snapshots and any record with a
-                // still-active retry fence must preserve the live Failed state.
-                let active_retry_fence = existing
-                    .transcript_retry_after
-                    .is_some_and(|retry_at| retry_at > now_epoch_secs);
-                if !allow_reset_failed_to_pending
-                    || active_retry_fence
-                    || existing.transcript_generation != next.transcript_generation
-                {
-                    copy_transcript_fields(next, existing);
-                }
-            }
-            Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Complete) => {}
+        next.transcript_terminal |= existing.transcript_terminal;
+        next.transcript_attempt_count = next
+            .transcript_attempt_count
+            .max(existing.transcript_attempt_count);
+        if existing.transcript_retry_after > next.transcript_retry_after {
+            next.transcript_retry_after = existing.transcript_retry_after;
         }
-        return;
-    }
-
-    if existing.transcript_status == Some(TranscriptStatus::Pending)
-        && next.transcript_status.is_none()
-    {
-        copy_transcript_fields(next, existing);
     }
 }
 
@@ -2379,12 +2386,12 @@ fn observed_blob_metadata_with_io(
 /// merging concurrent monotonic fields (`video_encoding_allowed`,
 /// `archive_storage`, and newer inline transcode generations).
 pub(crate) fn put_blob_metadata_returning(metadata: &BlobMetadata) -> Result<BlobMetadata> {
-    put_blob_metadata_for_upload_returning(metadata, false)
+    put_blob_metadata_for_upload_returning(metadata, WholeRecordTranscriptIntent::PreserveLive)
 }
 
 pub(crate) fn put_blob_metadata_for_upload_returning(
     metadata: &BlobMetadata,
-    allow_reset_failed_to_pending: bool,
+    transcript_intent: WholeRecordTranscriptIntent,
 ) -> Result<BlobMetadata> {
     let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
     let committed = with_json_store_io(
@@ -2397,7 +2404,7 @@ pub(crate) fn put_blob_metadata_for_upload_returning(
             put_blob_metadata_with_observed_state_io(
                 metadata,
                 None,
-                allow_reset_failed_to_pending,
+                transcript_intent,
                 lookup,
                 write,
             )
@@ -2417,7 +2424,7 @@ fn put_blob_metadata_with_observed_transcode_returning(
     metadata: &BlobMetadata,
     observed_status: Option<crate::blossom::TranscodeStatus>,
     observed_generation: Option<u64>,
-    allow_reset_failed_to_pending: bool,
+    transcript_intent: WholeRecordTranscriptIntent,
 ) -> Result<BlobMetadata> {
     let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
     let committed = with_json_store_io(
@@ -2430,7 +2437,7 @@ fn put_blob_metadata_with_observed_transcode_returning(
             put_blob_metadata_with_observed_state_io(
                 metadata,
                 Some((observed_status, observed_generation)),
-                allow_reset_failed_to_pending,
+                transcript_intent,
                 lookup,
                 write,
             )
@@ -2445,7 +2452,13 @@ fn put_blob_metadata_with_io(
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
-    put_blob_metadata_with_observed_state_io(metadata, None, false, lookup, write)
+    put_blob_metadata_with_observed_state_io(
+        metadata,
+        None,
+        WholeRecordTranscriptIntent::PreserveLive,
+        lookup,
+        write,
+    )
 }
 
 #[cfg(test)]
@@ -2455,13 +2468,19 @@ fn put_blob_metadata_with_observed_transcode_io(
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
-    put_blob_metadata_with_observed_state_io(metadata, observed_transcode, false, lookup, write)
+    put_blob_metadata_with_observed_state_io(
+        metadata,
+        observed_transcode,
+        WholeRecordTranscriptIntent::PreserveLive,
+        lookup,
+        write,
+    )
 }
 
 fn put_blob_metadata_with_observed_state_io(
     metadata: &BlobMetadata,
     observed_transcode: Option<(Option<crate::blossom::TranscodeStatus>, Option<u64>)>,
-    allow_reset_failed_to_pending: bool,
+    transcript_intent: WholeRecordTranscriptIntent,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
@@ -2515,11 +2534,7 @@ fn put_blob_metadata_with_observed_state_io(
                     } else {
                         preserve_newer_inline_transcode(&mut next, &existing);
                     }
-                    preserve_concurrent_transcript_state(
-                        &mut next,
-                        &existing,
-                        allow_reset_failed_to_pending,
-                    );
+                    preserve_concurrent_transcript_state(&mut next, &existing, transcript_intent);
                 }
                 None => {}
             }
@@ -4689,7 +4704,7 @@ pub(crate) fn sync_upload_transcode_state(
     observed_status: Option<crate::blossom::TranscodeStatus>,
     observed_generation: Option<u64>,
     sync: UploadTranscodeSync,
-    allow_reset_transcript_failure: bool,
+    transcript_intent: WholeRecordTranscriptIntent,
     metadata: &mut BlobMetadata,
 ) -> Result<()> {
     let _origin_cap = crate::kv_origin::scope_request_cap(
@@ -4721,10 +4736,10 @@ pub(crate) fn sync_upload_transcode_state(
                     meta,
                     observed_status,
                     observed_generation,
-                    allow_reset_transcript_failure,
+                    transcript_intent,
                 )
             } else {
-                put_blob_metadata_for_upload_returning(meta, allow_reset_transcript_failure)
+                put_blob_metadata_for_upload_returning(meta, transcript_intent)
             }
         },
         || get_base_blob_metadata_origin_preferred(hash),
@@ -5619,6 +5634,24 @@ fn apply_transcript_status_mutation(
         should_advance_transcript_generation(status, update.error_code.as_deref());
     let non_authoritative_failure = matches!(status, crate::blossom::TranscriptStatus::Failed)
         && is_non_authoritative_transcript_failure(update.error_code.as_deref());
+    if non_authoritative_failure
+        && !advance_generation
+        && update
+            .retry_after
+            .is_some_and(|retry_at| retry_at <= now_epoch_secs)
+        && metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
+    {
+        // A redelivered contention/backpressure callback whose absolute
+        // cooldown deadline has already expired cannot unstick a Processing
+        // claim and must not recreate an expired fence or regress a subsequent
+        // clean-upload Pending reset.
+        return TranscriptMutationDecision::Complete(
+            StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            },
+        );
+    }
     metadata.transcript_status = Some(status);
     match status {
         crate::blossom::TranscriptStatus::Failed => {
@@ -13098,7 +13131,11 @@ mod archive_list_tests {
         compiler_exempt.transcript_status = None;
         let mut lift_exemption = super::tests::status_fixture();
         lift_exemption.transcript_status = Some(TranscriptStatus::Pending);
-        super::preserve_concurrent_transcript_state(&mut lift_exemption, &compiler_exempt, false);
+        super::preserve_concurrent_transcript_state(
+            &mut lift_exemption,
+            &compiler_exempt,
+            super::WholeRecordTranscriptIntent::PreserveLive,
+        );
         assert_eq!(lift_exemption.transcript_status, Some(TranscriptStatus::Pending));
 
         let mut worker_complete = super::tests::status_fixture();
@@ -13107,15 +13144,19 @@ mod archive_list_tests {
         let mut stale_failed = super::tests::status_fixture();
         stale_failed.transcript_status = Some(TranscriptStatus::Failed);
         stale_failed.transcript_error_code = Some("upload_err".to_string());
-        super::preserve_concurrent_transcript_state(&mut stale_failed, &worker_complete, false);
+        super::preserve_concurrent_transcript_state(
+            &mut stale_failed,
+            &worker_complete,
+            super::WholeRecordTranscriptIntent::RecordUploadFailure,
+        );
         assert_eq!(stale_failed.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(stale_failed.transcript_generation, Some(888));
 
         // Same-generation Pending -> Processing -> Failed (cooling_down with
         // retry_after) interleaving: a stale whole-record Pending snapshot read
         // before the cooldown MUST NOT erase the live Failed status or retry
-        // fence, whereas an explicit clean-upload reset on an unfenced Failed
-        // record (allow_reset_failed_to_pending = true) still resets to Pending.
+        // fence, whereas an explicit clean-upload reset on an unfenced or
+        // expired-cooldown Failed record (ResetFailedToPending) resets to Pending.
         let mut stale_pending = super::tests::status_fixture();
         stale_pending.dim = Some("720x1280".to_string());
         stale_pending.transcript_status = Some(TranscriptStatus::Pending);
@@ -13147,10 +13188,10 @@ mod archive_list_tests {
         assert_eq!(committed_cd.transcript_retry_after, Some(1_800_000_015));
         assert_eq!(committed_cd.transcript_attempt_count, 1);
 
-        // Even with allow_reset_failed_to_pending = true, a still-active future
-        // retry fence is preserved, whereas an expired retry deadline on an
-        // otherwise identical non-terminal Failed record at the attempt cap
-        // (and an unfenced Failed record) resets cleanly to Pending.
+        // Even with ResetFailedToPending, a still-active future retry fence is
+        // preserved, whereas an expired retry deadline on an otherwise identical
+        // non-terminal Failed record at the attempt cap (and an unfenced Failed
+        // record) resets cleanly to Pending.
         let now = 1_800_000_000u64;
         let mut capped_future_fence = live_cooldown.clone();
         capped_future_fence.transcript_attempt_count = 3;
@@ -13159,7 +13200,7 @@ mod archive_list_tests {
         super::preserve_concurrent_transcript_state_at(
             &mut fenced_reset,
             &capped_future_fence,
-            true,
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
             now,
         );
         assert_eq!(fenced_reset.transcript_status, Some(TranscriptStatus::Failed));
@@ -13172,21 +13213,87 @@ mod archive_list_tests {
         super::preserve_concurrent_transcript_state_at(
             &mut expired_reset,
             &capped_expired_fence,
-            true,
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
             now,
         );
         assert_eq!(expired_reset.transcript_status, Some(TranscriptStatus::Pending));
         assert_eq!(expired_reset.transcript_attempt_count, 0);
         assert_eq!(expired_reset.transcript_retry_after, None);
 
-        // Without explicit reset permission (stale snapshot), even an expired
+        // Reverse interleaving 1: a moderation update (`PreserveLive`) read
+        // the capped Failed(gen 500, attempts=3) blob BEFORE clean-upload reset
+        // moved it to Pending(gen 500, attempts=0). Committing the moderation
+        // update MUST preserve live Pending & attempt_count = 0 (never undo the
+        // clean-upload reset).
+        let mut moderation_stale_failed = capped_expired_fence.clone();
+        moderation_stale_failed.status = crate::blossom::BlobStatus::Restricted;
+        super::preserve_concurrent_transcript_state_at(
+            &mut moderation_stale_failed,
+            &expired_reset,
+            super::WholeRecordTranscriptIntent::PreserveLive,
+            now,
+        );
+        assert_eq!(moderation_stale_failed.status, crate::blossom::BlobStatus::Restricted);
+        assert_eq!(
+            moderation_stale_failed.transcript_status,
+            Some(TranscriptStatus::Pending)
+        );
+        assert_eq!(moderation_stale_failed.transcript_attempt_count, 0);
+
+        // Reverse interleaving 2: clean-upload reset succeeded, eager admission
+        // ran and received queue backpressure (`Failed`, gen 500, attempts=0,
+        // `transcription_queue_full`). Committing the stale moderation snapshot
+        // (`Failed`, gen 500, attempts=3) under `PreserveLive` MUST preserve
+        // live attempt_count = 0 and `transcription_queue_full` (never restore
+        // attempts=3 via max()).
+        let mut live_backpressure = expired_reset.clone();
+        live_backpressure.transcript_status = Some(TranscriptStatus::Failed);
+        live_backpressure.transcript_error_code = Some("transcription_queue_full".to_string());
+        live_backpressure.transcript_retry_after = Some(now + 5);
+        live_backpressure.transcript_attempt_count = 0;
+        let mut moderation_vs_bp = capped_expired_fence.clone();
+        moderation_vs_bp.status = crate::blossom::BlobStatus::Restricted;
+        super::preserve_concurrent_transcript_state_at(
+            &mut moderation_vs_bp,
+            &live_backpressure,
+            super::WholeRecordTranscriptIntent::PreserveLive,
+            now,
+        );
+        assert_eq!(moderation_vs_bp.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(moderation_vs_bp.transcript_attempt_count, 0);
+        assert_eq!(
+            moderation_vs_bp.transcript_error_code.as_deref(),
+            Some("transcription_queue_full")
+        );
+        assert_eq!(moderation_vs_bp.transcript_retry_after, Some(now + 5));
+
+        // Intentional upload-service failure (`RecordUploadFailure`) on a
+        // Pending blob still transitions Pending -> Failed cleanly.
+        let mut intentional_fail = expired_reset.clone();
+        intentional_fail.transcript_status = Some(TranscriptStatus::Failed);
+        intentional_fail.transcript_error_code = Some("upload_transcription_failed".to_string());
+        intentional_fail.transcript_attempt_count = 1;
+        super::preserve_concurrent_transcript_state_at(
+            &mut intentional_fail,
+            &expired_reset,
+            super::WholeRecordTranscriptIntent::RecordUploadFailure,
+            now,
+        );
+        assert_eq!(intentional_fail.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(
+            intentional_fail.transcript_error_code.as_deref(),
+            Some("upload_transcription_failed")
+        );
+        assert_eq!(intentional_fail.transcript_attempt_count, 1);
+
+        // Without ResetFailedToPending (stale snapshot), even an expired
         // cooldown preserves the live Failed state; terminal Failed and newer
         // generation also stay protected despite expired retry_after.
         let mut stale_expired = stale_pending.clone();
         super::preserve_concurrent_transcript_state_at(
             &mut stale_expired,
             &capped_expired_fence,
-            false,
+            super::WholeRecordTranscriptIntent::PreserveLive,
             now,
         );
         assert_eq!(stale_expired.transcript_status, Some(TranscriptStatus::Failed));
@@ -13198,7 +13305,7 @@ mod archive_list_tests {
         super::preserve_concurrent_transcript_state_at(
             &mut terminal_reset,
             &terminal_expired,
-            true,
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
             now,
         );
         assert_eq!(terminal_reset.transcript_status, Some(TranscriptStatus::Failed));
@@ -13210,7 +13317,7 @@ mod archive_list_tests {
         super::preserve_concurrent_transcript_state_at(
             &mut newer_gen_reset,
             &newer_gen_expired,
-            true,
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
             now,
         );
         assert_eq!(newer_gen_reset.transcript_status, Some(TranscriptStatus::Failed));
@@ -13219,20 +13326,25 @@ mod archive_list_tests {
         let mut unfenced_failed = live_cooldown.clone();
         unfenced_failed.transcript_retry_after = None;
         let mut clean_reset = stale_pending.clone();
-        super::preserve_concurrent_transcript_state_at(&mut clean_reset, &unfenced_failed, true, now);
+        super::preserve_concurrent_transcript_state_at(
+            &mut clean_reset,
+            &unfenced_failed,
+            super::WholeRecordTranscriptIntent::ResetFailedToPending,
+            now,
+        );
         assert_eq!(clean_reset.transcript_status, Some(TranscriptStatus::Pending));
 
         // Unset upload snapshot (originally None, mapped to Pending with
-        // allow_reset_failed_to_pending = false) racing a same-generation
-        // transition to an unfenced non-terminal Failed (e.g. lock_failed)
-        // MUST preserve the live Failed state and attempt count.
+        // PreserveLive) racing a same-generation transition to an unfenced
+        // non-terminal Failed (e.g. lock_failed) MUST preserve live Failed.
         let mut unset_snapshot_pending = super::tests::status_fixture();
         unset_snapshot_pending.transcript_status = Some(TranscriptStatus::Pending);
         unset_snapshot_pending.transcript_generation = Some(500);
-        super::preserve_concurrent_transcript_state(
+        super::preserve_concurrent_transcript_state_at(
             &mut unset_snapshot_pending,
             &unfenced_failed,
-            false,
+            super::WholeRecordTranscriptIntent::PreserveLive,
+            now,
         );
         assert_eq!(
             unset_snapshot_pending.transcript_status,
@@ -13243,6 +13355,116 @@ mod archive_list_tests {
             Some("cooling_down")
         );
         assert_eq!(unset_snapshot_pending.transcript_attempt_count, 1);
+
+        // Redelivered backpressure/cooldown callbacks carrying absolute
+        // `retry_after_epoch_secs = T0 + 15`:
+        // 1. Initial delivery at T0 commits deadline T0 + 15.
+        // 2. Redelivery before expiration at T0 + 10 keeps deadline T0 + 15
+        //    (never extends to T0 + 25).
+        // 3. Redelivery after expiration at T0 + 20 on Failed or after a clean
+        //    upload reset to Pending is a zero-write no-op (never restarts an
+        //    expired fence or regresses Pending).
+        // 4. Redelivery after expiration while blob is STILL edge-claimed
+        //    Processing still transitions Processing -> Failed with the expired
+        //    deadline so playback never stalls 900s.
+        let t0 = 1_800_000_000u64;
+        let abs_deadline = t0 + 15;
+        let mut cooldown_blob = super::tests::status_fixture();
+        cooldown_blob.transcript_status = Some(TranscriptStatus::Processing);
+        cooldown_blob.transcript_dispatch_claim_id = Some("edge_claim_cd".to_string());
+        let cd_store = std::cell::RefCell::new(
+            serde_json::to_string(&Some(cooldown_blob.clone())).unwrap(),
+        );
+        let mk_cd_upd = |arrival_secs: u64| super::TranscriptMetadataUpdate {
+            error_code: Some("cooling_down".to_string()),
+            error_message: Some("provider cooling down".to_string()),
+            retry_after: Some(abs_deadline),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(700),
+            now_epoch_secs: Some(arrival_secs),
+            ..Default::default()
+        };
+        let (o1, b1) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &mk_cd_upd(t0),
+            &mut || Ok(Some((cd_store.borrow().clone(), 1))),
+            &mut |json, _, _| {
+                *cd_store.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(o1, super::StatusUpdateOutcome::Applied);
+        assert_eq!(b1.transcript_retry_after, Some(abs_deadline));
+
+        let (o2, b2) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &mk_cd_upd(t0 + 10),
+            &mut || Ok(Some((cd_store.borrow().clone(), 2))),
+            &mut |json, _, _| {
+                *cd_store.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(o2, super::StatusUpdateOutcome::Applied);
+        assert_eq!(
+            b2.transcript_retry_after,
+            Some(abs_deadline),
+            "redelivery before expiry must keep exact absolute deadline T0+15 (not T0+25)"
+        );
+
+        let (o3, b3) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &mk_cd_upd(t0 + 20),
+            &mut || Ok(Some((cd_store.borrow().clone(), 3))),
+            &mut |_, _, _| panic!("expired cooldown redelivery on Failed must be zero-write no-op"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            o3,
+            super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(b3.transcript_retry_after, Some(abs_deadline));
+
+        // Clean upload resets to Pending after expiry, then delayed expired
+        // cooldown redelivers: MUST NOT regress Pending or restart fence.
+        let mut reset_pending_blob = b3.clone();
+        reset_pending_blob.transcript_status = Some(TranscriptStatus::Pending);
+        reset_pending_blob.transcript_retry_after = None;
+        let (o4, b4) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &mk_cd_upd(t0 + 21),
+            &mut || Ok(Some((serde_json::to_string(&Some(reset_pending_blob.clone())).unwrap(), 4))),
+            &mut |_, _, _| panic!("expired cooldown redelivery must not overwrite Pending reset"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            o4,
+            super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(b4.transcript_status, Some(TranscriptStatus::Pending));
+        assert_eq!(b4.transcript_retry_after, None);
+
+        // If blob is STILL edge-claimed Processing when an expired backpressure
+        // callback arrives, it still clears Processing with the expired deadline.
+        let (o5, b5) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &mk_cd_upd(t0 + 21),
+            &mut || Ok(Some((serde_json::to_string(&Some(cooldown_blob.clone())).unwrap(), 5))),
+            &mut |_, _, _| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(o5, super::StatusUpdateOutcome::Applied);
+        assert_eq!(b5.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(b5.transcript_retry_after, Some(abs_deadline));
+        assert_eq!(b5.transcript_dispatch_claim_id, None);
 
         // Out-of-order lock_lease_expired (no retry_after, gen 1002) arriving
         // BEFORE its own Processing webhook (gen 1001) across ALL three

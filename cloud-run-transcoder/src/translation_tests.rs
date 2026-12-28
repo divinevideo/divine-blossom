@@ -903,6 +903,12 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
     assert_eq!(status["status"], "failed");
     assert_eq!(status["error_code"], "lock_failed");
     assert_eq!(status["retry_after"], 5);
+    assert!(
+        status["retry_after_epoch_secs"]
+            .as_u64()
+            .is_some_and(|ts| ts > 1_700_000_000),
+        "lock_failed webhook must carry an absolute retry_after_epoch_secs so redeliveries cannot extend cooldowns"
+    );
     assert_eq!(status["job_id"], "synthetic-subtitle-job");
     assert_eq!(status["language"], "de-CH");
     assert_eq!(status["sha256"], "a".repeat(64));

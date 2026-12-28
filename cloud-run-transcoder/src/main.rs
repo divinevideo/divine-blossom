@@ -15458,6 +15458,12 @@ fn build_transcode_status_webhook_payload(
 
     if let Some(retry_after_secs) = retry_after_secs {
         payload["retry_after"] = serde_json::json!(retry_after_secs);
+        let now_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        payload["retry_after_epoch_secs"] =
+            serde_json::json!(now_epoch_secs.saturating_add(retry_after_secs));
     }
 
     if terminal {
@@ -15890,6 +15896,12 @@ async fn send_transcript_status_webhook(
     }
     if let Some(retry_after_secs) = retry_after_secs {
         payload["retry_after"] = serde_json::json!(retry_after_secs);
+        let now_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        payload["retry_after_epoch_secs"] =
+            serde_json::json!(now_epoch_secs.saturating_add(retry_after_secs));
     }
     if let Some(code) = error_code {
         payload["error_code"] = serde_json::json!(code);

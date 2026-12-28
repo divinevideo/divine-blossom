@@ -2040,6 +2040,13 @@ fn parse_optional_retry_after_epoch(
     payload: &serde_json::Value,
     now_epoch_secs: u64,
 ) -> Option<u64> {
+    if let Some(epoch_secs) = payload["retry_after_epoch_secs"].as_u64().or_else(|| {
+        payload["retry_after_epoch_secs"]
+            .as_str()
+            .and_then(|value| value.parse().ok())
+    }) {
+        return Some(epoch_secs);
+    }
     let retry_after_secs = payload["retry_after"].as_u64().or_else(|| {
         payload["retry_after"]
             .as_str()
@@ -7204,7 +7211,7 @@ fn publish_upload_service_upload_with_policy(
             transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
         let observed_transcript_status = metadata.transcript_status;
-        let mut reset_transcript_failure = false;
+        let mut transcript_intent = crate::metadata::WholeRecordTranscriptIntent::PreserveLive;
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
             transcript_error_code.as_deref(),
@@ -7218,6 +7225,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_attempt_count = metadata.transcript_attempt_count.max(1);
             // See transcode note above: an existing terminal verdict is sticky.
             metadata.transcript_terminal = metadata.transcript_terminal || transcript_terminal;
+            transcript_intent = crate::metadata::WholeRecordTranscriptIntent::RecordUploadFailure;
         } else if should_reset_transcript_failure_on_clean_upload(
             &metadata.mime_type,
             metadata.transcript_status,
@@ -7231,8 +7239,10 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_retry_after = None;
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
-            reset_transcript_failure =
-                upload_clean_transcript_reset_permission(observed_transcript_status, true);
+            if upload_clean_transcript_reset_permission(observed_transcript_status, true) {
+                transcript_intent =
+                    crate::metadata::WholeRecordTranscriptIntent::ResetFailedToPending;
+            }
         }
         if !from_compiler && compiler_output::needs_no_transcript(&metadata) {
             // Someone else has this compilation too, so it now gets a transcript.
@@ -7244,13 +7254,13 @@ fn publish_upload_service_upload_with_policy(
                 observed_transcode_status,
                 observed_transcode_generation,
                 sync,
-                reset_transcript_failure,
+                transcript_intent,
                 &mut metadata,
             )?;
         } else {
             metadata = crate::metadata::put_blob_metadata_for_upload_returning(
                 &metadata,
-                reset_transcript_failure,
+                transcript_intent,
             )?;
         }
         if !from_compiler {
@@ -19217,6 +19227,20 @@ mod transcoder_origin_tests {
                 }
             );
         }
+
+        // Absolute retry_after_epoch_secs from worker webhooks parses to the
+        // exact same deadline across redeliveries at T0, T0+10, and T0+20
+        // (never extending a cooldown on retry), while legacy relative-only
+        // payloads fall back to now + retry_after.
+        let abs_payload = serde_json::json!({
+            "retry_after": 15,
+            "retry_after_epoch_secs": now + 15
+        });
+        assert_eq!(super::parse_optional_retry_after_epoch(&abs_payload, now), Some(now + 15));
+        assert_eq!(super::parse_optional_retry_after_epoch(&abs_payload, now + 10), Some(now + 15));
+        assert_eq!(super::parse_optional_retry_after_epoch(&abs_payload, now + 20), Some(now + 15));
+        let rel_payload = serde_json::json!({ "retry_after": 15 });
+        assert_eq!(super::parse_optional_retry_after_epoch(&rel_payload, now), Some(now + 15));
 
         // 2. Concurrent worker / Complete state is preserved untouched by EagerUpload.
         for existing in [
