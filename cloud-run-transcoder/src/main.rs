@@ -1128,6 +1128,56 @@ fn repair_outcome<T>(result: Result<T>, release: Result<()>) -> Result<(T, Optio
     }
 }
 
+/// Maximum number of detached ordinary `/transcribe` jobs queued or running in
+/// memory at once. Bounds memory under bursty fire-and-forget traffic (e.g.
+/// Fastly `send_async`) while allowing jobs to finish after caller disconnect.
+const MAX_DETACHED_TRANSCRIBE_JOBS: usize = 32;
+
+fn detached_transcribe_queue_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_DETACHED_TRANSCRIBE_JOBS)))
+}
+
+async fn run_detached_transcribe<T, F, Fut>(
+    force: bool,
+    queue_semaphore: &Arc<Semaphore>,
+    job: F,
+) -> std::result::Result<Result<T>, Response>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    let queue_permit = if force {
+        None
+    } else {
+        match queue_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "5")],
+                    Json(ErrorResponse {
+                        error: "transcription queue full".to_string(),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    };
+    let future = job();
+    // Detach execution from the caller's HTTP connection lifetime so
+    // fire-and-forget callers (like Fastly `send_async`) closing the socket do
+    // not abort mid-flight transcription, leak GCS locks, or drop
+    // `provider_semaphore` while the local Whisper sidecar is still computing.
+    let result = await_repair(async move {
+        let _queue_permit = queue_permit;
+        future.await
+    })
+    .await;
+    Ok(result)
+}
+
 async fn handle_transcribe(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1141,10 +1191,15 @@ async fn handle_transcribe(
     // Every audio upload reaches /transcribe, so sound classification starts
     // here; it checks the content type itself and skips videos.
     sound_classification::spawn_classification(state.clone(), request.hash.to_lowercase());
-    let result = if request.force {
-        await_repair(process_transcribe(state, request)).await
-    } else {
-        process_transcribe(state, request).await
+    let result = match run_detached_transcribe(
+        request.force,
+        detached_transcribe_queue_semaphore(),
+        || process_transcribe(state, request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(rejection) => return rejection,
     };
     match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -5487,7 +5542,7 @@ mod tests {
         is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
         normalize_transcript_to_vtt, normalize_whisper_language_hint, parakeet_request_url,
         parse_audio_analysis_output, parse_metadata_access_token, parse_provider_status,
-        retry_delay_for_attempt, should_drop_low_signal_transcript,
+        retry_delay_for_attempt, run_detached_transcribe, should_drop_low_signal_transcript,
         should_preserve_source_timing, status_event_generation, status_task_id,
         token_fetch_retry_delay, transcribe_audio_via_provider_once, transcript_drop_reason,
         transcription_response_format, AccessTokenCache, AudioAnalysis, AudioExtractErrorKind,
@@ -7014,6 +7069,84 @@ mod tests {
             "expected language field omitted for auto hint, got: {}",
             requests[1]
         );
+    }
+
+    #[tokio::test]
+    async fn detached_transcribe_completes_after_caller_disconnect_and_releases_permit() {
+        let queue = Arc::new(tokio::sync::Semaphore::new(1));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+
+        let started_job = Arc::clone(&started);
+        let allow_finish_job = Arc::clone(&allow_finish);
+        let finished_job = Arc::clone(&finished);
+        let queue_for_caller = Arc::clone(&queue);
+
+        // Simulate a fire-and-forget caller (e.g. Fastly send_async) dropping
+        // the HTTP handler future while the transcription job is in flight.
+        let caller = tokio::spawn(async move {
+            let _ = run_detached_transcribe(false, &queue_for_caller, move || async move {
+                started_job.notify_one();
+                allow_finish_job.notified().await;
+                finished_job.notify_one();
+                Ok("completed")
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("detached job should start");
+        assert_eq!(queue.available_permits(), 0);
+
+        // Abort the HTTP caller task (simulating client TCP disconnect).
+        caller.abort();
+        let _ = caller.await;
+
+        // Permit must remain held until the background job actually finishes.
+        tokio::task::yield_now().await;
+        assert_eq!(queue.available_permits(), 0);
+
+        allow_finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), finished.notified())
+            .await
+            .expect("detached job must finish even after caller disconnects");
+
+        // Wait briefly for the spawned wrapper to drop the owned permit.
+        let permit = tokio::time::timeout(Duration::from_secs(2), queue.acquire())
+            .await
+            .expect("queue permit must be released once detached job finishes")
+            .unwrap();
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn detached_transcribe_sheds_ordinary_requests_when_queue_full_but_allows_force() {
+        use axum::http::{header, StatusCode};
+
+        let queue = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = queue.clone().acquire_owned().await.unwrap();
+
+        let err = run_detached_transcribe::<&'static str, _, _>(false, &queue, || async {
+            panic!("ordinary request should be shed before running when queue is full");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+
+        let forced = run_detached_transcribe(true, &queue, || async { Ok("completed") })
+            .await
+            .expect("force repair bypasses ordinary queue cap")
+            .unwrap();
+        assert_eq!(forced, "completed");
+        drop(held);
     }
 
     // ---- loop-hallucination guard tests ----

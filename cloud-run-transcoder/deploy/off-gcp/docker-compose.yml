@@ -41,7 +41,8 @@ services:
       TRANSCODE_ADMISSION_AUTH_REQUIRED: ${TRANSCODE_ADMISSION_AUTH_REQUIRED-false}
       TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-openai}
       TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-http://whisper:8000/v1/audio/transcriptions}
-      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}
+      TRANSCRIPTION_MAX_IN_FLIGHT: ${TRANSCRIPTION_MAX_IN_FLIGHT:-2}
       TRANSCRIPTION_FALLBACK_PROVIDER: ${TRANSCRIPTION_FALLBACK_PROVIDER:-}
     volumes:
       - ${GCP_SA_KEY_PATH:-/etc/divine-transcoder/gcp-sa.json}:/run/secrets/gcp-sa.json:ro
@@ -100,7 +101,7 @@ services:
       - -fsS
       - -X
       - POST
-      - http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}
+      - http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}
 
 volumes:
   caddy_data:

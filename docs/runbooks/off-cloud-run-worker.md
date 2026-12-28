@@ -206,10 +206,10 @@ updating `docker-compose.yml` alone does **not** switch an existing host off Gem
 external API if `.env` still defines the old keys.
 
 1. **Update `/opt/divine-transcoder/.env`** on the worker host:
-   - Set `TRANSCRIPTION_PROVIDER=openai`, `TRANSCRIPTION_MODEL=Systran/faster-whisper-small`,
+   - Set `TRANSCRIPTION_PROVIDER=openai`, `TRANSCRIPTION_MODEL=Systran/faster-whisper-base`,
      `TRANSCRIPTION_API_URL=http://whisper:8000/v1/audio/transcriptions`,
-     `TRANSCRIPTION_API_KEY=`, and `TRANSCRIPTION_FALLBACK_PROVIDER=` (empty so errors do
-     not silently bill Vertex AI).
+     `TRANSCRIPTION_MAX_IN_FLIGHT=2`, `TRANSCRIPTION_API_KEY=`, and
+     `TRANSCRIPTION_FALLBACK_PROVIDER=` (empty so errors do not silently bill Vertex AI).
    - Remove or blank any obsolete `OPENAI_API_KEY` (the worker falls back from blank
      `TRANSCRIPTION_API_KEY` to a non-empty `OPENAI_API_KEY`).
    - Set `TRANSCRIBE_SHARED_SECRET`, `TRANSLATE_SHARED_SECRET`, `CAMERA_PROOF_MODE=log`,

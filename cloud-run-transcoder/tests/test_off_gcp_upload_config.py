@@ -328,13 +328,21 @@ class OffGcpUploadConfigTest(unittest.TestCase):
         self.assertIn("no-new-privileges:true", preload_block)
         self.assertIn("condition: service_healthy", preload_block)
         self.assertIn(
-            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-small}",
+            "http://whisper:8000/v1/models/${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}",
             preload_block,
         )
 
         self.assertIn('TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-openai}', base_text)
         self.assertIn(
             'TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-http://whisper:8000/v1/audio/transcriptions}',
+            base_text,
+        )
+        self.assertIn(
+            'TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-Systran/faster-whisper-base}',
+            base_text,
+        )
+        self.assertIn(
+            'TRANSCRIPTION_MAX_IN_FLIGHT: ${TRANSCRIPTION_MAX_IN_FLIGHT:-2}',
             base_text,
         )
         self.assertIn(
