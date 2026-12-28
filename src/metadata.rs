@@ -4960,6 +4960,14 @@ pub struct TranscriptMetadataUpdate {
     pub malformed_generation: bool,
 }
 
+pub(crate) fn should_advance_transcript_generation(
+    status: crate::blossom::TranscriptStatus,
+    error_code: Option<&str>,
+) -> bool {
+    !(matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && error_code == Some("transcription_queue_full"))
+}
+
 pub fn update_transcript_status(
     hash: &str,
     status: crate::blossom::TranscriptStatus,
@@ -4986,6 +4994,8 @@ pub fn update_transcript_status(
         return Ok(StatusUpdateOutcome::Applied);
     }
 
+    let advance_generation =
+        should_advance_transcript_generation(status, update.error_code.as_deref());
     metadata.transcript_status = Some(status);
     match status {
         crate::blossom::TranscriptStatus::Failed => {
@@ -5016,8 +5026,10 @@ pub fn update_transcript_status(
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
         }
     }
-    if let Some(generation) = update.generation {
-        metadata.transcript_generation = Some(generation);
+    if advance_generation {
+        if let Some(generation) = update.generation {
+            metadata.transcript_generation = Some(generation);
+        }
     }
     put_blob_metadata(&metadata)?;
 

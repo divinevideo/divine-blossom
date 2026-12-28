@@ -2551,7 +2551,6 @@ async fn process_transcribe(
         return Err(anyhow!("Invalid hash format: must be 64 hex characters"));
     }
 
-    let attempt_generation = next_status_generation();
     info!("Starting transcription for {}", hash);
 
     let vtt_path = format!("{}/vtt/main.vtt", hash);
@@ -2565,6 +2564,7 @@ async fn process_transcribe(
     {
         Ok(result) => result,
         Err(error) => {
+            let lock_err_generation = next_status_generation();
             let message = sanitized_transcript_lock_failure(&error);
             send_transcript_status_webhook(
                 &state.config,
@@ -2578,7 +2578,7 @@ async fn process_transcribe(
                 None,
                 Some("lock_failed"),
                 Some(&message),
-                status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
+                status_event_generation(lock_err_generation, STATUS_EVENT_TERMINAL),
                 false,
             )
             .await;
@@ -2615,6 +2615,10 @@ async fn process_transcribe(
             unreachable!("acquire_transcript_lock resolves start/reclaim internally")
         }
     };
+    // Allocate the authoritative attempt generation only after establishing
+    // GCS lock ownership so a pre-acquisition queue-rejection callback from a
+    // duplicate request can never supersede this admitted worker.
+    let attempt_generation = next_status_generation();
 
     // Cache repair is a writer and must share the same lock as finalization.
     // Translation's historical GCS read compatibility cannot grant completion

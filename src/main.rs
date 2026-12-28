@@ -2639,11 +2639,9 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     if !create_req.force {
         if let Some(mut existing) = get_subtitle_job_by_hash(&hash)? {
             let now = unix_timestamp_secs();
-            let reconciled = reconcile_stale_processing_subtitle_job(&mut existing, now);
+            let _ = reconcile_stale_processing_subtitle_job(&mut existing, now);
             if subtitle_job_should_redispatch(&existing, now) {
                 let _ = dispatch_subtitle_job(&mut existing, &metadata.owner);
-            } else if reconciled {
-                let _ = put_subtitle_job(&existing);
             }
             let mut resp = json_response(StatusCode::OK, &existing);
             add_cors_headers(&mut resp);
@@ -2735,9 +2733,9 @@ fn handle_get_subtitle_job(path: &str) -> Result<Response> {
     let mut job = get_subtitle_job(job_id)?
         .ok_or_else(|| BlossomError::NotFound("Subtitle job not found".into()))?;
 
-    if reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs()) {
-        let _ = put_subtitle_job(&job);
-    }
+    // Surface stale Processing as retryable Failed in memory without writing to
+    // KV, so read-only polls can never overwrite a concurrent completion or retry.
+    let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
 
     let mut resp = json_response(StatusCode::OK, &job);
     add_cors_headers(&mut resp);
@@ -2790,7 +2788,10 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
         }
     }
 
-    if let Some(job) = get_subtitle_job_by_hash(&hash)? {
+    if let Some(mut job) = get_subtitle_job_by_hash(&hash)? {
+        // Surface stale Processing as retryable Failed in memory without writing
+        // to KV, matching GET /v1/subtitles/jobs/{job_id}.
+        let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
         let mut resp = json_response(StatusCode::OK, &job);
         add_cors_headers(&mut resp);
         return Ok(resp);
@@ -11831,6 +11832,22 @@ mod transcoder_origin_tests {
             &matching_backpressure
         ));
         assert_eq!(ready_job.status, SubtitleJobStatus::Ready);
+
+        // Queue-full backpressure must never advance transcript_generation so a
+        // rejected duplicate (gen N+1) cannot cause an admitted worker's
+        // completion (gen N) to be discarded as stale.
+        assert!(!crate::metadata::should_advance_transcript_generation(
+            TranscriptStatus::Failed,
+            Some(TRANSCRIPT_BACKPRESSURE_ERROR_CODE),
+        ));
+        assert!(crate::metadata::should_advance_transcript_generation(
+            TranscriptStatus::Failed,
+            Some("provider_error"),
+        ));
+        assert!(crate::metadata::should_advance_transcript_generation(
+            TranscriptStatus::Complete,
+            None,
+        ));
     }
 
     #[test]
