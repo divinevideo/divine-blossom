@@ -6454,7 +6454,7 @@ fn should_eagerly_trigger_transcription(
         && matches!(transcript_status, None | Some(TranscriptStatus::Pending))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AdminBackfillDispatchOutcome {
     Triggered,
     SkippedComplete,
@@ -6462,10 +6462,78 @@ enum AdminBackfillDispatchOutcome {
     SkippedCooldown,
     SkippedOther,
     Error,
+    /// Synchronous dispatch failed and immediate compensation did not confirm
+    /// that `claim_id` was relinquished (for example, CAS conflicts exhausted
+    /// the remaining 32-backend-request origin cap). The batch must stop at
+    /// this candidate's cursor and emit `(hash, claim_id)` so the next
+    /// invocation runs exact-claim-ID recovery with a fresh request budget.
+    ErrorNeedsCompensationRecovery { claim_id: String },
+}
+
+fn admin_backfill_compensation_needs_recovery(
+    claim_id: &str,
+    pre_claim_observed: Option<(Option<TranscriptStatus>, Option<u64>)>,
+    result: &Result<(StatusUpdateOutcome, BlobMetadata)>,
+) -> bool {
+    match result {
+        Ok((StatusUpdateOutcome::Applied, _)) => false,
+        Ok((_, observed)) => {
+            if observed.transcript_status == Some(TranscriptStatus::Processing)
+                && observed.transcript_dispatch_claim_id.as_deref() == Some(claim_id)
+            {
+                return true;
+            }
+            if observed.transcript_terminal
+                || observed.transcript_status == Some(TranscriptStatus::Processing)
+            {
+                return false;
+            }
+            let is_unchanged_pre_claim_complete = observed.transcript_status
+                == Some(TranscriptStatus::Complete)
+                && pre_claim_observed.is_some_and(|(pre_status, pre_gen)| {
+                    pre_status == Some(TranscriptStatus::Complete)
+                        && pre_gen == observed.transcript_generation
+                });
+            if observed.transcript_status == Some(TranscriptStatus::Complete)
+                && !is_unchanged_pre_claim_complete
+            {
+                return false;
+            }
+            pre_claim_observed.is_some_and(|(pre_status, pre_gen)| {
+                pre_status == observed.transcript_status
+                    && pre_gen == observed.transcript_generation
+            })
+        }
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AdminBackfillRecoveryOutcome {
+    Recovered(BlobMetadata),
+    StillPending,
+}
+
+fn admin_backfill_recover_pending_claim_with_io<Recover>(
+    claim_id: &str,
+    recover: Recover,
+) -> AdminBackfillRecoveryOutcome
+where
+    Recover: FnOnce(&str) -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+{
+    let result = recover(claim_id);
+    if admin_backfill_compensation_needs_recovery(claim_id, None, &result) {
+        AdminBackfillRecoveryOutcome::StillPending
+    } else if let Ok((_, observed)) = result {
+        AdminBackfillRecoveryOutcome::Recovered(observed)
+    } else {
+        AdminBackfillRecoveryOutcome::StillPending
+    }
 }
 
 fn admin_backfill_claim_and_dispatch_with_io<Preflight, Claim, Dispatch, Compensate>(
     claim_id: &str,
+    pre_claim_observed: Option<(Option<TranscriptStatus>, Option<u64>)>,
     preflight: Preflight,
     claim: Claim,
     dispatch: Dispatch,
@@ -6475,7 +6543,7 @@ where
     Preflight: FnOnce() -> bool,
     Claim: FnOnce() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
     Dispatch: FnOnce() -> Result<()>,
-    Compensate: FnOnce(&str),
+    Compensate: FnOnce(&str) -> Result<(StatusUpdateOutcome, BlobMetadata)>,
 {
     if !preflight() {
         return AdminBackfillDispatchOutcome::Error;
@@ -6488,8 +6556,18 @@ where
             match dispatch() {
                 Ok(()) => AdminBackfillDispatchOutcome::Triggered,
                 Err(_) => {
-                    compensate(claim_id);
-                    AdminBackfillDispatchOutcome::Error
+                    let comp_result = compensate(claim_id);
+                    if admin_backfill_compensation_needs_recovery(
+                        claim_id,
+                        pre_claim_observed,
+                        &comp_result,
+                    ) {
+                        AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                            claim_id: claim_id.to_string(),
+                        }
+                    } else {
+                        AdminBackfillDispatchOutcome::Error
+                    }
                 }
             }
         }
@@ -10167,16 +10245,18 @@ struct TranscriptBackfillCandidate {
 
 /// Fastly Compute caps total backend HTTP requests per invocation at 32.
 /// Each backfill candidate uses origin-preferred CAS reads (`kv-origin-api`),
-/// one worker dispatch (`transcoder`), and up to one origin-preferred read for
-/// immediate compensation if dispatch fails synchronously.
+/// one worker dispatch (`transcoder`), and at least two origin-preferred reads
+/// reserved for immediate compensation if dispatch fails synchronously (with
+/// explicit `(recover_hash, recover_claim_id)` handoff if repeated CAS
+/// conflicts still exhaust the remaining budget).
 const ADMIN_BACKFILL_MAX_BACKEND_REQUESTS: usize = 32;
 /// Minimum backend requests required to safely start one backfill candidate:
-/// 1 origin read for claim + 1 worker dispatch + 1 origin read reserved for
+/// 1 origin read for claim + 1 worker dispatch + 2 origin reads reserved for
 /// dispatch-failure compensation.
-const ADMIN_BACKFILL_CANDIDATE_RESERVE_REQUESTS: usize = 3;
+const ADMIN_BACKFILL_CANDIDATE_RESERVE_REQUESTS: usize = 4;
 /// Backend requests held back from the claim CAS cap so dispatch + compensation
-/// always retain headroom even if a claim experiences multiple CAS retries.
-const ADMIN_BACKFILL_POST_CLAIM_RESERVE_REQUESTS: usize = 2;
+/// retain headroom even if a claim experiences multiple CAS retries.
+const ADMIN_BACKFILL_POST_CLAIM_RESERVE_REQUESTS: usize = 3;
 
 fn admin_backfill_claim_origin_cap(
     triggered: u32,
@@ -10229,6 +10309,54 @@ fn backfill_batch_cursor(
     backfill_batch_cursor_at(offset, end, total, hit_trigger_limit)
 }
 
+fn run_admin_backfill_users_batch<GetUserBlobs, ProcessHash>(
+    pubkeys_to_process: &[String],
+    offset: usize,
+    hash_offset: usize,
+    end: usize,
+    total_users: usize,
+    mut get_user_blobs: GetUserBlobs,
+    mut process_hash: ProcessHash,
+) -> (bool, Option<usize>, Option<usize>, bool)
+where
+    GetUserBlobs: FnMut(&str) -> Vec<String>,
+    ProcessHash: FnMut(&str) -> bool,
+{
+    let mut hit_limit = false;
+    let mut resume_offset = offset;
+    let mut resume_hash_offset: Option<usize> = None;
+
+    for (user_idx, pubkey) in pubkeys_to_process.iter().enumerate() {
+        if hit_limit {
+            break;
+        }
+
+        let hashes = get_user_blobs(pubkey);
+        let start_hash_idx = if user_idx == 0 { hash_offset } else { 0 };
+        for (hash_idx, hash) in hashes.iter().enumerate().skip(start_hash_idx) {
+            if hit_limit {
+                break;
+            }
+            if process_hash(hash) {
+                hit_limit = true;
+                resume_offset = offset + user_idx;
+                resume_hash_offset = Some(hash_idx);
+                break;
+            }
+        }
+    }
+
+    let (has_more, next_offset) =
+        backfill_batch_cursor_at(resume_offset, end, total_users, hit_limit);
+    let next_hash_offset = if has_more && hit_limit {
+        resume_hash_offset
+    } else {
+        None
+    };
+
+    (has_more, next_offset, next_hash_offset, hit_limit)
+}
+
 fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     // Accept webhook secret (same as transcoder uses) OR admin session
     let webhook_ok = fastly::secret_store::SecretStore::open("blossom_secrets")
@@ -10262,6 +10390,10 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         .get("offset")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let hash_offset: usize = query_pairs
+        .get("hash_offset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let limit: usize = query_pairs
         .get("limit")
         .and_then(|v| v.parse().ok())
@@ -10274,6 +10406,36 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         .get("dry_run")
         .map(|value| value == "true")
         .unwrap_or(false);
+    let recover_hash = query_pairs
+        .get("recover_hash")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let recover_claim_id = query_pairs
+        .get("recover_claim_id")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let startup_recovery = match (recover_hash, recover_claim_id) {
+        (None, None) => None,
+        (Some(hash), Some(claim_id)) => {
+            if dry_run {
+                return Err(BlossomError::BadRequest(
+                    "recover_hash and recover_claim_id cannot be combined with dry_run=true"
+                        .into(),
+                ));
+            }
+            if !is_valid_sha256_hex(&hash) || claim_id.len() > 128 {
+                return Err(BlossomError::BadRequest(
+                    "Invalid recover_hash or recover_claim_id".into(),
+                ));
+            }
+            Some((hash, claim_id))
+        }
+        _ => {
+            return Err(BlossomError::BadRequest(
+                "recover_hash and recover_claim_id must be provided together".into(),
+            ));
+        }
+    };
 
     // Max triggers per request to avoid Fastly Compute timeout (~30s wall time)
     let max_triggers: u32 = query_pairs
@@ -10305,10 +10467,49 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
     let dispatch_requests = std::cell::Cell::new(0usize);
     let mut candidates = Vec::new();
     let mut processed_hashes = 0usize;
+    let mut pending_recovery: Option<(String, String)> = None;
+    let mut recovered_blob: Option<BlobMetadata> = None;
+
+    if let Some((ref hash, ref claim_id)) = startup_recovery {
+        let comp_origin_cap = admin_backfill_compensation_origin_cap(
+            crate::kv_origin::request_count(),
+            dispatch_requests.get(),
+        );
+        let recovery_outcome = admin_backfill_recover_pending_claim_with_io(claim_id, |claimed| {
+            let _comp_cap = crate::kv_origin::scope_request_cap(comp_origin_cap);
+            crate::metadata::compensate_transcript_claim_with_observed(
+                hash,
+                TranscriptStatus::Pending,
+                eager_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
+                None,
+            )
+        });
+        match recovery_outcome {
+            AdminBackfillRecoveryOutcome::Recovered(observed) => {
+                recovered_blob = Some(observed);
+            }
+            AdminBackfillRecoveryOutcome::StillPending => {
+                errors += 1;
+                hit_limit = true;
+                pending_recovery = Some((hash.clone(), claim_id.clone()));
+            }
+        }
+    }
+
+    let startup_recovery_failed = pending_recovery.is_some();
 
     let mut process_hash = |hash: &str| -> bool {
-        let Ok(Some(metadata)) = crate::metadata::get_blob_metadata_uncached(hash) else {
-            return false;
+        let metadata = match recovered_blob
+            .as_ref()
+            .filter(|recovered| recovered.sha256 == hash)
+        {
+            Some(recovered) => recovered.clone(),
+            None => {
+                let Ok(Some(metadata)) = crate::metadata::get_blob_metadata_uncached(hash) else {
+                    return false;
+                };
+                metadata
+            }
         };
 
         processed_hashes += 1;
@@ -10393,9 +10594,11 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             reset_processing,
         });
         blob_update.dispatch_claim_id = Some(claim_id.clone());
+        let pre_claim_observed = Some((metadata.transcript_status, metadata.transcript_generation));
         let budget_exhaustions_before = crate::kv_origin::budget_exhaustion_count();
         match admin_backfill_claim_and_dispatch_with_io(
             &claim_id,
+            pre_claim_observed,
             preflight_authenticated_transcription_dispatch,
             || {
                 let _origin_cap = crate::kv_origin::scope_request_cap(claim_origin_cap);
@@ -10423,12 +10626,12 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
                     dispatch_requests.get(),
                 );
                 let _comp_cap = crate::kv_origin::scope_request_cap(comp_origin_cap);
-                let _ = crate::metadata::compensate_transcript_claim_with_observed(
+                crate::metadata::compensate_transcript_claim_with_observed(
                     hash,
                     TranscriptStatus::Failed,
                     playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
-                    Some((metadata.transcript_status, metadata.transcript_generation)),
-                );
+                    pre_claim_observed,
+                )
             },
         ) {
             AdminBackfillDispatchOutcome::Triggered => triggered += 1,
@@ -10436,6 +10639,11 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             AdminBackfillDispatchOutcome::SkippedProcessing => already_processing += 1,
             AdminBackfillDispatchOutcome::SkippedCooldown => cooling_down += 1,
             AdminBackfillDispatchOutcome::SkippedOther => {}
+            AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery { claim_id } => {
+                errors += 1;
+                pending_recovery = Some((hash.to_string(), claim_id));
+                return true;
+            }
             AdminBackfillDispatchOutcome::Error => {
                 errors += 1;
                 if crate::kv_origin::budget_exhaustion_count() > budget_exhaustions_before {
@@ -10449,65 +10657,75 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         false
     };
 
-    let (has_more, next_offset, processed_users) = if scope == "recent" {
-        let recent_index = crate::metadata::get_recent_index()?;
-        let total_hashes = recent_index.hashes.len();
-        let end = std::cmp::min(offset + limit, total_hashes);
-        let hashes_to_process = if offset < total_hashes {
-            &recent_index.hashes[offset..end]
-        } else {
-            &[] as &[String]
-        };
+    let (has_more, next_offset, next_hash_offset, processed_users) =
+        if startup_recovery_failed {
+            // Startup recovery itself did not confirm relinquishment; preserve
+            // the exact cursor and pending recovery token for the next batch.
+            (
+                true,
+                Some(offset),
+                (scope != "recent").then_some(hash_offset),
+                (scope != "recent").then_some(0),
+            )
+        } else if scope == "recent" {
+            let recent_index = crate::metadata::get_recent_index()?;
+            let total_hashes = recent_index.hashes.len();
+            let end = std::cmp::min(offset + limit, total_hashes);
+            let hashes_to_process = if offset < total_hashes {
+                &recent_index.hashes[offset..end]
+            } else {
+                &[] as &[String]
+            };
 
-        let mut resume_offset = offset;
-        for (idx, hash) in hashes_to_process.iter().enumerate() {
-            if hit_limit {
-                break;
-            }
-            if process_hash(hash) {
-                hit_limit = true;
-                resume_offset = offset + idx;
-                break;
-            }
-        }
-
-        let (has_more, next_offset) =
-            backfill_batch_cursor_at(resume_offset, end, total_hashes, hit_limit);
-
-        (has_more, next_offset, None)
-    } else {
-        let user_index = crate::metadata::get_user_index()?;
-        let total_users = user_index.pubkeys.len();
-        let end = std::cmp::min(offset + limit, total_users);
-        let pubkeys_to_process = if offset < total_users {
-            &user_index.pubkeys[offset..end]
-        } else {
-            &[] as &[String]
-        };
-
-        let mut resume_offset = offset;
-        for (user_idx, pubkey) in pubkeys_to_process.iter().enumerate() {
-            if hit_limit {
-                break;
-            }
-
-            let hashes = crate::metadata::get_user_blobs(pubkey).unwrap_or_default();
-            for hash in hashes {
+            let mut resume_offset = offset;
+            for (idx, hash) in hashes_to_process.iter().enumerate() {
                 if hit_limit {
                     break;
                 }
-                if process_hash(&hash) {
+                if process_hash(hash) {
                     hit_limit = true;
-                    resume_offset = offset + user_idx;
+                    resume_offset = offset + idx;
                     break;
                 }
             }
-        }
 
-        let (has_more, next_offset) =
-            backfill_batch_cursor_at(resume_offset, end, total_users, hit_limit);
+            let (has_more, next_offset) =
+                backfill_batch_cursor_at(resume_offset, end, total_hashes, hit_limit);
 
-        (has_more, next_offset, Some(pubkeys_to_process.len()))
+            (has_more, next_offset, None, None)
+        } else {
+            let user_index = crate::metadata::get_user_index()?;
+            let total_users = user_index.pubkeys.len();
+            let end = std::cmp::min(offset + limit, total_users);
+            let pubkeys_to_process = if offset < total_users {
+                &user_index.pubkeys[offset..end]
+            } else {
+                &[] as &[String]
+            };
+
+            let (has_more, next_offset, next_hash_offset, users_hit_limit) =
+                run_admin_backfill_users_batch(
+                    pubkeys_to_process,
+                    offset,
+                    hash_offset,
+                    end,
+                    total_users,
+                    |pubkey| crate::metadata::get_user_blobs(pubkey).unwrap_or_default(),
+                    process_hash,
+                );
+            hit_limit = users_hit_limit;
+
+            (
+                has_more,
+                next_offset,
+                next_hash_offset,
+                Some(pubkeys_to_process.len()),
+            )
+        };
+
+    let (recover_hash_out, recover_claim_id_out) = match pending_recovery {
+        Some((hash, claim_id)) => (Some(hash), Some(claim_id)),
+        None => (None, None),
     };
 
     let response = serde_json::json!({
@@ -10515,10 +10733,14 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
         "batch": {
             "scope": scope,
             "offset": offset,
+            "hash_offset": if scope == "recent" { None } else { Some(hash_offset) },
             "limit": limit,
             "processed_users": processed_users,
             "processed_hashes": processed_hashes,
             "next_offset": next_offset,
+            "next_hash_offset": next_hash_offset,
+            "recover_hash": recover_hash_out,
+            "recover_claim_id": recover_claim_id_out,
             "has_more": has_more
         },
         "results": {
@@ -20182,6 +20404,7 @@ mod transcoder_origin_tests {
             let mut dispatched = 0usize;
             let outcome = super::admin_backfill_claim_and_dispatch_with_io(
                 claim_id,
+                Some((live_blob.transcript_status, live_blob.transcript_generation)),
                 || true,
                 || {
                     let mut upd =
@@ -20280,6 +20503,7 @@ mod transcoder_origin_tests {
         // Preflight failure never claims or dispatches.
         let out_preflight = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-preflight",
+            None,
             || false,
             || panic!("must not claim Processing when preflight fails"),
             || panic!("must not dispatch when preflight fails"),
@@ -20291,6 +20515,7 @@ mod transcoder_origin_tests {
         let mut cas_err_dispatched = 0usize;
         let out_err = super::admin_backfill_claim_and_dispatch_with_io(
             "admin-bf-err",
+            None,
             || true,
             || Err(crate::error::BlossomError::MetadataError("kv error".into())),
             || {
@@ -20533,78 +20758,430 @@ mod transcoder_origin_tests {
         .unwrap();
         assert_eq!(stuck_out, crate::metadata::StatusUpdateOutcome::Applied);
 
-        //    Case B: Batch with CAS retries AND repeated compensation CAS
-        //    conflicts: `admin_backfill_compensation_origin_cap` caps
-        //    compensation's 8-attempt CAS loop to the remaining budget so even
-        //    reaching 30 backend requests before a synchronous dispatch failure
-        //    with repeated compensation conflicts NEVER exceeds 32 backend
-        //    requests.
-        let mut retry_origin_used = 0usize;
-        let mut retry_dispatch_used = 0usize;
-        let mut retry_triggered = 0u32;
-        let mut retry_hit_limit = false;
-        let mut compensation_conflicts_bounded = false;
-        for idx in 0..10usize {
-            let Some(claim_cap) = super::admin_backfill_claim_origin_cap(
-                retry_triggered,
-                20,
-                retry_origin_used,
-                retry_dispatch_used,
-            ) else {
-                retry_hit_limit = true;
-                break;
-            };
-            // Simulate 4 CAS origin reads capped by claim_cap.
-            let cas_reads = 4usize.min(claim_cap);
-            retry_origin_used += cas_reads;
-            if cas_reads < 4 {
-                retry_hit_limit = true;
-                break;
-            }
-            retry_dispatch_used += 1;
-            if idx == 5 {
-                // Synchronous dispatch failure at 29/32 backend requests:
-                // simulate an 8-attempt compensation CAS experiencing repeated
-                // conflicts capped by `admin_backfill_compensation_origin_cap`.
-                let comp_cap = super::admin_backfill_compensation_origin_cap(
-                    retry_origin_used,
-                    retry_dispatch_used,
+        //    Case B: Real multi-batch users-scope forced backfill where an
+        //    earlier dispatched hash transitions back to `Complete` between
+        //    batches (simulating fast worker completion on a cached VTT). The
+        //    intra-user `hash_offset` cursor resumes at the first undispatched
+        //    hash instead of looping on hash 0 indefinitely.
+        let users = vec!["pubkey-user-0".to_string()];
+        let h0 = "a".repeat(64);
+        let h1 = "b".repeat(64);
+        let h2 = "c".repeat(64);
+        let user_hashes = vec![h0.clone(), h1.clone(), h2.clone()];
+        let make_complete_blob = |sha: &str, gen: u64| {
+            let mut b = blob.clone();
+            b.sha256 = sha.to_string();
+            b.transcript_status = Some(TranscriptStatus::Complete);
+            b.transcript_generation = Some(gen);
+            b
+        };
+        let user_blobs = std::cell::RefCell::new(std::collections::HashMap::from([
+            (h0.clone(), make_complete_blob(&h0, 100)),
+            (h1.clone(), make_complete_blob(&h1, 200)),
+            (h2.clone(), make_complete_blob(&h2, 300)),
+        ]));
+        let mut dispatched_order = Vec::<String>::new();
+        let mut cur_offset = 0usize;
+        let mut cur_hash_offset = 0usize;
+        for batch_num in 0..3usize {
+            let mut batch_triggered = 0u32;
+            let (has_more, next_offset, next_hash_offset, batch_hit_limit) =
+                super::run_admin_backfill_users_batch(
+                    &users[cur_offset..],
+                    cur_offset,
+                    cur_hash_offset,
+                    users.len(),
+                    users.len(),
+                    |_| user_hashes.clone(),
+                    |hash| {
+                        if batch_triggered >= 1 {
+                            return true;
+                        }
+                        let current = user_blobs.borrow().get(hash).unwrap().clone();
+                        let claim_id = format!("users-batch-{batch_num}-{hash}");
+                        let mut upd = super::edge_transcript_metadata_update_now(
+                            TranscriptStatus::Processing,
+                        );
+                        upd.now_epoch_secs = Some(1_800_000_010 + batch_num as u64);
+                        upd.playback_admission =
+                            Some(crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                                force_retranscribe: true,
+                                reset_processing: true,
+                            });
+                        upd.dispatch_claim_id = Some(claim_id.clone());
+                        let stored =
+                            std::cell::RefCell::new(serde_json::to_string(&current).unwrap());
+                        let out = super::admin_backfill_claim_and_dispatch_with_io(
+                            &claim_id,
+                            Some((current.transcript_status, current.transcript_generation)),
+                            || true,
+                            || {
+                                Ok(
+                                    crate::metadata::update_transcript_status_with_io_and_observed(
+                                        TranscriptStatus::Processing,
+                                        &upd,
+                                        &mut || Ok(Some((stored.borrow().clone(), 1))),
+                                        &mut |json, _, _| {
+                                            *stored.borrow_mut() = json.to_string();
+                                            Ok(true)
+                                        },
+                                    )
+                                    .unwrap()
+                                    .unwrap(),
+                                )
+                            },
+                            || {
+                                dispatched_order.push(hash.to_string());
+                                Ok(())
+                            },
+                            |_| panic!("dispatch succeeded"),
+                        );
+                        assert_eq!(out, super::AdminBackfillDispatchOutcome::Triggered);
+                        // Simulate worker finding cached VTT and returning the
+                        // blob to `Complete` BEFORE the next batch runs.
+                        let mut completed: crate::blossom::BlobMetadata =
+                            serde_json::from_str(&stored.borrow()).unwrap();
+                        completed.transcript_status = Some(TranscriptStatus::Complete);
+                        completed.transcript_dispatch_claim_id = None;
+                        completed.transcript_generation = Some(500 + batch_num as u64);
+                        user_blobs.borrow_mut().insert(hash.to_string(), completed);
+                        batch_triggered += 1;
+                        false
+                    },
                 );
-                assert!(comp_cap >= 1, "compensation must always have >= 1 reserved request");
-                let mut comp_attempts = 0usize;
-                for _ in 0..8 {
-                    if comp_attempts >= comp_cap {
-                        break;
-                    }
-                    retry_origin_used += 1;
-                    comp_attempts += 1;
+            match batch_num {
+                0 => {
+                    assert!(batch_hit_limit);
+                    assert!(has_more);
+                    assert_eq!(next_offset, Some(0));
+                    assert_eq!(next_hash_offset, Some(1));
                 }
-                compensation_conflicts_bounded = true;
-                assert!(
-                    retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
-                    "capped compensation conflicts must never exceed 32 backend requests, got {}",
-                    retry_origin_used + retry_dispatch_used
-                );
-            } else {
-                retry_triggered += 1;
+                1 => {
+                    assert!(batch_hit_limit);
+                    assert!(has_more);
+                    assert_eq!(next_offset, Some(0));
+                    assert_eq!(next_hash_offset, Some(2));
+                }
+                2 => {
+                    assert!(!batch_hit_limit);
+                    assert!(!has_more);
+                    assert_eq!(next_offset, None);
+                    assert_eq!(next_hash_offset, None);
+                }
+                _ => unreachable!(),
+            }
+            if let Some(next_u) = next_offset {
+                cur_offset = next_u;
+                cur_hash_offset = next_hash_offset.unwrap_or(0);
             }
         }
-        assert!(retry_hit_limit, "CAS-retry batch must stop on backend budget");
-        assert!(
-            compensation_conflicts_bounded,
-            "synchronous dispatch failure must bound compensation CAS conflicts"
+        assert_eq!(
+            dispatched_order,
+            vec![h0.clone(), h1.clone(), h2.clone()],
+            "forced users-scope backfill must dispatch each hash once without repeating fast-completing earlier hashes"
         );
-        assert!(
-            retry_origin_used + retry_dispatch_used <= super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
-            "total backend requests ({}) must never exceed 32",
-            retry_origin_used + retry_dispatch_used
+
+        //    Case C: Real CAS conflicts during compensation hitting the scoped
+        //    origin cap (32-backend-request ceiling):
+        //    1. Batch 1 reaches 28/32 backend requests (14 prior candidates),
+        //       claims candidate 15 (29/32), fails dispatch synchronously
+        //       (30/32), and runs compensation capped by
+        //       `admin_backfill_compensation_origin_cap` (2 origin reads left).
+        //    2. Two concurrent unrelated metadata updates cause CAS conflicts
+        //       on both remaining origin reads; the 3rd lookup is refused by
+        //       `kv_origin::scope_request_cap(2)` so total backend requests
+        //       stay strictly <= 32.
+        //    3. `admin_backfill_claim_and_dispatch_with_io` returns
+        //       `ErrorNeedsCompensationRecovery { claim_id }` while the
+        //       undispatched `Processing(claim_id)` claim remains in KV.
+        //    4. Batch 2 starts with a fresh 32-request budget, runs
+        //       `admin_backfill_recover_pending_claim_with_io` using exact
+        //       `claim_id`, relinquishes `Processing(claim_id)` -> `Pending`
+        //       (clearing `transcript_dispatch_claim_id` without imposing a 5s
+        //       cooldown), and allows immediate re-claim & dispatch on that
+        //       exact hash.
+        //    5. If a concurrent worker already completed the blob before Batch
+        //       2 runs startup recovery, exact-claim-ID recovery is a safe
+        //       zero-write no-op that preserves `Complete`.
+        crate::kv_origin::reset_request_count();
+        let target_hash = "d".repeat(64);
+        let mut target_blob = blob.clone();
+        target_blob.sha256 = target_hash.clone();
+        target_blob.transcript_status = Some(TranscriptStatus::Pending);
+        let kv_state = std::rc::Rc::new(std::cell::RefCell::new((
+            serde_json::to_string(&target_blob).unwrap(),
+            10u64,
+        )));
+        let dispatch_used = std::cell::Cell::new(0usize);
+
+        // Simulate 14 earlier clean candidates (14 origin reads + 14 dispatches = 28).
+        crate::kv_origin::test_origin::with_lookup(
+            Box::new(|_| {
+                Ok(Some(blossom_core::kv_origin::OriginEntry {
+                    body: b"{}".to_vec(),
+                    generation: 1,
+                }))
+            }),
+            || {
+                for _ in 0..14 {
+                    crate::kv_origin::lookup("blob:prior").unwrap();
+                    dispatch_used.set(dispatch_used.get() + 1);
+                }
+            },
         );
-        // Backfill CLI script must preserve numeric next_offset=0 instead of
-        // treating 0 as falsy empty string.
+        assert_eq!(crate::kv_origin::request_count() + dispatch_used.get(), 28);
+
+        let claim_cap = super::admin_backfill_claim_origin_cap(
+            14,
+            20,
+            crate::kv_origin::request_count(),
+            dispatch_used.get(),
+        )
+        .expect("4 remaining backend requests must admit candidate 15");
+        assert_eq!(claim_cap, 1);
+
+        let stranded_claim_id = "bf-claim-conflict-15";
+        let now_case_c = 1_800_000_200u64;
+        let comp_conflicts_left = std::cell::Cell::new(2usize);
+        let kv_state_ref = std::rc::Rc::clone(&kv_state);
+        let outcome_batch1 = crate::kv_origin::test_origin::with_lookup(
+            Box::new(move |_| {
+                let (body, gen) = kv_state_ref.borrow().clone();
+                Ok(Some(blossom_core::kv_origin::OriginEntry {
+                    body: body.into_bytes(),
+                    generation: gen,
+                }))
+            }),
+            || {
+                super::admin_backfill_claim_and_dispatch_with_io(
+                    stranded_claim_id,
+                    Some((Some(TranscriptStatus::Pending), None)),
+                    || true,
+                    || {
+                        let _cap = crate::kv_origin::scope_request_cap(claim_cap);
+                        let mut upd = super::edge_transcript_metadata_update_now(
+                            TranscriptStatus::Processing,
+                        );
+                        upd.now_epoch_secs = Some(now_case_c);
+                        upd.playback_admission = Some(
+                            crate::metadata::PlaybackTranscriptAdmissionMode::AdminBackfill {
+                                force_retranscribe: false,
+                                reset_processing: false,
+                            },
+                        );
+                        upd.dispatch_claim_id = Some(stranded_claim_id.to_string());
+                        let (outcome, observed) =
+                            crate::metadata::update_transcript_status_with_io_and_observed(
+                                TranscriptStatus::Processing,
+                                &upd,
+                                &mut || {
+                                    let entry = crate::kv_origin::lookup(&target_hash)
+                                        .map_err(|e| e.to_string())?
+                                        .flatten()
+                                        .unwrap();
+                                    Ok(Some((
+                                        String::from_utf8(entry.body).unwrap(),
+                                        entry.generation,
+                                    )))
+                                },
+                                &mut |json, expected_gen, _| {
+                                    let mut state = kv_state.borrow_mut();
+                                    if expected_gen != Some(state.1) {
+                                        return Ok(false);
+                                    }
+                                    state.0 = json;
+                                    state.1 += 1;
+                                    Ok(true)
+                                },
+                            )
+                            .map_err(crate::error::BlossomError::MetadataError)?
+                            .unwrap();
+                        Ok((outcome, observed))
+                    },
+                    || {
+                        dispatch_used.set(dispatch_used.get() + 1);
+                        Err(crate::error::BlossomError::Internal(
+                            "simulated synchronous dispatch failure".into(),
+                        ))
+                    },
+                    |claimed| {
+                        let comp_cap = super::admin_backfill_compensation_origin_cap(
+                            crate::kv_origin::request_count(),
+                            dispatch_used.get(),
+                        );
+                        assert_eq!(comp_cap, 2);
+                        let _comp_cap = crate::kv_origin::scope_request_cap(comp_cap);
+                        let restore = super::playback_dispatch_failed_restore_update(
+                            now_case_c,
+                            claimed.to_string(),
+                        );
+                        let (outcome, observed) =
+                            crate::metadata::update_transcript_status_with_io_and_observed(
+                                TranscriptStatus::Failed,
+                                &restore,
+                                &mut || {
+                                    let entry = crate::kv_origin::lookup(&target_hash)
+                                        .map_err(|e| e.to_string())?
+                                        .flatten()
+                                        .unwrap();
+                                    Ok(Some((
+                                        String::from_utf8(entry.body).unwrap(),
+                                        entry.generation,
+                                    )))
+                                },
+                                &mut |json, expected_gen, _| {
+                                    let mut state = kv_state.borrow_mut();
+                                    if comp_conflicts_left.get() > 0 {
+                                        // Unrelated concurrent metadata write
+                                        // bumps generation without clearing our
+                                        // Processing claim.
+                                        comp_conflicts_left.set(comp_conflicts_left.get() - 1);
+                                        state.1 += 1;
+                                        return Ok(false);
+                                    }
+                                    if expected_gen != Some(state.1) {
+                                        return Ok(false);
+                                    }
+                                    state.0 = json;
+                                    state.1 += 1;
+                                    Ok(true)
+                                },
+                            )
+                            .map_err(crate::error::BlossomError::MetadataError)?
+                            .unwrap();
+                        Ok((outcome, observed))
+                    },
+                )
+            },
+        );
+        assert_eq!(
+            outcome_batch1,
+            super::AdminBackfillDispatchOutcome::ErrorNeedsCompensationRecovery {
+                claim_id: stranded_claim_id.to_string(),
+            }
+        );
+        assert_eq!(
+            crate::kv_origin::request_count() + dispatch_used.get(),
+            super::ADMIN_BACKFILL_MAX_BACKEND_REQUESTS,
+            "budget-exhausted compensation must never exceed 32 backend requests"
+        );
+        assert_eq!(crate::kv_origin::budget_exhaustion_count(), 1);
+        let stranded_blob: crate::blossom::BlobMetadata =
+            serde_json::from_str(&kv_state.borrow().0).unwrap();
+        assert_eq!(stranded_blob.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            stranded_blob.transcript_dispatch_claim_id.as_deref(),
+            Some(stranded_claim_id)
+        );
+
+        // Batch 2 starts with a fresh 32-backend-request budget and runs
+        // exact-claim-ID startup recovery FIRST, relinquishing the undispatched
+        // Processing claim to Pending so the candidate is immediately
+        // re-admissible without waiting 900s (or even 5s).
+        crate::kv_origin::reset_request_count();
+        let recovery_out = super::admin_backfill_recover_pending_claim_with_io(
+            stranded_claim_id,
+            |claimed| {
+                let restore = super::eager_dispatch_failed_restore_update(
+                    now_case_c + 2,
+                    claimed.to_string(),
+                );
+                let (outcome, observed) =
+                    crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Pending,
+                        &restore,
+                        &mut || {
+                            let s = kv_state.borrow();
+                            Ok(Some((s.0.clone(), s.1)))
+                        },
+                        &mut |json, expected_gen, _| {
+                            let mut state = kv_state.borrow_mut();
+                            if expected_gen != Some(state.1) {
+                                return Ok(false);
+                            }
+                            state.0 = json;
+                            state.1 += 1;
+                            Ok(true)
+                        },
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)?
+                    .unwrap();
+                Ok((outcome, observed))
+            },
+        );
+        let recovered_meta = match recovery_out {
+            super::AdminBackfillRecoveryOutcome::Recovered(meta) => meta,
+            super::AdminBackfillRecoveryOutcome::StillPending => {
+                panic!("startup recovery with fresh budget must relinquish stranded claim")
+            }
+        };
+        assert_eq!(recovered_meta.transcript_status, Some(TranscriptStatus::Pending));
+        assert_eq!(recovered_meta.transcript_dispatch_claim_id, None);
+        assert_eq!(recovered_meta.transcript_retry_after, None);
+
+        // If startup recovery itself errors transiently, it returns StillPending
+        // so the caller retains (recover_hash, recover_claim_id) and cursor.
+        let failed_recovery = super::admin_backfill_recover_pending_claim_with_io(
+            stranded_claim_id,
+            |_| Err(crate::error::BlossomError::MetadataError("transient".into())),
+        );
+        assert!(matches!(
+            failed_recovery,
+            super::AdminBackfillRecoveryOutcome::StillPending
+        ));
+
+        // If a concurrent worker already completed the blob before Batch 2 ran
+        // startup recovery, exact-claim-ID recovery is a zero-write no-op.
+        let mut concurrent_complete = recovered_meta.clone();
+        concurrent_complete.transcript_status = Some(TranscriptStatus::Complete);
+        concurrent_complete.transcript_generation = Some(999);
+        let complete_json = serde_json::to_string(&concurrent_complete).unwrap();
+        let noop_recovery = super::admin_backfill_recover_pending_claim_with_io(
+            stranded_claim_id,
+            |claimed| {
+                let restore = super::eager_dispatch_failed_restore_update(
+                    now_case_c + 3,
+                    claimed.to_string(),
+                );
+                let (outcome, observed) =
+                    crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Pending,
+                        &restore,
+                        &mut || Ok(Some((complete_json.clone(), 50))),
+                        &mut |_, _, _| {
+                            panic!("exact-claim-ID recovery must never overwrite Complete")
+                        },
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)?
+                    .unwrap();
+                Ok((outcome, observed))
+            },
+        );
+        match noop_recovery {
+            super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
+                assert_eq!(obs.transcript_status, Some(TranscriptStatus::Complete));
+                assert_eq!(obs.transcript_generation, Some(999));
+            }
+            super::AdminBackfillRecoveryOutcome::StillPending => {
+                panic!("completed blob must not keep pending recovery active")
+            }
+        }
+
+        // Backfill CLI script must preserve numeric next_offset=0, propagate
+        // intra-user next_hash_offset, and forward pending recover_hash /
+        // recover_claim_id to the next batch.
         let backfill_script = include_str!("../scripts/backfill_missing_transcripts.sh");
         assert!(
             backfill_script.contains("'' if data['batch']['next_offset'] is None else data['batch']['next_offset']"),
             "backfill_missing_transcripts.sh must preserve numeric next_offset=0"
+        );
+        assert!(
+            backfill_script.contains("0 if data['batch'].get('next_hash_offset') is None else data['batch']['next_hash_offset']"),
+            "backfill_missing_transcripts.sh must propagate intra-user next_hash_offset"
+        );
+        assert!(
+            backfill_script.contains("recover_hash") && backfill_script.contains("recover_claim_id"),
+            "backfill_missing_transcripts.sh must forward recover_hash and recover_claim_id across batches"
         );
     }
 }

@@ -7,6 +7,9 @@ set -euo pipefail
 ADMIN_URL="${ADMIN_URL:-https://media.divine.video}"
 SCOPE="${SCOPE:-recent}"
 OFFSET=0
+HASH_OFFSET=0
+RECOVER_HASH=""
+RECOVER_CLAIM_ID=""
 LIMIT=50
 MAX_TRIGGERS="${MAX_TRIGGERS:-10}"
 SLEEP_SECONDS="${SLEEP_SECONDS:-2}"
@@ -22,6 +25,7 @@ Options:
   --dry-run               List candidate hashes without enqueueing transcription
   --limit N               Batch size per request (default: 50)
   --offset N              Starting offset within the selected scope (default: 0)
+  --hash-offset N         Starting intra-user hash offset for --scope users (default: 0)
   --scope recent|users    Enumerate the recent index or the full user index (default: recent)
   --max-triggers N        Max enqueue operations per API request (default: 10)
   --sleep N               Delay in seconds between batches (default: 2)
@@ -52,6 +56,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --offset)
             OFFSET="${2:?missing value for --offset}"
+            shift 2
+            ;;
+        --hash-offset)
+            HASH_OFFSET="${2:?missing value for --hash-offset}"
             shift 2
             ;;
         --scope)
@@ -102,7 +110,13 @@ fi
 
 request_backfill() {
     local offset="$1"
-    local url="${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&limit=${LIMIT}&scope=${SCOPE}&dry_run=${DRY_RUN}&max_triggers=${MAX_TRIGGERS}&reset_processing=${RESET_PROCESSING}&force_retranscribe=${FORCE_RETRANSCRIBE}"
+    local hash_offset="$2"
+    local recover_hash="${3:-}"
+    local recover_claim_id="${4:-}"
+    local url="${ADMIN_URL}/admin/api/backfill-vtt?offset=${offset}&hash_offset=${hash_offset}&limit=${LIMIT}&scope=${SCOPE}&dry_run=${DRY_RUN}&max_triggers=${MAX_TRIGGERS}&reset_processing=${RESET_PROCESSING}&force_retranscribe=${FORCE_RETRANSCRIBE}"
+    if [[ -n "$recover_hash" && -n "$recover_claim_id" ]]; then
+        url+="&recover_hash=${recover_hash}&recover_claim_id=${recover_claim_id}"
+    fi
     local curl_args=(
         -sS
         -X POST
@@ -161,11 +175,18 @@ echo "Dry run: $DRY_RUN"
 echo ""
 
 while true; do
-    echo "[$(date '+%H:%M:%S')] Processing scope=$SCOPE offset=$OFFSET..."
-    response="$(request_backfill "$OFFSET")"
+    if [[ "$SCOPE" == "users" ]]; then
+        echo "[$(date '+%H:%M:%S')] Processing scope=$SCOPE offset=$OFFSET hash_offset=$HASH_OFFSET..."
+    else
+        echo "[$(date '+%H:%M:%S')] Processing scope=$SCOPE offset=$OFFSET..."
+    fi
+    response="$(request_backfill "$OFFSET" "$HASH_OFFSET" "$RECOVER_HASH" "$RECOVER_CLAIM_ID")"
 
     has_more="$(parse_json_field "$response" "data['batch']['has_more']")"
     next_offset="$(parse_json_field "$response" "'' if data['batch']['next_offset'] is None else data['batch']['next_offset']")"
+    next_hash_offset="$(parse_json_field "$response" "0 if data['batch'].get('next_hash_offset') is None else data['batch']['next_hash_offset']")"
+    next_recover_hash="$(parse_json_field "$response" "data['batch'].get('recover_hash') or ''")"
+    next_recover_claim_id="$(parse_json_field "$response" "data['batch'].get('recover_claim_id') or ''")"
     processed_hashes="$(parse_json_field "$response" "data['batch'].get('processed_hashes', 0)")"
     triggered="$(parse_json_field "$response" "data['results']['triggered']")"
     already_processing="$(parse_json_field "$response" "data['results']['already_processing']")"
@@ -192,6 +213,9 @@ while true; do
     fi
 
     OFFSET="$next_offset"
+    HASH_OFFSET="$next_hash_offset"
+    RECOVER_HASH="$next_recover_hash"
+    RECOVER_CLAIM_ID="$next_recover_claim_id"
     sleep "$SLEEP_SECONDS"
 done
 
