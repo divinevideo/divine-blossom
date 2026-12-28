@@ -416,6 +416,59 @@ pub struct SubtitleJob {
     pub updated_at: String,
 }
 
+/// Public HTTP response representation of a [`SubtitleJob`].
+///
+/// Omits internal dispatch credentials (`dispatch_token`) and internal webhook
+/// ordering metadata (`last_webhook_generation`) so public job endpoints never
+/// leak fields that authorize callback state transitions.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubtitleJobPublicResponse<'a> {
+    pub job_id: &'a str,
+    pub video_sha256: &'a str,
+    pub status: SubtitleJobStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_track_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cue_count: Option<u32>,
+    pub sha256: &'a str,
+    pub attempt_count: u32,
+    pub max_attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<&'a str>,
+    pub created_at: &'a str,
+    pub updated_at: &'a str,
+}
+
+impl SubtitleJob {
+    pub fn to_public_response(&self) -> SubtitleJobPublicResponse<'_> {
+        SubtitleJobPublicResponse {
+            job_id: &self.job_id,
+            video_sha256: &self.video_sha256,
+            status: self.status,
+            text_track_url: self.text_track_url.as_deref(),
+            language: self.language.as_deref(),
+            duration_ms: self.duration_ms,
+            cue_count: self.cue_count,
+            sha256: &self.sha256,
+            attempt_count: self.attempt_count,
+            max_attempts: self.max_attempts,
+            next_retry_at_unix: self.next_retry_at_unix,
+            error_code: self.error_code.as_deref(),
+            error_message: self.error_message.as_deref(),
+            created_at: &self.created_at,
+            updated_at: &self.updated_at,
+        }
+    }
+}
+
 /// Request payload for creating subtitle jobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleJobCreateRequest {
@@ -1833,5 +1886,43 @@ mod tests {
         assert!(desc.vtt.is_some());
         assert!(!meta.status.blocks_public_access());
         assert!(!meta.status.requires_private_cache());
+    }
+
+    #[test]
+    fn subtitle_job_public_response_omits_internal_dispatch_and_generation_fields() {
+        let hash = "a".repeat(64);
+        let job = SubtitleJob {
+            job_id: "sub_abc123".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: Some(format!("https://media.test/{}.vtt", hash)),
+            language: Some("en".to_string()),
+            duration_ms: Some(6000),
+            cue_count: Some(2),
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: 3,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("secret-dispatch-token".to_string()),
+            last_webhook_generation: Some(42),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:01Z".to_string(),
+        };
+
+        let kv_json = serde_json::to_value(&job).unwrap();
+        assert_eq!(kv_json["dispatch_token"], "secret-dispatch-token");
+        assert_eq!(kv_json["last_webhook_generation"], 42);
+
+        let public_json = serde_json::to_value(job.to_public_response()).unwrap();
+        assert!(public_json.get("dispatch_token").is_none());
+        assert!(public_json.get("last_webhook_generation").is_none());
+        assert_eq!(public_json["job_id"], "sub_abc123");
+        assert_eq!(public_json["video_sha256"], hash);
+        assert_eq!(public_json["sha256"], hash);
+        assert_eq!(public_json["status"], "processing");
+        assert_eq!(public_json["attempt_count"], 1);
+        assert_eq!(public_json["max_attempts"], 3);
     }
 }

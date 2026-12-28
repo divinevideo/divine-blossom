@@ -474,6 +474,7 @@ async fn deduplicate_transcript(state: Arc<crate::AppState>) -> anyhow::Result<S
             job_id: None,
             lang: None,
             dispatch_token: None,
+            verify_existing_vtt: false,
         },
     )
     .await?;
@@ -1980,6 +1981,7 @@ async fn review360_forced_selected_cache_and_backup_failures_report_terminal_sta
                 job_id: None,
                 lang: None,
                 dispatch_token: None,
+                verify_existing_vtt: false,
             }),
         )
         .await;
@@ -2298,6 +2300,7 @@ async fn backfill_handler_authorizes_force_before_storage() {
                 job_id: None,
                 lang: None,
                 dispatch_token: None,
+                verify_existing_vtt: false,
             }),
         )
         .await;

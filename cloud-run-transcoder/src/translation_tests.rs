@@ -219,6 +219,7 @@ fn transcribe_request() -> TranscodeRequest {
         job_id: None,
         lang: None,
         dispatch_token: None,
+        verify_existing_vtt: false,
     }
 }
 

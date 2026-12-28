@@ -1785,7 +1785,7 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) {
                 Some(PlaybackTranscriptAdmissionMode::ReadableVttVerification);
             update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
         },
-        || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
+        || trigger_on_demand_transcription_with_options(hash, &metadata.owner, None, None, None, true),
     );
 }
 
@@ -2654,6 +2654,14 @@ fn apply_transcript_webhook_to_subtitle_job(
     sha256: &str,
     parsed: &ParsedTranscriptStatusWebhook,
 ) -> bool {
+    // Reject cross-hash callbacks inside every CAS iteration so a webhook for
+    // media hash A can never mutate or backfill an unrelated job for hash B.
+    if !job.video_sha256.eq_ignore_ascii_case(sha256)
+        || (!job.sha256.is_empty() && !job.sha256.eq_ignore_ascii_case(sha256))
+    {
+        return false;
+    }
+
     let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
         && crate::metadata::is_non_authoritative_transcript_failure(parsed.error_code.as_deref());
 
@@ -3453,25 +3461,47 @@ where
     if let Some(claimed_job) = claimed {
         // Revalidate canonical ownership before dispatching so a concurrent
         // `force: true` replacement between initial lookup and claim never
-        // dispatches superseded job A against canonical job B.
-        if load_canonical_id()?.as_deref() != Some(claimed_job.job_id.as_str()) {
-            if let Some(token) = claimed_job.dispatch_token.as_deref() {
-                let _ = refund_superseded(&claimed_job.job_id, token);
+        // dispatches superseded job A against canonical job B, and a transient
+        // canonical-lookup error refunds the newly claimed token instead of
+        // stranding an undispatched Processing job for 900s.
+        match load_canonical_id() {
+            Ok(canonical_id) if canonical_id.as_deref() == Some(claimed_job.job_id.as_str()) => {
+                return Ok(Some((claimed_job, true)));
             }
-            return match load_mapping_state()? {
-                AuthoritativeSubtitleMapping::Present(canonical) => Ok(Some((canonical, false))),
-                _ => Err(BlossomError::ServiceUnavailable {
-                    message: "Subtitle job superseded concurrently; please retry".into(),
+            Ok(_) => {
+                if let Some(token) = claimed_job.dispatch_token.as_deref() {
+                    let _ = refund_superseded(&claimed_job.job_id, token);
+                }
+                return match load_mapping_state()? {
+                    AuthoritativeSubtitleMapping::Present(canonical) => {
+                        Ok(Some((canonical, false)))
+                    }
+                    _ => Err(BlossomError::ServiceUnavailable {
+                        message: "Subtitle job superseded concurrently; please retry".into(),
+                        retry_after: Some("1".into()),
+                    }),
+                };
+            }
+            Err(_) => {
+                if let Some(token) = claimed_job.dispatch_token.as_deref() {
+                    let _ = refund_superseded(&claimed_job.job_id, token);
+                }
+                return Err(BlossomError::ServiceUnavailable {
+                    message: "Could not verify canonical subtitle job ownership; please retry"
+                        .into(),
                     retry_after: Some("1".into()),
-                }),
-            };
+                });
+            }
         }
-        return Ok(Some((claimed_job, true)));
     }
     if let Some(observed_job) = last_observed {
         return Ok(Some((observed_job, false)));
     }
     Ok(Some((existing_job, false)))
+}
+
+fn subtitle_job_json_response(status: StatusCode, job: &SubtitleJob) -> Response {
+    json_response(status, &job.to_public_response())
 }
 
 /// POST /v1/subtitles/jobs
@@ -3533,20 +3563,21 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             if should_dispatch {
                 match trigger_claimed_subtitle_job_dispatch(&mut existing_job, &metadata.owner) {
                     Ok(_) => {
-                        let mut resp = json_response(StatusCode::OK, &existing_job);
+                        let mut resp = subtitle_job_json_response(StatusCode::OK, &existing_job);
                         add_cors_headers(&mut resp);
                         return Ok(resp);
                     }
                     Err(e @ BlossomError::ServiceUnavailable { .. }) => return Err(e),
                     Err(e) => {
-                        let mut resp = json_response(StatusCode::BAD_GATEWAY, &existing_job);
+                        let mut resp =
+                            subtitle_job_json_response(StatusCode::BAD_GATEWAY, &existing_job);
                         add_cors_headers(&mut resp);
                         resp.set_header("X-Error", format!("Dispatch failed: {}", e));
                         return Ok(resp);
                     }
                 }
             }
-            let mut resp = json_response(StatusCode::OK, &existing_job);
+            let mut resp = subtitle_job_json_response(StatusCode::OK, &existing_job);
             add_cors_headers(&mut resp);
             return Ok(resp);
         }
@@ -3561,7 +3592,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
 
     if !create_req.force && metadata.transcript_status == Some(TranscriptStatus::Complete) {
         if let Some(existing) = get_subtitle_job_by_hash_authoritative(&hash)? {
-            let mut resp = json_response(StatusCode::OK, &existing);
+            let mut resp = subtitle_job_json_response(StatusCode::OK, &existing);
             add_cors_headers(&mut resp);
             return Ok(resp);
         }
@@ -3598,7 +3629,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
                 delete_subtitle_job,
             )?;
 
-            let mut resp = json_response(StatusCode::OK, &canonical_job);
+            let mut resp = subtitle_job_json_response(StatusCode::OK, &canonical_job);
             add_cors_headers(&mut resp);
             return Ok(resp);
         }
@@ -3632,7 +3663,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             |job_id| set_subtitle_job_id_for_hash_if_absent(&hash, job_id),
             delete_subtitle_job,
         )?;
-        let mut resp = json_response(StatusCode::OK, &canonical_job);
+        let mut resp = subtitle_job_json_response(StatusCode::OK, &canonical_job);
         add_cors_headers(&mut resp);
         return Ok(resp);
     }
@@ -3719,18 +3750,18 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
             },
         ) {
             Ok((dispatched_job, true)) => {
-                let mut resp = json_response(StatusCode::ACCEPTED, &dispatched_job);
+                let mut resp = subtitle_job_json_response(StatusCode::ACCEPTED, &dispatched_job);
                 add_no_cache_headers(&mut resp);
                 add_cors_headers(&mut resp);
                 return Ok(resp);
             }
             Ok((deferred_job, false)) => {
-                let mut resp = json_response(StatusCode::OK, &deferred_job);
+                let mut resp = subtitle_job_json_response(StatusCode::OK, &deferred_job);
                 add_cors_headers(&mut resp);
                 return Ok(resp);
             }
             Err((Some(failed_job), e)) => {
-                let mut resp = json_response(StatusCode::BAD_GATEWAY, &failed_job);
+                let mut resp = subtitle_job_json_response(StatusCode::BAD_GATEWAY, &failed_job);
                 add_cors_headers(&mut resp);
                 resp.set_header("X-Error", format!("Dispatch failed: {}", e));
                 return Ok(resp);
@@ -3747,7 +3778,7 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
         delete_subtitle_job,
     )?;
     if !won_claim {
-        let mut resp = json_response(StatusCode::OK, &canonical_job);
+        let mut resp = subtitle_job_json_response(StatusCode::OK, &canonical_job);
         add_cors_headers(&mut resp);
         return Ok(resp);
     }
@@ -3756,19 +3787,19 @@ fn handle_create_subtitle_job(mut req: Request) -> Result<Response> {
     let dispatch_result = trigger_claimed_subtitle_job_dispatch(&mut job, &metadata.owner);
     match dispatch_result {
         Ok(true) => {
-            let mut resp = json_response(StatusCode::ACCEPTED, &job);
+            let mut resp = subtitle_job_json_response(StatusCode::ACCEPTED, &job);
             add_no_cache_headers(&mut resp);
             add_cors_headers(&mut resp);
             Ok(resp)
         }
         Ok(false) => {
-            let mut resp = json_response(StatusCode::OK, &job);
+            let mut resp = subtitle_job_json_response(StatusCode::OK, &job);
             add_cors_headers(&mut resp);
             Ok(resp)
         }
         Err(e @ BlossomError::ServiceUnavailable { .. }) => Err(e),
         Err(e) => {
-            let mut resp = json_response(StatusCode::BAD_GATEWAY, &job);
+            let mut resp = subtitle_job_json_response(StatusCode::BAD_GATEWAY, &job);
             add_cors_headers(&mut resp);
             resp.set_header("X-Error", format!("Dispatch failed: {}", e));
             Ok(resp)
@@ -3793,7 +3824,7 @@ fn handle_get_subtitle_job(path: &str) -> Result<Response> {
     // KV, so read-only polls can never overwrite a concurrent completion or retry.
     let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
 
-    let mut resp = json_response(StatusCode::OK, &job);
+    let mut resp = subtitle_job_json_response(StatusCode::OK, &job);
     add_cors_headers(&mut resp);
     Ok(resp)
 }
@@ -3886,7 +3917,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
         get_subtitle_job_mapping_and_state_authoritative(&hash)?,
         unix_timestamp_secs(),
     )? {
-        let mut resp = json_response(StatusCode::OK, &job);
+        let mut resp = subtitle_job_json_response(StatusCode::OK, &job);
         add_cors_headers(&mut resp);
         return Ok(resp);
     }
@@ -3925,7 +3956,7 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
             )?;
             let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
 
-            let mut resp = json_response(StatusCode::OK, &job);
+            let mut resp = subtitle_job_json_response(StatusCode::OK, &job);
             add_cors_headers(&mut resp);
             return Ok(resp);
         }
@@ -5373,13 +5404,68 @@ fn query_parameter(req: &Request, name: &str) -> Option<String> {
     None
 }
 
-/// Trigger on-demand transcript generation via Cloud Run transcoder service.
+fn build_on_demand_transcription_request_payload(
+    hash: &str,
+    owner: &str,
+    job_id: Option<&str>,
+    lang: Option<&str>,
+    dispatch_token: Option<&str>,
+    verify_existing_vtt: bool,
+    webhook_secret: Option<&str>,
+) -> Result<(serde_json::Value, Option<String>)> {
+    let needs_trusted_auth =
+        job_id.is_some() || dispatch_token.is_some() || verify_existing_vtt;
+    let auth_header = if needs_trusted_auth {
+        let secret = webhook_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BlossomError::Internal(
+                    "webhook_secret not configured for authenticated transcription dispatch".into(),
+                )
+            })?;
+        Some(format!("Bearer {}", secret))
+    } else {
+        None
+    };
+
+    let mut payload = serde_json::json!({
+        "hash": hash,
+        "owner": owner
+    });
+    if let Some(id) = job_id {
+        payload["job_id"] = serde_json::json!(id);
+    }
+    if let Some(language) = lang {
+        payload["lang"] = serde_json::json!(language);
+    }
+    if let Some(token) = dispatch_token {
+        payload["dispatch_token"] = serde_json::json!(token);
+    }
+    if verify_existing_vtt {
+        payload["verify_existing_vtt"] = serde_json::json!(true);
+    }
+    Ok((payload, auth_header))
+}
+
+/// Trigger on-demand transcript generation via the configured transcoder origin.
 fn trigger_on_demand_transcription(
     hash: &str,
     owner: &str,
     job_id: Option<&str>,
     lang: Option<&str>,
     dispatch_token: Option<&str>,
+) -> Result<()> {
+    trigger_on_demand_transcription_with_options(hash, owner, job_id, lang, dispatch_token, false)
+}
+
+fn trigger_on_demand_transcription_with_options(
+    hash: &str,
+    owner: &str,
+    job_id: Option<&str>,
+    lang: Option<&str>,
+    dispatch_token: Option<&str>,
+    verify_existing_vtt: bool,
 ) -> Result<()> {
     if crate::storage::is_local_mode() {
         eprintln!("[VTT][LOCAL] Stubbing transcription for {}", hash);
@@ -5412,24 +5498,32 @@ fn trigger_on_demand_transcription(
     let (host, backend) = transcoder_origin();
     let url = format!("https://{}/transcribe", host);
 
-    let mut payload = serde_json::json!({
-        "hash": hash,
-        "owner": owner
-    });
-    if let Some(id) = job_id {
-        payload["job_id"] = serde_json::json!(id);
-    }
-    if let Some(language) = lang {
-        payload["lang"] = serde_json::json!(language);
-    }
-    if let Some(token) = dispatch_token {
-        payload["dispatch_token"] = serde_json::json!(token);
-    }
+    let needs_trusted_auth =
+        job_id.is_some() || dispatch_token.is_some() || verify_existing_vtt;
+    let webhook_secret = if needs_trusted_auth {
+        crate::request_bindings::secret("webhook_secret")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let (payload, auth_header) = build_on_demand_transcription_request_payload(
+        hash,
+        owner,
+        job_id,
+        lang,
+        dispatch_token,
+        verify_existing_vtt,
+        webhook_secret.as_deref(),
+    )?;
     let body = payload.to_string();
 
     let mut proxy_req = Request::new(Method::POST, &url);
     proxy_req.set_header("Host", host);
     proxy_req.set_header("Content-Type", "application/json");
+    if let Some(auth) = auth_header {
+        proxy_req.set_header(header::AUTHORIZATION, auth);
+    }
     proxy_req.set_body(body);
 
     match proxy_req.send_async(backend) {
@@ -15852,6 +15946,325 @@ mod transcoder_origin_tests {
         )
         .is_none());
         assert_eq!(already_ready.status, SubtitleJobStatus::Ready);
+    }
+
+    #[test]
+    fn webhook_reconciliation_rejects_mismatched_media_hash_across_all_statuses() {
+        let job_hash = "1".repeat(64);
+        let webhook_hash = "2".repeat(64);
+        let original = SubtitleJob {
+            job_id: "sub_unrelated_target".to_string(),
+            video_sha256: job_hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            sha256: job_hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: None,
+            error_code: None,
+            error_message: None,
+            dispatch_token: Some("tok_real_owner".to_string()),
+            last_webhook_generation: Some(10),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        let payloads = [
+            ParsedTranscriptStatusWebhook {
+                sha256: webhook_hash.clone(),
+                status: TranscriptStatus::Complete,
+                job_id: Some(original.job_id.clone()),
+                dispatch_token: original.dispatch_token.clone(),
+                language: Some("en".to_string()),
+                duration_ms: Some(5000),
+                cue_count: Some(3),
+                error_code: None,
+                error_message: None,
+                retry_after_epoch_secs: None,
+                terminal: false,
+                generation: Some(99),
+                malformed_generation: false,
+            },
+            ParsedTranscriptStatusWebhook {
+                sha256: webhook_hash.clone(),
+                status: TranscriptStatus::Failed,
+                job_id: Some(original.job_id.clone()),
+                dispatch_token: original.dispatch_token.clone(),
+                language: None,
+                duration_ms: None,
+                cue_count: None,
+                error_code: Some("transcription_queue_full".to_string()),
+                error_message: Some("queue full".to_string()),
+                retry_after_epoch_secs: Some(1_800_000_005),
+                terminal: false,
+                generation: Some(99),
+                malformed_generation: false,
+            },
+            ParsedTranscriptStatusWebhook {
+                sha256: webhook_hash.clone(),
+                status: TranscriptStatus::Failed,
+                job_id: Some(original.job_id.clone()),
+                dispatch_token: original.dispatch_token.clone(),
+                language: None,
+                duration_ms: None,
+                cue_count: None,
+                error_code: Some("provider_error".to_string()),
+                error_message: Some("boom".to_string()),
+                retry_after_epoch_secs: None,
+                terminal: true,
+                generation: Some(99),
+                malformed_generation: false,
+            },
+        ];
+
+        for webhook in &payloads {
+            let mut job = original.clone();
+            let mut seen = false;
+            let result = super::apply_transcript_webhook_to_subtitle_job_cas(
+                &mut job,
+                &webhook_hash,
+                webhook,
+                &mut seen,
+            );
+            assert!(
+                result.is_none(),
+                "mismatched hash webhook {:?} must never mutate unrelated job",
+                webhook.status
+            );
+            assert_eq!(job.status, SubtitleJobStatus::Processing);
+            assert_eq!(job.dispatch_token.as_deref(), Some("tok_real_owner"));
+            assert_eq!(job.last_webhook_generation, Some(10));
+            assert_eq!(job.text_track_url, None);
+        }
+    }
+
+    #[test]
+    fn ordinary_redispatch_refunds_claim_when_canonical_revalidation_errors() {
+        let hash = "3".repeat(64);
+        let existing_job = SubtitleJob {
+            job_id: "sub_redispatch_err".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Failed,
+            text_track_url: None,
+            language: Some("en".to_string()),
+            duration_ms: None,
+            cue_count: None,
+            sha256: hash.clone(),
+            attempt_count: 1,
+            max_attempts: SUBTITLE_MAX_ATTEMPTS,
+            next_retry_at_unix: Some(1_799_999_000),
+            error_code: Some("provider_timeout".to_string()),
+            error_message: None,
+            dispatch_token: None,
+            last_webhook_generation: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+        let claimed = SubtitleJob {
+            status: SubtitleJobStatus::Processing,
+            attempt_count: 2,
+            next_retry_at_unix: None,
+            dispatch_token: Some("tok_claimed_err".to_string()),
+            ..existing_job.clone()
+        };
+
+        let refunded = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let res = super::resolve_existing_canonical_subtitle_job_for_ordinary_create_with_io(
+            || {
+                Ok(crate::metadata::AuthoritativeSubtitleMapping::Present(
+                    existing_job.clone(),
+                ))
+            },
+            |_| Ok((Some(claimed.clone()), None)),
+            || Err(crate::error::BlossomError::MetadataError("transient KV origin error".into())),
+            |job_id, token| {
+                refunded
+                    .borrow_mut()
+                    .push((job_id.to_string(), token.to_string()));
+                Ok(())
+            },
+        );
+
+        assert!(
+            matches!(res, Err(crate::error::BlossomError::ServiceUnavailable { .. })),
+            "transient canonical-lookup error must return retryable 503"
+        );
+        assert_eq!(
+            refunded.into_inner(),
+            vec![("sub_redispatch_err".to_string(), "tok_claimed_err".to_string())],
+            "transient canonical-lookup error must refund the newly claimed dispatch token"
+        );
+    }
+
+    #[test]
+    fn on_demand_transcription_dispatch_requires_auth_for_trusted_fields() {
+        let hash = "4".repeat(64);
+        // Plain upload/playback dispatch without job_id, dispatch_token, or
+        // verify_existing_vtt does not require a secret slot.
+        let (plain_payload, plain_auth) = super::build_on_demand_transcription_request_payload(
+            &hash, "owner", None, None, None, false, None,
+        )
+        .expect("plain jobless dispatch must succeed without secret");
+        assert!(plain_auth.is_none());
+        assert!(plain_payload.get("verify_existing_vtt").is_none());
+
+        // Trusted fields fail closed when webhook_secret is missing or blank.
+        for (job_id, token, verify) in [
+            (Some("sub_1"), None, false),
+            (None, Some("tok_1"), false),
+            (None, None, true),
+        ] {
+            assert!(
+                super::build_on_demand_transcription_request_payload(
+                    &hash, "owner", job_id, None, token, verify, None,
+                )
+                .is_err(),
+                "missing secret must fail closed for ({job_id:?}, {token:?}, {verify})"
+            );
+            assert!(
+                super::build_on_demand_transcription_request_payload(
+                    &hash, "owner", job_id, None, token, verify, Some("   "),
+                )
+                .is_err(),
+                "blank secret must fail closed for ({job_id:?}, {token:?}, {verify})"
+            );
+        }
+
+        // Valid secret attaches Bearer header and verify_existing_vtt flag.
+        let (verify_payload, verify_auth) = super::build_on_demand_transcription_request_payload(
+            &hash,
+            "owner",
+            None,
+            None,
+            None,
+            true,
+            Some("  shared-secret  "),
+        )
+        .expect("verify_existing_vtt with secret must succeed");
+        assert_eq!(verify_auth.as_deref(), Some("Bearer shared-secret"));
+        assert_eq!(verify_payload["verify_existing_vtt"], true);
+    }
+
+    #[test]
+    fn readable_vtt_verification_recovers_after_queue_full_without_900s_stall() {
+        let hash = "5".repeat(64);
+        let now = 1_800_000_000u64;
+        // Start with readable primary VTT whose previous backup verification
+        // failed and whose retry cooldown has now expired.
+        let mut blob = crate::blossom::BlobMetadata {
+            archive_storage: None,
+            video_encoding_allowed: true,
+            sha256: hash.clone(),
+            size: 1024,
+            mime_type: "video/mp4".to_string(),
+            uploaded: "2026-12-28T00:00:00Z".to_string(),
+            owner: "owner".to_string(),
+            status: crate::blossom::BlobStatus::Active,
+            quarantine_hold_ids: Vec::new(),
+            thumbnail: None,
+            moderation: None,
+            transcode_status: None,
+            transcode_error_code: None,
+            transcode_error_message: None,
+            transcode_last_attempt_at: None,
+            transcode_retry_after: None,
+            transcode_attempt_count: 0,
+            transcode_terminal: false,
+            transcode_generation: None,
+            dim: None,
+            transcript_status: Some(TranscriptStatus::Failed),
+            transcript_error_code: Some("cache_validation_failed".to_string()),
+            transcript_error_message: Some("backup missing".to_string()),
+            transcript_last_attempt_at: Some("2026-12-28T00:00:00Z".to_string()),
+            transcript_retry_after: Some(now - 1),
+            transcript_attempt_count: 1,
+            transcript_terminal: false,
+            transcript_generation: Some(10),
+        };
+
+        // Step 1: Readable-VTT playback CAS transitions blob -> Processing.
+        let mut blob_update = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        blob_update.now_epoch_secs = Some(now);
+        blob_update.playback_admission =
+            Some(crate::metadata::PlaybackTranscriptAdmissionMode::ReadableVttVerification);
+        let stored = std::cell::RefCell::new(serde_json::to_string(&blob).unwrap());
+        let (outcome, observed) = crate::metadata::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &blob_update,
+            &mut || Ok(Some((stored.borrow().clone(), 1))),
+            &mut |json, _, _| {
+                *stored.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, crate::metadata::StatusUpdateOutcome::Applied);
+        assert_eq!(observed.transcript_status, Some(TranscriptStatus::Processing));
+        assert!(!super::needs_readable_vtt_worker_verification(&observed, now + 1));
+
+        // Step 2: Saturated worker receives `verify_existing_vtt: true` and emits
+        // `transcription_queue_full` with 5s retry_after. Edge transitions blob
+        // back to retryable Failed with short cooldown and preserved attempt_count.
+        let qf_update = crate::metadata::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("transcription queue full".to_string()),
+            retry_after: Some(now + 5),
+            terminal: Some(false),
+            generation: Some(99),
+            now_epoch_secs: Some(now + 1),
+            ..crate::metadata::TranscriptMetadataUpdate::default()
+        };
+        let (qf_outcome, after_qf) = crate::metadata::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &qf_update,
+            &mut || Ok(Some((stored.borrow().clone(), 2))),
+            &mut |json, _, _| {
+                *stored.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(qf_outcome, crate::metadata::StatusUpdateOutcome::Applied);
+        assert_eq!(after_qf.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_qf.transcript_attempt_count, 1);
+        assert_eq!(after_qf.transcript_retry_after, Some(now + 5));
+
+        // Still fenced at now+4, eligible again at now+6 (5s, NOT 900s!).
+        assert!(!super::needs_readable_vtt_worker_verification(&after_qf, now + 4));
+        assert!(super::needs_readable_vtt_worker_verification(&after_qf, now + 6));
+
+        // Step 3: If another worker completed the backup concurrently, the
+        // non-authoritative queue_full callback never downgrades Complete.
+        blob.transcript_status = Some(TranscriptStatus::Complete);
+        let complete_stored = std::cell::RefCell::new(serde_json::to_string(&blob).unwrap());
+        let qf_update_2 = crate::metadata::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("transcription queue full".to_string()),
+            retry_after: Some(now + 5),
+            terminal: Some(false),
+            generation: Some(100),
+            now_epoch_secs: Some(now + 1),
+            ..crate::metadata::TranscriptMetadataUpdate::default()
+        };
+        let (complete_outcome, after_complete) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &qf_update_2,
+                &mut || Ok(Some((complete_stored.borrow().clone(), 3))),
+                &mut |_, _, _| panic!("Complete blob must never be downgraded by queue_full"),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            complete_outcome,
+            crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(after_complete.transcript_status, Some(TranscriptStatus::Complete));
     }
 
     #[test]
