@@ -212,7 +212,10 @@ fields = [
     str(cooling_down),
     str(results["errors"]),
 ]
-print("\t".join(fields))
+if any("|" in f or "\n" in f for f in fields):
+    print("unexpected delimiter in parsed response", file=sys.stderr)
+    raise SystemExit(1)
+print("|".join(fields))
 '
 }
 
@@ -275,7 +278,7 @@ while true; do
         exit 1
     fi
 
-    IFS=$'\t' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id processed_hashes triggered already_processing already_complete cooling_down errors <<< "$parsed"
+    IFS='|' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id processed_hashes triggered already_processing already_complete cooling_down errors <<< "$parsed"
 
     total_triggered=$((total_triggered + triggered))
     total_duplicates=$((total_duplicates + already_processing))

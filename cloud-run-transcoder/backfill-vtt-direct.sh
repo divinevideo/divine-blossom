@@ -68,7 +68,7 @@ processing = results.get("already_processing", 0)
 errors = results.get("errors", 0)
 if not is_nonneg_int(processing) or not is_nonneg_int(errors):
     raise SystemExit(1)
-print("\t".join([
+fields = [
     "True" if has_more else "False",
     "" if next_offset is None else str(next_offset),
     "0" if next_hash_offset is None else str(next_hash_offset),
@@ -78,7 +78,10 @@ print("\t".join([
     str(results["already_complete"]),
     str(processing),
     str(errors),
-]))
+]
+if any("|" in f or "\n" in f for f in fields):
+    raise SystemExit(1)
+print("|".join(fields))
 '
 }
 
@@ -148,7 +151,7 @@ while true; do
 
     consecutive_failures=0
 
-    IFS=$'\t' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id triggered complete processing errors <<< "$parsed"
+    IFS='|' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id triggered complete processing errors <<< "$parsed"
 
     total_triggered=$((total_triggered + triggered))
     total_complete=$((total_complete + complete))

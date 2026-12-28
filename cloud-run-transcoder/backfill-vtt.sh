@@ -60,7 +60,7 @@ if not isinstance(rec_hash, str) or not isinstance(rec_claim, str) or bool(rec_h
 for key in ("triggered", "already_complete", "errors"):
     if not is_nonneg_int(results.get(key)):
         raise SystemExit(1)
-print("\t".join([
+fields = [
     "True" if has_more else "False",
     "" if next_offset is None else str(next_offset),
     "0" if next_hash_offset is None else str(next_hash_offset),
@@ -69,7 +69,10 @@ print("\t".join([
     str(results["triggered"]),
     str(results["already_complete"]),
     str(results["errors"]),
-]))
+]
+if any("|" in f or "\n" in f for f in fields):
+    raise SystemExit(1)
+print("|".join(fields))
 '
 }
 
@@ -101,7 +104,7 @@ while true; do
         exit 1
     fi
 
-    IFS=$'\t' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id triggered complete errors <<< "$parsed"
+    IFS='|' read -r has_more next_offset next_hash_offset next_recover_hash next_recover_claim_id triggered complete errors <<< "$parsed"
 
     total_triggered=$((total_triggered + triggered))
     total_complete=$((total_complete + complete))

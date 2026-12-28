@@ -20915,7 +20915,7 @@ mod transcoder_origin_tests {
         .expect("4 remaining backend requests must admit candidate 15");
         assert_eq!(claim_cap, 1);
 
-        let stranded_claim_id = "bf-claim-conflict-15";
+        let stranded_claim_id = "disp_1800000200000_0_15_0000000000000015";
         let now_case_c = 1_800_000_200u64;
         let comp_conflicts_left = std::cell::Cell::new(2usize);
         let kv_state_ref = std::rc::Rc::clone(&kv_state);
@@ -21209,7 +21209,8 @@ mod transcoder_origin_tests {
         // writes and preserves `Complete`.
         let mut concurrent_complete = recovered_meta.clone();
         concurrent_complete.transcript_status = Some(TranscriptStatus::Complete);
-        concurrent_complete.transcript_generation = Some((now_case_c + 3) * 1000);
+        let post_claim_gen = ((now_case_c + 3) * 1000) * 10 + 1;
+        concurrent_complete.transcript_generation = Some(post_claim_gen);
         let complete_json = serde_json::to_string(&concurrent_complete).unwrap();
         let noop_recovery = super::admin_backfill_recover_pending_claim_with_io(|| {
             let restore = super::admin_backfill_startup_recovery_restore_update(
@@ -21234,7 +21235,7 @@ mod transcoder_origin_tests {
         match noop_recovery {
             super::AdminBackfillRecoveryOutcome::Recovered(obs) => {
                 assert_eq!(obs.transcript_status, Some(TranscriptStatus::Complete));
-                assert_eq!(obs.transcript_generation, Some((now_case_c + 3) * 1000));
+                assert_eq!(obs.transcript_generation, Some(post_claim_gen));
             }
             other => {
                 panic!("completed blob must clear recovery as Recovered, got {other:?}")
@@ -21243,12 +21244,15 @@ mod transcoder_origin_tests {
 
         // Case D: Immediate compensation AND startup recovery on an expired
         // `Processing(old-claim)` reclaimed via `reset_processing=true`:
-        // returning the stale pre-claim `Processing(old-claim)` snapshot MUST
+        // returning a stale pre-claim snapshot with a production-encoded older
+        // generation (`timestamp_ms * 10 + seq`, e.g. `18000000000000`) OR a
+        // same-second pre-claim attempt (`last_attempt_at == claim_secs`) MUST
         // preserve the recovery token across ALL three read sources (origin
         // 404 edge fallback, stale successful origin read, and persistent
-        // edge-only lag), while genuine post-claim completion clears recovery.
+        // edge-only lag).
         let mut stale_expired_processing = target_blob.clone();
         stale_expired_processing.transcript_status = Some(TranscriptStatus::Processing);
+        stale_expired_processing.transcript_generation = Some(18_000_000_000_000);
         stale_expired_processing.transcript_last_attempt_at =
             Some("2027-01-15T08:00:00Z".to_string());
         stale_expired_processing.transcript_dispatch_claim_id =
@@ -21256,7 +21260,16 @@ mod transcoder_origin_tests {
         let stale_old_proc_json = serde_json::to_string(&stale_expired_processing).unwrap();
         let stale_old_proc_fp =
             crate::metadata::PreClaimRecoveryFingerprint::from_metadata(&stale_expired_processing);
-        let new_reclaim_id = "disp_1800000200000_0_2_0000000000000002";
+
+        let mut same_second_pre_claim = target_blob.clone();
+        same_second_pre_claim.transcript_status = Some(TranscriptStatus::Failed);
+        same_second_pre_claim.transcript_generation = Some(18_000_002_001_001);
+        same_second_pre_claim.transcript_last_attempt_at =
+            Some(crate::admin_sweep::format_unix_seconds_iso(now_case_c));
+        same_second_pre_claim.transcript_dispatch_claim_id = None;
+        let same_second_pre_claim_json = serde_json::to_string(&same_second_pre_claim).unwrap();
+
+        let new_reclaim_id = "disp_1800000200500_0_2_0000000000000002";
         for source in [
             crate::metadata::RecoveryReadSource::EdgeAfterOriginNotFound,
             crate::metadata::RecoveryReadSource::Origin,
@@ -21321,30 +21334,36 @@ mod transcoder_origin_tests {
             );
 
             // Startup recovery (without pre-claim fingerprint in memory) MUST
-            // ALSO keep the recovery token when origin/edge still returns stale
-            // pre-claim `Processing(old-claim)` predating `new_reclaim_id`.
-            let startup_stale = super::admin_backfill_recover_pending_claim_with_io(|| {
-                let restore = super::admin_backfill_startup_recovery_restore_update(
-                    now_case_c + 2,
-                    new_reclaim_id.to_string(),
+            // ALSO keep the recovery token when origin/edge returns an older
+            // production-encoded generation (18000000000000) OR a same-second
+            // pre-claim attempt predating `new_reclaim_id` (1800000200500ms).
+            for (label, stale_json) in [
+                ("old production generation", &stale_old_proc_json),
+                ("same-second pre-claim attempt", &same_second_pre_claim_json),
+            ] {
+                let startup_stale = super::admin_backfill_recover_pending_claim_with_io(|| {
+                    let restore = super::admin_backfill_startup_recovery_restore_update(
+                        now_case_c + 2,
+                        new_reclaim_id.to_string(),
+                    );
+                    crate::metadata::recover_transcript_claim_with_io(
+                        TranscriptStatus::Pending,
+                        &restore,
+                        None,
+                        || Ok((source, Some((stale_json.clone(), 20)))),
+                        |_, _, _| panic!("stale snapshot must not write on startup"),
+                        |_| {},
+                    )
+                    .map_err(crate::error::BlossomError::MetadataError)
+                });
+                assert!(
+                    matches!(
+                        startup_stale,
+                        super::AdminBackfillRecoveryOutcome::StillPending
+                    ),
+                    "startup recovery reading {label} from {source:?} must stay StillPending"
                 );
-                crate::metadata::recover_transcript_claim_with_io(
-                    TranscriptStatus::Pending,
-                    &restore,
-                    None,
-                    || Ok((source, Some((stale_old_proc_json.clone(), 20)))),
-                    |_, _, _| panic!("stale old Processing snapshot must not write on startup"),
-                    |_| {},
-                )
-                .map_err(crate::error::BlossomError::MetadataError)
-            });
-            assert!(
-                matches!(
-                    startup_stale,
-                    super::AdminBackfillRecoveryOutcome::StillPending
-                ),
-                "startup recovery reading stale pre-claim Processing from {source:?} must stay StillPending"
-            );
+            }
         }
 
         // Backfill callers (admin dashboard + all backfill scripts) must carry

@@ -6133,20 +6133,26 @@ fn observed_could_be_stale_pre_claim(
     }
     if let Some(claim_ms) = expected_claim_id.and_then(dispatch_claim_timestamp_ms) {
         let claim_secs = claim_ms / 1000;
-        let has_gen_at_or_after = observed
+        // Worker and edge transcript generations encode `timestamp_ms * 10 +
+        // event_sequence` (`status_generation_from_ms`). Compare in the same
+        // units and require strictly post-claim evidence across every field so
+        // an older production generation or same-second pre-claim attempt can
+        // never masquerade as supersession.
+        let claim_gen_upper = status_generation_from_ms(claim_ms, 9);
+        let has_gen_after = observed
             .transcript_generation
-            .is_some_and(|gen| gen >= claim_ms);
-        let has_attempt_at_or_after = observed
+            .is_some_and(|gen| gen > claim_gen_upper);
+        let has_attempt_after = observed
             .transcript_last_attempt_at
             .as_deref()
             .and_then(crate::transcript_attempt_epoch_secs)
-            .is_some_and(|ts| ts >= claim_secs);
-        let has_claim_at_or_after = observed
+            .is_some_and(|ts| ts > claim_secs);
+        let has_claim_after = observed
             .transcript_dispatch_claim_id
             .as_deref()
             .and_then(dispatch_claim_timestamp_ms)
-            .is_some_and(|ms| ms >= claim_ms);
-        if !has_gen_at_or_after && !has_attempt_at_or_after && !has_claim_at_or_after {
+            .is_some_and(|ms| ms > claim_ms);
+        if !has_gen_after && !has_attempt_after && !has_claim_after {
             return true;
         }
     }

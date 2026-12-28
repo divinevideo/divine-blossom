@@ -550,6 +550,90 @@ global.fetch = async (url) => {{
         self.assertEqual(params["recover_claim_id"], RECOVER_CLAIM_ID)
         self.assertIsNone(res["cursorAfterDone"])
 
+    def test_ordinary_multipage_and_recovery_to_ordinary_transitions_across_all_shell_callers(self):
+        # Page 1: ordinary page (NO recovery fields -> empty columns must NOT collapse!)
+        # Page 2: recovery handoff (next_offset=1, next_hash_offset=4, recover_hash/claim_id set)
+        # Page 3: recovery clears back to ordinary pagination (next_offset=2, next_hash_offset=None, recover_* None)
+        # Page 4: final page (has_more=false, next_offset=None, triggered=4)
+        # Total triggered across 4 pages = 3 + 1 + 2 + 4 = 10.
+        pages = [
+            _batch_response(has_more=True, next_offset=1, next_hash_offset=None, triggered=3, errors=0),
+            _batch_response(
+                has_more=True,
+                next_offset=1,
+                next_hash_offset=4,
+                recover_hash=RECOVER_HASH,
+                recover_claim_id=RECOVER_CLAIM_ID,
+                triggered=1,
+                errors=1,
+            ),
+            _batch_response(has_more=True, next_offset=2, next_hash_offset=None, triggered=2, errors=0),
+            _batch_response(has_more=False, next_offset=None, next_hash_offset=None, triggered=4, errors=0),
+        ]
+
+        callers = [
+            (
+                "backfill-vtt.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
+                lambda url: {"ADMIN_URL": url, "ADMIN_COOKIE": "c", "DELAY": "0"},
+                "Total triggered: 10",
+            ),
+            (
+                "backfill-vtt-direct.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-direct.sh")],
+                lambda url: {"ADMIN_URL": url, "WEBHOOK_SECRET": "sec", "DELAY": "0"},
+                "Triggered: 10",
+            ),
+            (
+                "backfill-vtt-force.sh",
+                ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                lambda url: {
+                    "URL": f"{url}/admin/api/backfill-vtt",
+                    "WEBHOOK_SECRET": "sec",
+                    "RETRY_DELAY": "0",
+                },
+                "Total transcriptions triggered: 10",
+            ),
+            (
+                "backfill_missing_transcripts.sh",
+                [
+                    "bash",
+                    str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
+                    "--scope",
+                    "users",
+                    "--sleep",
+                    "0",
+                ],
+                lambda url: {"ADMIN_URL": url, "ADMIN_BEARER_TOKEN": "tok"},
+                "Triggered: 10",
+            ),
+        ]
+
+        for name, cmd, env_fn, expected_total in callers:
+            with self.subTest(caller=name), _MockBackfillServer(pages) as srv:
+                env = os.environ.copy()
+                env.update(env_fn(srv.url))
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, f"{name} failed: {proc.stdout}\n{proc.stderr}")
+                self.assertEqual(len(srv.requests), 4, f"{name} expected 4 requests")
+                # Request 2 (after ordinary page 1): offset=1, hash_offset=0, NO recovery params!
+                self.assertEqual(srv.requests[1]["params"]["offset"], "1")
+                self.assertEqual(srv.requests[1]["params"]["hash_offset"], "0")
+                self.assertNotIn("recover_hash", srv.requests[1]["params"])
+                self.assertNotIn("recover_claim_id", srv.requests[1]["params"])
+                # Request 3 (after recovery handoff page 2): offset=1, hash_offset=4, BOTH recovery params!
+                self.assertEqual(srv.requests[2]["params"]["offset"], "1")
+                self.assertEqual(srv.requests[2]["params"]["hash_offset"], "4")
+                self.assertEqual(srv.requests[2]["params"]["recover_hash"], RECOVER_HASH)
+                self.assertEqual(srv.requests[2]["params"]["recover_claim_id"], RECOVER_CLAIM_ID)
+                # Request 4 (after recovery cleared on page 3): offset=2, hash_offset=0, NO recovery params!
+                self.assertEqual(srv.requests[3]["params"]["offset"], "2")
+                self.assertEqual(srv.requests[3]["params"]["hash_offset"], "0")
+                self.assertNotIn("recover_hash", srv.requests[3]["params"])
+                self.assertNotIn("recover_claim_id", srv.requests[3]["params"])
+                # Final-page totals are exact (not shifted by collapsed empty fields).
+                self.assertIn(expected_total, proc.stdout, f"{name} stdout: {proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

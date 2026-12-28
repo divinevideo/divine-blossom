@@ -65,7 +65,7 @@ for key in ("triggered", "errors"):
 reset = results.get("reset_from_processing", 0)
 if not is_nonneg_int(reset):
     raise SystemExit(1)
-print("\t".join([
+fields = [
     "True" if has_more else "False",
     "" if next_offset is None else str(next_offset),
     "0" if next_hash_offset is None else str(next_hash_offset),
@@ -74,7 +74,10 @@ print("\t".join([
     str(results["triggered"]),
     str(results["errors"]),
     str(reset),
-]))
+]
+if any("|" in f or "\n" in f for f in fields):
+    raise SystemExit(1)
+print("|".join(fields))
 '
 }
 
@@ -129,7 +132,7 @@ while true; do
 
     CONSECUTIVE_ERRORS=0
 
-    IFS=$'\t' read -r HAS_MORE NEXT_OFFSET NEXT_HASH_OFFSET NEXT_RECOVER_HASH NEXT_RECOVER_CLAIM_ID TRIGGERED ERRORS RESET <<< "$PARSED"
+    IFS='|' read -r HAS_MORE NEXT_OFFSET NEXT_HASH_OFFSET NEXT_RECOVER_HASH NEXT_RECOVER_CLAIM_ID TRIGGERED ERRORS RESET <<< "$PARSED"
 
     TOTAL=$((TOTAL + TRIGGERED))
     echo "Batch $BATCH (offset=$OFFSET hash_offset=$HASH_OFFSET): triggered=$TRIGGERED reset=$RESET errors=$ERRORS | total=$TOTAL"
