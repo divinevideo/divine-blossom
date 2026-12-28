@@ -4980,7 +4980,15 @@ pub struct TranscriptMetadataUpdate {
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("disp_{}_{}_{}", current_generation_ms(), attempt_count, seq)
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rand_bytes);
+    format!(
+        "disp_{}_{}_{}_{}",
+        current_generation_ms(),
+        attempt_count,
+        seq,
+        hex::encode(rand_bytes)
+    )
 }
 
 pub(crate) fn is_non_authoritative_transcript_failure(error_code: Option<&str>) -> bool {
@@ -5282,6 +5290,39 @@ pub fn put_subtitle_job(job: &SubtitleJob) -> Result<()> {
         .map_err(|e| BlossomError::MetadataError(format!("Failed to store subtitle job: {}", e)))?;
 
     Ok(())
+}
+
+/// Store a brand-new subtitle job record only if its key does not already exist
+/// (`InsertMode::Add`), guaranteeing that a freshly generated candidate can
+/// never overwrite an existing job record before its mapping claim runs.
+pub fn put_subtitle_job_if_absent(job: &SubtitleJob) -> Result<()> {
+    let store = open_store()?;
+    let key = format!("{}{}", SUBTITLE_JOB_PREFIX, job.job_id);
+    let json = serde_json::to_string(job).map_err(|e| {
+        BlossomError::MetadataError(format!("Failed to serialize subtitle job: {}", e))
+    })?;
+
+    store
+        .build_insert()
+        .mode(InsertMode::Add)
+        .execute(&key, json)
+        .map_err(|e| BlossomError::MetadataError(format!("Failed to store subtitle job: {}", e)))?;
+
+    Ok(())
+}
+
+/// Delete an unpublished losing subtitle job candidate record from KV.
+/// Treats `ItemNotFound` as success.
+pub fn delete_subtitle_job(job_id: &str) -> Result<()> {
+    let store = open_store()?;
+    let key = subtitle_job_key(job_id);
+    match store.delete(&key) {
+        Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
+        Err(e) => Err(BlossomError::MetadataError(format!(
+            "Failed to delete subtitle job {}: {}",
+            job_id, e
+        ))),
+    }
 }
 
 /// Get subtitle job id by media hash

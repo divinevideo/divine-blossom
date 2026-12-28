@@ -1217,14 +1217,25 @@ async fn notify_queue_rejection_if_unclaimed(
     true
 }
 
-/// Establish that neither an active lock/cooldown nor a published VTT exists
-/// before authorizing a queue-rejection failure callback.
+/// Establish whether a queue-rejected `/transcribe` request should emit a
+/// retryable `transcription_queue_full` webhook.
 ///
 /// Order matters: every worker uploads `main.vtt` **before** deleting `.lock`.
-/// Checking the lock **first** and re-checking VTT existence **after** lock
-/// absence closes the TOCTOU window where an overlapping worker publishes VTT
-/// and releases its lock between reads. Any lookup error fails safe (`false`).
-async fn is_queue_rejection_unclaimed<LockF, LockFut, VttF, VttFut>(
+/// Checking the lock **first** ensures an active owner (or unreadable lock)
+/// suppresses the callback.
+///
+/// - For **jobless** requests (`has_tracked_job == false`), an existing
+///   `main.vtt` (or unreadable VTT stat) suppresses the callback so an already
+///   completed transcript never receives a needless jobless failure webhook.
+/// - For **tracked** subtitle jobs (`has_tracked_job == true`, e.g. a public
+///   `force: true` creation when a VTT already exists), once lock absence is
+///   confirmed we STILL emit the token-scoped `transcription_queue_full`
+///   callback so the newly tracked job is refunded and made retryable instead
+///   of stranding in `Processing` for 900s. On the edge, non-authoritative
+///   `transcription_queue_full` never downgrades a `Complete` blob or `Ready`
+///   job and only affects a `Processing` job with matching `(job_id, dispatch_token)`.
+async fn should_notify_queue_rejection<LockF, LockFut, VttF, VttFut>(
+    has_tracked_job: bool,
     check_lock_active: LockF,
     check_vtt_exists: VttF,
 ) -> bool
@@ -1238,7 +1249,24 @@ where
         Ok(false) => {}
         Ok(true) | Err(_) => return false,
     }
+    if has_tracked_job {
+        return true;
+    }
     matches!(check_vtt_exists().await, Ok(false))
+}
+
+#[cfg(test)]
+async fn is_queue_rejection_unclaimed<LockF, LockFut, VttF, VttFut>(
+    check_lock_active: LockF,
+    check_vtt_exists: VttF,
+) -> bool
+where
+    LockF: FnOnce() -> LockFut,
+    LockFut: std::future::Future<Output = Result<bool>>,
+    VttF: FnOnce() -> VttFut,
+    VttFut: std::future::Future<Output = Result<bool>>,
+{
+    should_notify_queue_rejection(false, check_lock_active, check_vtt_exists).await
 }
 
 fn spawn_queue_rejection_recovery(
@@ -1263,6 +1291,7 @@ fn spawn_queue_rejection_recovery(
     let job_id = request.job_id.clone();
     let dispatch_token = request.dispatch_token.clone();
     let lang = request.lang.clone();
+    let has_tracked_job = job_id.is_some();
     tokio::spawn(async move {
         let _notify_permit = notify_permit;
         let vtt_path = format!("{hash}/vtt/main.vtt");
@@ -1270,7 +1299,8 @@ fn spawn_queue_rejection_recovery(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let unclaimed = is_queue_rejection_unclaimed(
+        let should_notify = should_notify_queue_rejection(
+            has_tracked_job,
             || async {
                 match fetch_transcript_lock_strict(
                     &state.gcs_client,
@@ -1312,7 +1342,7 @@ fn spawn_queue_rejection_recovery(
             },
         )
         .await;
-        if unclaimed {
+        if should_notify {
             let _ = notify_queue_rejection_if_unclaimed(
                 &state.config,
                 &hash,
@@ -6088,7 +6118,7 @@ mod tests {
         is_empty_transcript_normalize_error, is_implausible_text_density, is_loop_hallucination,
         is_queue_rejection_unclaimed, is_retryable_provider_failure, next_status_generation, normalize_for_marker_scan,
         normalize_transcript_to_vtt, normalize_whisper_language_hint,
-        notify_queue_rejection_if_unclaimed, parakeet_request_url,
+        notify_queue_rejection_if_unclaimed, parakeet_request_url, should_notify_queue_rejection,
         parse_audio_analysis_output, parse_metadata_access_token, parse_provider_status,
         retry_delay_for_attempt, run_detached_transcribe, should_drop_low_signal_transcript,
         should_preserve_source_timing, status_event_generation, status_task_id,
@@ -7923,6 +7953,50 @@ mod tests {
 
         // Confirmed lock absence + confirmed VTT absence -> authorizes callback.
         assert!(is_queue_rejection_unclaimed(|| async { Ok(false) }, || async { Ok(false) }).await);
+
+        // Saturated queue + existing VTT + absent lock + newly tracked job
+        // (e.g. public force: true subtitle job when main.vtt already exists):
+        // must authorize the token-scoped queue-full callback so the newly
+        // tracked job does not strand in Processing for 900s, while still
+        // suppressing when a lock is active or unreadable.
+        let full_queue = Arc::new(tokio::sync::Semaphore::new(
+            super::MAX_DETACHED_TRANSCRIBE_JOBS,
+        ));
+        let _permits: Vec<_> = (0..super::MAX_DETACHED_TRANSCRIBE_JOBS)
+            .map(|_| full_queue.clone().try_acquire_owned().unwrap())
+            .collect();
+        let rejected = run_detached_transcribe(false, &full_queue, || async {
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        assert!(
+            matches!(rejected, Err(ref resp) if resp.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE),
+            "ordinary request must be rejected with 503 when queue is saturated"
+        );
+        assert!(
+            should_notify_queue_rejection(true, || async { Ok(false) }, || async { Ok(true) })
+                .await,
+            "tracked job with existing VTT and absent lock must emit queue-full recovery"
+        );
+        assert!(
+            !should_notify_queue_rejection(false, || async { Ok(false) }, || async { Ok(true) })
+                .await,
+            "jobless request with existing VTT must still suppress queue-full callback"
+        );
+        assert!(
+            !should_notify_queue_rejection(true, || async { Ok(true) }, || async { Ok(true) })
+                .await,
+            "active lock must still suppress queue-full callback even for tracked jobs"
+        );
+        assert!(
+            !should_notify_queue_rejection(
+                true,
+                || async { Err(anyhow::anyhow!("GCS 503")) },
+                || async { Ok(true) }
+            )
+            .await,
+            "unreadable lock must fail safe even for tracked jobs"
+        );
     }
 
     #[tokio::test]
