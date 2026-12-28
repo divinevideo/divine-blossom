@@ -2618,11 +2618,55 @@ async fn transcribe_audio_file(
         .map_err(|e| TranscribeError::Normalize(anyhow!("Provider semaphore closed: {}", e)))?;
 
     let (raw_output, used_provider) =
-        match transcribe_with_fallback(state, audio_path, language).await {
-            Ok(pair) => pair,
-            Err(e) => return Err(TranscribeError::Provider(e)),
+        if uses_openai_compatible_transcription_provider(&state.config.transcription_provider) {
+            let owned_dir = TempDir::new().map_err(|e| TranscribeError::Normalize(e.into()))?;
+            let owned_audio = owned_dir.path().join("audio.wav");
+            tokio::fs::copy(audio_path, &owned_audio)
+                .await
+                .map_err(|e| TranscribeError::Normalize(e.into()))?;
+            let state_clone = Arc::clone(state);
+            let lang_clone = language.map(str::to_string);
+            let caller_deadline = tokio::time::Instant::now()
+                + Duration::from_secs(state.config.transcription_request_timeout_secs);
+            match run_transcription_with_completion_aware_permit(
+                permit,
+                caller_deadline,
+                move || async move {
+                    let _keep_dir = owned_dir;
+                    transcribe_with_fallback_with_openai_timeout(
+                        &state_clone,
+                        &owned_audio,
+                        lang_clone.as_deref(),
+                        Duration::from_secs(TRANSCRIPT_LOCK_LEASE_SECS),
+                    )
+                    .await
+                },
+            )
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(TranscribeError::Provider(e)),
+                Err(()) => {
+                    return Err(TranscribeError::Provider(ProviderError {
+                        failure: parse_provider_status(
+                            None,
+                            None,
+                            "Transcription provider request timed out while local inference remains bounded",
+                            true,
+                        ),
+                        exhausted_retryable: false,
+                        attempts: 1,
+                    }));
+                }
+            }
+        } else {
+            let pair = match transcribe_with_fallback(state, audio_path, language).await {
+                Ok(pair) => pair,
+                Err(e) => return Err(TranscribeError::Provider(e)),
+            };
+            drop(permit);
+            pair
         };
-    drop(permit);
 
     let parsed_vtt = if used_provider == "google_stt_v2" {
         transcription_google_stt_v2::parse_response_to_parsed_vtt(
@@ -2993,7 +3037,7 @@ async fn process_transcribe(
     )
     .await;
 
-    let temp_dir = TempDir::new()?;
+    let temp_dir = Arc::new(TempDir::new()?);
     let temp_path = temp_dir.path();
 
     let input_path = temp_path.join("input_media");
@@ -3250,15 +3294,46 @@ async fn process_transcribe(
         "Calling transcription provider",
     );
 
-    let (raw_output, used_provider) = match tokio::time::timeout_at(
-        tokio::time::Instant::from_std(lock_work_deadline),
-        transcribe_with_fallback(&state, &audio_path, requested_lang.as_deref()),
+    let is_openai_compatible_primary =
+        uses_openai_compatible_transcription_provider(&state.config.transcription_provider);
+    let provider_caller_deadline = if is_openai_compatible_primary {
+        let request_deadline =
+            Instant::now() + Duration::from_secs(state.config.transcription_request_timeout_secs);
+        lock_work_deadline.min(request_deadline)
+    } else {
+        lock_work_deadline
+    };
+    let detached_openai_timeout = if is_openai_compatible_primary {
+        // Hold the socket and provider_permit open until the local Whisper
+        // sidecar finishes computing (capped by TRANSCRIPT_LOCK_LEASE_SECS) so
+        // queued jobs never overlap sidecar inference after a caller timeout.
+        Duration::from_secs(TRANSCRIPT_LOCK_LEASE_SECS)
+    } else {
+        Duration::from_secs(state.config.transcription_request_timeout_secs)
+    };
+    let state_for_provider = Arc::clone(&state);
+    let temp_dir_for_provider = Arc::clone(&temp_dir);
+    let audio_path_for_provider = audio_path.clone();
+    let lang_for_provider = requested_lang.clone();
+
+    let (raw_output, used_provider) = match run_transcription_with_completion_aware_permit(
+        provider_permit,
+        tokio::time::Instant::from_std(provider_caller_deadline),
+        move || async move {
+            let _keep_temp_dir = temp_dir_for_provider;
+            transcribe_with_fallback_with_openai_timeout(
+                &state_for_provider,
+                &audio_path_for_provider,
+                lang_for_provider.as_deref(),
+                detached_openai_timeout,
+            )
+            .await
+        },
     )
     .await
     {
         Ok(Ok(pair)) => pair,
         Err(_) => {
-            drop(provider_permit);
             if let Err(lock_error) = delete_transcript_lock(
                 &state.gcs_client,
                 &state.config.gcs_bucket,
@@ -3267,11 +3342,21 @@ async fn process_transcribe(
             .await
             {
                 warn!(
-                    "Failed to release transcript lock for {} after provider lease timeout: {}",
+                    "Failed to release transcript lock for {} after provider timeout: {}",
                     hash, lock_error
                 );
             }
-            let message = "Transcript lock work budget expired during provider inference";
+            let (error_code, message) = if Instant::now() >= lock_work_deadline {
+                (
+                    "lock_lease_expired",
+                    "Transcript lock work budget expired during provider inference",
+                )
+            } else {
+                (
+                    "provider_timeout",
+                    "Transcription provider request timed out while local inference remains bounded",
+                )
+            };
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
@@ -3283,7 +3368,7 @@ async fn process_transcribe(
                 None,
                 None,
                 Some(5),
-                Some("lock_lease_expired"),
+                Some(error_code),
                 Some(message),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
                 false,
@@ -3292,7 +3377,6 @@ async fn process_transcribe(
             return Err(anyhow!(message));
         }
         Ok(Err(e)) => {
-            drop(provider_permit);
             let error_code = e.error_code();
             if e.exhausted_retryable {
                 report_derivative_failure_to_sentry(
@@ -3358,7 +3442,6 @@ async fn process_transcribe(
             return Err(e.into());
         }
     };
-    drop(provider_permit);
 
     let mut stt_v2_timing_mode: Option<transcription_google_stt_v2::ParseTimingMode> = None;
     let parsed_vtt = if used_provider == "google_stt_v2" {
@@ -4484,13 +4567,68 @@ async fn transcribe_audio_via_openai_once(
 /// `(raw_output, used_provider_name)` so the caller can pick the right
 /// downstream parser (STT V2 needs the structured parser, others go
 /// through normalize_transcript_to_vtt).
+/// Run a transcription provider call while binding `provider_permit` to the
+/// **actual completion lifetime** of the underlying provider request rather
+/// than the caller's timeout deadline.
+///
+/// When a local Whisper sidecar (e.g. Speaches) is slow and hits either the
+/// per-request timeout or the outer lock work deadline, the caller receives a
+/// prompt timeout error while the spawned task continues holding
+/// `provider_permit` until the sidecar finishes responding. Queued jobs waiting
+/// on `provider_semaphore` therefore never overlap sidecar inference beyond
+/// `TRANSCRIPTION_MAX_IN_FLIGHT`.
+async fn run_transcription_with_completion_aware_permit<F, Fut, T>(
+    provider_permit: tokio::sync::OwnedSemaphorePermit,
+    caller_deadline: tokio::time::Instant,
+    job: F,
+) -> std::result::Result<T, ()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _permit = provider_permit;
+        let result = job().await;
+        let _ = tx.send(result);
+    });
+    match tokio::time::timeout_at(caller_deadline, rx).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
+
 async fn transcribe_with_fallback(
     state: &AppState,
     audio_path: &Path,
     language: Option<&str>,
 ) -> std::result::Result<(String, String), ProviderError> {
+    transcribe_with_fallback_with_openai_timeout(
+        state,
+        audio_path,
+        language,
+        Duration::from_secs(state.config.transcription_request_timeout_secs),
+    )
+    .await
+}
+
+async fn transcribe_with_fallback_with_openai_timeout(
+    state: &AppState,
+    audio_path: &Path,
+    language: Option<&str>,
+    openai_request_timeout: Duration,
+) -> std::result::Result<(String, String), ProviderError> {
     let primary = state.config.transcription_provider.clone();
-    match transcribe_audio_via_provider(&state.config, audio_path, language, None).await {
+    match transcribe_audio_via_provider_with_request_timeout(
+        &state.config,
+        audio_path,
+        language,
+        None,
+        openai_request_timeout,
+    )
+    .await
+    {
         Ok(output) => Ok((output, primary)),
         Err(err) => {
             let Some(fallback) = state.config.transcription_fallback_provider.as_deref() else {
@@ -4505,9 +4643,15 @@ async fn transcribe_with_fallback(
                 error = %err,
                 "Primary provider failed; attempting fallback provider",
             );
-            transcribe_audio_via_provider(&state.config, audio_path, language, Some(fallback))
-                .await
-                .map(|out| (out, fallback.to_string()))
+            transcribe_audio_via_provider_with_request_timeout(
+                &state.config,
+                audio_path,
+                language,
+                Some(fallback),
+                openai_request_timeout,
+            )
+            .await
+            .map(|out| (out, fallback.to_string()))
         }
     }
 }
@@ -8219,6 +8363,104 @@ mod tests {
             1,
             "sidecar must never see overlapping inference from timeout retry"
         );
+
+        // Two queued jobs sharing 1 permit against a mock sidecar that continues
+        // computing for 280ms AFTER Job A's 90ms caller timeout: Job A times
+        // out promptly while the completion-aware permit remains held until
+        // Job A's sidecar inference completes, so Job B waits and succeeds with
+        // peak concurrent inference == 1.
+        let queued_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let queued_addr = queued_listener.local_addr().unwrap();
+        let q_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q_in_flight_srv = Arc::clone(&q_in_flight);
+        let q_peak_srv = Arc::clone(&q_peak);
+        let queued_server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = queued_listener.accept().unwrap();
+                let cur = q_in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                q_peak_srv.fetch_max(cur, Ordering::SeqCst);
+                let in_flight_w = Arc::clone(&q_in_flight_srv);
+                handles.push(thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf);
+                    thread::sleep(Duration::from_millis(280));
+                    let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    in_flight_w.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        cfg.transcription_api_url = Some(format!("http://{queued_addr}/v1/audio/transcriptions"));
+        let shared_cfg = Arc::new(cfg);
+        let cfg_a = Arc::clone(&shared_cfg);
+        let cfg_b = Arc::clone(&shared_cfg);
+        let wav_a = wav_path.clone();
+        let wav_b = wav_path.clone();
+        let sem_a = Arc::clone(&sem);
+        let sem_b = Arc::clone(&sem);
+
+        let permit_a = sem_a.acquire_owned().await.unwrap();
+        let task_a = tokio::spawn(async move {
+            super::run_transcription_with_completion_aware_permit(
+                permit_a,
+                tokio::time::Instant::now() + Duration::from_millis(90),
+                move || async move {
+                    super::transcribe_audio_via_provider_with_request_timeout(
+                        &cfg_a,
+                        &wav_a,
+                        Some("en"),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                },
+            )
+            .await
+        });
+
+        // Start Job B immediately behind Job A waiting on the same 1-permit semaphore.
+        let task_b = tokio::spawn(async move {
+            let permit_b = sem_b.acquire_owned().await.unwrap();
+            super::run_transcription_with_completion_aware_permit(
+                permit_b,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    super::transcribe_audio_via_provider_with_request_timeout(
+                        &cfg_b,
+                        &wav_b,
+                        Some("en"),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                },
+            )
+            .await
+        });
+
+        let res_a = task_a.await.unwrap();
+        assert!(res_a.is_err(), "Job A must time out promptly at caller deadline");
+        let res_b = task_b.await.unwrap().expect("Job B must complete after Job A finishes");
+        assert!(res_b.is_ok(), "Job B must succeed once permit releases after Job A inference");
+        queued_server.join().unwrap();
+        assert_eq!(
+            q_peak.load(Ordering::SeqCst),
+            1,
+            "queued Job B must never overlap Job A's surviving local Whisper inference"
+        );
     }
 
     #[test]
@@ -8515,7 +8757,7 @@ mod tests {
                 let _ = stream.read(&mut tmp);
                 attempts_server.fetch_add(1, Ordering::SeqCst);
                 let resp = if idx == 0 {
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
                 } else {
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                 };
@@ -8523,6 +8765,7 @@ mod tests {
             }
         });
         let client = reqwest::Client::new();
+        let retry_started = Instant::now();
         let res = super::post_status_payload_with_retry_delays(
             &client,
             &cfg,
@@ -8534,9 +8777,15 @@ mod tests {
             &[Duration::from_millis(5), Duration::from_millis(5)],
         )
         .await;
+        let retry_elapsed = retry_started.elapsed();
         retry_server.join().unwrap();
         assert!(res.is_ok(), "transient 503 completion callback must succeed on retry");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            retry_elapsed >= Duration::from_millis(900),
+            "direct webhook retry must honor bounded Retry-After header, waited {:?}",
+            retry_elapsed
+        );
     }
 
     #[tokio::test]
@@ -12651,6 +12900,7 @@ async fn post_status_payload_with_retry_delays(
             request = request.header("Authorization", format!("Bearer {}", secret));
         }
 
+        let mut retry_after_wait: Option<Duration> = None;
         match request.send().await {
             Ok(response) if response.status().is_success() => {
                 info!("{} status webhook sent for {}: {}", label, hash, status);
@@ -12658,6 +12908,13 @@ async fn post_status_payload_with_retry_delays(
             }
             Ok(response) => {
                 let code = response.status();
+                retry_after_wait = parse_retry_after_header(
+                    response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                )
+                .map(|d| d.min(Duration::from_secs(10)));
                 let body = response.text().await.unwrap_or_default();
                 let retryable = is_retryable_status_webhook_http_status(code);
                 error!(
@@ -12690,7 +12947,10 @@ async fn post_status_payload_with_retry_delays(
             }
         }
 
-        tokio::time::sleep(retry_delays[attempt]).await;
+        let wait = retry_after_wait
+            .map(|ra| ra.max(retry_delays[attempt]))
+            .unwrap_or(retry_delays[attempt]);
+        tokio::time::sleep(wait).await;
     }
 
     Err(last_err.unwrap_or_else(|| anyhow!("Status webhook delivery failed")))
@@ -12705,8 +12965,14 @@ async fn post_status_payload(
     status: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    const DIRECT_WEBHOOK_RETRY_DELAYS: [Duration; 2] =
-        [Duration::from_millis(250), Duration::from_millis(1000)];
+    // Cover the edge's `Retry-After: 2` visibility-recovery window when Cloud
+    // Tasks status queue is disabled, while also honoring bounded Retry-After
+    // response headers on every retryable failure.
+    const DIRECT_WEBHOOK_RETRY_DELAYS: [Duration; 3] = [
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    ];
     post_status_payload_with_retry_delays(
         client,
         config,

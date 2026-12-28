@@ -4985,6 +4985,12 @@ pub struct TranscriptMetadataUpdate {
     /// / fenced blob, and only backfills `Complete` on genuinely idle
     /// unversioned blobs (`None` or `Pending` with `transcript_generation == None`).
     pub passive_playback_observation: bool,
+    /// When `true` on an expired-playback verification refresh (`Processing`),
+    /// revalidates inside every CAS iteration that the authoritative record is
+    /// still expired `Processing` (`>= 900s` old) so stale POPs can never
+    /// double-refresh a fresh attempt or overwrite a terminal `Failed` /
+    /// `Complete` blob.
+    pub require_expired_processing: bool,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5044,6 +5050,22 @@ fn apply_transcript_status_mutation(
     .then_some(metadata.transcript_retry_after)
     .flatten()
     .filter(|&retry_at| retry_at > now_epoch_secs);
+
+    if update.require_expired_processing {
+        let still_expired_processing = metadata.transcript_status
+            == Some(crate::blossom::TranscriptStatus::Processing)
+            && metadata
+                .transcript_last_attempt_at
+                .as_deref()
+                .and_then(crate::transcript_attempt_epoch_secs)
+                .is_some_and(|started| now_epoch_secs.saturating_sub(started) >= 900);
+        if !still_expired_processing {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
+        }
+    }
 
     if update.passive_playback_observation {
         // Passive VTT GET/HEAD reads observe only the primary/cached object
@@ -5597,22 +5619,14 @@ pub fn get_subtitle_job_id_by_hash_authoritative(hash: &str) -> Result<Option<St
 }
 
 /// Read the canonical subtitle job for `hash`, preferring KV origin when
-/// configured so a losing concurrent creator can immediately observe the
-/// winning mapping and job record even before edge propagation settles.
+/// configured and checking edge fallback on origin 404 so transient origin
+/// propagation lag never hides an edge-visible job.
 pub fn get_subtitle_job_by_hash_authoritative(hash: &str) -> Result<Option<SubtitleJob>> {
-    let Some(job_id) = get_subtitle_job_id_by_hash_authoritative(hash)? else {
-        return Ok(None);
-    };
-    let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
-    match crate::kv_origin::lookup(&job_key)? {
-        Some(Some(entry)) => {
-            let job: SubtitleJob = serde_json::from_slice(&entry.body).map_err(|e| {
-                BlossomError::MetadataError(format!("Failed to parse subtitle job: {}", e))
-            })?;
-            Ok(Some(job))
+    match get_subtitle_job_mapping_and_state_authoritative(hash)? {
+        AuthoritativeSubtitleMapping::Present(job) => Ok(Some(job)),
+        AuthoritativeSubtitleMapping::Absent | AuthoritativeSubtitleMapping::Unresolved { .. } => {
+            Ok(None)
         }
-        Some(None) => Ok(None),
-        None => get_subtitle_job(&job_id),
     }
 }
 
@@ -7345,6 +7359,133 @@ mod tests {
             );
             assert_eq!(observed.transcript_generation, Some(80));
         }
+
+        // 5. Conditional expired-playback refresh (`require_expired_processing`):
+        //    revalidates status, expiry, and terminal state inside every CAS
+        //    iteration — covering concurrent refresh, fresh origin Processing,
+        //    and terminal origin Failed.
+        let refresh_update = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:15:00Z".to_string()),
+            now_epoch_secs: Some(started_ts + 900),
+            require_expired_processing: true,
+            ..Default::default()
+        };
+
+        // 5a. Fresh origin Processing (< 900s) -> IgnoredNonAuthoritative, 0 writes.
+        let mut fresh_origin = expired_processing.clone();
+        fresh_origin.transcript_last_attempt_at = Some("2026-12-28T00:10:00Z".to_string());
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(fresh_origin)).unwrap(),
+            2u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+
+        // 5b. Terminal origin Failed -> IgnoredNonAuthoritative, 0 writes,
+        //     terminal flag and error preserved.
+        let mut terminal_origin = expired_processing.clone();
+        terminal_origin.transcript_status = Some(TranscriptStatus::Failed);
+        terminal_origin.transcript_terminal = true;
+        terminal_origin.transcript_error_code = Some("audio_untranscribable".to_string());
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(terminal_origin)).unwrap(),
+            3u64,
+        ))]
+        .into_iter();
+        let mut writes = 0usize;
+        let (outcome, observed) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, _, _| {
+                writes += 1;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(observed.transcript_status, Some(TranscriptStatus::Failed));
+        assert!(observed.transcript_terminal);
+
+        // 5c. Concurrent refresh: attempt 1 sees expired Processing (gen 1) and
+        //     hits 412 conflict; CAS reload sees another POP's refreshed
+        //     Processing (gen 2, < 900s) -> aborts with IgnoredNonAuthoritative!
+        let mut refreshed_by_peer = expired_processing.clone();
+        refreshed_by_peer.transcript_last_attempt_at = Some("2026-12-28T00:15:00Z".to_string());
+        let mut reads = vec![
+            Some((
+                serde_json::to_string(&Some(expired_processing.clone())).unwrap(),
+                1u64,
+            )),
+            Some((
+                serde_json::to_string(&Some(refreshed_by_peer)).unwrap(),
+                2u64,
+            )),
+        ]
+        .into_iter();
+        let mut write_attempts = 0usize;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |_, gen, _| {
+                write_attempts += 1;
+                Ok(gen != Some(1)) // Conflict on gen 1!
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(write_attempts, 1);
+        assert!(matches!(
+            outcome,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+
+        // 5d. Still expired at origin -> Applied (1 write), refreshes last_attempt_at.
+        let mut reads = vec![Some((
+            serde_json::to_string(&Some(expired_processing)).unwrap(),
+            1u64,
+        ))]
+        .into_iter();
+        let mut committed: Option<crate::blossom::BlobMetadata> = None;
+        let (outcome, _) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &refresh_update,
+            &mut || Ok(reads.next().flatten()),
+            &mut |json, _, _| {
+                committed =
+                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, StatusUpdateOutcome::Applied);
+        assert_eq!(
+            committed.unwrap().transcript_last_attempt_at.as_deref(),
+            Some("2026-12-28T00:15:00Z")
+        );
     }
 
     // Run the production status transaction against a real generation-fenced

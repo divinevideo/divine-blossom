@@ -1772,7 +1772,7 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) {
             use crate::metadata::update_transcript_status_with_observed;
             let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
             blob_update.now_epoch_secs = Some(now);
-            blob_update.preserve_completed_status = true;
+            blob_update.require_expired_processing = true;
             update_transcript_status_with_observed(hash, TranscriptStatus::Processing, blob_update)
         },
         || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
@@ -3707,6 +3707,44 @@ fn handle_get_subtitle_job(path: &str) -> Result<Response> {
     Ok(resp)
 }
 
+/// Interpret the authoritative mapping state for `GET /v1/subtitles/by-hash`:
+/// returns `Ok(Some(job))` when live (reconciling stale processing in memory),
+/// `Err(503)` when a mapping exists but the job record is still propagating,
+/// and `Ok(None)` only for a genuinely absent mapping.
+fn resolve_by_hash_subtitle_poll_state(
+    mapping: AuthoritativeSubtitleMapping,
+    now_epoch_secs: u64,
+) -> Result<Option<SubtitleJob>> {
+    match mapping {
+        AuthoritativeSubtitleMapping::Present(mut job) => {
+            let _ = reconcile_stale_processing_subtitle_job(&mut job, now_epoch_secs);
+            Ok(Some(job))
+        }
+        AuthoritativeSubtitleMapping::Unresolved { .. } => Err(BlossomError::ServiceUnavailable {
+            message: "Subtitle job temporarily unavailable; please retry".into(),
+            retry_after: Some("1".into()),
+        }),
+        AuthoritativeSubtitleMapping::Absent => Ok(None),
+    }
+}
+
+/// Interpret the CAS outcome for a resolved subtitle job ID during webhook
+/// delivery (whether the ID came from `parsed.job_id` OR from an authoritative
+/// hash mapping). `NotFound` returns retryable 503 so bounded webhook retry +
+/// duplicate-terminal reconciliation finish updating the job once visible.
+fn resolve_webhook_subtitle_job_cas_outcome(
+    cas_outcome: SubtitleJobCasOutcome<String>,
+) -> Result<Option<String>> {
+    match cas_outcome {
+        SubtitleJobCasOutcome::Updated(updated_job_id) => Ok(Some(updated_job_id)),
+        SubtitleJobCasOutcome::Unchanged => Ok(None),
+        SubtitleJobCasOutcome::NotFound => Err(BlossomError::ServiceUnavailable {
+            message: "Tracked subtitle job temporarily unavailable; retry webhook".into(),
+            retry_after: Some("2".into()),
+        }),
+    }
+}
+
 /// GET /v1/subtitles/by-hash/{sha256}
 fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
     let hash = path
@@ -3753,10 +3791,10 @@ fn handle_get_subtitle_by_hash(req: Request, path: &str) -> Result<Response> {
         }
     }
 
-    if let Some(mut job) = get_subtitle_job_by_hash_authoritative(&hash)? {
-        // Surface stale Processing as retryable Failed in memory without writing
-        // to KV, matching GET /v1/subtitles/jobs/{job_id}.
-        let _ = reconcile_stale_processing_subtitle_job(&mut job, unix_timestamp_secs());
+    if let Some(job) = resolve_by_hash_subtitle_poll_state(
+        get_subtitle_job_mapping_and_state_authoritative(&hash)?,
+        unix_timestamp_secs(),
+    )? {
         let mut resp = json_response(StatusCode::OK, &job);
         add_cors_headers(&mut resp);
         return Ok(resp);
@@ -9689,33 +9727,17 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
                         )
                     },
                 )?;
-                match cas_outcome {
-                    SubtitleJobCasOutcome::Updated(updated_job_id) => {
-                        let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
-                            && crate::metadata::is_non_authoritative_transcript_failure(
-                                parsed.error_code.as_deref(),
-                            );
-                        if !is_non_authoritative {
-                            // Add-only backfill so delayed callbacks for a superseded
-                            // job_id never overwrite a newer hash-to-job mapping.
-                            let _ =
-                                set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
-                        }
-                    }
-                    SubtitleJobCasOutcome::Unchanged => {}
-                    SubtitleJobCasOutcome::NotFound => {
-                        if parsed.job_id.is_some() {
-                            // Tracked webhook arrived before the newly created
-                            // subtitle job record became visible on origin/edge:
-                            // return retryable 503 so bounded webhook retry +
-                            // duplicate-terminal reconciliation finish the job
-                            // update instead of acknowledging 200 and stranding it.
-                            return Err(BlossomError::ServiceUnavailable {
-                                message: "Tracked subtitle job temporarily unavailable; retry webhook"
-                                    .into(),
-                                retry_after: Some("2".into()),
-                            });
-                        }
+                if let Some(updated_job_id) =
+                    resolve_webhook_subtitle_job_cas_outcome(cas_outcome)?
+                {
+                    let is_non_authoritative = matches!(parsed.status, TranscriptStatus::Failed)
+                        && crate::metadata::is_non_authoritative_transcript_failure(
+                            parsed.error_code.as_deref(),
+                        );
+                    if !is_non_authoritative {
+                        // Add-only backfill so delayed callbacks for a superseded
+                        // job_id never overwrite a newer hash-to-job mapping.
+                        let _ = set_subtitle_job_id_for_hash_if_absent(sha256, &updated_job_id)?;
                     }
                 }
             }
@@ -15377,6 +15399,102 @@ mod transcoder_origin_tests {
         );
         assert_eq!(rec_already_complete, super::ReadableVttReconciliation::Noop);
         assert_eq!(worker_verify_calls_2, 0);
+
+        // Finding 3 (jobless completion resolving an authoritative hash mapping
+        // whose job record is temporarily invisible): resolve_webhook_subtitle_job_cas_outcome
+        // returns retryable 503 (Retry-After: 2) for NotFound regardless of
+        // whether the ID came from parsed.job_id or the hash mapping, and
+        // duplicate-generation redelivery reconciles the job to Ready once visible.
+        let jobless_complete_405 = ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Complete,
+            job_id: None, // Jobless eager worker completion!
+            dispatch_token: None,
+            language: Some("en".to_string()),
+            duration_ms: Some(6000),
+            cue_count: Some(2),
+            retry_after_epoch_secs: None,
+            error_code: None,
+            error_message: None,
+            terminal: false,
+            generation: Some(405),
+            malformed_generation: false,
+        };
+        let mut seen_j1 = false;
+        let j1_cas = crate::metadata::update_subtitle_job_with_io_status(
+            |j| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    j,
+                    &hash,
+                    &jobless_complete_405,
+                    &mut seen_j1,
+                )
+            },
+            &mut || Ok(None), // Mapping visible, job temporarily invisible!
+            &mut |_, _, _| Ok(true),
+        )
+        .unwrap();
+        let j1_err = super::resolve_webhook_subtitle_job_cas_outcome(j1_cas)
+            .expect_err("resolved mapping with temporarily invisible job must return retryable 503");
+        assert!(matches!(j1_err, crate::error::BlossomError::ServiceUnavailable { .. }));
+
+        // Redelivery after job visibility catches up: blob DuplicateGeneration
+        // authorizes reconciliation and job transitions cleanly to Ready!
+        let mut committed_j2: Option<SubtitleJob> = None;
+        let mut seen_j2 = false;
+        let mut j2_reads = vec![Some((serde_json::to_string(&lagging_job).unwrap(), 1u64))]
+            .into_iter();
+        let j2_cas = crate::metadata::update_subtitle_job_with_io_status(
+            |j| {
+                super::apply_transcript_webhook_to_subtitle_job_cas(
+                    j,
+                    &hash,
+                    &jobless_complete_405,
+                    &mut seen_j2,
+                )
+            },
+            &mut || Ok(j2_reads.next().flatten()),
+            &mut |json, _, _| {
+                committed_j2 = Some(serde_json::from_str(&json).unwrap());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_webhook_subtitle_job_cas_outcome(j2_cas).unwrap(),
+            Some("sub_lagging_vis".to_string())
+        );
+        assert_eq!(committed_j2.unwrap().status, SubtitleJobStatus::Ready);
+
+        // Finding 5 (by-hash polling mapping-state resolver): Unresolved returns
+        // retryable 503 (never false 404), Present returns the job, Absent returns None.
+        let poll_unresolved = super::resolve_by_hash_subtitle_poll_state(
+            crate::metadata::AuthoritativeSubtitleMapping::Unresolved {
+                job_id: "sub_propagating".to_string(),
+            },
+            started_epoch + 10,
+        )
+        .expect_err("unresolved mapping must return retryable 503 instead of 404");
+        assert!(matches!(
+            poll_unresolved,
+            crate::error::BlossomError::ServiceUnavailable { .. }
+        ));
+        assert!(super::resolve_by_hash_subtitle_poll_state(
+            crate::metadata::AuthoritativeSubtitleMapping::Absent,
+            started_epoch + 10,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            super::resolve_by_hash_subtitle_poll_state(
+                crate::metadata::AuthoritativeSubtitleMapping::Present(origin_job.clone()),
+                started_epoch + 10,
+            )
+            .unwrap()
+            .unwrap()
+            .job_id,
+            "sub_origin_existing"
+        );
 
         // 2. Tracked `transcription_queue_full` arriving when blob is ALREADY
         //    Complete: blob stays Complete (IgnoredNonAuthoritative), stranded
