@@ -3252,8 +3252,20 @@ fn completed_transcript_backfill_generation(
 fn should_purge_transcript_caches_for_webhook(
     outcome: StatusUpdateOutcome,
     status: TranscriptStatus,
+    error_code: Option<&str>,
     duplicate_terminal_reconcile: bool,
 ) -> bool {
+    if matches!(status, TranscriptStatus::Failed)
+        && matches!(
+            error_code,
+            Some("transcription_queue_full") | Some("already_processing") | Some("lock_failed")
+        )
+    {
+        // Known pre-publication capacity and lock-contention failures never
+        // mutate storage objects; skipping content and hash-prefix CDN purges
+        // avoids amplifying origin traffic during sustained saturation.
+        return false;
+    }
     (outcome == StatusUpdateOutcome::Applied
         && matches!(status, TranscriptStatus::Complete | TranscriptStatus::Failed))
         || (duplicate_terminal_reconcile && status == TranscriptStatus::Complete)
@@ -10485,6 +10497,7 @@ fn handle_transcript_status(mut req: Request) -> Result<Response> {
             if should_purge_transcript_caches_for_webhook(
                 outcome,
                 parsed.status,
+                parsed.error_code.as_deref(),
                 duplicate_terminal_reconcile,
             ) {
                 purge_transcript_content_cache(sha256);
@@ -14833,16 +14846,19 @@ mod transcoder_origin_tests {
         assert!(super::should_purge_transcript_caches_for_webhook(
             dup_outcome,
             TranscriptStatus::Complete,
+            None,
             true,
         ));
         assert!(!super::should_purge_transcript_caches_for_webhook(
             dup_outcome,
             TranscriptStatus::Complete,
+            None,
             false,
         ));
         assert!(super::should_purge_transcript_caches_for_webhook(
             crate::metadata::StatusUpdateOutcome::Applied,
             TranscriptStatus::Complete,
+            None,
             false,
         ));
         // Stale Complete (gen 100) and duplicate Failed (gen 101) against a Complete
@@ -16879,6 +16895,7 @@ mod transcoder_origin_tests {
         blob_update.now_epoch_secs = Some(now);
         blob_update.playback_admission =
             Some(crate::metadata::PlaybackTranscriptAdmissionMode::ReadableVttVerification);
+        blob_update.dispatch_claim_id = Some("playback-claim-1".to_string());
         let stored = std::cell::RefCell::new(serde_json::to_string(&blob).unwrap());
         let (outcome, observed) = crate::metadata::update_transcript_status_with_io_and_observed(
             TranscriptStatus::Processing,
@@ -17898,6 +17915,235 @@ mod transcoder_origin_tests {
             ),
             Err(crate::error::BlossomError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn concurrent_lock_failed_preserves_fresh_worker_processing_and_reconciles_tracked_job() {
+        use crate::blossom::{BlobMetadata, BlobStatus, SubtitleJob, SubtitleJobStatus, TranscriptStatus};
+        use crate::metadata::{StatusUpdateOutcome, TranscriptMetadataUpdate};
+
+        let hash = "d".repeat(64);
+        let now_ts = super::current_timestamp();
+        let now_secs = super::transcript_attempt_epoch_secs(&now_ts).unwrap();
+
+        // 1. Worker A owns the lock and has published fresh worker-owned
+        //    Processing metadata (generation = 1001, dispatch_claim_id = None).
+        let worker_blob = BlobMetadata {
+            archive_storage: None,
+            video_encoding_allowed: true,
+            sha256: hash.clone(),
+            size: 4096,
+            mime_type: "video/mp4".to_string(),
+            uploaded: "2026-01-01T00:00:00Z".to_string(),
+            owner: "owner_pk".to_string(),
+            status: BlobStatus::Active,
+            quarantine_hold_ids: Vec::new(),
+            thumbnail: None,
+            moderation: None,
+            transcode_status: None,
+            transcode_error_code: None,
+            transcode_error_message: None,
+            transcode_last_attempt_at: None,
+            transcode_retry_after: None,
+            transcode_attempt_count: 0,
+            transcode_terminal: false,
+            transcode_generation: None,
+            dim: None,
+            transcript_status: Some(TranscriptStatus::Processing),
+            transcript_error_code: None,
+            transcript_error_message: None,
+            transcript_last_attempt_at: Some(now_ts.clone()),
+            transcript_retry_after: None,
+            transcript_attempt_count: 0,
+            transcript_terminal: false,
+            transcript_generation: Some(1001),
+            transcript_dispatch_claim_id: None,
+        };
+        let stored_blob = std::cell::RefCell::new(serde_json::to_string(&worker_blob).unwrap());
+
+        // 2. Concurrent tracked request B admits with preserve_active_processing
+        //    (leaving Worker A's blob untouched).
+        let mut admit_b = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        admit_b.now_epoch_secs = Some(now_secs + 1);
+        admit_b.preserve_active_processing = true;
+        admit_b.dispatch_claim_id = Some("claim-b".to_string());
+        let (admit_outcome, after_admit) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &admit_b,
+                &mut || Ok(Some((stored_blob.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *stored_blob.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(admit_outcome, StatusUpdateOutcome::Applied);
+        assert_eq!(after_admit.transcript_dispatch_claim_id, None);
+        assert_eq!(after_admit.transcript_generation, Some(1001));
+
+        // 3. Request B loses conditional lock creation + transient GCS read and
+        //    emits `lock_failed` with a newer pre-lock generation (1052).
+        let lock_failed_update = TranscriptMetadataUpdate {
+            error_code: Some("lock_failed".to_string()),
+            error_message: Some("transient GCS lock read failure".to_string()),
+            last_attempt_at: Some(now_ts.clone()),
+            retry_after: Some(now_secs + 6),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(1052),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now_secs + 1),
+            ..TranscriptMetadataUpdate::default()
+        };
+        let (lf_outcome, after_lf) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &lock_failed_update,
+                &mut || Ok(Some((stored_blob.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *stored_blob.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(lf_outcome, StatusUpdateOutcome::IgnoredNonAuthoritative { .. }),
+            "non-owner lock_failed must preserve fresh worker-owned Processing, got {:?}",
+            lf_outcome
+        );
+        assert_eq!(after_lf.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(after_lf.transcript_generation, Some(1001));
+        assert_eq!(after_lf.transcript_last_attempt_at.as_deref(), Some(now_ts.as_str()));
+        assert!(!super::needs_readable_vtt_worker_verification_with_mode(
+            &after_lf,
+            now_secs + 1,
+            true,
+        ));
+
+        // 4. Tracked job B STILL reconciles through the preserved-blob refund path.
+        let parsed_lock_failed = super::ParsedTranscriptStatusWebhook {
+            sha256: hash.clone(),
+            status: TranscriptStatus::Failed,
+            job_id: Some("sub_job_b".to_string()),
+            dispatch_token: Some("tok-b".to_string()),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            error_code: Some("lock_failed".to_string()),
+            error_message: Some("transient GCS lock read failure".to_string()),
+            retry_after_epoch_secs: Some(now_secs + 6),
+            terminal: false,
+            generation: Some(1052),
+            malformed_generation: false,
+        };
+        assert!(super::should_reconcile_tracked_non_authoritative_on_preserved_blob(
+            lf_outcome,
+            &parsed_lock_failed,
+        ));
+        let mut job_b = SubtitleJob {
+            job_id: "sub_job_b".to_string(),
+            video_sha256: hash.clone(),
+            status: SubtitleJobStatus::Processing,
+            text_track_url: None,
+            sha256: hash.clone(),
+            language: None,
+            duration_ms: None,
+            cue_count: None,
+            error_code: None,
+            error_message: None,
+            attempt_count: 1,
+            max_attempts: 3,
+            next_retry_at_unix: None,
+            dispatch_token: Some("tok-b".to_string()),
+            last_webhook_generation: None,
+            created_at: now_ts.clone(),
+            updated_at: now_ts.clone(),
+        };
+        let mut seen = false;
+        let reconciled = super::apply_transcript_webhook_to_subtitle_job_cas(
+            &mut job_b,
+            &hash,
+            &parsed_lock_failed,
+            &mut seen,
+        );
+        assert!(reconciled.is_some());
+        assert_eq!(job_b.status, SubtitleJobStatus::Failed);
+        assert_eq!(job_b.attempt_count, 0, "non-authoritative lock_failed must refund attempt");
+        assert_eq!(job_b.next_retry_at_unix, Some(now_secs + 6));
+
+        // 5. Worker A's eventual Complete (gen 1002 > 1001, < 1052) still applies cleanly.
+        let complete_a = TranscriptMetadataUpdate {
+            last_attempt_at: Some(now_ts.clone()),
+            generation: Some(1002),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now_secs + 10),
+            ..TranscriptMetadataUpdate::default()
+        };
+        let (done_outcome, after_done) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Complete,
+                &complete_a,
+                &mut || Ok(Some((stored_blob.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *stored_blob.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_outcome, StatusUpdateOutcome::Applied);
+        assert_eq!(after_done.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(after_done.transcript_generation, Some(1002));
+    }
+
+    #[test]
+    fn pre_publication_capacity_and_lock_failures_do_not_purge_cdn_caches() {
+        use crate::blossom::TranscriptStatus;
+        use crate::metadata::StatusUpdateOutcome;
+
+        for pre_pub_code in ["transcription_queue_full", "already_processing", "lock_failed"] {
+            assert!(
+                !super::should_purge_transcript_caches_for_webhook(
+                    StatusUpdateOutcome::Applied,
+                    TranscriptStatus::Failed,
+                    Some(pre_pub_code),
+                    false,
+                ),
+                "pre-publication failure {pre_pub_code} must not trigger CDN content/hash purges"
+            );
+        }
+
+        // Completions and failures where publication/lease work may have
+        // occurred still invalidate caches.
+        assert!(super::should_purge_transcript_caches_for_webhook(
+            StatusUpdateOutcome::Applied,
+            TranscriptStatus::Complete,
+            None,
+            false,
+        ));
+        assert!(super::should_purge_transcript_caches_for_webhook(
+            StatusUpdateOutcome::DuplicateGeneration {
+                incoming: Some(5),
+                stored: Some(5),
+            },
+            TranscriptStatus::Complete,
+            None,
+            true,
+        ));
+        for post_lock_code in [Some("lock_lease_expired"), Some("provider_failed"), None] {
+            assert!(
+                super::should_purge_transcript_caches_for_webhook(
+                    StatusUpdateOutcome::Applied,
+                    TranscriptStatus::Failed,
+                    post_lock_code,
+                    false,
+                ),
+                "post-lock failure {post_lock_code:?} should still invalidate caches"
+            );
+        }
     }
 
     #[test]

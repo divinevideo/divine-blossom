@@ -1213,6 +1213,10 @@ where
     }
 }
 
+fn detached_min_provider_budget() -> Duration {
+    Duration::from_secs(TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS)
+}
+
 fn ensure_min_work_budget_for_provider(
     work_deadline: Instant,
     min_budget: Duration,
@@ -1230,6 +1234,28 @@ fn ensure_min_work_budget_for_provider(
         ));
     }
     Ok(remaining)
+}
+
+fn remaining_budget_for_dispatch(
+    deadline: Option<Instant>,
+    min_dispatch_budget: Duration,
+    stage: &str,
+) -> std::result::Result<Option<Duration>, ProviderFailure> {
+    match deadline {
+        Some(d) => match d.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() && rem >= min_dispatch_budget => Ok(Some(rem)),
+            _ => Err(parse_provider_status(
+                None,
+                None,
+                &format!(
+                    "Transcription work budget below minimum required ({}ms) {stage}",
+                    min_dispatch_budget.as_millis()
+                ),
+                false,
+            )),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Hard per-operation timeout bounding GCS transcript lock metadata reads,
@@ -3688,12 +3714,7 @@ async fn process_transcribe(
         in_flight, provider_wait_ms, "Acquired transcription provider permit"
     );
 
-    let min_provider_budget = Duration::from_secs(
-        state
-            .config
-            .transcription_request_timeout_secs
-            .min(TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS),
-    );
+    let min_provider_budget = detached_min_provider_budget();
     if let Err(error) = ensure_min_work_budget_for_provider(lock_work_deadline, min_provider_budget)
     {
         drop(provider_permit);
@@ -3769,11 +3790,12 @@ async fn process_transcribe(
         Some(tokio::time::Instant::from_std(lock_work_deadline)),
         move || async move {
             let _keep_temp_dir = temp_dir_for_provider;
-            transcribe_with_fallback_with_deadline(
+            transcribe_with_fallback_with_deadline_and_min_budget(
                 &state_for_provider,
                 &audio_path_for_provider,
                 lang_for_provider.as_deref(),
                 Some(lock_work_deadline),
+                min_provider_budget,
             )
             .await
         },
@@ -5025,6 +5047,25 @@ async fn transcribe_audio_via_provider_once_with_timeout(
     provider_override: Option<&str>,
     request_timeout: Option<Duration>,
 ) -> std::result::Result<String, ProviderFailure> {
+    transcribe_audio_via_provider_once_with_timeout_and_min_budget(
+        config,
+        audio_path,
+        language,
+        provider_override,
+        request_timeout,
+        Duration::ZERO,
+    )
+    .await
+}
+
+async fn transcribe_audio_via_provider_once_with_timeout_and_min_budget(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    provider_override: Option<&str>,
+    request_timeout: Option<Duration>,
+    min_dispatch_budget: Duration,
+) -> std::result::Result<String, ProviderFailure> {
     let provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     match provider {
         "gemini" => {
@@ -5081,12 +5122,13 @@ async fn transcribe_audio_via_provider_once_with_timeout(
     }
 
     // --- OpenAI / local Whisper path ---
-    transcribe_audio_via_openai_once(
+    transcribe_audio_via_openai_once_with_min_budget(
         config,
         audio_path,
         language,
         provider == "local",
         request_timeout,
+        min_dispatch_budget,
     )
     .await
 }
@@ -5107,12 +5149,32 @@ async fn transcribe_audio_via_provider_once(
     .await
 }
 
+#[cfg(test)]
 async fn transcribe_audio_via_openai_once(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
     local: bool,
     request_timeout: Option<Duration>,
+) -> std::result::Result<String, ProviderFailure> {
+    transcribe_audio_via_openai_once_with_min_budget(
+        config,
+        audio_path,
+        language,
+        local,
+        request_timeout,
+        Duration::ZERO,
+    )
+    .await
+}
+
+async fn transcribe_audio_via_openai_once_with_min_budget(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    local: bool,
+    request_timeout: Option<Duration>,
+    min_dispatch_budget: Duration,
 ) -> std::result::Result<String, ProviderFailure> {
     let attempt_deadline = request_timeout.map(|d| Instant::now() + d);
     let inner = async move {
@@ -5135,21 +5197,13 @@ async fn transcribe_audio_via_openai_once(
             )
         })?;
         // Recalculate remaining time AFTER filesystem preparation so a delayed
-        // audio read can never start an HTTP request past the hard deadline.
-        let remaining_http_timeout = match attempt_deadline {
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(rem) if !rem.is_zero() => Some(rem),
-                _ => {
-                    return Err(parse_provider_status(
-                        None,
-                        None,
-                        "Transcription deadline expired during audio preparation",
-                        true,
-                    ));
-                }
-            },
-            None => None,
-        };
+        // audio read can never start an HTTP request past the hard deadline or
+        // below the detached worker's minimum remaining work budget.
+        let remaining_http_timeout = remaining_budget_for_dispatch(
+            attempt_deadline,
+            min_dispatch_budget,
+            "after audio preparation",
+        )?;
         let filename = audio_path
             .file_name()
             .and_then(|f| f.to_str())
@@ -5362,29 +5416,48 @@ async fn transcribe_with_fallback_with_deadline(
     language: Option<&str>,
     deadline: Option<Instant>,
 ) -> std::result::Result<(String, String), ProviderError> {
-    if deadline.is_some_and(|d| Instant::now() >= d) {
+    transcribe_with_fallback_with_deadline_and_min_budget(
+        state,
+        audio_path,
+        language,
+        deadline,
+        Duration::ZERO,
+    )
+    .await
+}
+
+async fn transcribe_with_fallback_with_deadline_and_min_budget(
+    state: &AppState,
+    audio_path: &Path,
+    language: Option<&str>,
+    deadline: Option<Instant>,
+    min_dispatch_budget: Duration,
+) -> std::result::Result<(String, String), ProviderError> {
+    if let Err(failure) =
+        remaining_budget_for_dispatch(deadline, min_dispatch_budget, "before primary dispatch")
+    {
         return Err(ProviderError {
-            failure: parse_provider_status(
-                None,
-                None,
-                "Transcription provider deadline expired before dispatch",
-                true,
-            ),
+            failure,
             exhausted_retryable: false,
             attempts: 0,
         });
     }
     let primary = state.config.transcription_provider.clone();
     let cfg = &state.config;
-    let primary_call =
-        transcribe_audio_via_provider_with_deadline(cfg, audio_path, language, None, deadline);
-    let shadow_limit = match deadline {
-        Some(d) => d
-            .checked_duration_since(Instant::now())
-            .filter(|rem| !rem.is_zero())
-            .map(|rem| rem.min(Duration::from_secs(5))),
-        None => Some(Duration::from_secs(5)),
-    };
+    let primary_call = transcribe_audio_via_provider_with_deadline_and_min_budget(
+        cfg,
+        audio_path,
+        language,
+        None,
+        deadline,
+        min_dispatch_budget,
+    );
+    let shadow_limit = remaining_budget_for_dispatch(deadline, min_dispatch_budget, "before shadow")
+        .ok()
+        .map(|rem| {
+            rem.map(|r| r.min(Duration::from_secs(5)))
+                .unwrap_or(Duration::from_secs(5))
+        });
     let result = if cfg.local_asr_shadow
         && primary != "local"
         && cfg.transcription_fallback_provider.as_deref() != Some("local")
@@ -5434,7 +5507,13 @@ async fn transcribe_with_fallback_with_deadline(
             if !state.config.transcription_fallback_on_provider_error || primary == fallback {
                 return Err(err);
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if remaining_budget_for_dispatch(
+                deadline,
+                min_dispatch_budget,
+                "before fallback dispatch",
+            )
+            .is_err()
+            {
                 return Err(err);
             }
             if fallback == "gemini" {
@@ -5461,12 +5540,13 @@ async fn transcribe_with_fallback_with_deadline(
                 error = %err,
                 "Primary provider failed; attempting fallback provider",
             );
-            transcribe_audio_via_provider_with_deadline(
+            transcribe_audio_via_provider_with_deadline_and_min_budget(
                 &state.config,
                 audio_path,
                 language,
                 Some(fallback),
                 deadline,
+                min_dispatch_budget,
             )
             .await
             .map(|out| (out, fallback.to_string()))
@@ -5503,35 +5583,51 @@ async fn transcribe_audio_via_provider_with_deadline(
     provider_override: Option<&str>,
     deadline: Option<Instant>,
 ) -> std::result::Result<String, ProviderError> {
+    transcribe_audio_via_provider_with_deadline_and_min_budget(
+        config,
+        audio_path,
+        language,
+        provider_override,
+        deadline,
+        Duration::ZERO,
+    )
+    .await
+}
+
+async fn transcribe_audio_via_provider_with_deadline_and_min_budget(
+    config: &Config,
+    audio_path: &Path,
+    language: Option<&str>,
+    provider_override: Option<&str>,
+    deadline: Option<Instant>,
+    min_dispatch_budget: Duration,
+) -> std::result::Result<String, ProviderError> {
     let effective_provider = provider_override.unwrap_or(config.transcription_provider.as_str());
     let started = Instant::now();
     let mut attempt: u32 = 0;
 
     loop {
-        let attempt_timeout = match deadline {
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(rem) if !rem.is_zero() => Some(rem),
-                _ => {
-                    return Err(ProviderError {
-                        failure: parse_provider_status(
-                            None,
-                            None,
-                            "Transcription provider deadline expired before attempt",
-                            true,
-                        ),
-                        exhausted_retryable: false,
-                        attempts: attempt,
-                    });
-                }
-            },
-            None => None,
+        let attempt_timeout = match remaining_budget_for_dispatch(
+            deadline,
+            min_dispatch_budget,
+            "before provider attempt",
+        ) {
+            Ok(rem) => rem,
+            Err(failure) => {
+                return Err(ProviderError {
+                    failure,
+                    exhausted_retryable: false,
+                    attempts: attempt,
+                });
+            }
         };
-        let result = transcribe_audio_via_provider_once_with_timeout(
+        let result = transcribe_audio_via_provider_once_with_timeout_and_min_budget(
             config,
             audio_path,
             language,
             provider_override,
             attempt_timeout,
+            min_dispatch_budget,
         )
         .await;
         info!(
@@ -5574,7 +5670,10 @@ async fn transcribe_audio_via_provider_with_deadline(
                 );
                 let waited_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let next_wait_ms = delay.as_millis().min(u64::MAX as u128) as u64;
-                let exceeds_deadline = deadline.is_some_and(|d| Instant::now() + delay >= d);
+                let exceeds_deadline = deadline.is_some_and(|d| {
+                    d.checked_duration_since(Instant::now() + delay)
+                        .is_none_or(|rem| rem.is_zero() || rem < min_dispatch_budget)
+                });
                 if waited_ms.saturating_add(next_wait_ms) > config.transcription_retry_total_ms
                     || exceeds_deadline
                 {
@@ -10381,6 +10480,140 @@ mod tests {
             prep_started.elapsed() < Duration::from_millis(250),
             "trickling preparation must release promptly at work deadline"
         );
+    }
+
+    #[tokio::test]
+    async fn detached_provider_min_work_budget_blocks_retry_and_fallback_after_threshold() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Detached minimum work budget stays 60s independent of small
+        //    synchronous HTTP caller timeouts.
+        assert_eq!(
+            super::detached_min_provider_budget(),
+            Duration::from_secs(super::TRANSCRIPTION_MIN_REMAINING_WORK_BUDGET_SECS)
+        );
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_hits_srv = Arc::clone(&primary_hits);
+        let primary_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = primary_listener.accept().await else {
+                    break;
+                };
+                primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+        let fallback_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = fallback_listener.accept().await else {
+                    break;
+                };
+                fallback_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let audio_path = tmp.path().join("sample.wav");
+        tokio::fs::write(&audio_path, b"RIFFfakewav").await.unwrap();
+
+        let mut config = Config::from_lookup(|_| None);
+        config.transcription_provider = "openai".to_string();
+        config.transcription_api_url = Some(format!("http://{}/v1/audio/transcriptions", primary_addr));
+        config.transcription_fallback_provider = Some("local".to_string());
+        config.transcription_fallback_on_provider_error = true;
+        config.local_asr_url = Some(format!("http://{}/v1/audio/transcriptions", fallback_addr));
+        config.local_asr_model = Some("Systran/faster-whisper-base".to_string());
+        config.transcription_request_timeout_secs = 5;
+        config.transcription_max_retries = 3;
+        config.transcription_retry_base_ms = 10;
+        config.transcription_retry_max_ms = 10;
+        config.transcription_retry_total_ms = 5_000;
+
+        let gcs_client = GcsClient::new(ClientConfig::default().anonymous());
+        let media_storage =
+            object_storage::MediaStorage::gcs(gcs_client.clone(), config.gcs_bucket.clone());
+        let state = Arc::new(AppState {
+            gcs_client,
+            media_storage,
+            config,
+            provider_semaphore: Arc::new(Semaphore::new(1)),
+        });
+        // Total deadline 240ms, min_dispatch_budget 170ms:
+        // - Attempt 1 starts with ~240ms >= 170ms -> allowed.
+        // - Attempt 1 returns 503 after ~90ms, leaving ~150ms > 0 (and > 10ms
+        //   retry delay) but < 170ms min_dispatch_budget -> retry AND fallback
+        //   must BOTH be blocked without sending a second HTTP request.
+        let deadline = Instant::now() + Duration::from_millis(240);
+        let min_budget = Duration::from_millis(170);
+        let res = super::transcribe_with_fallback_with_deadline_and_min_budget(
+            &state,
+            &audio_path,
+            Some("en"),
+            Some(deadline),
+            min_budget,
+        )
+        .await;
+        assert!(res.is_err(), "attempt 1 returned 503 and retry/fallback must be blocked");
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "must not issue a second retry HTTP request once remaining work budget drops below minimum"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "must not issue a fallback HTTP request once remaining work budget drops below minimum"
+        );
+
+        // 2. Post-audio-read check in transcribe_audio_via_openai_once_with_min_budget
+        //    blocks dispatch when remaining budget is below minimum.
+        let post_read_res = super::transcribe_audio_via_openai_once_with_min_budget(
+            &state.config,
+            &audio_path,
+            Some("en"),
+            false,
+            Some(Duration::from_millis(80)),
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(post_read_res.is_err());
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "post-audio-read minimum budget check must refuse dispatch before issuing HTTP request"
+        );
+
+        primary_srv.abort();
+        fallback_srv.abort();
     }
 
     #[test]

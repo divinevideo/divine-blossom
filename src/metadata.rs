@@ -5199,10 +5199,24 @@ fn apply_transcript_status_mutation(
         let preserves_terminal_failed = metadata.transcript_status
             == Some(crate::blossom::TranscriptStatus::Failed)
             && metadata.transcript_terminal;
-        if preserves_verified_complete || preserves_terminal_failed {
+        let preserves_active_worker_processing = matches!(
+            update.error_code.as_deref(),
+            Some("lock_failed") | Some("transcription_queue_full")
+        ) && metadata.transcript_status
+            == Some(crate::blossom::TranscriptStatus::Processing)
+            && metadata.transcript_dispatch_claim_id.is_none()
+            && metadata
+                .transcript_last_attempt_at
+                .as_deref()
+                .and_then(crate::transcript_attempt_epoch_secs)
+                .is_some_and(|started| now_epoch_secs.saturating_sub(started) < 900);
+        if preserves_verified_complete
+            || preserves_terminal_failed
+            || preserves_active_worker_processing
+        {
             // Pre-lock / capacity-backpressure failures from a non-owner must
-            // never downgrade an already-completed or terminally failed
-            // transcript.
+            // never downgrade an already-completed transcript, a terminally
+            // failed transcript, or a fresh worker-owned Processing state.
             return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
                 incoming: update.generation,
                 stored: metadata.transcript_generation,
