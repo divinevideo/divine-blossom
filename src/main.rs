@@ -6177,6 +6177,52 @@ fn should_eagerly_trigger_transcription(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminBackfillDispatchOutcome {
+    Triggered,
+    SkippedComplete,
+    SkippedProcessing,
+    SkippedCooldown,
+    SkippedOther,
+    Error,
+}
+
+fn admin_backfill_claim_and_dispatch_with_io<Claim, Dispatch, Compensate>(
+    claim_id: &str,
+    claim: Claim,
+    dispatch: Dispatch,
+    compensate: Compensate,
+) -> AdminBackfillDispatchOutcome
+where
+    Claim: FnOnce() -> Result<(StatusUpdateOutcome, BlobMetadata)>,
+    Dispatch: FnOnce() -> Result<()>,
+    Compensate: FnOnce(&str),
+{
+    match claim() {
+        Ok((StatusUpdateOutcome::Applied, observed))
+            if observed.transcript_status == Some(TranscriptStatus::Processing)
+                && observed.transcript_dispatch_claim_id.as_deref() == Some(claim_id) =>
+        {
+            match dispatch() {
+                Ok(()) => AdminBackfillDispatchOutcome::Triggered,
+                Err(_) => {
+                    compensate(claim_id);
+                    AdminBackfillDispatchOutcome::Error
+                }
+            }
+        }
+        Ok((StatusUpdateOutcome::DeferredActiveRetryFence { .. }, _)) => {
+            AdminBackfillDispatchOutcome::SkippedCooldown
+        }
+        Ok((_, observed)) => match observed.transcript_status {
+            Some(TranscriptStatus::Complete) => AdminBackfillDispatchOutcome::SkippedComplete,
+            Some(TranscriptStatus::Processing) => AdminBackfillDispatchOutcome::SkippedProcessing,
+            _ => AdminBackfillDispatchOutcome::SkippedOther,
+        },
+        Err(_) => AdminBackfillDispatchOutcome::Error,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EagerTranscriptionOutcome {
     Skipped,
     Dispatched,
@@ -6940,6 +6986,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcode_terminal = false;
             transcode_overlay_sync = Some(crate::metadata::UploadTranscodeSync::ResetPending);
         }
+        let mut reset_transcript_failure = false;
         if should_record_upload_service_transcript_failure(
             metadata.transcript_status,
             transcript_error_code.as_deref(),
@@ -6966,6 +7013,7 @@ fn publish_upload_service_upload_with_policy(
             metadata.transcript_retry_after = None;
             metadata.transcript_attempt_count = 0;
             metadata.transcript_terminal = false;
+            reset_transcript_failure = true;
         }
         if !from_compiler && compiler_output::needs_no_transcript(&metadata) {
             // Someone else has this compilation too, so it now gets a transcript.
@@ -6977,10 +7025,14 @@ fn publish_upload_service_upload_with_policy(
                 observed_transcode_status,
                 observed_transcode_generation,
                 sync,
+                reset_transcript_failure,
                 &mut metadata,
             )?;
         } else {
-            metadata = crate::metadata::put_blob_metadata_returning(&metadata)?;
+            metadata = crate::metadata::put_blob_metadata_for_upload_returning(
+                &metadata,
+                reset_transcript_failure,
+            )?;
         }
         if !from_compiler {
             eagerly_trigger_transcription_if_needed(
@@ -9945,30 +9997,41 @@ fn handle_admin_backfill_vtt(req: Request) -> Result<Response> {
             return true;
         }
 
-        // Claim Processing with a unique dispatch claim ID via KV CAS so
-        // pre-publication backpressure/lock-failure callbacks can recover
-        // without stranding the blob for 900s, and dispatch failures compensate
-        // strictly against this claim.
+        // Revalidate backfill eligibility inside KV CAS (respecting explicit
+        // `force_retranscribe` and `reset_processing` flags) and dispatch ONLY
+        // after confirming our exact `claim_id` committed on `blob:<hash>`.
         let claim_id = next_dispatch_token(0);
         let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
         blob_update.now_epoch_secs = Some(now_epoch_secs);
+        blob_update.playback_admission = Some(PlaybackTranscriptAdmissionMode::AdminBackfill {
+            force_retranscribe,
+            reset_processing,
+        });
         blob_update.dispatch_claim_id = Some(claim_id.clone());
-        let _ = crate::metadata::update_transcript_status_with_observed(
-            hash,
-            TranscriptStatus::Processing,
-            blob_update,
-        );
-
-        match trigger_on_demand_transcription(hash, &metadata.owner, None, None, None) {
-            Ok(_) => triggered += 1,
-            Err(_) => {
+        match admin_backfill_claim_and_dispatch_with_io(
+            &claim_id,
+            || {
+                crate::metadata::update_transcript_status_with_observed(
+                    hash,
+                    TranscriptStatus::Processing,
+                    blob_update,
+                )
+            },
+            || trigger_on_demand_transcription(hash, &metadata.owner, None, None, None),
+            |claimed| {
                 let _ = crate::metadata::update_transcript_status_with_observed(
                     hash,
                     TranscriptStatus::Failed,
-                    playback_dispatch_failed_restore_update(now_epoch_secs, claim_id),
+                    playback_dispatch_failed_restore_update(now_epoch_secs, claimed.to_string()),
                 );
-                errors += 1;
-            }
+            },
+        ) {
+            AdminBackfillDispatchOutcome::Triggered => triggered += 1,
+            AdminBackfillDispatchOutcome::SkippedComplete => already_complete += 1,
+            AdminBackfillDispatchOutcome::SkippedProcessing => already_processing += 1,
+            AdminBackfillDispatchOutcome::SkippedCooldown => cooling_down += 1,
+            AdminBackfillDispatchOutcome::SkippedOther => {}
+            AdminBackfillDispatchOutcome::Error => errors += 1,
         }
         false
     };
@@ -13902,7 +13965,7 @@ mod transcoder_origin_tests {
             TranscriptStatus::Failed,
             Some("lock_failed"),
         ));
-        assert!(!crate::metadata::should_advance_transcript_generation(
+        assert!(crate::metadata::should_advance_transcript_generation(
             TranscriptStatus::Failed,
             Some("lock_lease_expired"),
         ));
@@ -14320,10 +14383,15 @@ mod transcoder_origin_tests {
                 assert_eq!(job.status, SubtitleJobStatus::Failed);
                 assert_eq!(job.attempt_count, 1, "genuine prior failure must remain counted");
                 assert_eq!(job.dispatch_token, None);
+                let expected_job_gen = if error_code == "lock_lease_expired" {
+                    Some(100 + u64::from(round))
+                } else {
+                    Some(50)
+                };
                 assert_eq!(
                     job.last_webhook_generation,
-                    Some(50),
-                    "{error_code} must not advance last_webhook_generation"
+                    expected_job_gen,
+                    "{error_code} last_webhook_generation mismatch"
                 );
                 let retry_at = job.next_retry_at_unix.expect("must set retry_after");
                 assert!(subtitle_job_should_redispatch(&job, retry_at));
@@ -18726,6 +18794,92 @@ mod transcoder_origin_tests {
             ));
             assert!(qf_obs.transcript_terminal);
         }
+
+        // 6. Admin backfill revalidates eligibility inside KV CAS and only
+        //    dispatches when our exact claim_id commits. Concurrent Complete,
+        //    Processing, active cooldown, and CAS errors never downgrade or
+        //    dispatch; explicit force/reset overrides still work.
+        let run_backfill = |live_blob: &BlobMetadata, force: bool, reset_proc: bool| {
+            let stored = std::cell::RefCell::new(serde_json::to_string(live_blob).unwrap());
+            let claim_id = "admin-bf-claim";
+            let mut dispatched = 0usize;
+            let outcome = super::admin_backfill_claim_and_dispatch_with_io(
+                claim_id,
+                || {
+                    let mut upd =
+                        super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                    upd.now_epoch_secs = Some(now + 10);
+                    upd.playback_admission = Some(PlaybackTranscriptAdmissionMode::AdminBackfill {
+                        force_retranscribe: force,
+                        reset_processing: reset_proc,
+                    });
+                    upd.dispatch_claim_id = Some(claim_id.to_string());
+                    Ok(
+                        crate::metadata::update_transcript_status_with_io_and_observed(
+                            TranscriptStatus::Processing,
+                            &upd,
+                            &mut || Ok(Some((stored.borrow().clone(), 1))),
+                            &mut |json, _, _| {
+                                *stored.borrow_mut() = json.to_string();
+                                Ok(true)
+                            },
+                        )
+                        .unwrap()
+                        .unwrap(),
+                    )
+                },
+                || {
+                    dispatched += 1;
+                    Ok(())
+                },
+                |_| panic!("dispatch succeeded"),
+            );
+            let final_blob: BlobMetadata = serde_json::from_str(&stored.borrow()).unwrap();
+            (outcome, dispatched, final_blob)
+        };
+
+        let (out_complete, disp_complete, blob_complete) =
+            run_backfill(&make_blob(Some(TranscriptStatus::Complete), Some(700)), false, false);
+        assert_eq!(out_complete, super::AdminBackfillDispatchOutcome::SkippedComplete);
+        assert_eq!(disp_complete, 0);
+        assert_eq!(blob_complete.transcript_status, Some(TranscriptStatus::Complete));
+
+        let (out_proc, disp_proc, blob_proc) =
+            run_backfill(&make_blob(Some(TranscriptStatus::Processing), Some(701)), false, false);
+        assert_eq!(out_proc, super::AdminBackfillDispatchOutcome::SkippedProcessing);
+        assert_eq!(disp_proc, 0);
+        assert_eq!(blob_proc.transcript_status, Some(TranscriptStatus::Processing));
+
+        let mut cd_blob = make_blob(Some(TranscriptStatus::Failed), Some(702));
+        cd_blob.transcript_retry_after = Some(now + 60);
+        let (out_cd, disp_cd, blob_cd) = run_backfill(&cd_blob, false, false);
+        assert_eq!(out_cd, super::AdminBackfillDispatchOutcome::SkippedCooldown);
+        assert_eq!(disp_cd, 0);
+        assert_eq!(blob_cd.transcript_retry_after, Some(now + 60));
+
+        // Explicit force_retranscribe overrides both Complete and cooldown.
+        let (out_force, disp_force, blob_force) = run_backfill(&cd_blob, true, false);
+        assert_eq!(out_force, super::AdminBackfillDispatchOutcome::Triggered);
+        assert_eq!(disp_force, 1);
+        assert_eq!(blob_force.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            blob_force.transcript_dispatch_claim_id.as_deref(),
+            Some("admin-bf-claim")
+        );
+
+        // CAS failure never dispatches.
+        let mut cas_err_dispatched = 0usize;
+        let out_err = super::admin_backfill_claim_and_dispatch_with_io(
+            "admin-bf-err",
+            || Err(crate::error::BlossomError::MetadataError("kv error".into())),
+            || {
+                cas_err_dispatched += 1;
+                Ok(())
+            },
+            |_| panic!("should not compensate when claim failed"),
+        );
+        assert_eq!(out_err, super::AdminBackfillDispatchOutcome::Error);
+        assert_eq!(cas_err_dispatched, 0);
     }
 
     #[test]

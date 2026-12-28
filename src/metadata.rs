@@ -2156,8 +2156,20 @@ fn copy_transcript_fields(dst: &mut BlobMetadata, src: &BlobMetadata) {
 /// `put_blob_metadata` writes (duplicate uploads enriching metadata, lifting a
 /// compiler exemption, or recording an upload-service transcript failure) so a
 /// stale pre-upload snapshot never overwrites an active worker, edge claim,
-/// completed transcript, newer generation, or terminal failure.
-fn preserve_concurrent_transcript_state(next: &mut BlobMetadata, existing: &BlobMetadata) {
+/// completed transcript, newer generation, active retry fence, or terminal
+/// failure.
+///
+/// Only callers that genuinely observed a non-terminal `Failed` transcript and
+/// intentionally cleared it on a clean re-upload pass
+/// `allow_reset_failed_to_pending = true`; stale `Pending` snapshots read
+/// before a same-generation `Pending -> Processing -> Failed` transition leave
+/// `allow_reset_failed_to_pending = false` and never erase the live failure or
+/// retry fence.
+fn preserve_concurrent_transcript_state(
+    next: &mut BlobMetadata,
+    existing: &BlobMetadata,
+    allow_reset_failed_to_pending: bool,
+) {
     use crate::blossom::TranscriptStatus;
 
     if existing.transcript_generation > next.transcript_generation {
@@ -2206,8 +2218,16 @@ fn preserve_concurrent_transcript_state(next: &mut BlobMetadata, existing: &Blob
                 }
             }
             Some(TranscriptStatus::Pending) => {
-                if next.transcript_generation < existing.transcript_generation {
-                    next.transcript_generation = existing.transcript_generation;
+                // Only permit resetting a non-terminal Failed blob to Pending
+                // when the caller explicitly performed a clean-upload reset on
+                // an unfenced failure at the same generation. Stale Pending
+                // snapshots (and any record with an active/persisted retry
+                // fence) must preserve the live Failed state.
+                if !allow_reset_failed_to_pending
+                    || existing.transcript_retry_after.is_some()
+                    || existing.transcript_generation != next.transcript_generation
+                {
+                    copy_transcript_fields(next, existing);
                 }
             }
             Some(TranscriptStatus::Processing) | Some(TranscriptStatus::Complete) => {}
@@ -2342,6 +2362,13 @@ fn observed_blob_metadata_with_io(
 /// merging concurrent monotonic fields (`video_encoding_allowed`,
 /// `archive_storage`, and newer inline transcode generations).
 pub(crate) fn put_blob_metadata_returning(metadata: &BlobMetadata) -> Result<BlobMetadata> {
+    put_blob_metadata_for_upload_returning(metadata, false)
+}
+
+pub(crate) fn put_blob_metadata_for_upload_returning(
+    metadata: &BlobMetadata,
+    allow_reset_failed_to_pending: bool,
+) -> Result<BlobMetadata> {
     let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
     let committed = with_json_store_io(
         &key,
@@ -2349,7 +2376,15 @@ pub(crate) fn put_blob_metadata_returning(metadata: &BlobMetadata) -> Result<Blo
         JsonRead::EdgeFirst,
         None,
         None,
-        |lookup, write, _| put_blob_metadata_with_io(metadata, lookup, write),
+        |lookup, write, _| {
+            put_blob_metadata_with_observed_state_io(
+                metadata,
+                None,
+                allow_reset_failed_to_pending,
+                lookup,
+                write,
+            )
+        },
     )?;
     invalidate_metadata_cache(&metadata.sha256);
     Ok(committed)
@@ -2365,6 +2400,7 @@ fn put_blob_metadata_with_observed_transcode_returning(
     metadata: &BlobMetadata,
     observed_status: Option<crate::blossom::TranscodeStatus>,
     observed_generation: Option<u64>,
+    allow_reset_failed_to_pending: bool,
 ) -> Result<BlobMetadata> {
     let key = format!("{}{}", BLOB_PREFIX, metadata.sha256.to_lowercase());
     let committed = with_json_store_io(
@@ -2374,9 +2410,10 @@ fn put_blob_metadata_with_observed_transcode_returning(
         None,
         None,
         |lookup, write, _| {
-            put_blob_metadata_with_observed_transcode_io(
+            put_blob_metadata_with_observed_state_io(
                 metadata,
                 Some((observed_status, observed_generation)),
+                allow_reset_failed_to_pending,
                 lookup,
                 write,
             )
@@ -2391,12 +2428,23 @@ fn put_blob_metadata_with_io(
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
-    put_blob_metadata_with_observed_transcode_io(metadata, None, lookup, write)
+    put_blob_metadata_with_observed_state_io(metadata, None, false, lookup, write)
 }
 
+#[cfg(test)]
 fn put_blob_metadata_with_observed_transcode_io(
     metadata: &BlobMetadata,
     observed_transcode: Option<(Option<crate::blossom::TranscodeStatus>, Option<u64>)>,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<BlobMetadata, String> {
+    put_blob_metadata_with_observed_state_io(metadata, observed_transcode, false, lookup, write)
+}
+
+fn put_blob_metadata_with_observed_state_io(
+    metadata: &BlobMetadata,
+    observed_transcode: Option<(Option<crate::blossom::TranscodeStatus>, Option<u64>)>,
+    allow_reset_failed_to_pending: bool,
     lookup: &mut JsonLookup<'_>,
     write: &mut JsonWrite<'_>,
 ) -> std::result::Result<BlobMetadata, String> {
@@ -2450,7 +2498,11 @@ fn put_blob_metadata_with_observed_transcode_io(
                     } else {
                         preserve_newer_inline_transcode(&mut next, &existing);
                     }
-                    preserve_concurrent_transcript_state(&mut next, &existing);
+                    preserve_concurrent_transcript_state(
+                        &mut next,
+                        &existing,
+                        allow_reset_failed_to_pending,
+                    );
                 }
                 None => {}
             }
@@ -4620,6 +4672,7 @@ pub(crate) fn sync_upload_transcode_state(
     observed_status: Option<crate::blossom::TranscodeStatus>,
     observed_generation: Option<u64>,
     sync: UploadTranscodeSync,
+    allow_reset_transcript_failure: bool,
     metadata: &mut BlobMetadata,
 ) -> Result<()> {
     let _origin_cap = crate::kv_origin::scope_request_cap(
@@ -4651,9 +4704,10 @@ pub(crate) fn sync_upload_transcode_state(
                     meta,
                     observed_status,
                     observed_generation,
+                    allow_reset_transcript_failure,
                 )
             } else {
-                put_blob_metadata_returning(meta)
+                put_blob_metadata_for_upload_returning(meta, allow_reset_transcript_failure)
             }
         },
         || get_base_blob_metadata_origin_preferred(hash),
@@ -5091,6 +5145,14 @@ pub enum PlaybackTranscriptAdmissionMode {
     /// blobs so concurrent workers, completed transcripts, and failed/fenced
     /// records are never overwritten.
     EagerUpload,
+    /// Admin backfill dispatch (`handle_admin_backfill_transcriptions`):
+    /// revalidates `Complete`, `Processing`, and active cooldown fences inside
+    /// every CAS iteration while honoring explicit `force_retranscribe` and
+    /// `reset_processing` flags.
+    AdminBackfill {
+        force_retranscribe: bool,
+        reset_processing: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5182,6 +5244,17 @@ pub(crate) fn should_advance_transcript_generation(
     status: crate::blossom::TranscriptStatus,
     error_code: Option<&str>,
 ) -> bool {
+    if matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && error_code == Some("lock_lease_expired")
+    {
+        // `lock_lease_expired` is emitted exclusively by the authoritative
+        // lock owner (with `STATUS_EVENT_TERMINAL` > its own `Processing`
+        // generation). Advancing `transcript_generation` preserves ordering
+        // against an out-of-order `Processing` webhook from that same expired
+        // attempt even when no retry fence is present, while keeping
+        // `increment_attempt_count = false` and tracked-job refund intact.
+        return true;
+    }
     !(matches!(status, crate::blossom::TranscriptStatus::Failed)
         && is_non_authoritative_transcript_failure(error_code))
 }
@@ -5221,70 +5294,101 @@ fn apply_transcript_status_mutation(
     }
 
     if let Some(mode) = update.playback_admission {
-        // Revalidate full playback eligibility against the live blob inside
-        // every CAS iteration (matching `decide_transcript_fetch_action`).
-        if metadata.transcript_terminal {
-            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            });
-        }
-        if matches!(
-            metadata.transcript_status,
-            Some(crate::blossom::TranscriptStatus::Failed)
-                | Some(crate::blossom::TranscriptStatus::Processing)
-        ) && metadata.transcript_attempt_count >= crate::DERIVATIVE_MAX_ATTEMPTS
+        if let PlaybackTranscriptAdmissionMode::AdminBackfill {
+            force_retranscribe,
+            reset_processing,
+        } = mode
         {
-            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            });
-        }
-        let processing_fresh = metadata
-            .transcript_last_attempt_at
-            .as_deref()
-            .and_then(crate::transcript_attempt_epoch_secs)
-            .is_some_and(|started| now_epoch_secs.saturating_sub(started) < 900);
-        if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
-            && processing_fresh
-        {
-            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            });
-        }
-        if let Some(retry_after) = metadata
-            .transcript_retry_after
-            .filter(|&retry_at| retry_at > now_epoch_secs)
-        {
-            return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
-        }
-        if mode == PlaybackTranscriptAdmissionMode::EagerUpload
-            && !matches!(
-                metadata.transcript_status,
-                None | Some(crate::blossom::TranscriptStatus::Pending)
-            )
-        {
-            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            });
-        }
-        if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification {
-            let allowed_status = matches!(
-                metadata.transcript_status,
-                Some(crate::blossom::TranscriptStatus::Processing)
-                    | Some(crate::blossom::TranscriptStatus::Failed)
-            ) || (update.allow_idle_verification
-                && matches!(
-                    metadata.transcript_status,
-                    None | Some(crate::blossom::TranscriptStatus::Pending)
-                ));
-            if !allowed_status {
+            if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Complete)
+                && !force_retranscribe
+            {
                 return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
                     incoming: update.generation,
                     stored: metadata.transcript_generation,
                 });
+            }
+            if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+                && !reset_processing
+            {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
+            if !force_retranscribe {
+                if let Some(retry_after) = metadata
+                    .transcript_retry_after
+                    .filter(|&retry_at| retry_at > now_epoch_secs)
+                {
+                    return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+                }
+            }
+        } else {
+            // Revalidate full playback eligibility against the live blob inside
+            // every CAS iteration (matching `decide_transcript_fetch_action`).
+            if metadata.transcript_terminal {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
+            if matches!(
+                metadata.transcript_status,
+                Some(crate::blossom::TranscriptStatus::Failed)
+                    | Some(crate::blossom::TranscriptStatus::Processing)
+            ) && metadata.transcript_attempt_count >= crate::DERIVATIVE_MAX_ATTEMPTS
+            {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
+            let processing_fresh = metadata
+                .transcript_last_attempt_at
+                .as_deref()
+                .and_then(crate::transcript_attempt_epoch_secs)
+                .is_some_and(|started| now_epoch_secs.saturating_sub(started) < 900);
+            if metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
+                && processing_fresh
+            {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
+            if let Some(retry_after) = metadata
+                .transcript_retry_after
+                .filter(|&retry_at| retry_at > now_epoch_secs)
+            {
+                return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+            }
+            if mode == PlaybackTranscriptAdmissionMode::EagerUpload
+                && !matches!(
+                    metadata.transcript_status,
+                    None | Some(crate::blossom::TranscriptStatus::Pending)
+                )
+            {
+                return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                });
+            }
+            if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification {
+                let allowed_status = matches!(
+                    metadata.transcript_status,
+                    Some(crate::blossom::TranscriptStatus::Processing)
+                        | Some(crate::blossom::TranscriptStatus::Failed)
+                ) || (update.allow_idle_verification
+                    && matches!(
+                        metadata.transcript_status,
+                        None | Some(crate::blossom::TranscriptStatus::Pending)
+                    ));
+                if !allowed_status {
+                    return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                        incoming: update.generation,
+                        stored: metadata.transcript_generation,
+                    });
+                }
             }
         }
     }
@@ -5360,12 +5464,21 @@ fn apply_transcript_status_mutation(
         status,
         crate::blossom::TranscriptStatus::Pending | crate::blossom::TranscriptStatus::Processing
     ) {
-        if let Some(retry_after) = active_retry_fence {
-            // Preserve active retry fences (such as a preserved GCS lock lease)
-            // against delayed Processing/Pending webhooks and concurrent
-            // ordinary dispatches (including public subtitle creation requests
-            // that carry `force: true` without worker repair authority).
-            return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+        let admin_force_bypass = matches!(
+            update.playback_admission,
+            Some(PlaybackTranscriptAdmissionMode::AdminBackfill {
+                force_retranscribe: true,
+                ..
+            })
+        );
+        if !admin_force_bypass {
+            if let Some(retry_after) = active_retry_fence {
+                // Preserve active retry fences (such as a preserved GCS lock lease)
+                // against delayed Processing/Pending webhooks and concurrent
+                // ordinary dispatches (including public subtitle creation requests
+                // that carry `force: true` without worker repair authority).
+                return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+            }
         }
         if update.preserve_completed_status
             && status == crate::blossom::TranscriptStatus::Processing
@@ -7233,7 +7346,9 @@ mod tests {
             .unwrap()
         };
 
-        // Step 1: lock_lease_expired (gen 101) commits active fence (now + 185) without advancing gen 50.
+        // Step 1: lock_lease_expired (gen 101) commits active fence (now + 185) and
+        // advances transcript_generation to 101 so delayed earlier Processing cannot
+        // resurrect Processing even after the fence expires.
         let lease_expired = super::TranscriptMetadataUpdate {
             error_code: Some("lock_lease_expired".to_string()),
             error_message: Some("publication budget expired".to_string()),
@@ -7248,12 +7363,19 @@ mod tests {
             Some(StatusUpdateOutcome::Applied)
         );
         assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
-        assert_eq!(state.borrow().0.transcript_generation, Some(50));
+        assert_eq!(state.borrow().0.transcript_generation, Some(101));
 
-        // Step 2: Delayed Processing AND Pending callbacks (gen 100) arriving after
-        // lease_expired MUST be deferred and MUST preserve the active retry fence!
+        // Step 2: Delayed Processing AND Pending callbacks from the same expired
+        // attempt (gen 100 < 101) are rejected as StaleGeneration, while newer
+        // Processing/Pending callbacks (gen 102) are deferred by the active fence!
         let delayed_processing = super::TranscriptMetadataUpdate {
             generation: Some(100),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 1),
+            ..Default::default()
+        };
+        let newer_processing = super::TranscriptMetadataUpdate {
+            generation: Some(102),
             require_generation_after_versioned: true,
             now_epoch_secs: Some(now + 1),
             ..Default::default()
@@ -7261,6 +7383,13 @@ mod tests {
         for status in [TranscriptStatus::Processing, TranscriptStatus::Pending] {
             assert_eq!(
                 apply(status, &delayed_processing),
+                Some(StatusUpdateOutcome::StaleGeneration {
+                    incoming: Some(100),
+                    stored: Some(101),
+                })
+            );
+            assert_eq!(
+                apply(status, &newer_processing),
                 Some(StatusUpdateOutcome::DeferredActiveRetryFence {
                     retry_after: fence_until,
                 })
@@ -12758,7 +12887,7 @@ mod archive_list_tests {
         compiler_exempt.transcript_status = None;
         let mut lift_exemption = super::tests::status_fixture();
         lift_exemption.transcript_status = Some(TranscriptStatus::Pending);
-        super::preserve_concurrent_transcript_state(&mut lift_exemption, &compiler_exempt);
+        super::preserve_concurrent_transcript_state(&mut lift_exemption, &compiler_exempt, false);
         assert_eq!(lift_exemption.transcript_status, Some(TranscriptStatus::Pending));
 
         let mut worker_complete = super::tests::status_fixture();
@@ -12767,9 +12896,143 @@ mod archive_list_tests {
         let mut stale_failed = super::tests::status_fixture();
         stale_failed.transcript_status = Some(TranscriptStatus::Failed);
         stale_failed.transcript_error_code = Some("upload_err".to_string());
-        super::preserve_concurrent_transcript_state(&mut stale_failed, &worker_complete);
+        super::preserve_concurrent_transcript_state(&mut stale_failed, &worker_complete, false);
         assert_eq!(stale_failed.transcript_status, Some(TranscriptStatus::Complete));
         assert_eq!(stale_failed.transcript_generation, Some(888));
+
+        // Same-generation Pending -> Processing -> Failed (cooling_down with
+        // retry_after) interleaving: a stale whole-record Pending snapshot read
+        // before the cooldown MUST NOT erase the live Failed status or retry
+        // fence, whereas an explicit clean-upload reset on an unfenced Failed
+        // record (allow_reset_failed_to_pending = true) still resets to Pending.
+        let mut stale_pending = super::tests::status_fixture();
+        stale_pending.dim = Some("720x1280".to_string());
+        stale_pending.transcript_status = Some(TranscriptStatus::Pending);
+        stale_pending.transcript_generation = Some(500);
+
+        let mut live_cooldown = super::tests::status_fixture();
+        live_cooldown.transcript_status = Some(TranscriptStatus::Failed);
+        live_cooldown.transcript_generation = Some(500);
+        live_cooldown.transcript_error_code = Some("cooling_down".to_string());
+        live_cooldown.transcript_retry_after = Some(1_800_000_015);
+        live_cooldown.transcript_attempt_count = 1;
+
+        let stored_cd = std::cell::RefCell::new(
+            serde_json::to_string(&Some(live_cooldown.clone())).unwrap(),
+        );
+        let committed_cd = super::put_blob_metadata_with_io(
+            &stale_pending,
+            &mut || Ok(Some((stored_cd.borrow().clone(), 7))),
+            &mut |json, generation, _| {
+                assert_eq!(generation, Some(7));
+                *stored_cd.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(committed_cd.dim.as_deref(), Some("720x1280"));
+        assert_eq!(committed_cd.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(committed_cd.transcript_error_code.as_deref(), Some("cooling_down"));
+        assert_eq!(committed_cd.transcript_retry_after, Some(1_800_000_015));
+        assert_eq!(committed_cd.transcript_attempt_count, 1);
+
+        // Even with allow_reset_failed_to_pending = true, an active retry fence
+        // is preserved; only an unfenced non-terminal Failed record resets.
+        let mut fenced_reset = stale_pending.clone();
+        super::preserve_concurrent_transcript_state(&mut fenced_reset, &live_cooldown, true);
+        assert_eq!(fenced_reset.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(fenced_reset.transcript_retry_after, Some(1_800_000_015));
+
+        let mut unfenced_failed = live_cooldown.clone();
+        unfenced_failed.transcript_retry_after = None;
+        let mut clean_reset = stale_pending.clone();
+        super::preserve_concurrent_transcript_state(&mut clean_reset, &unfenced_failed, true);
+        assert_eq!(clean_reset.transcript_status, Some(TranscriptStatus::Pending));
+
+        // Out-of-order lock_lease_expired (no retry_after, gen 1002) arriving
+        // BEFORE its own Processing webhook (gen 1001): lock_lease_expired
+        // advances transcript_generation to 1002 without burning attempt_count,
+        // rejecting the delayed Processing(1001) as StaleGeneration so it can
+        // never resurrect Processing for 900s, while a subsequent worker
+        // (gen 2001/2002) still succeeds cleanly.
+        let mut base_ooo = super::tests::status_fixture();
+        base_ooo.transcript_status = Some(TranscriptStatus::Processing);
+        base_ooo.transcript_generation = Some(500);
+        base_ooo.transcript_dispatch_claim_id = Some("edge-claim-ooo".to_string());
+        let stored_ooo = std::cell::RefCell::new(serde_json::to_string(&Some(base_ooo)).unwrap());
+        let lease_exp_no_fence = super::TranscriptMetadataUpdate {
+            error_code: Some("lock_lease_expired".to_string()),
+            error_message: Some("insufficient work budget".to_string()),
+            last_attempt_at: Some("2026-12-28T00:00:05Z".to_string()),
+            retry_after: None,
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(1002),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(1_800_000_005),
+            ..Default::default()
+        };
+        let (exp_out, after_exp) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &lease_exp_no_fence,
+            &mut || Ok(Some((stored_ooo.borrow().clone(), 1))),
+            &mut |json, _, _| {
+                *stored_ooo.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(exp_out, StatusUpdateOutcome::Applied);
+        assert_eq!(after_exp.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_exp.transcript_attempt_count, 0);
+        assert_eq!(after_exp.transcript_generation, Some(1002));
+
+        let delayed_owner_proc = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:00:06Z".to_string()),
+            generation: Some(1001),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(1_800_000_006),
+            ..Default::default()
+        };
+        let (proc_out, after_proc) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &delayed_owner_proc,
+            &mut || Ok(Some((stored_ooo.borrow().clone(), 2))),
+            &mut |_, _, _| panic!("delayed Processing(1001) must not resurrect Processing"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            proc_out,
+            StatusUpdateOutcome::StaleGeneration {
+                incoming: Some(1001),
+                stored: Some(1002),
+            }
+        );
+        assert_eq!(after_proc.transcript_status, Some(TranscriptStatus::Failed));
+
+        let next_worker_complete = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:00:20Z".to_string()),
+            generation: Some(2002),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(1_800_000_20),
+            ..Default::default()
+        };
+        let (next_out, after_next) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Complete,
+            &next_worker_complete,
+            &mut || Ok(Some((stored_ooo.borrow().clone(), 2))),
+            &mut |json, _, _| {
+                *stored_ooo.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(next_out, StatusUpdateOutcome::Applied);
+        assert_eq!(after_next.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(after_next.transcript_generation, Some(2002));
 
         // Same-generation transitions from Processing -> retryable Failed
         // (e.g. queue_full / cooling_down) AND Processing -> Pending (eager
