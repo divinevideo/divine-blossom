@@ -2150,6 +2150,8 @@ fn copy_transcript_fields(dst: &mut BlobMetadata, src: &BlobMetadata) {
     dst.transcript_terminal = src.transcript_terminal;
     dst.transcript_generation = src.transcript_generation;
     dst.transcript_dispatch_claim_id = src.transcript_dispatch_claim_id.clone();
+    dst.transcript_last_non_authoritative_generation =
+        src.transcript_last_non_authoritative_generation;
 }
 
 /// Preserve concurrent transcript transitions inside whole-record
@@ -5634,23 +5636,40 @@ fn apply_transcript_status_mutation(
         should_advance_transcript_generation(status, update.error_code.as_deref());
     let non_authoritative_failure = matches!(status, crate::blossom::TranscriptStatus::Failed)
         && is_non_authoritative_transcript_failure(update.error_code.as_deref());
-    if non_authoritative_failure
-        && !advance_generation
-        && update
+    if non_authoritative_failure && !advance_generation {
+        if let (Some(incoming_gen), Some(last_na_gen)) = (
+            update.generation,
+            metadata.transcript_last_non_authoritative_generation,
+        ) {
+            if incoming_gen <= last_na_gen {
+                // Reject duplicate or out-of-order contention/backpressure
+                // redeliveries (without advancing authoritative
+                // `transcript_generation`) so an already-applied rejection can
+                // never clear a newer edge `Processing` claim or repeat a write.
+                return TranscriptMutationDecision::Complete(
+                    StatusUpdateOutcome::IgnoredNonAuthoritative {
+                        incoming: update.generation,
+                        stored: metadata.transcript_generation,
+                    },
+                );
+            }
+        }
+        if update
             .retry_after
             .is_some_and(|retry_at| retry_at <= now_epoch_secs)
-        && metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
-    {
-        // A redelivered contention/backpressure callback whose absolute
-        // cooldown deadline has already expired cannot unstick a Processing
-        // claim and must not recreate an expired fence or regress a subsequent
-        // clean-upload Pending reset.
-        return TranscriptMutationDecision::Complete(
-            StatusUpdateOutcome::IgnoredNonAuthoritative {
-                incoming: update.generation,
-                stored: metadata.transcript_generation,
-            },
-        );
+            && metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
+        {
+            // A delayed contention/backpressure callback whose absolute
+            // cooldown deadline has already expired cannot unstick a Processing
+            // claim and must not recreate an expired fence or regress a
+            // subsequent clean-upload Pending reset.
+            return TranscriptMutationDecision::Complete(
+                StatusUpdateOutcome::IgnoredNonAuthoritative {
+                    incoming: update.generation,
+                    stored: metadata.transcript_generation,
+                },
+            );
+        }
     }
     metadata.transcript_status = Some(status);
     match status {
@@ -5704,6 +5723,14 @@ fn apply_transcript_status_mutation(
     if advance_generation {
         if let Some(generation) = update.generation {
             metadata.transcript_generation = Some(generation);
+        }
+    } else if non_authoritative_failure {
+        if let Some(generation) = update.generation {
+            metadata.transcript_last_non_authoritative_generation = Some(
+                metadata
+                    .transcript_last_non_authoritative_generation
+                    .map_or(generation, |prev| prev.max(generation)),
+            );
         }
     }
     TranscriptMutationDecision::Write(StatusUpdateOutcome::Applied)
@@ -7421,12 +7448,45 @@ mod tests {
 
         let state = std::cell::RefCell::new((stored, 1u64));
         // Replaying the same non-authoritative lock_failed callback 5 times
-        // (exceeding DERIVATIVE_MAX_ATTEMPTS = 3) must neither burn the
+        // (and 5 distinct lock_failed generations) must neither burn the
         // inference retry budget nor advance transcript_generation past 50.
-        for _ in 0..5 {
+        // Identical replays after the first delivery are zero-write no-ops.
+        for replay_idx in 0..5 {
             let outcome = super::update_transcript_status_with_io(
                 TranscriptStatus::Failed,
                 &lock_failed,
+                &mut || {
+                    let (ref blob, kv_gen) = *state.borrow();
+                    Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
+                },
+                &mut |json, generation, _| {
+                    let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
+                    assert_eq!(generation, Some(*kv_gen));
+                    *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                        .unwrap()
+                        .unwrap();
+                    *kv_gen += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            if replay_idx == 0 {
+                assert_eq!(outcome, Some(StatusUpdateOutcome::Applied));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Some(StatusUpdateOutcome::IgnoredNonAuthoritative { .. })
+                ));
+            }
+        }
+        // Distinct newer non-authoritative lock_failed generations also never
+        // burn attempts or advance authoritative transcript_generation.
+        for distinct_gen in 102..=105 {
+            let mut next_lf = lock_failed.clone();
+            next_lf.generation = Some(distinct_gen);
+            let outcome = super::update_transcript_status_with_io(
+                TranscriptStatus::Failed,
+                &next_lf,
                 &mut || {
                     let (ref blob, kv_gen) = *state.borrow();
                     Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
@@ -13416,14 +13476,16 @@ mod archive_list_tests {
             TranscriptStatus::Failed,
             &mk_cd_upd(t0 + 10),
             &mut || Ok(Some((cd_store.borrow().clone(), 2))),
-            &mut |json, _, _| {
-                *cd_store.borrow_mut() = json.to_string();
-                Ok(true)
+            &mut |_, _, _| {
+                panic!("duplicate cooldown redelivery (same non-authoritative gen) must be zero-write no-op")
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(o2, super::StatusUpdateOutcome::Applied);
+        assert!(matches!(
+            o2,
+            super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
         assert_eq!(
             b2.transcript_retry_after,
             Some(abs_deadline),
@@ -13464,8 +13526,133 @@ mod archive_list_tests {
         assert_eq!(b4.transcript_status, Some(TranscriptStatus::Pending));
         assert_eq!(b4.transcript_retry_after, None);
 
-        // If blob is STILL edge-claimed Processing when an expired backpressure
-        // callback arrives, it still clears Processing with the expired deadline.
+        // Redelivered queue rejection vs newer playback claim B:
+        // 1. Playback claims A -> worker rejects A (`transcription_queue_full`,
+        //    gen 800, 5s cooldown), edge applies Failed (recording non-auth
+        //    watermark 800 without touching authoritative generation), ack lost.
+        // 2. Cooldown expires -> playback obtains fresh Processing claim B
+        //    (preserving non-auth watermark 800, generation unchanged).
+        // 3. Redelivered rejection A (gen 800) arrives while B is Processing ->
+        //    MUST be ignored with ZERO writes so claim B is never cleared.
+        // 4. Genuine delayed rejection belonging to claim B (gen 801 > 800,
+        //    even after its retry_after expired) STILL clears claim B cleanly.
+        let mut claim_a = super::tests::status_fixture();
+        claim_a.transcript_status = Some(TranscriptStatus::Processing);
+        claim_a.transcript_generation = Some(500);
+        claim_a.transcript_dispatch_claim_id = Some("playback_claim_A".to_string());
+        let qf_store = std::cell::RefCell::new(serde_json::to_string(&Some(claim_a)).unwrap());
+        let rej_a = super::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("transcription queue full".to_string()),
+            retry_after: Some(t0 + 5),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(800),
+            now_epoch_secs: Some(t0),
+            ..Default::default()
+        };
+        let (ra_out, after_ra) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &rej_a,
+            &mut || Ok(Some((qf_store.borrow().clone(), 1))),
+            &mut |json, _, _| {
+                *qf_store.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ra_out, super::StatusUpdateOutcome::Applied);
+        assert_eq!(after_ra.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_ra.transcript_generation, Some(500));
+        assert_eq!(after_ra.transcript_last_non_authoritative_generation, Some(800));
+
+        // Cooldown expires at t0 + 6; playback claims B.
+        let mut claim_b_upd = super::TranscriptMetadataUpdate {
+            last_attempt_at: Some("2026-12-28T00:00:06Z".to_string()),
+            now_epoch_secs: Some(t0 + 6),
+            playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                observed_status: Some(TranscriptStatus::Failed),
+                observed_generation: Some(500),
+            }),
+            dispatch_claim_id: Some("playback_claim_B".to_string()),
+            ..Default::default()
+        };
+        let (cb_out, after_cb) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Processing,
+            &claim_b_upd,
+            &mut || Ok(Some((qf_store.borrow().clone(), 2))),
+            &mut |json, _, _| {
+                *qf_store.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cb_out, super::StatusUpdateOutcome::Applied);
+        assert_eq!(after_cb.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            after_cb.transcript_dispatch_claim_id.as_deref(),
+            Some("playback_claim_B")
+        );
+        assert_eq!(after_cb.transcript_last_non_authoritative_generation, Some(800));
+        let _ = &mut claim_b_upd;
+
+        // Redelivery of rejection A (gen 800) while B is outstanding: MUST NOT
+        // clear claim B!
+        let mut redelivered_rej_a = rej_a.clone();
+        redelivered_rej_a.now_epoch_secs = Some(t0 + 7);
+        let (dup_a_out, after_dup_a) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &redelivered_rej_a,
+            &mut || Ok(Some((qf_store.borrow().clone(), 3))),
+            &mut |_, _, _| {
+                panic!("redelivered rejection A must not overwrite newer playback claim B")
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            dup_a_out,
+            super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(after_dup_a.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            after_dup_a.transcript_dispatch_claim_id.as_deref(),
+            Some("playback_claim_B")
+        );
+
+        // Genuine delayed rejection belonging to claim B (gen 801 > 800,
+        // arriving after its retry_after expired) STILL clears claim B cleanly!
+        let rej_b_delayed = super::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("transcription queue full".to_string()),
+            retry_after: Some(t0 + 11),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(801),
+            now_epoch_secs: Some(t0 + 21),
+            ..Default::default()
+        };
+        let (rb_out, after_rb) = super::update_transcript_status_with_io_and_observed(
+            TranscriptStatus::Failed,
+            &rej_b_delayed,
+            &mut || Ok(Some((qf_store.borrow().clone(), 3))),
+            &mut |json, _, _| {
+                *qf_store.borrow_mut() = json.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rb_out, super::StatusUpdateOutcome::Applied);
+        assert_eq!(after_rb.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(after_rb.transcript_dispatch_claim_id, None);
+        assert_eq!(after_rb.transcript_last_non_authoritative_generation, Some(801));
+
+        // If blob is STILL edge-claimed Processing when a first-seen expired
+        // backpressure callback arrives, it still clears Processing with the
+        // expired deadline.
         let (o5, b5) = super::update_transcript_status_with_io_and_observed(
             TranscriptStatus::Failed,
             &mk_cd_upd(t0 + 21),

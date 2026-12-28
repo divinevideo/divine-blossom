@@ -555,6 +555,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         }
     }
 

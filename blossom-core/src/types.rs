@@ -125,6 +125,13 @@ pub struct BlobMetadata {
     /// even when both share the same whole-second timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_dispatch_claim_id: Option<String>,
+    /// Separate monotonic watermark for applied non-authoritative contention/
+    /// backpressure failures (`transcription_queue_full`, `cooling_down`,
+    /// `lock_failed`). Kept distinct from authoritative `transcript_generation`
+    /// so redelivered old rejections never clear a newer edge `Processing`
+    /// claim while never blocking authoritative worker callbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_last_non_authoritative_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1091,6 +1098,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         }
     }
 
@@ -1293,6 +1301,7 @@ mod tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         }
     }
 

@@ -4959,6 +4959,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_last_non_authoritative_generation: None,
     };
     let _ = put_blob_metadata(&audio_metadata);
 
@@ -6815,6 +6816,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_last_non_authoritative_generation: None,
     };
 
     // A record can appear after the eligibility check, for example from a
@@ -7350,6 +7352,7 @@ fn publish_upload_service_upload_with_policy(
         transcript_terminal,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_last_non_authoritative_generation: None,
     };
 
     put_blob_metadata(&metadata)?;
@@ -10047,6 +10050,7 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         transcript_terminal: false,
         transcript_generation: None,
         transcript_dispatch_claim_id: None,
+        transcript_last_non_authoritative_generation: None,
     };
 
     put_blob_metadata(&metadata)?;
@@ -17822,6 +17826,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(10),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
 
         // Step 1: Readable-VTT playback CAS transitions blob -> Processing.
@@ -17943,6 +17948,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(12),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
 
         // 1. Secret-budget exhaustion fails preflight BEFORE committing Processing.
@@ -18185,6 +18191,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(250),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
         assert!(super::reconcile_contention_failed_job_with_completed_blob(
             &mut canonical_b,
@@ -18310,6 +18317,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(10),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
 
         // 1. Retryable failure during cooldown (passive backfill refused): must emit no-store.
@@ -18645,6 +18653,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: None,
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
         assert!(matches!(
             super::authorize_subtitle_media_access(&blob, None, false),
@@ -18727,6 +18736,7 @@ mod transcoder_origin_tests {
             transcript_last_attempt_at: Some(now_ts),
             transcript_generation: Some(500),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
             ..blob.clone()
         };
         let mut tracked_update =
@@ -18900,6 +18910,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: Some(1001),
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
         let stored_blob = std::cell::RefCell::new(serde_json::to_string(&worker_blob).unwrap());
 
@@ -19134,6 +19145,7 @@ mod transcoder_origin_tests {
             transcript_terminal: false,
             transcript_generation: gen,
             transcript_dispatch_claim_id: None,
+            transcript_last_non_authoritative_generation: None,
         };
 
         // 1. Eager upload on idle blob claims Processing WITH dispatch_claim_id
@@ -19425,6 +19437,7 @@ mod transcoder_origin_tests {
             transcript_status: Some(TranscriptStatus::Processing),
             transcript_last_attempt_at: Some(now_ts.clone()),
             transcript_dispatch_claim_id: Some("playback-cooldown-claim".to_string()),
+            transcript_last_non_authoritative_generation: None,
             transcript_attempt_count: 1,
             ..make_blob(None, Some(300))
         };

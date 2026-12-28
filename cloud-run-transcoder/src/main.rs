@@ -1242,6 +1242,11 @@ fn ensure_min_work_budget_for_provider(
 #[cfg(test)]
 struct TestPrepDelayState {
     delay: Duration,
+    /// Optional deterministic crossing: when the Nth preparation entry
+    /// (1-indexed) runs, sleep until this exact `Instant` instead of a fixed
+    /// relative delay so earlier entries incur zero artificial delay and the
+    /// target entry always crosses below `min_budget` regardless of CI load.
+    sleep_until_on_entry: Option<(usize, Instant)>,
     entries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -1256,14 +1261,19 @@ tokio::task_local! {
 
 #[cfg(test)]
 pub(crate) async fn maybe_inject_test_request_prep_delay() {
-    let maybe_delay = TEST_PROVIDER_REQUEST_PREP_DELAY
+    let action = TEST_PROVIDER_REQUEST_PREP_DELAY
         .try_with(|state| {
-            state.entries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            state.delay
+            let entry = state.entries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            match state.sleep_until_on_entry {
+                Some((target, until)) if entry == target => (Duration::ZERO, Some(until)),
+                _ => (state.delay, None),
+            }
         })
         .ok();
-    if let Some(delay) = maybe_delay {
-        if !delay.is_zero() {
+    if let Some((delay, sleep_until)) = action {
+        if let Some(until) = sleep_until {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+        } else if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
     }
@@ -1657,6 +1667,10 @@ fn spawn_queue_rejection_recovery(
                 .await;
             }
             QueueRejectionRecoveryDecision::LockContention { action, existing } => {
+                let notify_now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
                 let _ = notify_tracked_lock_contention_if_needed(
                     &state.config,
                     &hash,
@@ -1665,7 +1679,7 @@ fn spawn_queue_rejection_recovery(
                     lang.as_deref(),
                     action,
                     existing.as_ref(),
-                    now_epoch_secs,
+                    notify_now_secs,
                     attempt_generation,
                 )
                 .await;
@@ -4860,7 +4874,13 @@ async fn notify_tracked_lock_contention_if_needed(
     else {
         return false;
     };
-    send_transcript_status_webhook(
+    // Preserve the exact absolute lock cooldown deadline when present so a
+    // slow storage lookup before webhook emission never extends the cooldown.
+    let explicit_retry_after_epoch_secs = match action {
+        TranscriptLockAction::CoolingDown => existing.and_then(|s| s.cooldown_until_epoch_secs),
+        _ => None,
+    };
+    send_transcript_status_webhook_with_retry_deadline(
         config,
         hash,
         "failed",
@@ -4871,6 +4891,7 @@ async fn notify_tracked_lock_contention_if_needed(
         None,
         None,
         Some(retry_after_secs),
+        explicit_retry_after_epoch_secs,
         Some(error_code),
         Some(message),
         status_event_generation(pre_lock_generation, STATUS_EVENT_TERMINAL),
@@ -10921,23 +10942,20 @@ mod tests {
             config: fb_cfg,
             provider_semaphore: Arc::new(Semaphore::new(1)),
         });
-        // Start comfortably above min_budget so BOTH primary AND fallback
-        // eligibility pass, then primary fails with 503 + Retry-After: 25
-        // while `TEST_PROVIDER_REQUEST_PREP_DELAY` crosses below min_budget
-        // during fallback request preparation. Assert `fb_prep_entries == 2`
-        // to prove fallback genuinely entered request preparation and hit the
-        // pre-send guard rather than exiting at early eligibility.
-        // Deadline = +460ms, min_budget = 250ms, prep_delay = 110ms:
-        // - Primary prep (110ms) + server sleep (40ms) = ~150ms -> ~310ms
-        //   remaining >= 250ms (60ms headroom above fallback eligibility!).
-        // - Fallback prep (110ms) -> ~200ms remaining < 250ms -> pre-send
-        //   guard returns WorkBudgetExhausted (0 fallback HTTP calls) ->
-        //   primary error is preserved!
+        // Start with 900ms headroom above min_budget so BOTH primary AND
+        // fallback eligibility always pass regardless of CI load. Entry 1
+        // (primary prep) incurs zero artificial delay; entry 2 (fallback prep)
+        // deterministically sleeps until just past (deadline - min_budget) so
+        // the pre-send guard returns WorkBudgetExhausted (0 fallback HTTP calls)
+        // and preserves the original primary 503 + Retry-After: 25 error.
         let fb_prep_entries = Arc::new(AtomicUsize::new(0));
+        let fb_min = Duration::from_millis(300);
+        let fb_deadline = Instant::now() + Duration::from_millis(1200);
         let fb_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
             .scope(
                 super::TestPrepDelayState {
-                    delay: Duration::from_millis(110),
+                    delay: Duration::ZERO,
+                    sleep_until_on_entry: Some((2, (fb_deadline - fb_min) + Duration::from_millis(20))),
                     entries: Arc::clone(&fb_prep_entries),
                 },
                 async {
@@ -10945,8 +10963,8 @@ mod tests {
                         &fb_state,
                         &audio_path,
                         Some("en"),
-                        Some(Instant::now() + Duration::from_millis(460)),
-                        Duration::from_millis(250),
+                        Some(fb_deadline),
+                        fb_min,
                     )
                     .await
                 },
@@ -10965,20 +10983,21 @@ mod tests {
         assert_eq!(fb_err.error_code(), "provider_failed");
         assert_eq!(fb_err.retry_after(), Some(Duration::from_secs(25)));
 
-        // Pre-send crossing test: starts 50ms ABOVE min_budget before request
+        // Pre-send crossing test: starts 100ms ABOVE min_budget before request
         // preparation and deterministically crosses below during request
-        // preparation (80ms delay); asserts WorkBudgetExhausted and 0 HTTP calls
+        // preparation (160ms delay); asserts WorkBudgetExhausted and 0 HTTP calls
         // across OpenAI/Whisper, Gemini, Google STT v2, and Parakeet.
         let prep_entries = Arc::new(AtomicUsize::new(0));
         let prep_cross = super::TEST_PROVIDER_REQUEST_PREP_DELAY
             .scope(
                 super::TestPrepDelayState {
-                    delay: Duration::from_millis(80),
+                    delay: Duration::from_millis(160),
+                    sleep_until_on_entry: None,
                     entries: Arc::clone(&prep_entries),
                 },
                 async {
-                    let prep_deadline = Instant::now() + Duration::from_millis(250);
-                    let prep_min = Duration::from_millis(200);
+                    let prep_deadline = Instant::now() + Duration::from_millis(350);
+                    let prep_min = Duration::from_millis(250);
                     assert!(
                         super::remaining_budget_for_dispatch(
                             Some(prep_deadline),
@@ -11048,18 +11067,18 @@ mod tests {
         r429_cfg.transcription_retry_max_ms = 1_000;
         r429_cfg.transcription_retry_total_ms = 5_000;
         let r429_prep_entries = Arc::new(AtomicUsize::new(0));
-        // Retry-After: 1 -> 1000ms sleep. Deadline = +1460ms, min_budget = 250ms,
-        // prep delay = 140ms:
-        // - Attempt 1 prep: 140ms -> remaining ~1320ms >= 250ms -> sends HTTP #1
-        //   (returns 429 Retry-After: 1s).
-        // - Sleep 1000ms -> remaining ~320ms >= 250ms (70ms headroom above
-        //   min_budget!) -> enters attempt 2!
-        // - Attempt 2 prep: 140ms -> remaining ~180ms < 250ms -> pre-send check
-        //   returns WorkBudgetExhausted -> loop preserves attempt 1's 429!
+        // Retry-After: 1 -> 1000ms sleep. Start with 600ms headroom above
+        // min_budget after the 1000ms backoff so attempt 2 always enters
+        // request preparation, where entry 2 deterministically sleeps until
+        // just past (deadline - min_budget) so the pre-send guard returns
+        // WorkBudgetExhausted and preserves attempt 1's 429!
+        let r429_min = Duration::from_millis(300);
+        let r429_deadline = Instant::now() + Duration::from_millis(1900);
         let r429_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
             .scope(
                 super::TestPrepDelayState {
-                    delay: Duration::from_millis(140),
+                    delay: Duration::ZERO,
+                    sleep_until_on_entry: Some((2, (r429_deadline - r429_min) + Duration::from_millis(20))),
                     entries: Arc::clone(&r429_prep_entries),
                 },
                 async {
@@ -11068,8 +11087,8 @@ mod tests {
                         &audio_path,
                         Some("en"),
                         None,
-                        Some(Instant::now() + Duration::from_millis(1460)),
-                        Duration::from_millis(250),
+                        Some(r429_deadline),
+                        r429_min,
                     )
                     .await
                 },
@@ -11366,6 +11385,7 @@ mod tests {
         assert_eq!(payloads[1]["job_id"], "sub_tracked_2");
         assert_eq!(payloads[1]["dispatch_token"], "disp_tracked_2");
         assert_eq!(payloads[1]["retry_after"], 47);
+        assert_eq!(payloads[1]["retry_after_epoch_secs"], now + 47);
 
         // Saturated queue admission with confirmed active lock/cooldown must
         // emit LockContention for tracked jobs (and Suppress for jobless).
@@ -15863,6 +15883,44 @@ async fn send_transcript_status_webhook(
     generation: u64,
     terminal: bool,
 ) {
+    send_transcript_status_webhook_with_retry_deadline(
+        config,
+        hash,
+        status,
+        job_id,
+        dispatch_token,
+        language,
+        duration_ms,
+        cue_count,
+        transcript_confidence,
+        retry_after_secs,
+        None,
+        error_code,
+        error_message,
+        generation,
+        terminal,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_transcript_status_webhook_with_retry_deadline(
+    config: &Config,
+    hash: &str,
+    status: &str,
+    job_id: Option<&str>,
+    dispatch_token: Option<&str>,
+    language: Option<&str>,
+    duration_ms: Option<u64>,
+    cue_count: Option<u32>,
+    transcript_confidence: Option<TranscriptConfidence>,
+    retry_after_secs: Option<u64>,
+    explicit_retry_after_epoch_secs: Option<u64>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    generation: u64,
+    terminal: bool,
+) {
     let webhook_url = match resolve_transcript_webhook_url(config) {
         Some(url) => url,
         None => {
@@ -15896,12 +15954,16 @@ async fn send_transcript_status_webhook(
     if let Some(confidence) = transcript_confidence {
         payload["transcript_confidence"] = serde_json::json!(confidence);
     }
-    if let Some(retry_after_secs) = retry_after_secs {
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(deadline_epoch) = explicit_retry_after_epoch_secs {
+        let rel = retry_after_secs.unwrap_or_else(|| deadline_epoch.saturating_sub(now_epoch_secs).max(1));
+        payload["retry_after"] = serde_json::json!(rel);
+        payload["retry_after_epoch_secs"] = serde_json::json!(deadline_epoch);
+    } else if let Some(retry_after_secs) = retry_after_secs {
         payload["retry_after"] = serde_json::json!(retry_after_secs);
-        let now_epoch_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         payload["retry_after_epoch_secs"] =
             serde_json::json!(now_epoch_secs.saturating_add(retry_after_secs));
     }
