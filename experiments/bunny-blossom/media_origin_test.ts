@@ -1,0 +1,198 @@
+import { mediaOrigin } from "./media_origin.ts";
+const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const base = "https://writer.example";
+const request = (suffix = "", init?: RequestInit) =>
+  new Request("https://media.example/" + hash + suffix, init);
+function eq(got: unknown, want: unknown) {
+  if (got !== want) throw Error(String(got) + " != " + String(want));
+}
+function fixture(
+  statuses = [200, 200],
+  body = "abc",
+  missing: boolean | 200 | 416 = false,
+  cache = "public, max-age=86400",
+  mime = "video/mp4",
+) {
+  const keys: string[] = [];
+  let checks = 0;
+  const serve = mediaOrigin(base, {
+    read(key, req) {
+      keys.push(key);
+      if (key === hash) eq(req.headers.has("range"), false);
+      if (key !== hash && missing === 200) {
+        return Promise.resolve(new Response(null, { headers: { "content-length": "0" } }));
+      }
+      if (key !== hash && missing === 416) {
+        return Promise.resolve(
+          new Response(null, { status: 416, headers: { "content-range": "bytes */0" } }),
+        );
+      }
+      if (missing && key !== hash) return Promise.resolve(new Response(null, { status: 404 }));
+      return Promise.resolve(
+        new Response(body, { headers: { "content-length": String(body.length) } }),
+      );
+    },
+  }, (url, init) => {
+    eq(url, base + "/" + hash);
+    eq(init?.method, "HEAD");
+    eq(init?.headers, undefined);
+    eq(init?.redirect, "error");
+    return Promise.resolve(
+      new Response(null, {
+        status: statuses[checks++],
+        headers: {
+          "x-sha256": hash,
+          "content-type": mime,
+          "x-content-length": "3",
+          "cache-control": cache,
+        },
+      }),
+    );
+  });
+  return { serve, keys, checks: () => checks };
+}
+Deno.test("only explicit binary routes, never writes or derived audio aliases", async () => {
+  const f = fixture();
+  for (const suffix of ["/provenance", ".audio.m4a", "/hls/unknown", "/admin", ".hls", "/sound"]) {
+    eq((await f.serve(request(suffix))).status, 404);
+  }
+  eq((await f.serve(request("", { method: "DELETE" }))).status, 405);
+  eq(f.checks(), 0);
+});
+Deno.test("original must match its address even for ranges", async () => {
+  for (const [range, result] of [["bytes=1-999", "bc"], ["bytes=-1", "c"], ["bytes=0-0", "a"]]) {
+    const f = fixture();
+    const r = await f.serve(request(".mp4", { headers: { range } }));
+    eq(r.status, 206);
+    eq(await r.text(), result);
+    eq(f.checks(), 2);
+  }
+  eq((await fixture().serve(request("", { headers: { range: "bytes=3-" } }))).status, 416);
+  eq((await fixture(undefined, "xyz").serve(request())).status, 502);
+  eq((await fixture().serve(request("", { method: "HEAD" }))).body, null);
+});
+Deno.test("deny before opening storage and recheck before releasing bytes", async () => {
+  for (const code of [401, 403, 404, 503]) {
+    for (const early of [true, false]) {
+      const f = fixture(early ? [code] : [200, code]);
+      const r = await f.serve(request("/720p.mp4"));
+      eq(r.status, code);
+      eq(r.body, null);
+      eq(r.headers.get("cache-control"), "private, no-store");
+      eq(f.keys.length, early ? 0 : 1);
+    }
+  }
+});
+Deno.test("quality paths keep transport formats, no shared fallback, auth or query caching", async () => {
+  for (
+    const [suffix, key] of [
+      ["/720p", "/hls/stream_720p.ts"],
+      ["/480p.mp4", "/hls/stream_480p.mp4"],
+      [".jpg", ".jpg"],
+      ["/hls/stream_720p.ts", "/hls/stream_720p.ts"],
+    ]
+  ) {
+    const f = fixture();
+    const r = await f.serve(request(suffix));
+    eq(r.status, 200);
+    eq(f.keys[0], hash + key);
+    eq(r.headers.get("cache-control"), "public, max-age=15");
+  }
+  for (
+    const r of [
+      await fixture(undefined, "abc", true).serve(request("/720p.mp4")),
+      await fixture().serve(request("?x")),
+      await fixture().serve(request("", { headers: { authorization: "test" } })),
+    ]
+  ) {
+    eq(r.status, 200);
+    eq(r.headers.get("cache-control"), "private, no-store");
+  }
+});
+Deno.test("empty renditions cannot be cached, MP4 falls back to verified original", async () => {
+  for (const status of [200, 416] as const) {
+    const r = await fixture(undefined, "abc", status).serve(request("/720p.mp4"));
+    eq(await r.text(), "abc");
+    eq(r.headers.get("x-content-length"), "3");
+    eq(r.headers.get("cache-control"), "private, no-store");
+    const ts = await fixture(undefined, "abc", status).serve(request("/720p"));
+    eq(ts.status, 404);
+    eq(ts.headers.get("cache-control"), "private, no-store");
+  }
+});
+Deno.test("writer cache policies and original HEAD length", async () => {
+  for (
+    const [cache, expected] of [["public, max-age=31536000, immutable", "public, max-age=15"], [
+      "public, max-age=86400",
+      "public, max-age=15",
+    ], ["private, no-store", "private, no-store"]]
+  ) {
+    const r = await fixture(undefined, "abc", false, cache).serve(request("", { method: "HEAD" }));
+    eq(r.headers.get("x-content-length"), "3");
+    eq(r.headers.get("cache-control"), expected);
+  }
+});
+Deno.test("thumbnail misses use only the generator credential and recheck policy", async () => {
+  for (
+    const [status, revoked, expected] of [[200, false, 200], [200, true, 404], [503, false, 503], [
+      401,
+      false,
+      502,
+    ], [404, false, 404]] as const
+  ) {
+    let checks = 0;
+    let generated = 0;
+    const serve = mediaOrigin(base, {
+      read: () => Promise.resolve(new Response(null, { status: 404 })),
+    }, (url, init) => {
+      if (init?.method === "HEAD") {
+        checks++;
+        return Promise.resolve(
+          new Response(null, {
+            status: checks === 2 && revoked ? 404 : 200,
+            headers: { "x-sha256": hash, "content-type": "video/mp4" },
+          }),
+        );
+      }
+      eq(url, "https://upload.example/thumbnail/" + hash);
+      eq(checks, 1);
+      generated++;
+      const headers = new Headers(init?.headers);
+      eq(init?.redirect, "error");
+      eq(headers.get("x-divine-thumbnail-token"), "fixture");
+      eq(headers.has("authorization"), false);
+      eq(headers.has("cookie"), false);
+      return Promise.resolve(
+        new Response("thumbnail", {
+          status,
+          headers: { "content-type": "image/jpeg", "set-cookie": "private" },
+        }),
+      );
+    }, { origin: "https://upload.example", token: "fixture" });
+    const r = await serve(
+      request(".jpg", { headers: { authorization: "viewer", cookie: "viewer" } }),
+    );
+    eq(generated, 1);
+    eq(r.status, expected);
+    eq(r.headers.get("set-cookie"), null);
+    eq(await r.text(), expected === 200 ? "thumbnail" : "");
+    eq(checks, status === 200 ? 2 : 1);
+  }
+});
+
+Deno.test("jpg is the verified original for native JPEG uploads and a poster for video", async () => {
+  for (const suffix of [".jpg", ".jpeg"]) {
+    const f = fixture(undefined, "abc", true, undefined, "image/jpeg");
+    const r = await f.serve(request(suffix));
+    eq(f.keys.join(), hash);
+    eq(r.status, 200);
+    eq(r.headers.get("content-type"), "image/jpeg");
+    eq(await r.text(), "abc");
+    eq(
+      (await fixture(undefined, "xyz", false, undefined, "image/jpeg").serve(request(suffix)))
+        .status,
+      502,
+    );
+  }
+  eq((await fixture(undefined, "abc", true).serve(request(".jpg"))).status, 404);
+});

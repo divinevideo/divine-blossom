@@ -472,3 +472,30 @@ adapter before cutting over canonical `media.divine.video` DNS.
   reconciliation before terminal completion) across both `SqlCatalog` and `B2Catalog`, verified with
   a paused-worker cutover acceptance test.
 - Production durability validation of the selected SQL primary under failover and sustained load.
+
+## Read-only media origin
+
+Bundle `bunny_read.ts` with `deno bundle --platform=deno bunny_read.ts -o /path/to/read.js`. Publish
+as a standalone script on a dedicated hostname with the read bindings `BLOSSOM_B2_REGION`,
+`BLOSSOM_B2_BUCKET`, `BLOSSOM_B2_KEY_ID`, `BLOSSOM_B2_KEY`, optional `BLOSSOM_B2_PREFIX`, and the
+existing GCS fallback bindings where required. Set `BLOSSOM_POLICY_ORIGIN` to the writer's direct
+HTTPS origin, without a trailing slash. Never point it at the public CDN. It must answer anonymous
+`HEAD /<hash>` with a matching `X-Sha256`, MIME type and `X-Content-Length`. The writer owns policy
+throughout.
+
+Route only public binary GET and HEAD requests using a Change Origin URL rule on the media zone.
+Keep authenticated requests, manifests, derived audio, metadata and mutations on the writer.
+Preserve cache bypass rules, disable stale serving and error caching and verify that the combined
+cache lifetime stays under the takedown deadline. Check `X-Blossom-Origin` for `bunny-read`, compare
+a complete original to its hash, seek in a rendition, and check a denied hash and the upload
+capability endpoint. Remove the rule to roll back. There is no writer migration or catalog replay.
+
+To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct HTTPS origin) and
+`BLOSSOM_THUMBNAIL_TOKEN`. Without both bindings missing thumbnails return 404. This path requires
+stored video derivatives. Missing MP4 renditions can use the verified MP4 original without caching
+the fallback. Originals, including range reads, are verified in memory up to 24 MiB. Larger
+originals return 503. Prefer renditions for large videos.
+
+A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
+origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
+provenance endpoint on the writer.
