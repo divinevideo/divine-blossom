@@ -9745,22 +9745,35 @@ mod tests {
 
     #[tokio::test]
     async fn queue_rejection_notifies_unclaimed_subtitle_job_and_skips_completed_or_locked() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let received_server = Arc::clone(&received);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut content_length: Option<usize> = None;
             let mut header_end: Option<usize> = None;
             loop {
-                let n = stream.read(&mut chunk).unwrap();
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await
+                else {
+                    break;
+                };
                 if n == 0 {
                     break;
                 }
@@ -9789,8 +9802,9 @@ mod tests {
                 }
             }
             let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-            stream.write_all(resp.as_bytes()).unwrap();
-        });
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = done_tx.send(());
+        }));
 
         let mut cfg = Config::from_lookup(|_| None);
         cfg.transcript_webhook_url = Some(format!("http://{addr}/admin/transcript-status"));
@@ -9827,20 +9841,28 @@ mod tests {
         );
         // Unclaimed job -> emits retryable failed webhook carrying job_id, dispatch_token, and retry_after.
         assert!(
-            notify_queue_rejection_if_unclaimed(
-                &cfg,
-                &hash,
-                Some("sub_1"),
-                Some("disp_1"),
-                Some("en"),
-                10,
-                false,
-                false
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                notify_queue_rejection_if_unclaimed(
+                    &cfg,
+                    &hash,
+                    Some("sub_1"),
+                    Some("disp_1"),
+                    Some("en"),
+                    10,
+                    false,
+                    false
+                ),
             )
             .await
+            .expect("queue rejection callback must complete within bound")
         );
 
-        server.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .expect("mock queue-rejection webhook server must complete within bound")
+            .unwrap();
+        drop(_server);
         let payloads = received.lock().unwrap();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["sha256"], hash);
@@ -12447,39 +12469,51 @@ mod tests {
 
         // Direct webhook delivery retries transient 503/drop on completion
         // callbacks when Cloud Tasks status queue is disabled.
-        let retry_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let retry_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let retry_addr = retry_listener.local_addr().unwrap();
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_server = Arc::clone(&attempts);
-        let retry_server = std::thread::spawn(move || {
+        let (retry_done_tx, retry_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let _retry_server = AbortOnDrop(tokio::spawn(async move {
             for idx in 0..2 {
-                let (mut stream, _) = retry_listener.accept().unwrap();
+                let Ok((mut stream, _)) = retry_listener.accept().await else {
+                    return;
+                };
                 let mut tmp = [0u8; 4096];
-                let _ = stream.read(&mut tmp);
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp)).await;
                 attempts_server.fetch_add(1, Ordering::SeqCst);
                 let resp = if idx == 0 {
                     "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
                 } else {
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                 };
-                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.write_all(resp.as_bytes()).await;
             }
-        });
+            let _ = retry_done_tx.send(());
+        }));
         let client = reqwest::Client::new();
         let retry_started = Instant::now();
-        let res = super::post_status_payload_with_retry_delays(
-            &client,
-            &cfg,
-            &format!("http://{retry_addr}/admin/transcript-status"),
-            "transcript",
-            &hash,
-            "complete",
-            &serde_json::json!({"sha256": hash, "status": "complete", "generation": 100}),
-            &[Duration::from_millis(5), Duration::from_millis(5)],
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::post_status_payload_with_retry_delays(
+                &client,
+                &cfg,
+                &format!("http://{retry_addr}/admin/transcript-status"),
+                "transcript",
+                &hash,
+                "complete",
+                &serde_json::json!({"sha256": hash, "status": "complete", "generation": 100}),
+                &[Duration::from_millis(5), Duration::from_millis(5)],
+            ),
         )
-        .await;
+        .await
+        .expect("direct webhook retry must complete within bound");
         let retry_elapsed = retry_started.elapsed();
-        retry_server.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), retry_done_rx)
+            .await
+            .expect("mock retry webhook server must complete within bound")
+            .unwrap();
+        drop(_retry_server);
         assert!(res.is_ok(), "transient 503 completion callback must succeed on retry");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(

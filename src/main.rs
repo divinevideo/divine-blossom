@@ -1987,6 +1987,7 @@ fn reconcile_readable_vtt_playback(hash: &str, metadata: &BlobMetadata) -> Reada
                 hash,
                 TranscriptStatus::Failed,
                 playback_dispatch_failed_restore_update(now, claim_id.to_string()),
+                Some((metadata.transcript_status, metadata.transcript_generation)),
             );
         },
     )
@@ -2548,6 +2549,7 @@ fn serve_transcript_by_hash(
                                 hash,
                                 TranscriptStatus::Failed,
                                 playback_dispatch_failed_restore_update(now, claim_id),
+                                Some((metadata.transcript_status, metadata.transcript_generation)),
                             );
                         },
                     );
