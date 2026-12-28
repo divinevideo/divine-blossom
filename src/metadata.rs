@@ -5702,13 +5702,24 @@ fn apply_transcript_status_mutation(
             // A delayed contention/backpressure callback whose absolute
             // cooldown deadline has already expired cannot unstick a Processing
             // claim and must not recreate an expired fence or regress a
-            // subsequent clean-upload Pending reset.
-            return TranscriptMutationDecision::Complete(
-                StatusUpdateOutcome::IgnoredNonAuthoritative {
-                    incoming: update.generation,
-                    stored: metadata.transcript_generation,
-                },
-            );
+            // subsequent clean-upload Pending reset. Persist ONLY a higher
+            // non-authoritative watermark so if this webhook's ack is lost and
+            // playback later obtains a fresh Processing claim, redelivery is
+            // rejected and cannot clear the newer claim.
+            let outcome = StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            };
+            if let Some(incoming_gen) = update.generation {
+                if metadata
+                    .transcript_last_non_authoritative_generation
+                    .is_none_or(|stored_na| incoming_gen > stored_na)
+                {
+                    metadata.transcript_last_non_authoritative_generation = Some(incoming_gen);
+                    return TranscriptMutationDecision::Write(outcome);
+                }
+            }
+            return TranscriptMutationDecision::Complete(outcome);
         }
     }
     metadata.transcript_status = Some(status);
@@ -13766,6 +13777,110 @@ mod archive_list_tests {
         assert_eq!(after_rb.transcript_status, Some(TranscriptStatus::Failed));
         assert_eq!(after_rb.transcript_dispatch_claim_id, None);
         assert_eq!(after_rb.transcript_last_non_authoritative_generation, Some(801));
+
+        // Expired FIRST-SEEN rejection (no prior non-authoritative watermark)
+        // arriving on either `Pending` or retryable `Failed` preserves existing
+        // status/retry fields AND persists ONLY the non-authoritative watermark
+        // so that if ack is lost and playback subsequently claims `Processing`,
+        // redelivery of that same expired rejection is a zero-write no-op and
+        // cannot clear the new claim.
+        for start_status in [TranscriptStatus::Pending, TranscriptStatus::Failed] {
+            let mut start_blob = super::tests::status_fixture();
+            start_blob.transcript_status = Some(start_status);
+            start_blob.transcript_generation = Some(500);
+            start_blob.transcript_retry_after = None;
+            start_blob.transcript_last_non_authoritative_generation = None;
+            let exp_store =
+                std::cell::RefCell::new(serde_json::to_string(&Some(start_blob.clone())).unwrap());
+            let first_exp_rej = super::TranscriptMetadataUpdate {
+                error_code: Some("transcription_queue_full".to_string()),
+                error_message: Some("transcription queue full".to_string()),
+                retry_after: Some(t0 - 10),
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: Some(850),
+                now_epoch_secs: Some(t0),
+                ..Default::default()
+            };
+            let (first_out, after_first) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &first_exp_rej,
+                &mut || Ok(Some((exp_store.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *exp_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                first_out,
+                super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert_eq!(after_first.transcript_status, Some(start_status));
+            assert_eq!(after_first.transcript_generation, Some(500));
+            assert_eq!(after_first.transcript_retry_after, None);
+            assert_eq!(
+                after_first.transcript_last_non_authoritative_generation,
+                Some(850),
+                "expired first-seen rejection on {start_status:?} must persist non-authoritative watermark"
+            );
+
+            // Playback now obtains a fresh Processing claim; redelivery of gen
+            // 850 MUST perform zero writes and leave the new claim intact.
+            let claim_after_exp = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some("2026-12-28T00:00:01Z".to_string()),
+                now_epoch_secs: Some(t0 + 1),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                    observed_status: Some(start_status),
+                    observed_generation: Some(500),
+                }),
+                dispatch_claim_id: Some("claim_after_expired_first_seen".to_string()),
+                ..Default::default()
+            };
+            let (claim_out, after_claim) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &claim_after_exp,
+                &mut || Ok(Some((exp_store.borrow().clone(), 2))),
+                &mut |json, _, _| {
+                    *exp_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(claim_out, super::StatusUpdateOutcome::Applied);
+            assert_eq!(
+                after_claim.transcript_dispatch_claim_id.as_deref(),
+                Some("claim_after_expired_first_seen")
+            );
+            assert_eq!(
+                after_claim.transcript_last_non_authoritative_generation,
+                Some(850)
+            );
+
+            let (redel_out, after_redel) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &first_exp_rej,
+                &mut || Ok(Some((exp_store.borrow().clone(), 3))),
+                &mut |_, _, _| {
+                    panic!(
+                        "redelivered expired gen 850 must not clear newer Processing claim after {start_status:?}"
+                    )
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                redel_out,
+                super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert_eq!(after_redel.transcript_status, Some(TranscriptStatus::Processing));
+            assert_eq!(
+                after_redel.transcript_dispatch_claim_id.as_deref(),
+                Some("claim_after_expired_first_seen")
+            );
+        }
 
         // If blob is STILL edge-claimed Processing when a first-seen expired
         // backpressure callback arrives, it still clears Processing with the

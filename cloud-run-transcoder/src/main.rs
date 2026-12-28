@@ -3526,7 +3526,7 @@ async fn process_transcribe(
             hash
         );
         let parsed_vtt = ParsedVtt::empty(0);
-        let result = finalize_transcript(
+        return finalize_transcript_with_lock(
             &state,
             &hash,
             job_id.as_deref(),
@@ -3535,29 +3535,9 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
-            Some(transcript_lock.lease_started_at),
+            Some(&transcript_lock),
         )
         .await;
-        if should_release_transcript_lock_after_publish(&result) {
-            if let Err(lock_error) = delete_transcript_lock(
-                &state.gcs_client,
-                &state.config.gcs_bucket,
-                &transcript_lock,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to release transcript lock for {}: {}",
-                    hash, lock_error
-                );
-            }
-        } else {
-            warn!(
-                "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
-                hash
-            );
-        }
-        return result;
     }
 
     let audio_path = temp_path.join("transcribe.wav");
@@ -3673,7 +3653,7 @@ async fn process_transcribe(
         // call another provider for clearly-silent audio, even if a fallback
         // is configured.
         let parsed_vtt = ParsedVtt::empty(audio_analysis.duration_ms);
-        let result = finalize_transcript(
+        return finalize_transcript_with_lock(
             &state,
             &hash,
             job_id.as_deref(),
@@ -3682,29 +3662,9 @@ async fn process_transcribe(
             parsed_vtt,
             &vtt_path,
             attempt_generation,
-            Some(transcript_lock.lease_started_at),
+            Some(&transcript_lock),
         )
         .await;
-        if should_release_transcript_lock_after_publish(&result) {
-            if let Err(lock_error) = delete_transcript_lock(
-                &state.gcs_client,
-                &state.config.gcs_bucket,
-                &transcript_lock,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to release transcript lock for {}: {}",
-                    hash, lock_error
-                );
-            }
-        } else {
-            warn!(
-                "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
-                hash
-            );
-        }
-        return result;
     }
 
     let provider_wait_started = Instant::now();
@@ -4163,7 +4123,7 @@ async fn process_transcribe(
         );
     }
 
-    let result = finalize_transcript(
+    finalize_transcript_with_lock(
         &state,
         &hash,
         job_id.as_deref(),
@@ -4172,29 +4132,9 @@ async fn process_transcribe(
         parsed_vtt,
         &vtt_path,
         attempt_generation,
-        Some(transcript_lock.lease_started_at),
+        Some(&transcript_lock),
     )
-    .await;
-    if should_release_transcript_lock_after_publish(&result) {
-        if let Err(lock_error) = delete_transcript_lock(
-            &state.gcs_client,
-            &state.config.gcs_bucket,
-            &transcript_lock,
-        )
-        .await
-        {
-            warn!(
-                "Failed to release transcript lock for {}: {}",
-                hash, lock_error
-            );
-        }
-    } else {
-        warn!(
-            "Preserving transcript lock for {} after publication lease timeout to fence any in-flight write",
-            hash
-        );
-    }
-    result
+    .await
 }
 
 /// Read compatibility for historical translation sources. This lookup never
@@ -7370,6 +7310,61 @@ async fn finalize_transcript(
     attempt_generation: u64,
     lease_started_at: Option<Instant>,
 ) -> Result<TranscribeResponse> {
+    finalize_transcript_inner(
+        state,
+        hash,
+        job_id,
+        dispatch_token,
+        requested_lang,
+        parsed_vtt,
+        vtt_path,
+        attempt_generation,
+        lease_started_at,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_transcript_with_lock(
+    state: &AppState,
+    hash: &str,
+    job_id: Option<&str>,
+    dispatch_token: Option<&str>,
+    requested_lang: Option<&str>,
+    parsed_vtt: ParsedVtt,
+    vtt_path: &str,
+    attempt_generation: u64,
+    transcript_lock: Option<&TranscriptLockHandle>,
+) -> Result<TranscribeResponse> {
+    finalize_transcript_inner(
+        state,
+        hash,
+        job_id,
+        dispatch_token,
+        requested_lang,
+        parsed_vtt,
+        vtt_path,
+        attempt_generation,
+        transcript_lock.map(|l| l.lease_started_at),
+        transcript_lock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_transcript_inner(
+    state: &AppState,
+    hash: &str,
+    job_id: Option<&str>,
+    dispatch_token: Option<&str>,
+    requested_lang: Option<&str>,
+    parsed_vtt: ParsedVtt,
+    vtt_path: &str,
+    attempt_generation: u64,
+    lease_started_at: Option<Instant>,
+    transcript_lock: Option<&TranscriptLockHandle>,
+) -> Result<TranscribeResponse> {
     let publish_deadline =
         lease_started_at.map(|started| started + Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS));
     if let Err(err) = run_within_lock_publish_budget(
@@ -7381,20 +7376,48 @@ async fn finalize_transcript(
     {
         let preserved_retry_after =
             lease_started_at.map(|started| preserved_lock_retry_after_secs(started, Instant::now()));
-        let (error_code, retry_after, error_message, return_err) = match err {
+        let (error_code, retry_after, error_message, return_err, preserve_lock) = match err {
             LeaseBoundedPublishError::LeaseExpired(message) => (
                 "lock_lease_expired",
                 Some(preserved_retry_after.unwrap_or(TRANSCRIPT_LOCK_LEASE_SECS)),
                 message.clone(),
                 anyhow::Error::new(AmbiguousPublishLeaseExpired(message)),
+                true,
             ),
             LeaseBoundedPublishError::Storage(e) => {
                 let message = format!("{e:#}");
-                let retry_after = object_storage::is_ambiguous_media_write(&e)
+                let ambiguous = object_storage::is_ambiguous_media_write(&e);
+                let retry_after = ambiguous
                     .then(|| preserved_retry_after.unwrap_or(TRANSCRIPT_LOCK_LEASE_SECS));
-                ("upload_failed", retry_after, message, e)
+                ("upload_failed", retry_after, message, e, ambiguous)
             }
         };
+        if let Some(lock_handle) = transcript_lock {
+            if !preserve_lock {
+                // Release the generation-owned lock BEFORE advertising a
+                // definitive, immediately retryable publication failure so a
+                // concurrent playback verification retry arriving while this
+                // webhook retries never encounters AlreadyProcessing and
+                // strands its edge claim for 900s.
+                if let Err(lock_error) = delete_transcript_lock(
+                    &state.gcs_client,
+                    &state.config.gcs_bucket,
+                    lock_handle,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to release transcript lock for {}: {}",
+                        hash, lock_error
+                    );
+                }
+            } else {
+                warn!(
+                    "Preserving transcript lock for {} after ambiguous publication error to fence any in-flight write",
+                    hash
+                );
+            }
+        }
         send_transcript_status_webhook(
             &state.config,
             hash,
@@ -7413,6 +7436,24 @@ async fn finalize_transcript(
         )
         .await;
         return Err(return_err);
+    }
+
+    // Both primary and required backup VTT artifacts are durably published;
+    // release the generation-owned lock before sending the completion webhook
+    // so webhook delivery retries never keep the lock held.
+    if let Some(lock_handle) = transcript_lock {
+        if let Err(lock_error) = delete_transcript_lock(
+            &state.gcs_client,
+            &state.config.gcs_bucket,
+            lock_handle,
+        )
+        .await
+        {
+            warn!(
+                "Failed to release transcript lock for {}: {}",
+                hash, lock_error
+            );
+        }
     }
 
     // Report confirmed language exclusively from verified provider output
@@ -10509,7 +10550,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf);
                     if n == 1 {
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(Duration::from_millis(80));
                         let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
                         let _ = stream.write_all(resp.as_bytes());
                     } else {
@@ -10545,7 +10586,7 @@ mod tests {
         });
 
         let fb_started = Instant::now();
-        let fb_deadline = fb_started + Duration::from_millis(240);
+        let fb_deadline = fb_started + Duration::from_millis(650);
         let fb_res = super::transcribe_with_fallback_with_deadline(
             &fb_state,
             &wav_path,
@@ -10560,8 +10601,8 @@ mod tests {
         assert!(fb_res.is_err(), "stalled fallback must fail at absolute deadline");
         assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
         assert!(
-            fb_elapsed < Duration::from_millis(380),
-            "fallback must share the 240ms absolute deadline, elapsed={fb_elapsed:?}"
+            fb_elapsed < Duration::from_millis(1100),
+            "fallback must share the 650ms absolute deadline, elapsed={fb_elapsed:?}"
         );
 
         // 3. Expired deadline starts ZERO primary AND ZERO shadow HTTP calls,

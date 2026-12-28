@@ -826,6 +826,167 @@ async fn review360_failed_output_status_retains_sanitized_cause_chain() {
 }
 
 #[tokio::test]
+async fn definitive_upload_failed_releases_lock_before_webhook_while_ambiguous_preserves_lock() {
+    let hash = "a".repeat(64);
+    let lock_key = format!("{hash}/vtt/.lock");
+    let vtt_path = format!("{hash}/vtt/main.vtt");
+
+    // 1. Definitive publication failure (403 Forbidden) MUST release the
+    //    generation-owned lock BEFORE delivering the `upload_failed` webhook
+    //    so a concurrent jobless playback verification arriving while webhook
+    //    delivery is still open/retrying acquires the lock immediately instead
+    //    of hitting AlreadyProcessing and stranding for 900s.
+    let storage = StorageDouble::new().await;
+    let failing_origin = object_storage::tests::Origin::start().await;
+    failing_origin.objects.lock().await.fail = Some(StatusCode::FORBIDDEN);
+
+    let (hook_entered_tx, hook_entered_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+    let (hook_release_tx, hook_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hook_entered = Arc::new(tokio::sync::Mutex::new(Some(hook_entered_tx)));
+    let hook_release = Arc::new(tokio::sync::Mutex::new(Some(hook_release_rx)));
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_entered_srv = Arc::clone(&hook_entered);
+    let hook_release_srv = Arc::clone(&hook_release);
+    let hook_app = Router::new().route(
+        "/admin/transcript-status",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let entered = Arc::clone(&hook_entered_srv);
+            let release = Arc::clone(&hook_release_srv);
+            async move {
+                if let Some(tx) = entered.lock().await.take() {
+                    let _ = tx.send(payload);
+                }
+                if let Some(rx) = release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    let hook_task = tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+
+    let mut state = with_media(&storage, failing_origin.store());
+    Arc::get_mut(&mut state).unwrap().config.transcript_webhook_url =
+        Some(format!("http://{hook_addr}/admin/transcript-status"));
+    Arc::get_mut(&mut state).unwrap().config.webhook_secret = Some("synthetic-secret".into());
+
+    let lock_handle = acquire_transcript_lock(
+        &state.gcs_client,
+        &state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire initial lock");
+    assert!(storage.objects.lock().await.contains_key(&lock_key));
+
+    let state_for_finalize = Arc::clone(&state);
+    let hash_for_finalize = hash.clone();
+    let vtt_for_finalize = vtt_path.clone();
+    let finalize_task = tokio::spawn(async move {
+        finalize_transcript_with_lock(
+            &state_for_finalize,
+            &hash_for_finalize,
+            Some("sub_orig"),
+            Some("tok_orig"),
+            None,
+            ParsedVtt::empty(1),
+            &vtt_for_finalize,
+            10,
+            Some(&lock_handle),
+        )
+        .await
+    });
+
+    let webhook_payload = hook_entered_rx
+        .await
+        .expect("upload_failed webhook must arrive");
+    assert_eq!(webhook_payload["status"], "failed");
+    assert_eq!(webhook_payload["error_code"], "upload_failed");
+    assert!(webhook_payload["retry_after"].is_null());
+
+    // Lock MUST ALREADY be released while the upload_failed webhook is still held open!
+    assert!(
+        !storage.objects.lock().await.contains_key(&lock_key),
+        "definitive upload_failed must release the transcript lock before sending the webhook"
+    );
+
+    // Concurrent jobless playback verification arrives DURING the held webhook
+    // window against a healthy origin carrying the primary VTT: MUST acquire
+    // the lock and complete cleanly (never suppressed as AlreadyProcessing).
+    let healthy_origin = object_storage::tests::Origin::start().await;
+    let healthy_media = healthy_origin.store();
+    upload_transcript_to_storage(
+        &healthy_media,
+        &hash,
+        std::str::from_utf8(SOURCE).unwrap(),
+    )
+    .await
+    .unwrap();
+    let (verify_state, mut verify_rx, verify_hook_task) =
+        review360_status_state(&storage, healthy_media).await;
+    let mut verify_req = transcribe_request();
+    verify_req.job_id = None;
+    verify_req.dispatch_token = None;
+    verify_req.verify_existing_vtt = true;
+    let verify_res = process_transcribe(verify_state, verify_req)
+        .await
+        .expect("concurrent playback verification must succeed while original upload_failed webhook is open");
+    assert_eq!(verify_res.status, "already_exists");
+    let verify_status = verify_rx.try_recv().unwrap();
+    assert_eq!(verify_status["status"], "complete");
+    verify_hook_task.abort();
+
+    let _ = hook_release_tx.send(());
+    assert!(finalize_task.await.unwrap().is_err());
+    hook_task.abort();
+
+    // 2. Ambiguous publication lease expiry MUST keep the GCS lock in place
+    //    while delivering `lock_lease_expired` with a retry_after fence.
+    let ambig_storage = StorageDouble::new().await;
+    let ambig_origin = object_storage::tests::Origin::start().await;
+    let (ambig_state, mut ambig_rx, ambig_hook_task) =
+        review360_status_state(&ambig_storage, ambig_origin.store()).await;
+    let mut ambig_lock = acquire_transcript_lock(
+        &ambig_state.gcs_client,
+        &ambig_state.config.gcs_bucket,
+        &hash,
+        TRANSCRIPT_LOCK_LEASE_SECS,
+    )
+    .await
+    .unwrap()
+    .expect("must acquire lock for ambiguous lease expiry test");
+    ambig_lock.lease_started_at =
+        Instant::now() - Duration::from_secs(TRANSCRIPT_LOCK_PUBLISH_BUDGET_SECS + 5);
+    assert!(finalize_transcript_with_lock(
+        &ambig_state,
+        &hash,
+        None,
+        None,
+        None,
+        ParsedVtt::empty(1),
+        &vtt_path,
+        11,
+        Some(&ambig_lock),
+    )
+    .await
+    .is_err());
+    ambig_hook_task.abort();
+    assert!(
+        ambig_storage.objects.lock().await.contains_key(&lock_key),
+        "ambiguous publication lease timeout must preserve the transcript lock"
+    );
+    let ambig_status = ambig_rx.try_recv().unwrap();
+    assert_eq!(ambig_status["status"], "failed");
+    assert_eq!(ambig_status["error_code"], "lock_lease_expired");
+    assert!(ambig_status["retry_after"].as_u64().is_some_and(|s| s >= 1));
+}
+
+#[tokio::test]
 async fn review360_force_requires_existing_repair_credential_and_bypasses_selected_cache() {
     for case in ["unconfigured", "wrong", "valid"] {
         let storage = StorageDouble::new().await;
