@@ -3258,7 +3258,10 @@ fn should_purge_transcript_caches_for_webhook(
     if matches!(status, TranscriptStatus::Failed)
         && matches!(
             error_code,
-            Some("transcription_queue_full") | Some("already_processing") | Some("lock_failed")
+            Some("transcription_queue_full")
+                | Some("already_processing")
+                | Some("lock_failed")
+                | Some("cooling_down")
         )
     {
         // Known pre-publication capacity and lock-contention failures never
@@ -6160,36 +6163,128 @@ fn should_eagerly_trigger_transcription(
         && matches!(transcript_status, None | Some(TranscriptStatus::Pending))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EagerTranscriptionOutcome {
+    Skipped,
+    Dispatched,
+    SkippedAlreadyClaimedOrTerminal,
+    DispatchFailedCompensated,
+    ClaimFailed,
+}
+
+fn eagerly_trigger_transcription_with_io<Claim, Dispatch, Compensate, RecordWanted>(
+    mime_type: &str,
+    transcript_status: Option<TranscriptStatus>,
+    is_local_mode: bool,
+    mut claim_idle: Claim,
+    mut dispatch: Dispatch,
+    mut compensate: Compensate,
+    mut record_wanted: RecordWanted,
+) -> EagerTranscriptionOutcome
+where
+    Claim: FnMut() -> Result<(StatusUpdateOutcome, Option<String>)>,
+    Dispatch: FnMut() -> Result<()>,
+    Compensate: FnMut(&str),
+    RecordWanted: FnMut(),
+{
+    if !should_eagerly_trigger_transcription(mime_type, transcript_status) {
+        return EagerTranscriptionOutcome::Skipped;
+    }
+
+    if is_local_mode {
+        return match dispatch() {
+            Ok(()) => EagerTranscriptionOutcome::Dispatched,
+            Err(_) => {
+                if transcript_status.is_none() {
+                    record_wanted();
+                }
+                EagerTranscriptionOutcome::DispatchFailedCompensated
+            }
+        };
+    }
+
+    // Conditionally claim idle (None | Pending) BEFORE dispatching with a
+    // unique `dispatch_claim_id` so:
+    // 1. A fast worker webhook (Complete / Processing / Failed) can never be
+    //    overwritten by a late post-dispatch Processing write.
+    // 2. Concurrent worker / terminal states are preserved untouched.
+    // 3. `transcription_queue_full` and `lock_failed` recognize this edge
+    //    claim (non-None `dispatch_claim_id`) and clear it cleanly instead of
+    //    stranding the upload in Processing for 900s.
+    // 4. Synchronous dispatch failure compensates strictly against this exact
+    //    claim ID.
+    let claimed_id = match claim_idle() {
+        Ok((StatusUpdateOutcome::Applied, Some(claim_id))) => claim_id,
+        Ok(_) => return EagerTranscriptionOutcome::SkippedAlreadyClaimedOrTerminal,
+        Err(_) => {
+            if transcript_status.is_none() {
+                record_wanted();
+            }
+            return EagerTranscriptionOutcome::ClaimFailed;
+        }
+    };
+
+    match dispatch() {
+        Ok(()) => EagerTranscriptionOutcome::Dispatched,
+        Err(_) => {
+            compensate(&claimed_id);
+            if transcript_status.is_none() {
+                record_wanted();
+            }
+            EagerTranscriptionOutcome::DispatchFailedCompensated
+        }
+    }
+}
+
 fn eagerly_trigger_transcription_if_needed(
     hash: &str,
     owner: &str,
     mime_type: &str,
     transcript_status: Option<TranscriptStatus>,
 ) {
-    if !should_eagerly_trigger_transcription(mime_type, transcript_status) {
-        return;
-    }
-
-    match trigger_on_demand_transcription(hash, owner, None, None, None) {
-        Ok(()) => {
-            if !crate::storage::is_local_mode() {
-                let _ = crate::metadata::update_transcript_status(
-                    hash,
-                    TranscriptStatus::Processing,
-                    edge_transcript_metadata_update_now(TranscriptStatus::Processing),
+    let now = unix_timestamp_secs();
+    let claim_id = next_dispatch_token(0);
+    let _ = eagerly_trigger_transcription_with_io(
+        mime_type,
+        transcript_status,
+        crate::storage::is_local_mode(),
+        || {
+            let mut blob_update = edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+            blob_update.now_epoch_secs = Some(now);
+            blob_update.playback_admission = Some(PlaybackTranscriptAdmissionMode::EagerUpload);
+            blob_update.dispatch_claim_id = Some(claim_id.clone());
+            crate::metadata::update_transcript_status_with_observed(
+                hash,
+                TranscriptStatus::Processing,
+                blob_update,
+            )
+            .map(|(outcome, observed)| {
+                let confirmed = (outcome == StatusUpdateOutcome::Applied
+                    && observed.transcript_dispatch_claim_id.as_deref()
+                        == Some(claim_id.as_str()))
+                .then(|| claim_id.clone());
+                (outcome, confirmed)
+            })
+        },
+        || {
+            let res = trigger_on_demand_transcription(hash, owner, None, None, None);
+            if let Err(ref error) = res {
+                eprintln!(
+                    "[VTT] Failed to eagerly trigger transcription for {}: {}",
+                    hash, error
                 );
             }
-        }
-        Err(error) => {
-            eprintln!(
-                "[VTT] Failed to eagerly trigger transcription for {}: {}",
-                hash, error
+            res
+        },
+        |claimed| {
+            let _ = crate::metadata::update_transcript_status_with_observed(
+                hash,
+                TranscriptStatus::Failed,
+                playback_dispatch_failed_restore_update(now, claimed.to_string()),
             );
-            if transcript_status.is_none() {
-                compiler_output::record_transcript_wanted(hash);
-            }
-        }
-    }
+        },
+        || compiler_output::record_transcript_wanted(hash),
+    );
 }
 
 /// Moderation API backend name (must match fastly.toml)
@@ -18104,7 +18199,12 @@ mod transcoder_origin_tests {
         use crate::blossom::TranscriptStatus;
         use crate::metadata::StatusUpdateOutcome;
 
-        for pre_pub_code in ["transcription_queue_full", "already_processing", "lock_failed"] {
+        for pre_pub_code in [
+            "transcription_queue_full",
+            "already_processing",
+            "lock_failed",
+            "cooling_down",
+        ] {
             assert!(
                 !super::should_purge_transcript_caches_for_webhook(
                     StatusUpdateOutcome::Applied,
@@ -18144,6 +18244,288 @@ mod transcoder_origin_tests {
                 "post-lock failure {post_lock_code:?} should still invalidate caches"
             );
         }
+    }
+
+    #[test]
+    fn eager_upload_dispatch_claims_conditionally_recovers_on_rejection_and_fences_races() {
+        use crate::blossom::{BlobMetadata, BlobStatus, TranscriptStatus};
+        use crate::metadata::{
+            PlaybackTranscriptAdmissionMode, StatusUpdateOutcome, TranscriptMetadataUpdate,
+        };
+
+        let hash = "e".repeat(64);
+        let now_ts = super::current_timestamp();
+        let now = super::transcript_attempt_epoch_secs(&now_ts).unwrap();
+
+        let make_blob = |status: Option<TranscriptStatus>, gen: Option<u64>| BlobMetadata {
+            archive_storage: None,
+            video_encoding_allowed: true,
+            sha256: hash.clone(),
+            size: 4096,
+            mime_type: "video/mp4".to_string(),
+            uploaded: "2026-01-01T00:00:00Z".to_string(),
+            owner: "owner_pk".to_string(),
+            status: BlobStatus::Active,
+            quarantine_hold_ids: Vec::new(),
+            thumbnail: None,
+            moderation: None,
+            transcode_status: None,
+            transcode_error_code: None,
+            transcode_error_message: None,
+            transcode_last_attempt_at: None,
+            transcode_retry_after: None,
+            transcode_attempt_count: 0,
+            transcode_terminal: false,
+            transcode_generation: None,
+            dim: None,
+            transcript_status: status,
+            transcript_error_code: None,
+            transcript_error_message: None,
+            transcript_last_attempt_at: status.map(|_| now_ts.clone()),
+            transcript_retry_after: None,
+            transcript_attempt_count: 0,
+            transcript_terminal: false,
+            transcript_generation: gen,
+            transcript_dispatch_claim_id: None,
+        };
+
+        // 1. Eager upload on idle blob claims Processing WITH dispatch_claim_id
+        //    before dispatch; subsequent `transcription_queue_full` AND
+        //    `lock_failed` both apply cleanly (no 900s strand).
+        for rejection_code in ["transcription_queue_full", "lock_failed"] {
+            let stored = std::cell::RefCell::new(serde_json::to_string(&make_blob(None, None)).unwrap());
+            let claim_id = format!("eager-claim-{rejection_code}");
+            let mut dispatched = 0usize;
+            let outcome = super::eagerly_trigger_transcription_with_io(
+                "video/mp4",
+                None,
+                false,
+                || {
+                    let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                    upd.now_epoch_secs = Some(now);
+                    upd.playback_admission = Some(PlaybackTranscriptAdmissionMode::EagerUpload);
+                    upd.dispatch_claim_id = Some(claim_id.clone());
+                    let (res, obs) = crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Processing,
+                        &upd,
+                        &mut || Ok(Some((stored.borrow().clone(), 1))),
+                        &mut |json, _, _| {
+                            *stored.borrow_mut() = json.to_string();
+                            Ok(true)
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    Ok((res, obs.transcript_dispatch_claim_id))
+                },
+                || {
+                    dispatched += 1;
+                    Ok(())
+                },
+                |_| panic!("dispatch succeeded"),
+                || panic!("dispatch succeeded"),
+            );
+            assert_eq!(outcome, super::EagerTranscriptionOutcome::Dispatched);
+            assert_eq!(dispatched, 1);
+
+            let blob_after_claim: BlobMetadata = serde_json::from_str(&stored.borrow()).unwrap();
+            assert_eq!(blob_after_claim.transcript_status, Some(TranscriptStatus::Processing));
+            assert_eq!(
+                blob_after_claim.transcript_dispatch_claim_id.as_deref(),
+                Some(claim_id.as_str())
+            );
+
+            // Worker rejects with queue_full / lock_failed: MUST transition blob
+            // out of Processing to retryable Failed with 5s retry_after.
+            let reject_upd = TranscriptMetadataUpdate {
+                error_code: Some(rejection_code.to_string()),
+                error_message: Some("rejected".to_string()),
+                last_attempt_at: Some(now_ts.clone()),
+                retry_after: Some(now + 5),
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: Some(200),
+                now_epoch_secs: Some(now + 1),
+                ..TranscriptMetadataUpdate::default()
+            };
+            let (rej_outcome, after_rej) =
+                crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &reject_upd,
+                    &mut || Ok(Some((stored.borrow().clone(), 2))),
+                    &mut |json, _, _| {
+                        *stored.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                rej_outcome,
+                StatusUpdateOutcome::Applied,
+                "eager upload claim must allow {rejection_code} recovery without 900s stall"
+            );
+            assert_eq!(after_rej.transcript_status, Some(TranscriptStatus::Failed));
+            assert_eq!(after_rej.transcript_retry_after, Some(now + 5));
+            assert_eq!(after_rej.transcript_dispatch_claim_id, None);
+        }
+
+        // 2. Concurrent worker / Complete state is preserved untouched by EagerUpload.
+        for existing in [
+            make_blob(Some(TranscriptStatus::Processing), Some(500)),
+            make_blob(Some(TranscriptStatus::Complete), Some(501)),
+        ] {
+            let stored = std::cell::RefCell::new(serde_json::to_string(&existing).unwrap());
+            let mut dispatched = 0usize;
+            let outcome = super::eagerly_trigger_transcription_with_io(
+                "video/mp4",
+                None,
+                false,
+                || {
+                    let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                    upd.now_epoch_secs = Some(now);
+                    upd.playback_admission = Some(PlaybackTranscriptAdmissionMode::EagerUpload);
+                    upd.dispatch_claim_id = Some("eager-late-claim".to_string());
+                    let (res, obs) = crate::metadata::update_transcript_status_with_io_and_observed(
+                        TranscriptStatus::Processing,
+                        &upd,
+                        &mut || Ok(Some((stored.borrow().clone(), 1))),
+                        &mut |_, _, _| panic!("must not overwrite existing worker or complete blob"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    Ok((res, obs.transcript_dispatch_claim_id))
+                },
+                || {
+                    dispatched += 1;
+                    Ok(())
+                },
+                |_| panic!("should not compensate when claim was skipped"),
+                || panic!("should not mark wanted when already claimed/complete"),
+            );
+            assert_eq!(
+                outcome,
+                super::EagerTranscriptionOutcome::SkippedAlreadyClaimedOrTerminal
+            );
+            assert_eq!(dispatched, 0);
+        }
+
+        // 3. Synchronous dispatch failure compensates ONLY our own claim; if a
+        //    fast worker callback already superseded the claim (e.g. Complete),
+        //    compensation is ignored and Complete stays intact.
+        let stored_fail = std::cell::RefCell::new(serde_json::to_string(&make_blob(None, None)).unwrap());
+        let mut wanted_recorded = 0usize;
+        let fail_outcome = super::eagerly_trigger_transcription_with_io(
+            "video/mp4",
+            None,
+            false,
+            || {
+                let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now);
+                upd.playback_admission = Some(PlaybackTranscriptAdmissionMode::EagerUpload);
+                upd.dispatch_claim_id = Some("eager-fail-claim".to_string());
+                let (res, obs) = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &upd,
+                    &mut || Ok(Some((stored_fail.borrow().clone(), 1))),
+                    &mut |json, _, _| {
+                        *stored_fail.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                Ok((res, obs.transcript_dispatch_claim_id))
+            },
+            || Err(crate::error::BlossomError::Internal("backend unavailable".into())),
+            |claimed| {
+                let _ = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &super::playback_dispatch_failed_restore_update(now, claimed.to_string()),
+                    &mut || Ok(Some((stored_fail.borrow().clone(), 2))),
+                    &mut |json, _, _| {
+                        *stored_fail.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            },
+            || wanted_recorded += 1,
+        );
+        assert_eq!(
+            fail_outcome,
+            super::EagerTranscriptionOutcome::DispatchFailedCompensated
+        );
+        assert_eq!(wanted_recorded, 1);
+        let blob_after_fail: BlobMetadata = serde_json::from_str(&stored_fail.borrow()).unwrap();
+        assert_eq!(blob_after_fail.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(
+            blob_after_fail.transcript_error_code.as_deref(),
+            Some("dispatch_failed")
+        );
+
+        // Racing worker Complete between claim and dispatch failure compensation:
+        let stored_race = std::cell::RefCell::new(serde_json::to_string(&make_blob(None, None)).unwrap());
+        let race_outcome = super::eagerly_trigger_transcription_with_io(
+            "video/mp4",
+            None,
+            false,
+            || {
+                let mut upd = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+                upd.now_epoch_secs = Some(now);
+                upd.playback_admission = Some(PlaybackTranscriptAdmissionMode::EagerUpload);
+                upd.dispatch_claim_id = Some("eager-race-claim".to_string());
+                let (res, obs) = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Processing,
+                    &upd,
+                    &mut || Ok(Some((stored_race.borrow().clone(), 1))),
+                    &mut |json, _, _| {
+                        *stored_race.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                Ok((res, obs.transcript_dispatch_claim_id))
+            },
+            || {
+                // Simulate a racing worker finishing before dispatch returns Err.
+                let done_upd = TranscriptMetadataUpdate {
+                    last_attempt_at: Some(now_ts.clone()),
+                    generation: Some(900),
+                    now_epoch_secs: Some(now),
+                    ..TranscriptMetadataUpdate::default()
+                };
+                let _ = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Complete,
+                    &done_upd,
+                    &mut || Ok(Some((stored_race.borrow().clone(), 2))),
+                    &mut |json, _, _| {
+                        *stored_race.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+                Err(crate::error::BlossomError::Internal("socket closed".into()))
+            },
+            |claimed| {
+                let _ = crate::metadata::update_transcript_status_with_io_and_observed(
+                    TranscriptStatus::Failed,
+                    &super::playback_dispatch_failed_restore_update(now, claimed.to_string()),
+                    &mut || Ok(Some((stored_race.borrow().clone(), 3))),
+                    &mut |_, _, _| panic!("fenced compensation must not overwrite racing Complete"),
+                )
+                .unwrap();
+            },
+            || {},
+        );
+        assert_eq!(
+            race_outcome,
+            super::EagerTranscriptionOutcome::DispatchFailedCompensated
+        );
+        let blob_after_race: BlobMetadata = serde_json::from_str(&stored_race.borrow()).unwrap();
+        assert_eq!(blob_after_race.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(blob_after_race.transcript_generation, Some(900));
     }
 
     #[test]

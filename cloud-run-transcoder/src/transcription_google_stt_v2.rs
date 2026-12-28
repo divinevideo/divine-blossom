@@ -603,14 +603,22 @@ pub(crate) fn parse_stt_v2_response(
     Ok(out)
 }
 
-pub(crate) async fn transcribe(
+pub(crate) async fn transcribe_with_budget(
     config: &Config,
     audio_path: &Path,
     language: Option<&str>,
+    worker_deadline: Option<std::time::Instant>,
+    min_dispatch_budget: std::time::Duration,
 ) -> std::result::Result<String, ProviderFailure> {
     let audio_bytes = tokio::fs::read(audio_path).await.map_err(|e| {
         parse_provider_status(None, None, &format!("Failed to read audio: {}", e), false)
     })?;
+
+    crate::remaining_budget_for_dispatch(
+        worker_deadline,
+        min_dispatch_budget,
+        "after STT V2 audio preparation",
+    )?;
 
     if audio_bytes.len() > SYNC_RECOGNIZE_MAX_BYTES {
         // Non-retryable: caller may choose fallback.
@@ -627,8 +635,16 @@ pub(crate) async fn transcribe(
     }
 
     let access_token = crate::fetch_gcp_access_token().await?;
+    let worker_remaining = crate::remaining_budget_for_dispatch(
+        worker_deadline,
+        min_dispatch_budget,
+        "before STT V2 inference dispatch",
+    )?;
     let url = recognize_url(config);
     let body = build_recognize_request(config, &audio_bytes, language);
+    let request_timeout = worker_remaining
+        .map(|rem| std::time::Duration::from_secs(120).min(rem))
+        .unwrap_or(std::time::Duration::from_secs(120));
 
     let client = reqwest::Client::new();
     let response = client
@@ -636,7 +652,7 @@ pub(crate) async fn transcribe(
         .bearer_auth(&access_token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|e| parse_provider_request_error(None, None, "Failed to call STT V2", &e))?;

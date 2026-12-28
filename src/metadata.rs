@@ -4976,6 +4976,11 @@ pub enum PlaybackTranscriptAdmissionMode {
     /// preserving `Complete`, `None`, `Pending`, active fences, attempt caps,
     /// and terminal failures.
     ReadableVttVerification,
+    /// Eager post-upload dispatch (`eagerly_trigger_transcription_if_needed`):
+    /// enforces full eligibility rules AND permits ONLY idle `None` / `Pending`
+    /// blobs so concurrent workers, completed transcripts, and failed/fenced
+    /// records are never overwritten.
+    EagerUpload,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5137,6 +5142,17 @@ fn apply_transcript_status_mutation(
             .filter(|&retry_at| retry_at > now_epoch_secs)
         {
             return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+        }
+        if mode == PlaybackTranscriptAdmissionMode::EagerUpload
+            && !matches!(
+                metadata.transcript_status,
+                None | Some(crate::blossom::TranscriptStatus::Pending)
+            )
+        {
+            return Some(StatusUpdateOutcome::IgnoredNonAuthoritative {
+                incoming: update.generation,
+                stored: metadata.transcript_generation,
+            });
         }
         if mode == PlaybackTranscriptAdmissionMode::ReadableVttVerification {
             let allowed_status = matches!(
