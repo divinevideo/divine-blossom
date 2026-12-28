@@ -3752,11 +3752,17 @@ pub enum StatusUpdateOutcome {
         stored: Option<u64>,
     },
     /// A non-authoritative pre-lock or capacity-backpressure failure
-    /// (`transcription_queue_full`, `lock_failed`) was ignored because the
-    /// transcript is already `Complete` or terminally `Failed`.
+    /// (`transcription_queue_full`, `lock_failed`, `lock_lease_expired`) was
+    /// ignored because the transcript is already `Complete` or terminally `Failed`.
     IgnoredNonAuthoritative {
         incoming: Option<u64>,
         stored: Option<u64>,
+    },
+    /// A `Pending` or `Processing` update was deferred because the blob is
+    /// currently fenced behind an active `transcript_retry_after` deadline
+    /// (for example a preserved GCS lock lease after an ambiguous PUT).
+    DeferredActiveRetryFence {
+        retry_after: u64,
     },
 }
 
@@ -4965,6 +4971,13 @@ pub struct TranscriptMetadataUpdate {
     pub generation: Option<u64>,
     pub require_generation_after_versioned: bool,
     pub malformed_generation: bool,
+    /// Optional wall-clock reference (Unix epoch seconds) for evaluating active
+    /// `transcript_retry_after` fences inside the CAS loop; defaults to current
+    /// system clock seconds when `None`.
+    pub now_epoch_secs: Option<u64>,
+    /// Explicitly bypass an active `transcript_retry_after` fence (for
+    /// authorized `force: true` repairs).
+    pub bypass_active_retry_fence: bool,
 }
 
 pub(crate) fn next_dispatch_token(attempt_count: u32) -> String {
@@ -5016,8 +5029,32 @@ fn apply_transcript_status_mutation(
         });
     }
 
+    let now_epoch_secs = update
+        .now_epoch_secs
+        .unwrap_or_else(|| current_generation_ms() / 1000);
+    let active_retry_fence = (metadata.transcript_status
+        == Some(crate::blossom::TranscriptStatus::Failed))
+    .then_some(metadata.transcript_retry_after)
+    .flatten()
+    .filter(|&retry_at| retry_at > now_epoch_secs);
+
+    if matches!(
+        status,
+        crate::blossom::TranscriptStatus::Pending | crate::blossom::TranscriptStatus::Processing
+    ) && !update.bypass_active_retry_fence
+    {
+        if let Some(retry_after) = active_retry_fence {
+            // Preserve active retry fences (such as a preserved GCS lock lease)
+            // against delayed Processing/Pending webhooks and concurrent
+            // ordinary dispatches.
+            return Some(StatusUpdateOutcome::DeferredActiveRetryFence { retry_after });
+        }
+    }
+
     let advance_generation =
         should_advance_transcript_generation(status, update.error_code.as_deref());
+    let non_authoritative_failure = matches!(status, crate::blossom::TranscriptStatus::Failed)
+        && is_non_authoritative_transcript_failure(update.error_code.as_deref());
     metadata.transcript_status = Some(status);
     match status {
         crate::blossom::TranscriptStatus::Failed => {
@@ -5028,7 +5065,15 @@ fn apply_transcript_status_mutation(
             metadata.transcript_error_code = update.error_code.clone();
             metadata.transcript_error_message = update.error_message.clone();
             metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
-            metadata.transcript_retry_after = update.retry_after;
+            metadata.transcript_retry_after = if non_authoritative_failure {
+                match (active_retry_fence, update.retry_after) {
+                    (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
+                    (Some(existing), None) => Some(existing),
+                    (None, incoming) => incoming,
+                }
+            } else {
+                update.retry_after
+            };
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
         }
         crate::blossom::TranscriptStatus::Complete => {
@@ -5229,6 +5274,41 @@ pub fn get_subtitle_job_by_hash(hash: &str) -> Result<Option<SubtitleJob>> {
         return get_subtitle_job(&job_id);
     }
     Ok(None)
+}
+
+/// Read the canonical subtitle job for `hash`, preferring KV origin when
+/// configured so a losing concurrent creator can immediately observe the
+/// winning mapping and job record even before edge propagation settles.
+pub fn get_subtitle_job_by_hash_authoritative(hash: &str) -> Result<Option<SubtitleJob>> {
+    let hash_key = subtitle_hash_key(hash);
+    let job_id = match crate::kv_origin::lookup(&hash_key) {
+        Ok(Some(Some(entry))) => {
+            let id = String::from_utf8(entry.body)
+                .map_err(|_| BlossomError::MetadataError("Invalid UTF-8 for subtitle hash mapping".into()))?;
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Ok(Some(None)) => None,
+        Ok(None) | Err(_) => get_subtitle_job_id_by_hash(hash)?,
+    };
+    let Some(job_id) = job_id else {
+        return Ok(None);
+    };
+    let job_key = format!("{}{}", SUBTITLE_JOB_PREFIX, job_id);
+    match crate::kv_origin::lookup(&job_key) {
+        Ok(Some(Some(entry))) => {
+            let job: SubtitleJob = serde_json::from_slice(&entry.body).map_err(|e| {
+                BlossomError::MetadataError(format!("Failed to parse subtitle job: {}", e))
+            })?;
+            Ok(Some(job))
+        }
+        Ok(Some(None)) => Ok(None),
+        Ok(None) | Err(_) => get_subtitle_job(&job_id),
+    }
 }
 
 /// Check if user owns the blob
@@ -6299,6 +6379,7 @@ mod tests {
                 generation: Some(101),
                 require_generation_after_versioned: true,
                 malformed_generation: false,
+                ..Default::default()
             };
 
             let outcome = super::update_transcript_status_with_io(
@@ -6358,6 +6439,7 @@ mod tests {
             generation: Some(50),
             require_generation_after_versioned: true,
             malformed_generation: false,
+            ..Default::default()
         };
 
         let outcome = super::update_transcript_status_with_io(
@@ -6400,6 +6482,7 @@ mod tests {
             generation: Some(101),
             require_generation_after_versioned: true,
             malformed_generation: false,
+            ..Default::default()
         };
 
         let state = std::cell::RefCell::new((stored, 1u64));
@@ -6464,6 +6547,134 @@ mod tests {
         assert_eq!(final_blob.transcript_generation, Some(100));
         assert_eq!(final_blob.transcript_attempt_count, 0);
         assert_eq!(final_blob.transcript_error_code, None);
+    }
+
+    #[test]
+    fn blob_cas_preserves_active_retry_fence_against_delayed_processing_and_non_authoritative_updates()
+    {
+        use crate::blossom::TranscriptStatus;
+
+        let now = 1_800_000_000u64;
+        let fence_until = now + 185;
+        let mut stored = status_fixture();
+        stored.transcript_status = Some(TranscriptStatus::Processing);
+        stored.transcript_generation = Some(50);
+
+        let state = std::cell::RefCell::new((stored, 1u64));
+        let apply = |status: TranscriptStatus, update: &super::TranscriptMetadataUpdate| {
+            super::update_transcript_status_with_io(
+                status,
+                update,
+                &mut || {
+                    let (ref blob, kv_gen) = *state.borrow();
+                    Ok(Some((serde_json::to_string(&Some(blob.clone())).unwrap(), kv_gen)))
+                },
+                &mut |json, generation, _| {
+                    let (ref mut blob, ref mut kv_gen) = *state.borrow_mut();
+                    assert_eq!(generation, Some(*kv_gen));
+                    *blob = serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                        .unwrap()
+                        .unwrap();
+                    *kv_gen += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap()
+        };
+
+        // Step 1: lock_lease_expired (gen 101) commits active fence (now + 185) without advancing gen 50.
+        let lease_expired = super::TranscriptMetadataUpdate {
+            error_code: Some("lock_lease_expired".to_string()),
+            error_message: Some("publication budget expired".to_string()),
+            retry_after: Some(fence_until),
+            generation: Some(101),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Failed, &lease_expired),
+            Some(StatusUpdateOutcome::Applied)
+        );
+        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+        assert_eq!(state.borrow().0.transcript_generation, Some(50));
+
+        // Step 2: Delayed Processing callback (gen 100) arrives after lease_expired ->
+        // MUST be deferred and MUST preserve the active retry fence!
+        let delayed_processing = super::TranscriptMetadataUpdate {
+            generation: Some(100),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 1),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Processing, &delayed_processing),
+            Some(StatusUpdateOutcome::DeferredActiveRetryFence {
+                retry_after: fence_until,
+            })
+        );
+        assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Failed));
+        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+
+        // Step 3: Concurrent ordinary dispatch Processing (no generation) also reloads
+        // the newly fenced record inside CAS and returns DeferredActiveRetryFence!
+        let ordinary_dispatch = super::TranscriptMetadataUpdate {
+            now_epoch_secs: Some(now + 2),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Processing, &ordinary_dispatch),
+            Some(StatusUpdateOutcome::DeferredActiveRetryFence {
+                retry_after: fence_until,
+            })
+        );
+        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+
+        // Step 4: Later non-authoritative lock_failed (missing retry_after) AND
+        // transcription_queue_full (shorter retry_after = now + 5) MUST preserve
+        // the longer existing fence_until!
+        let lock_failed_no_retry = super::TranscriptMetadataUpdate {
+            error_code: Some("lock_failed".to_string()),
+            retry_after: None,
+            generation: Some(102),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 3),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Failed, &lock_failed_no_retry),
+            Some(StatusUpdateOutcome::Applied)
+        );
+        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+
+        let shorter_queue_full = super::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            retry_after: Some(now + 8),
+            generation: Some(103),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 3),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Failed, &shorter_queue_full),
+            Some(StatusUpdateOutcome::Applied)
+        );
+        assert_eq!(state.borrow().0.transcript_retry_after, Some(fence_until));
+
+        // Step 5: Authoritative Complete (gen 104) STILL succeeds and clears the fence!
+        let complete = super::TranscriptMetadataUpdate {
+            generation: Some(104),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now + 4),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply(TranscriptStatus::Complete, &complete),
+            Some(StatusUpdateOutcome::Applied)
+        );
+        assert_eq!(state.borrow().0.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(state.borrow().0.transcript_retry_after, None);
+        assert_eq!(state.borrow().0.transcript_generation, Some(104));
     }
 
     // Run the production status transaction against a real generation-fenced
