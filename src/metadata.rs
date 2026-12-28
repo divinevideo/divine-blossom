@@ -2207,6 +2207,28 @@ fn preserve_concurrent_transcript_state_at(
     intent: WholeRecordTranscriptIntent,
     now_epoch_secs: u64,
 ) {
+    // Always preserve the highest monotonic non-authoritative contention
+    // watermark across every whole-record mutation path (`PreserveLive`,
+    // `ResetFailedToPending`, and `RecordUploadFailure`) so a stale snapshot
+    // can never regress it and allow an old redelivered rejection to clear a
+    // subsequent edge Processing claim.
+    let merged_non_auth_gen = match (
+        next.transcript_last_non_authoritative_generation,
+        existing.transcript_last_non_authoritative_generation,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    preserve_concurrent_transcript_state_fields(next, existing, intent, now_epoch_secs);
+    next.transcript_last_non_authoritative_generation = merged_non_auth_gen;
+}
+
+fn preserve_concurrent_transcript_state_fields(
+    next: &mut BlobMetadata,
+    existing: &BlobMetadata,
+    intent: WholeRecordTranscriptIntent,
+    now_epoch_secs: u64,
+) {
     use crate::blossom::TranscriptStatus;
 
     match intent {
@@ -5564,6 +5586,24 @@ fn apply_transcript_status_mutation(
                     }
                 }
             }
+            // For non-owner contention callbacks (`lock_failed`,
+            // `transcription_queue_full`, `cooling_down`), persist ONLY the
+            // separate `transcript_last_non_authoritative_generation` watermark
+            // (never advancing authoritative `transcript_generation`) so if
+            // the webhook ack is lost and the blob later transitions to a new
+            // edge Processing claim, redelivery of this contention generation
+            // is rejected and cannot clear the newer claim.
+            if !should_advance_transcript_generation(status, update.error_code.as_deref()) {
+                if let Some(incoming_gen) = update.generation {
+                    if metadata
+                        .transcript_last_non_authoritative_generation
+                        .is_none_or(|stored_na| incoming_gen > stored_na)
+                    {
+                        metadata.transcript_last_non_authoritative_generation = Some(incoming_gen);
+                        return TranscriptMutationDecision::Write(outcome);
+                    }
+                }
+            }
             // Pre-lock / capacity-backpressure failures from a non-owner must
             // never downgrade an already-completed transcript, a terminally
             // failed transcript, or a fresh worker-owned Processing state.
@@ -7362,11 +7402,37 @@ mod tests {
                 assert_eq!(watermarked.transcript_generation, Some(101));
                 assert_eq!(watermarked.transcript_attempt_count, 0);
             } else {
+                // Non-owner contention callbacks persist ONLY the separate
+                // non-authoritative watermark (never downgrading Complete or
+                // advancing authoritative transcript_generation), and a
+                // subsequent replay of the same generation performs zero writes.
                 assert_eq!(
                     writes.len(),
-                    1,
-                    "{error_code} must not attempt a second write after observing Complete"
+                    2,
+                    "{error_code} persists only the non-authoritative watermark over Complete"
                 );
+                let watermarked: crate::blossom::BlobMetadata =
+                    serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&writes[1].1)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(watermarked.transcript_status, Some(TranscriptStatus::Complete));
+                assert_eq!(watermarked.transcript_generation, Some(100));
+                assert_eq!(watermarked.transcript_attempt_count, 0);
+                assert_eq!(
+                    watermarked.transcript_last_non_authoritative_generation,
+                    Some(101)
+                );
+                let replay = super::update_transcript_status_with_io(
+                    TranscriptStatus::Failed,
+                    &update,
+                    &mut || Ok(Some((writes[1].1.clone(), 3))),
+                    &mut |_, _, _| panic!("{error_code} replay must perform zero writes"),
+                )
+                .unwrap();
+                assert!(matches!(
+                    replay,
+                    Some(StatusUpdateOutcome::IgnoredNonAuthoritative { .. })
+                ));
             }
             assert_eq!(writes[0].0, Some(1));
         }
@@ -13282,7 +13348,9 @@ mod archive_list_tests {
 
         let mut capped_expired_fence = capped_future_fence.clone();
         capped_expired_fence.transcript_retry_after = Some(now - 15);
+        capped_expired_fence.transcript_last_non_authoritative_generation = Some(801);
         let mut expired_reset = stale_pending.clone();
+        assert_eq!(expired_reset.transcript_last_non_authoritative_generation, None);
         super::preserve_concurrent_transcript_state_at(
             &mut expired_reset,
             &capped_expired_fence,
@@ -13292,6 +13360,47 @@ mod archive_list_tests {
         assert_eq!(expired_reset.transcript_status, Some(TranscriptStatus::Pending));
         assert_eq!(expired_reset.transcript_attempt_count, 0);
         assert_eq!(expired_reset.transcript_retry_after, None);
+        assert_eq!(
+            expired_reset.transcript_last_non_authoritative_generation,
+            Some(801),
+            "clean-upload ResetFailedToPending must preserve live non-authoritative watermark"
+        );
+        // After clean-upload reset preserves watermark 801 and eager admission
+        // obtains a fresh Processing claim, redelivery of gen 801 MUST be
+        // rejected with zero writes (never clearing the new edge claim).
+        let mut post_reset_claim = expired_reset.clone();
+        post_reset_claim.transcript_status = Some(TranscriptStatus::Processing);
+        post_reset_claim.transcript_dispatch_claim_id = Some("eager_after_reset".to_string());
+        let stale_801 = super::TranscriptMetadataUpdate {
+            error_code: Some("transcription_queue_full".to_string()),
+            error_message: Some("queue full".to_string()),
+            retry_after: Some(now - 15),
+            terminal: Some(false),
+            increment_attempt_count: false,
+            generation: Some(801),
+            now_epoch_secs: Some(now),
+            ..Default::default()
+        };
+        let (stale_801_out, stale_801_obs) =
+            super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &stale_801,
+                &mut || Ok(Some((serde_json::to_string(&Some(post_reset_claim.clone())).unwrap(), 9))),
+                &mut |_, _, _| {
+                    panic!("redelivered gen 801 must not clear eager claim after ResetFailedToPending")
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stale_801_out,
+            super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(stale_801_obs.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(
+            stale_801_obs.transcript_dispatch_claim_id.as_deref(),
+            Some("eager_after_reset")
+        );
 
         // Reverse interleaving 1: a moderation update (`PreserveLive`) read
         // the capped Failed(gen 500, attempts=3) blob BEFORE clean-upload reset
@@ -13341,8 +13450,11 @@ mod archive_list_tests {
         assert_eq!(moderation_vs_bp.transcript_retry_after, Some(now + 5));
 
         // Intentional upload-service failure (`RecordUploadFailure`) on a
-        // Pending blob still transitions Pending -> Failed cleanly.
+        // Pending blob still transitions Pending -> Failed cleanly AND
+        // preserves the live non-authoritative watermark even when the upload
+        // snapshot had None.
         let mut intentional_fail = expired_reset.clone();
+        intentional_fail.transcript_last_non_authoritative_generation = None;
         intentional_fail.transcript_status = Some(TranscriptStatus::Failed);
         intentional_fail.transcript_error_code = Some("upload_transcription_failed".to_string());
         intentional_fail.transcript_attempt_count = 1;
@@ -13358,6 +13470,11 @@ mod archive_list_tests {
             Some("upload_transcription_failed")
         );
         assert_eq!(intentional_fail.transcript_attempt_count, 1);
+        assert_eq!(
+            intentional_fail.transcript_last_non_authoritative_generation,
+            Some(801),
+            "RecordUploadFailure must preserve live non-authoritative watermark"
+        );
 
         // Without ResetFailedToPending (stale snapshot), even an expired
         // cooldown preserves the live Failed state; terminal Failed and newer

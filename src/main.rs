@@ -16388,14 +16388,22 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Failed,
                 &qf_update,
                 &mut || Ok(qf_reads.next().flatten()),
-                &mut |_, _, _| {
+                &mut |json, _, _| {
                     blob_writes.set(blob_writes.get() + 1);
+                    *blob_state.borrow_mut() =
+                        serde_json::from_str::<Option<crate::blossom::BlobMetadata>>(&json)
+                            .unwrap()
+                            .unwrap();
                     Ok(true)
                 },
             )
             .unwrap()
             .unwrap();
-        assert_eq!(blob_writes.get(), 0);
+        assert_eq!(
+            blob_writes.get(),
+            1,
+            "first-seen queue_full persists only the non-authoritative watermark while keeping Complete"
+        );
         assert!(matches!(
             qf_outcome,
             crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
@@ -16403,6 +16411,11 @@ mod transcoder_origin_tests {
         assert_eq!(
             observed_after_qf.transcript_status,
             Some(TranscriptStatus::Complete)
+        );
+        assert_eq!(observed_after_qf.transcript_generation, Some(50));
+        assert_eq!(
+            observed_after_qf.transcript_last_non_authoritative_generation,
+            Some(51)
         );
         let qf_webhook = ParsedTranscriptStatusWebhook {
             sha256: hash.clone(),
@@ -16485,12 +16498,13 @@ mod transcoder_origin_tests {
         .unwrap();
         assert!(dispatched_again);
         assert_eq!(retry_worker_calls, 1);
-        assert_eq!(blob_writes.get(), 0, "ordinary retry must also preserve Complete blob");
+        assert_eq!(blob_writes.get(), 1, "ordinary retry must also preserve Complete blob with zero additional writes");
         assert_eq!(
             blob_state.borrow().transcript_status,
             Some(TranscriptStatus::Complete)
         );
-        // Second queue rejection STILL leaves Complete untouched and refunds retried_job!
+        // Second queue rejection STILL leaves Complete untouched (and same-gen
+        // replay performs zero additional writes) and refunds retried_job!
         let snap2 = blob_state.borrow().clone();
         let mut qf_reads_2 =
             vec![Some((serde_json::to_string(&Some(snap2)).unwrap(), 1u64))].into_iter();
@@ -16505,7 +16519,7 @@ mod transcoder_origin_tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(blob_writes.get(), 0);
+        assert_eq!(blob_writes.get(), 1);
         assert!(matches!(
             qf_outcome_2,
             crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
@@ -17465,12 +17479,20 @@ mod transcoder_origin_tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(blob_writes, 0, "Complete blob must never be downgraded");
+        assert_eq!(
+            blob_writes, 1,
+            "first-seen queue_full persists only the non-authoritative watermark while keeping Complete"
+        );
         assert!(matches!(
             outcome,
             crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
         ));
         assert_eq!(observed_blob.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(observed_blob.transcript_generation, Some(250));
+        assert_eq!(
+            observed_blob.transcript_last_non_authoritative_generation,
+            Some(251)
+        );
 
         let queue_full_webhook = ParsedTranscriptStatusWebhook {
             sha256: hash.clone(),
@@ -17902,7 +17924,10 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Failed,
                 &qf_update_2,
                 &mut || Ok(Some((complete_stored.borrow().clone(), 3))),
-                &mut |_, _, _| panic!("Complete blob must never be downgraded by queue_full"),
+                &mut |json, _, _| {
+                    *complete_stored.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
             )
             .unwrap()
             .unwrap();
@@ -17911,6 +17936,10 @@ mod transcoder_origin_tests {
             crate::metadata::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
         ));
         assert_eq!(after_complete.transcript_status, Some(TranscriptStatus::Complete));
+        assert_eq!(
+            after_complete.transcript_last_non_authoritative_generation,
+            Some(100)
+        );
     }
 
     #[test]
@@ -18969,12 +18998,93 @@ mod transcoder_origin_tests {
         );
         assert_eq!(after_lf.transcript_status, Some(TranscriptStatus::Processing));
         assert_eq!(after_lf.transcript_generation, Some(1001));
+        assert_eq!(
+            after_lf.transcript_last_non_authoritative_generation,
+            Some(1052),
+            "ignored contention callback must persist non-authoritative watermark over worker Processing"
+        );
         assert_eq!(after_lf.transcript_last_attempt_at.as_deref(), Some(now_ts.as_str()));
         assert!(!super::needs_readable_vtt_worker_verification_with_mode(
             &after_lf,
             now_secs + 1,
             true,
         ));
+
+        // 3b. If Worker A instead reports a retryable `normalize_failed`
+        //     (gen 1002, no cooldown) and playback obtains a fresh edge
+        //     Processing claim C, redelivery of B's `lock_failed` (gen 1052)
+        //     MUST be ignored with ZERO writes because watermark 1052 was
+        //     recorded when preserving Worker A's Processing state.
+        let stored_fail_branch = std::cell::RefCell::new(stored_blob.borrow().clone());
+        let worker_a_fail = TranscriptMetadataUpdate {
+            error_code: Some("normalize_failed".to_string()),
+            error_message: Some("ffmpeg exited 1".to_string()),
+            last_attempt_at: Some(now_ts.clone()),
+            retry_after: None,
+            terminal: Some(false),
+            increment_attempt_count: true,
+            generation: Some(1002),
+            require_generation_after_versioned: true,
+            now_epoch_secs: Some(now_secs + 5),
+            ..TranscriptMetadataUpdate::default()
+        };
+        let (wf_out, after_wf) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &worker_a_fail,
+                &mut || Ok(Some((stored_fail_branch.borrow().clone(), 2))),
+                &mut |json, _, _| {
+                    *stored_fail_branch.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(wf_out, StatusUpdateOutcome::Applied);
+        assert_eq!(after_wf.transcript_generation, Some(1002));
+        assert_eq!(after_wf.transcript_last_non_authoritative_generation, Some(1052));
+
+        let mut claim_c = super::edge_transcript_metadata_update_now(TranscriptStatus::Processing);
+        claim_c.now_epoch_secs = Some(now_secs + 6);
+        claim_c.playback_admission = Some(crate::metadata::PlaybackTranscriptAdmissionMode::MissingVtt {
+            observed_status: Some(TranscriptStatus::Failed),
+            observed_generation: Some(1002),
+        });
+        claim_c.dispatch_claim_id = Some("claim-c".to_string());
+        let (cc_out, after_cc) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &claim_c,
+                &mut || Ok(Some((stored_fail_branch.borrow().clone(), 3))),
+                &mut |json, _, _| {
+                    *stored_fail_branch.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cc_out, StatusUpdateOutcome::Applied);
+        assert_eq!(after_cc.transcript_dispatch_claim_id.as_deref(), Some("claim-c"));
+
+        let mut redelivered_b = lock_failed_update.clone();
+        redelivered_b.now_epoch_secs = Some(now_secs + 7);
+        let (dup_b_out, after_dup_b) =
+            crate::metadata::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &redelivered_b,
+                &mut || Ok(Some((stored_fail_branch.borrow().clone(), 4))),
+                &mut |_, _, _| {
+                    panic!("redelivered ignored lock_failed (gen 1052) must not clear newer playback claim C")
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            dup_b_out,
+            StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+        ));
+        assert_eq!(after_dup_b.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(after_dup_b.transcript_dispatch_claim_id.as_deref(), Some("claim-c"));
 
         // 4. Tracked job B STILL reconciles through the preserved-blob refund path.
         let parsed_lock_failed = super::ParsedTranscriptStatusWebhook {
@@ -19508,7 +19618,10 @@ mod transcoder_origin_tests {
                 TranscriptStatus::Failed,
                 &cd_update_newer,
                 &mut || Ok(Some((stored_wo.borrow().clone(), 1))),
-                &mut |_, _, _| panic!("delayed cooling_down must not overwrite worker Processing"),
+                &mut |json, _, _| {
+                    *stored_wo.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
             )
             .unwrap()
             .unwrap();
@@ -19517,6 +19630,11 @@ mod transcoder_origin_tests {
             StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
         ));
         assert_eq!(after_wo.transcript_status, Some(TranscriptStatus::Processing));
+        assert_eq!(after_wo.transcript_generation, Some(400));
+        assert_eq!(
+            after_wo.transcript_last_non_authoritative_generation,
+            Some(405)
+        );
 
         // 5. Tracked ordinary & forced dispatches preserve an existing terminal
         //    Failed blob (including when terminal failure arrives between the
@@ -19591,7 +19709,10 @@ mod transcoder_origin_tests {
                     TranscriptStatus::Failed,
                     &qf_upd,
                     &mut || Ok(Some((stored_term.borrow().clone(), 1))),
-                    &mut |_, _, _| panic!("queue_full must not clear terminal Failed blob"),
+                    &mut |json, _, _| {
+                        *stored_term.borrow_mut() = json.to_string();
+                        Ok(true)
+                    },
                 )
                 .unwrap()
                 .unwrap();
@@ -19600,6 +19721,11 @@ mod transcoder_origin_tests {
                 StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
             ));
             assert!(qf_obs.transcript_terminal);
+            assert_eq!(qf_obs.transcript_generation, Some(600));
+            assert_eq!(
+                qf_obs.transcript_last_non_authoritative_generation,
+                Some(605)
+            );
         }
 
         // 6. Admin backfill revalidates eligibility inside KV CAS and only

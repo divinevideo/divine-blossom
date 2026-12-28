@@ -3901,14 +3901,17 @@ async fn process_transcribe(
                     Some(e.attempts),
                 );
             }
-            let effective_retry_after = if e.exhausted_retryable {
+            let (effective_retry_after, explicit_retry_after_epoch_secs) = if e.exhausted_retryable {
                 let retry_after = effective_exhausted_provider_cooldown(&e, &state.config);
-                if let Err(lock_error) = write_transcript_cooldown(
+                let retry_after_secs = retry_after.as_secs().max(1);
+                let cooldown_until_epoch_secs =
+                    current_epoch_secs().saturating_add(retry_after_secs);
+                if let Err(lock_error) = write_transcript_cooldown_until(
                     &state.gcs_client,
                     &state.config.gcs_bucket,
                     &hash,
                     &transcript_lock,
-                    retry_after,
+                    cooldown_until_epoch_secs,
                     error_code,
                 )
                 .await
@@ -3918,7 +3921,7 @@ async fn process_transcribe(
                         hash, lock_error
                     );
                 }
-                Some(retry_after)
+                (Some(retry_after), Some(cooldown_until_epoch_secs))
             } else {
                 if let Err(lock_error) = delete_transcript_lock(
                     &state.gcs_client,
@@ -3932,9 +3935,9 @@ async fn process_transcribe(
                         hash, lock_error
                     );
                 }
-                e.retry_after()
+                (e.retry_after(), None)
             };
-            send_transcript_status_webhook(
+            send_transcript_status_webhook_with_retry_deadline(
                 &state.config,
                 &hash,
                 "failed",
@@ -3945,6 +3948,7 @@ async fn process_transcribe(
                 None,
                 None,
                 effective_retry_after.map(|duration| duration.as_secs().max(1)),
+                explicit_retry_after_epoch_secs,
                 Some(error_code),
                 Some(&e.to_string()),
                 status_event_generation(attempt_generation, STATUS_EVENT_TERMINAL),
@@ -5024,20 +5028,19 @@ async fn acquire_transcript_lock(
     .await
 }
 
-async fn write_transcript_cooldown(
+async fn write_transcript_cooldown_until(
     client: &GcsClient,
     bucket: &str,
     hash: &str,
     handle: &TranscriptLockHandle,
-    retry_after: Duration,
+    cooldown_until_epoch_secs: u64,
     error_code: &str,
 ) -> Result<()> {
     let now = current_epoch_secs();
-    let retry_after_secs = retry_after.as_secs().max(1);
     let cooldown_state = TranscriptLockState {
         status: TranscriptLockStatus::CoolingDown,
         started_at_epoch_secs: now,
-        cooldown_until_epoch_secs: Some(now.saturating_add(retry_after_secs)),
+        cooldown_until_epoch_secs: Some(cooldown_until_epoch_secs),
         error_code: Some(error_code.to_string()),
     };
 
