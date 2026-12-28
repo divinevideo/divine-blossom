@@ -124,7 +124,12 @@ validate_admin_url() {
 import sys
 from urllib import parse
 
-parsed = parse.urlsplit(sys.argv[1])
+try:
+    parsed = parse.urlsplit(sys.argv[1])
+    _ = parsed.port
+except Exception:
+    print("ERROR: ADMIN_URL is malformed.", file=sys.stderr)
+    raise SystemExit(1)
 if parsed.username is not None or parsed.password is not None:
     print("ERROR: ADMIN_URL must not contain embedded credentials.", file=sys.stderr)
     raise SystemExit(1)

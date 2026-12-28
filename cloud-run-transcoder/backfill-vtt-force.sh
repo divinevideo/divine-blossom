@@ -22,7 +22,12 @@ import sys
 from urllib import parse
 
 raw_url, allow_loopback = sys.argv[1], sys.argv[2] == "true"
-parsed = parse.urlsplit(raw_url)
+try:
+    parsed = parse.urlsplit(raw_url)
+    _ = parsed.port
+except Exception:
+    print("ERROR: BACKFILL_VTT_URL is malformed.", file=sys.stderr)
+    raise SystemExit(1)
 approved_hosts = {"separately-robust-roughy.edgecompute.app", "media.divine.video"}
 loopback_hosts = {"127.0.0.1", "::1", "localhost"}
 if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:

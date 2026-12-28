@@ -803,48 +803,66 @@ global.fetch = async () => replies.shift();
         secret_pw = "synthetic-url-password-do-not-leak"
         with _MockBackfillServer([]) as srv:
             port = srv.httpd.server_address[1]
-            cred_base = f"http://operator:{secret_pw}@127.0.0.1:{port}"
-            cases = [
-                (
-                    "backfill_missing_transcripts.sh",
-                    [
-                        "bash",
-                        str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
-                        "--admin-url",
-                        cred_base,
-                        "--sleep",
-                        "0",
-                    ],
-                    {"ADMIN_BEARER_TOKEN": "tok"},
-                ),
-                (
-                    "backfill-vtt.sh",
-                    ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
-                    {"ADMIN_URL": cred_base, "ADMIN_COOKIE": "c", "DELAY": "0"},
-                ),
-                (
-                    "backfill-vtt-direct.sh",
-                    ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-direct.sh")],
-                    {"ADMIN_URL": cred_base, "WEBHOOK_SECRET": "sec", "DELAY": "0"},
-                ),
-                (
-                    "backfill-vtt-force.sh",
-                    ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
-                    {
-                        "BACKFILL_VTT_URL": f"{cred_base}/admin/api/backfill-vtt",
-                        "ALLOW_LOOPBACK_BACKFILL_URL": "true",
-                        "WEBHOOK_SECRET": "sec",
-                    },
-                ),
+            url_variants = [
+                ("valid authority with credentials", f"http://operator:{secret_pw}@127.0.0.1:{port}"),
+                ("malformed unicode NFKC authority with credentials", f"http://operator:{secret_pw}@127.0.0.1\u2100:{port}"),
+                ("malformed IPv6 bracket authority with credentials", f"http://operator:{secret_pw}@[::1"),
+                ("malformed port with credentials", f"http://operator:{secret_pw}@127.0.0.1:notaport"),
             ]
-            for name, cmd, extra_env in cases:
-                with self.subTest(caller=name):
-                    env = os.environ.copy()
-                    env.update(extra_env)
-                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
-                    self.assertNotEqual(proc.returncode, 0, f"{name} must reject credential-bearing URL")
-                    self.assertNotIn(secret_pw, proc.stdout, f"{name} leaked URL password to stdout")
-                    self.assertNotIn(secret_pw, proc.stderr, f"{name} leaked URL password to stderr")
+            for variant_label, cred_base in url_variants:
+                cases = [
+                    (
+                        "backfill_missing_transcripts.sh",
+                        [
+                            "bash",
+                            str(REPO_ROOT / "scripts/backfill_missing_transcripts.sh"),
+                            "--admin-url",
+                            cred_base,
+                            "--sleep",
+                            "0",
+                        ],
+                        {"ADMIN_BEARER_TOKEN": "tok"},
+                    ),
+                    (
+                        "backfill-vtt.sh",
+                        ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt.sh")],
+                        {"ADMIN_URL": cred_base, "ADMIN_COOKIE": "c", "DELAY": "0"},
+                    ),
+                    (
+                        "backfill-vtt-direct.sh",
+                        ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-direct.sh")],
+                        {"ADMIN_URL": cred_base, "WEBHOOK_SECRET": "sec", "DELAY": "0"},
+                    ),
+                    (
+                        "backfill-vtt-force.sh",
+                        ["bash", str(REPO_ROOT / "cloud-run-transcoder/backfill-vtt-force.sh")],
+                        {
+                            "BACKFILL_VTT_URL": f"{cred_base}/admin/api/backfill-vtt",
+                            "ALLOW_LOOPBACK_BACKFILL_URL": "true",
+                            "WEBHOOK_SECRET": "sec",
+                        },
+                    ),
+                ]
+                for name, cmd, extra_env in cases:
+                    with self.subTest(caller=name, variant=variant_label):
+                        env = os.environ.copy()
+                        env.update(extra_env)
+                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
+                        self.assertNotEqual(
+                            proc.returncode,
+                            0,
+                            f"{name} ({variant_label}) must reject credential-bearing URL",
+                        )
+                        self.assertNotIn(
+                            secret_pw,
+                            proc.stdout,
+                            f"{name} ({variant_label}) leaked URL password to stdout",
+                        )
+                        self.assertNotIn(
+                            secret_pw,
+                            proc.stderr,
+                            f"{name} ({variant_label}) leaked URL password to stderr",
+                        )
             self.assertEqual(srv.requests, [])
 
 
