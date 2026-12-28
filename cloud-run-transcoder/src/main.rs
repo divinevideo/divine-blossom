@@ -1299,10 +1299,46 @@ tokio::task_local! {
     static PROVIDER_DISPATCH_RECORDED: Arc<std::sync::atomic::AtomicBool>;
 }
 
+tokio::task_local! {
+    /// Per-attempt flag set immediately before `.send()` on any provider
+    /// (OpenAI/Whisper, Gemini, Google STT v2, Parakeet) so an inner
+    /// `request_timeout` expiring during audio preparation or credential fetch
+    /// returns zero-attempt `WorkBudgetExhausted` instead of consuming a
+    /// provider attempt.
+    static ATTEMPT_DISPATCH_RECORDED: Arc<std::sync::atomic::AtomicBool>;
+}
+
 pub(crate) fn mark_provider_inference_dispatched() {
     let _ = PROVIDER_DISPATCH_RECORDED.try_with(|flag| {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
+    let _ = ATTEMPT_DISPATCH_RECORDED.try_with(|flag| {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+async fn run_provider_attempt_with_dispatch_aware_timeout<Fut>(
+    request_timeout: Option<Duration>,
+    timeout_message: &str,
+    fut: Fut,
+) -> std::result::Result<String, ProviderFailure>
+where
+    Fut: std::future::Future<Output = std::result::Result<String, ProviderFailure>>,
+{
+    let attempt_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scoped = ATTEMPT_DISPATCH_RECORDED.scope(Arc::clone(&attempt_dispatched), fut);
+    match request_timeout {
+        Some(limit) => tokio::time::timeout(limit, scoped).await.unwrap_or_else(|_| {
+            if attempt_dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(parse_provider_status(None, None, timeout_message, true))
+            } else {
+                Err(ProviderFailure::work_budget_exhausted(
+                    "Transcription work budget expired during request preparation before provider dispatch",
+                ))
+            }
+        }),
+        None => scoped.await,
+    }
 }
 
 fn outer_provider_timeout_failure_classification(dispatched: bool) -> (&'static str, &'static str) {
@@ -1339,6 +1375,71 @@ pub(crate) fn remaining_budget_for_dispatch(
         },
         None => Ok(None),
     }
+}
+
+/// Typed context wrapping an ambiguous conditional GCS transcript lock create
+/// (timeout, transport error, HTTP 408, or 5xx server error where GCS may have
+/// committed the lock without returning its generation handle). Preserves lock
+/// ownership and the underlying error chain, and carries `lease_started_at` so
+/// `lock_failed` fences retries until the potentially orphaned lock becomes
+/// reclaimable.
+#[derive(Debug)]
+struct AmbiguousTranscriptLockCreate {
+    lease_started_at: Instant,
+}
+
+impl std::fmt::Display for AmbiguousTranscriptLockCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Ambiguous conditional transcript lock create (outcome unconfirmed)"
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousTranscriptLockCreate {}
+
+fn is_confirmed_lock_create_rejection_status(status: u16) -> bool {
+    // Explicit client refusal: GCS guarantees the conditional object create
+    // did not commit. Transport errors, HTTP 408, and 5xx server errors may
+    // follow a committed mutation and must be treated as ambiguous.
+    matches!(status, 400 | 401 | 403 | 404 | 409 | 411 | 412 | 413 | 429)
+}
+
+fn is_ambiguous_lock_create_error(error: &anyhow::Error) -> bool {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<TranscriptLockControlTimeout>().is_some())
+        || object_storage::is_ambiguous_media_write(error)
+    {
+        return true;
+    }
+    error.chain().any(|cause| {
+        match cause.downcast_ref::<google_cloud_storage::http::Error>() {
+            Some(google_cloud_storage::http::Error::Response(resp)) => {
+                !is_confirmed_lock_create_rejection_status(resp.code)
+            }
+            Some(google_cloud_storage::http::Error::HttpClient(err)) => err
+                .status()
+                .map(|status| !is_confirmed_lock_create_rejection_status(status.as_u16()))
+                .unwrap_or(true),
+            _ => false,
+        }
+    })
+}
+
+fn transcript_lock_failure_retry_after_secs(error: &anyhow::Error) -> u64 {
+    if let Some(ambiguous) = error
+        .downcast_ref::<AmbiguousTranscriptLockCreate>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<AmbiguousTranscriptLockCreate>())
+        })
+    {
+        return preserved_lock_retry_after_secs(ambiguous.lease_started_at, Instant::now()).max(5);
+    }
+    5
 }
 
 /// Hard per-operation timeout bounding GCS transcript lock metadata reads,
@@ -3268,6 +3369,7 @@ async fn process_transcribe(
         Ok(result) => result,
         Err(error) => {
             let message = sanitized_transcript_lock_failure(&error);
+            let retry_after_secs = transcript_lock_failure_retry_after_secs(&error);
             send_transcript_status_webhook(
                 &state.config,
                 &hash,
@@ -3278,7 +3380,7 @@ async fn process_transcribe(
                 None,
                 None,
                 None,
-                Some(5),
+                Some(retry_after_secs),
                 Some("lock_failed"),
                 Some(&message),
                 status_event_generation(pre_lock_generation, STATUS_EVENT_TERMINAL),
@@ -4951,14 +5053,13 @@ where
         }
         Err(write_error) => {
             // Preserve generation-conditional ownership when a conditional
-            // lock create times out ambiguously: GCS may have committed our
-            // lock without returning its generation handle, so never delete
-            // or overwrite any lock on this path.
-            if write_error
-                .downcast_ref::<TranscriptLockControlTimeout>()
-                .is_some()
-            {
-                return Err(write_error);
+            // lock create fails ambiguously (timeout, transport error, 408, or
+            // 5xx): GCS may have committed our lock without returning its
+            // generation handle, so never delete or overwrite any lock on this
+            // path and attach `AmbiguousTranscriptLockCreate` so `lock_failed`
+            // fences retries until the potentially orphaned lock expires.
+            if is_ambiguous_lock_create_error(&write_error) {
+                return Err(write_error.context(AmbiguousTranscriptLockCreate { lease_started_at }));
             }
             // Strictly propagate transient GCS read errors rather than treating
             // them as confirmed lock absence.
@@ -4981,7 +5082,15 @@ where
             // the new lease's safety margin, while keeping lease_started_at <=
             // the persisted started_at_epoch_secs.
             let reclaim_started_at = Instant::now();
-            let mut reclaimed = write_lock(processing_state, Some(0)).await?;
+            let mut reclaimed = match write_lock(processing_state, Some(0)).await {
+                Ok(handle) => handle,
+                Err(reclaim_err) if is_ambiguous_lock_create_error(&reclaim_err) => {
+                    return Err(reclaim_err.context(AmbiguousTranscriptLockCreate {
+                        lease_started_at: lease_started_at.min(reclaim_started_at),
+                    }));
+                }
+                Err(reclaim_err) => return Err(reclaim_err),
+            };
             reclaimed.lease_started_at = lease_started_at.min(reclaim_started_at);
             Ok(Ok(reclaimed))
         }
@@ -5156,17 +5265,12 @@ async fn transcribe_audio_via_provider_once_with_budget(
                 worker_deadline,
                 min_dispatch_budget,
             );
-            return match request_timeout {
-                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
-                    Err(parse_provider_status(
-                        None,
-                        None,
-                        "Gemini transcription request timed out before deadline",
-                        true,
-                    ))
-                }),
-                None => fut.await,
-            };
+            return run_provider_attempt_with_dispatch_aware_timeout(
+                request_timeout,
+                "Gemini transcription request timed out before deadline",
+                fut,
+            )
+            .await;
         }
         "google_stt_v2" => {
             let fut = transcription_google_stt_v2::transcribe_with_budget(
@@ -5176,17 +5280,12 @@ async fn transcribe_audio_via_provider_once_with_budget(
                 worker_deadline,
                 min_dispatch_budget,
             );
-            return match request_timeout {
-                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
-                    Err(parse_provider_status(
-                        None,
-                        None,
-                        "Google STT v2 transcription request timed out before deadline",
-                        true,
-                    ))
-                }),
-                None => fut.await,
-            };
+            return run_provider_attempt_with_dispatch_aware_timeout(
+                request_timeout,
+                "Google STT v2 transcription request timed out before deadline",
+                fut,
+            )
+            .await;
         }
         "parakeet" => {
             let fut = transcribe_via_parakeet_with_budget(
@@ -5196,17 +5295,12 @@ async fn transcribe_audio_via_provider_once_with_budget(
                 worker_deadline,
                 min_dispatch_budget,
             );
-            return match request_timeout {
-                Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
-                    Err(parse_provider_status(
-                        None,
-                        None,
-                        "Parakeet transcription request timed out before deadline",
-                        true,
-                    ))
-                }),
-                None => fut.await,
-            };
+            return run_provider_attempt_with_dispatch_aware_timeout(
+                request_timeout,
+                "Parakeet transcription request timed out before deadline",
+                fut,
+            )
+            .await;
         }
         "openai" | "local" => {}
         _ => {
@@ -11129,11 +11223,13 @@ mod tests {
         );
         stall_srv.abort();
 
-        // 5b. Inner OpenAI deadline expiring DURING asynchronous request
-        //     preparation (before `.send()` is ever called) MUST classify as
-        //     zero-attempt `WorkBudgetExhausted` (`lock_lease_expired`, 0
-        //     attempts consumed, 0 HTTP requests sent) rather than consuming a
-        //     genuine `provider_timeout` attempt.
+        // 5b. Inner per-attempt deadline expiring DURING asynchronous request
+        //     preparation (before `.send()` is ever called) across ALL FOUR
+        //     providers (`openai`, `gemini`, `google_stt_v2`, `parakeet`) MUST
+        //     classify as zero-attempt `WorkBudgetExhausted` (`lock_lease_expired`,
+        //     0 attempts consumed, 0 HTTP requests sent) rather than consuming
+        //     a genuine `provider_timeout` attempt, AND must preserve any
+        //     preceding genuine retryable failure when stalling on fallback.
         let prep_stall_hits = Arc::new(AtomicUsize::new(0));
         let prep_stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let prep_stall_addr = prep_stall_listener.local_addr().unwrap();
@@ -11145,47 +11241,221 @@ mod tests {
                 let _ = sock.read(&mut buf).await;
             }
         });
-        let mut prep_stall_cfg = Config::from_lookup(|_| None);
-        prep_stall_cfg.transcription_provider = "openai".to_string();
-        prep_stall_cfg.transcription_api_url =
-            Some(format!("http://{prep_stall_addr}/v1/audio/transcriptions"));
-        prep_stall_cfg.transcription_max_retries = 0;
-        let prep_stall_entries = Arc::new(AtomicUsize::new(0));
-        let prep_stall_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+        for provider_name in ["openai", "gemini", "google_stt_v2", "parakeet"] {
+            let mut prep_stall_cfg = Config::from_lookup(|_| None);
+            prep_stall_cfg.transcription_provider = provider_name.to_string();
+            prep_stall_cfg.transcription_api_url =
+                Some(format!("http://{prep_stall_addr}/v1/audio/transcriptions"));
+            prep_stall_cfg.parakeet_asr_url = Some(format!("http://{prep_stall_addr}"));
+            prep_stall_cfg.transcription_max_retries = 0;
+            let prep_stall_entries = Arc::new(AtomicUsize::new(0));
+            let prep_stall_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
+                .scope(
+                    super::TestPrepDelayState {
+                        delay: Duration::from_millis(300),
+                        sleep_until_on_entry: None,
+                        entries: Arc::clone(&prep_stall_entries),
+                    },
+                    async {
+                        super::transcribe_audio_via_provider_with_deadline_and_min_budget(
+                            &prep_stall_cfg,
+                            &audio_path,
+                            Some("en"),
+                            None,
+                            Some(Instant::now() + Duration::from_millis(120)),
+                            Duration::from_millis(20),
+                        )
+                        .await
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                prep_stall_hits.load(Ordering::SeqCst),
+                0,
+                "{provider_name} preparation stall beyond inner deadline must issue zero HTTP requests"
+            );
+            assert_eq!(
+                prep_stall_entries.load(Ordering::SeqCst),
+                1,
+                "{provider_name} must enter preparation"
+            );
+            assert_eq!(
+                prep_stall_err.failure.kind,
+                ProviderFailureKind::WorkBudgetExhausted,
+                "{provider_name} pre-dispatch preparation timeout must return WorkBudgetExhausted"
+            );
+            assert_eq!(prep_stall_err.error_code(), "lock_lease_expired");
+            assert_eq!(prep_stall_err.attempts, 0);
+            assert!(!prep_stall_err.exhausted_retryable);
+        }
+
+        // Also verify that if primary fails with a genuine retryable 503 +
+        // Retry-After: 25 and a non-OpenAI fallback (`parakeet`) stalls past
+        // its inner preparation deadline before `.send()`, the preceding
+        // primary failure (1 attempt, exhausted_retryable, Retry-After: 25) is
+        // preserved with zero fallback HTTP requests.
+        let pfb_primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pfb_primary_addr = pfb_primary_listener.local_addr().unwrap();
+        let pfb_primary_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = pfb_primary_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 25\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                    )
+                    .await;
+            }
+        });
+        let mut parakeet_fb_cfg = Config::from_lookup(|_| None);
+        parakeet_fb_cfg.transcription_provider = "openai".to_string();
+        parakeet_fb_cfg.transcription_api_url =
+            Some(format!("http://{pfb_primary_addr}/v1/audio/transcriptions"));
+        parakeet_fb_cfg.transcription_fallback_provider = Some("parakeet".to_string());
+        parakeet_fb_cfg.transcription_fallback_on_provider_error = true;
+        parakeet_fb_cfg.parakeet_asr_url = Some(format!("http://{prep_stall_addr}"));
+        parakeet_fb_cfg.transcription_max_retries = 0;
+        let pfb_gcs = GcsClient::new(ClientConfig::default().anonymous());
+        let pfb_storage =
+            object_storage::MediaStorage::gcs(pfb_gcs.clone(), parakeet_fb_cfg.gcs_bucket.clone());
+        let pfb_state = Arc::new(AppState {
+            gcs_client: pfb_gcs,
+            media_storage: pfb_storage,
+            config: parakeet_fb_cfg,
+            provider_semaphore: Arc::new(Semaphore::new(1)),
+        });
+        let pfb_entries = Arc::new(AtomicUsize::new(0));
+        let pfb_deadline = Instant::now() + Duration::from_millis(600);
+        let pfb_err = super::TEST_PROVIDER_REQUEST_PREP_DELAY
             .scope(
                 super::TestPrepDelayState {
-                    delay: Duration::from_millis(300),
-                    sleep_until_on_entry: None,
-                    entries: Arc::clone(&prep_stall_entries),
+                    delay: Duration::ZERO,
+                    sleep_until_on_entry: Some((2, pfb_deadline + Duration::from_millis(80))),
+                    entries: Arc::clone(&pfb_entries),
                 },
                 async {
-                    super::transcribe_audio_via_provider_with_deadline_and_min_budget(
-                        &prep_stall_cfg,
+                    super::transcribe_with_fallback_with_deadline_and_min_budget(
+                        &pfb_state,
                         &audio_path,
                         Some("en"),
-                        None,
-                        Some(Instant::now() + Duration::from_millis(120)),
-                        Duration::from_millis(20),
+                        Some(pfb_deadline),
+                        Duration::from_millis(50),
                     )
                     .await
                 },
             )
             .await
             .unwrap_err();
+        pfb_primary_srv.abort();
         prep_stall_srv.abort();
-        assert_eq!(
-            prep_stall_hits.load(Ordering::SeqCst),
-            0,
-            "preparation stall beyond inner deadline must issue zero HTTP requests"
+        assert_eq!(pfb_entries.load(Ordering::SeqCst), 2);
+        assert_eq!(prep_stall_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(pfb_err.attempts, 1);
+        assert!(pfb_err.exhausted_retryable);
+        assert_eq!(pfb_err.error_code(), "provider_failed");
+        assert_eq!(pfb_err.retry_after(), Some(Duration::from_secs(25)));
+
+        // 5c. Ambiguous conditional lock creation (timeout or 5xx server error
+        //     where GCS may have committed the lock) preserves the orphaned
+        //     lock (never fetches or deletes it) AND produces a lease-aware
+        //     retry_after (~900s, NOT 5s) on `lock_failed`, whereas a confirmed
+        //     client refusal (e.g., HTTP 429) retains the 5s retry_after.
+        let ambig_lock_created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ambig_lock_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created_c = Arc::clone(&ambig_lock_created);
+        let deleted_c = Arc::clone(&ambig_lock_deleted);
+        let ambig_create_err = super::acquire_transcript_lock_with_io_and_state(
+            &"e".repeat(64),
+            super::TRANSCRIPT_LOCK_LEASE_SECS,
+            1_800_000_000,
+            move |_, _| {
+                let created_c = Arc::clone(&created_c);
+                async move {
+                    // Simulate GCS committing the lock but timing out before
+                    // delivering the response generation handle.
+                    created_c.store(true, Ordering::SeqCst);
+                    Err(anyhow::Error::new(super::TranscriptLockControlTimeout {
+                        operation: "write_transcript_lock",
+                    }))
+                }
+            },
+            || async { panic!("must not fetch or overwrite after ambiguous conditional create") },
+            move |_| {
+                let deleted_c = Arc::clone(&deleted_c);
+                async move {
+                    deleted_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("ambiguous conditional lock create must return error");
+        assert!(ambig_lock_created.load(Ordering::SeqCst));
+        assert!(
+            !ambig_lock_deleted.load(Ordering::SeqCst),
+            "ambiguous lock create must never delete unconfirmed lock"
         );
-        assert_eq!(prep_stall_entries.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            prep_stall_err.failure.kind,
-            ProviderFailureKind::WorkBudgetExhausted
+        assert!(
+            ambig_create_err
+                .downcast_ref::<super::TranscriptLockControlTimeout>()
+                .is_some(),
+            "underlying TranscriptLockControlTimeout must remain in error chain"
         );
-        assert_eq!(prep_stall_err.error_code(), "lock_lease_expired");
-        assert_eq!(prep_stall_err.attempts, 0);
-        assert!(!prep_stall_err.exhausted_retryable);
+        let ambig_retry = super::transcript_lock_failure_retry_after_secs(&ambig_create_err);
+        assert!(
+            ambig_retry >= super::TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15),
+            "ambiguous lock create must fence playback for remaining lease (~900s), got {ambig_retry}s"
+        );
+        let ambig_503_err = super::acquire_transcript_lock_with_io_and_state(
+            &"e".repeat(64),
+            super::TRANSCRIPT_LOCK_LEASE_SECS,
+            1_800_000_000,
+            |_, _| async {
+                Err(anyhow::Error::new(
+                    google_cloud_storage::http::Error::Response(
+                        google_cloud_storage::http::error::ErrorResponse {
+                            code: 503,
+                            message: "backend error".to_string(),
+                            errors: Vec::new(),
+                        },
+                    ),
+                ))
+            },
+            || async { panic!("must not fetch or overwrite after ambiguous 503 lock create") },
+            |_| async { panic!("must not delete after ambiguous 503 lock create") },
+        )
+        .await
+        .expect_err("ambiguous 503 lock create must return error");
+        assert!(
+            super::transcript_lock_failure_retry_after_secs(&ambig_503_err)
+                >= super::TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15),
+            "ambiguous 503 lock create must fence playback for remaining lease (~900s)"
+        );
+        let confirmed_429_err = super::acquire_transcript_lock_with_io_and_state(
+            &"e".repeat(64),
+            super::TRANSCRIPT_LOCK_LEASE_SECS,
+            1_800_000_000,
+            |_, _| async {
+                Err(anyhow::Error::new(
+                    google_cloud_storage::http::Error::Response(
+                        google_cloud_storage::http::error::ErrorResponse {
+                            code: 429,
+                            message: "rate limited".to_string(),
+                            errors: Vec::new(),
+                        },
+                    ),
+                ))
+            },
+            || async { Ok(None) },
+            |_| async { panic!("must not delete when no lock exists") },
+        )
+        .await
+        .expect_err("confirmed 429 lock refusal must return error");
+        assert_eq!(
+            super::transcript_lock_failure_retry_after_secs(&confirmed_429_err),
+            5
+        );
 
         // 4. Zero-attempt pre-dispatch work-budget refusal classifies as
         //    non-authoritative `lock_lease_expired` (0 attempts burned,

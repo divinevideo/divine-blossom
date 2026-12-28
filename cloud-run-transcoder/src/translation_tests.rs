@@ -1224,7 +1224,13 @@ async fn review360_lock_failure_reports_terminal_job_generation() {
         .expect("a failed mandatory lock must not leave the edge job processing forever");
     assert_eq!(status["status"], "failed");
     assert_eq!(status["error_code"], "lock_failed");
-    assert_eq!(status["retry_after"], 5);
+    assert!(
+        status["retry_after"]
+            .as_u64()
+            .is_some_and(|secs| secs >= TRANSCRIPT_LOCK_LEASE_SECS.saturating_sub(15)),
+        "ambiguous HTTP 503 lock create must fence retries for the remaining lock lease (~900s), got {:?}",
+        status["retry_after"]
+    );
     assert!(
         status["retry_after_epoch_secs"]
             .as_u64()
