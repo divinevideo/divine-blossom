@@ -12890,24 +12890,26 @@ mod tests {
 
     #[tokio::test]
     async fn b2_head_timeout_releases_lock_while_b2_put_timeout_preserves_lock() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let release_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release_clone = Arc::clone(&release_server);
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
 
-        // Accept two TCP connections (one HEAD, one PUT) and stall without sending headers.
-        let server = thread::spawn(move || {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP connections asynchronously and stall without sending
+        // headers. AbortOnDrop guarantees bounded teardown even if a client
+        // times out before connecting or an assertion fails.
+        let _server = AbortOnDrop(tokio::spawn(async move {
             let mut held = Vec::new();
-            for _ in 0..2 {
-                if let Ok((stream, _)) = listener.accept() {
-                    held.push(stream);
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !release_clone.load(Ordering::Relaxed) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
+            drop(held);
+        }));
 
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/object");
@@ -12915,7 +12917,7 @@ mod tests {
         // Timed-out B2 HEAD read is operation-neutral (NOT AmbiguousMediaWrite) -> releases lock.
         let head_err = crate::object_storage::send_b2_read_request_with_timeout(
             client.head(&url),
-            Duration::from_millis(40),
+            Duration::from_millis(120),
         )
         .await
         .expect_err("stalled B2 HEAD must time out");
@@ -12931,7 +12933,7 @@ mod tests {
         // Timed-out B2 PUT write IS AmbiguousMediaWrite -> preserves lock.
         let put_err = crate::object_storage::send_b2_put_request_with_timeout(
             client.put(&url).body("WEBVTT\n\n"),
-            Duration::from_millis(40),
+            Duration::from_millis(120),
         )
         .await
         .expect_err("stalled B2 PUT must time out");
@@ -12944,8 +12946,7 @@ mod tests {
             "timed-out B2 PUT must preserve the transcript lock"
         );
 
-        release_server.store(true, Ordering::Relaxed);
-        server.join().unwrap();
+        drop(_server);
     }
 
     // ---- loop-hallucination guard tests ----

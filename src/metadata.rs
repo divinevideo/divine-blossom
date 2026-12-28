@@ -1322,8 +1322,14 @@ fn with_json_store_io<R>(
                 }
             };
             // A fast erasure pass advances the fence and prunes the same
-            // list within one rate window. Keep the exact generation on retry.
-            let written = if fallback_policy.is_some_and(|p| p.route == "vanish_list") {
+            // list within one rate window, and transcript/subtitle-job status
+            // admission or immediate dispatch-failure compensation can follow
+            // an upload or claim write within Fastly KV's 1-write/sec per-item
+            // window. Keep the exact generation precondition on retry.
+            let written = if should_retry_throttled_json_write(
+                diagnostic_route,
+                fallback_policy.map(|p| p.route),
+            ) {
                 retry_throttled_write(|| insert().execute(key, value.as_str()))
             } else {
                 insert().execute(key, value)
@@ -5355,13 +5361,17 @@ fn apply_transcript_status_mutation(
     let now_epoch_secs = update
         .now_epoch_secs
         .unwrap_or_else(|| current_generation_ms() / 1000);
-    let active_retry_fence = (metadata.transcript_status
-        == Some(crate::blossom::TranscriptStatus::Failed)
-        || (metadata.transcript_status == Some(crate::blossom::TranscriptStatus::Processing)
-            && metadata.transcript_dispatch_claim_id.is_some()))
-    .then_some(metadata.transcript_retry_after)
-    .flatten()
-    .filter(|&retry_at| retry_at > now_epoch_secs);
+    let status_can_carry_retry_fence = matches!(
+        metadata.transcript_status,
+        Some(crate::blossom::TranscriptStatus::Failed)
+            | Some(crate::blossom::TranscriptStatus::Pending)
+    ) || (metadata.transcript_status
+        == Some(crate::blossom::TranscriptStatus::Processing)
+        && metadata.transcript_dispatch_claim_id.is_some());
+    let active_retry_fence = status_can_carry_retry_fence
+        .then_some(metadata.transcript_retry_after)
+        .flatten()
+        .filter(|&retry_at| retry_at > now_epoch_secs);
 
     if let Some(expected_claim_id) = &update.expected_processing_claim_id {
         if metadata.transcript_status != Some(crate::blossom::TranscriptStatus::Processing)
@@ -5642,7 +5652,19 @@ fn apply_transcript_status_mutation(
                 && metadata.transcript_status
                     == Some(crate::blossom::TranscriptStatus::Processing)
                 && metadata.transcript_dispatch_claim_id.is_some();
-        if !admin_force_bypass && !authoritative_worker_claiming_edge_processing {
+        // An exact-owner `Pending` rollback compensation (whose
+        // `expected_processing_claim_id` already matched the live edge claim)
+        // must still relinquish the undispatched `Processing` claim even if an
+        // unrelated `lock_failed` merged a retry fence onto the claim between
+        // admission and synchronous dispatch failure, while preserving the
+        // longest active retry deadline on the resulting `Pending` record.
+        let exact_owner_pending_compensation = status
+            == crate::blossom::TranscriptStatus::Pending
+            && update.expected_processing_claim_id.is_some();
+        if !admin_force_bypass
+            && !authoritative_worker_claiming_edge_processing
+            && !exact_owner_pending_compensation
+        {
             if let Some(retry_after) = active_retry_fence {
                 // Preserve active retry fences (such as a preserved GCS lock lease)
                 // against delayed Processing/Pending webhooks and concurrent
@@ -5853,7 +5875,18 @@ fn apply_transcript_status_mutation(
             metadata.transcript_error_code = update.error_code.clone();
             metadata.transcript_error_message = update.error_message.clone();
             metadata.transcript_last_attempt_at = update.last_attempt_at.clone();
-            metadata.transcript_retry_after = update.retry_after;
+            metadata.transcript_retry_after = if status
+                == crate::blossom::TranscriptStatus::Pending
+                && update.expected_processing_claim_id.is_some()
+            {
+                match (active_retry_fence, update.retry_after) {
+                    (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
+                    (Some(existing), None) => Some(existing),
+                    (None, incoming) => incoming,
+                }
+            } else {
+                update.retry_after
+            };
             metadata.transcript_terminal = update.terminal.unwrap_or(false);
             metadata.transcript_dispatch_claim_id = update.dispatch_claim_id.clone();
         }
@@ -5985,7 +6018,7 @@ where
         &key,
         "subtitle job",
         JsonRead::EdgeFirst,
-        None,
+        Some("subtitle_job"),
         None,
         |lookup, write, _| update_subtitle_job_with_io(mutate, lookup, write),
     )
@@ -6015,7 +6048,7 @@ where
         &key,
         "subtitle job",
         JsonRead::OriginPreferred,
-        None,
+        Some("subtitle_job"),
         None,
         |lookup, write, _| update_subtitle_job_with_io_status(mutate, lookup, write),
     )
@@ -13064,22 +13097,37 @@ mod tests {
     }
 }
 
+fn should_retry_throttled_json_write(
+    diagnostic_route: Option<&str>,
+    fallback_route: Option<&str>,
+) -> bool {
+    fallback_route == Some("vanish_list")
+        || matches!(diagnostic_route, Some("transcript_status" | "subtitle_job"))
+}
+
 /// Fastly allows one write per second to an individual KV item. Keep the
 /// original generation condition on the single retry; an uncertain failure
 /// or a lost precondition must reach the caller without replaying the write.
-pub(crate) fn retry_throttled_write(
+pub(crate) fn retry_throttled_write_with_sleep(
     mut write: impl FnMut() -> std::result::Result<(), KVStoreError>,
+    mut sleep: impl FnMut(Duration),
 ) -> std::result::Result<(), KVStoreError> {
     match write() {
         Err(
             KVStoreError::TooManyRequests
             | KVStoreError::Unexpected(fastly_shared::FastlyStatus::LIMITEXCEEDED),
         ) => {
-            std::thread::sleep(Duration::from_millis(1050));
+            sleep(Duration::from_millis(1050));
             write()
         }
         result => result,
     }
+}
+
+pub(crate) fn retry_throttled_write(
+    write: impl FnMut() -> std::result::Result<(), KVStoreError>,
+) -> std::result::Result<(), KVStoreError> {
+    retry_throttled_write_with_sleep(write, std::thread::sleep)
 }
 
 #[cfg(test)]
@@ -14211,6 +14259,305 @@ mod archive_list_tests {
             .unwrap();
             assert_eq!(after_comp.transcript_status, Some(TranscriptStatus::Complete));
             assert_eq!(after_comp.transcript_retry_after, None);
+        }
+
+        // Exact-owner eager `Pending` compensation after an unrelated
+        // `lock_failed` merged an active retry fence onto the fresh edge claim
+        // between admission and synchronous dispatch failure: MUST relinquish
+        // the `Processing` claim (`Pending`, `dispatch_claim_id = None`),
+        // preserve the longest active retry deadline (`t0 + 6` / `t0 + 900`),
+        // defer subsequent admission while the fence is active, and permit
+        // admission immediately once the fence expires (no 900s strand).
+        for merged_fence_secs in [6u64, 900u64] {
+            let mut eager_claimed = super::tests::status_fixture();
+            eager_claimed.transcript_status = Some(TranscriptStatus::Processing);
+            eager_claimed.transcript_generation = Some(500);
+            eager_claimed.transcript_dispatch_claim_id = Some("eager-claim-1".to_string());
+            eager_claimed.transcript_last_attempt_at = Some(t0_iso.to_string());
+            let ec_store =
+                std::cell::RefCell::new(serde_json::to_string(&Some(eager_claimed)).unwrap());
+
+            // 1. Unrelated `lock_failed` arrives before synchronous dispatch fails.
+            let unrelated_lf = super::TranscriptMetadataUpdate {
+                error_code: Some("lock_failed".to_string()),
+                error_message: Some("unrelated contention".to_string()),
+                retry_after: Some(t0 + merged_fence_secs),
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: Some(1100),
+                now_epoch_secs: Some(t0 + 1),
+                webhook_claim_id: Some("other-claim".to_string()),
+                ..Default::default()
+            };
+            let (lf_out, after_lf) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Failed,
+                &unrelated_lf,
+                &mut || Ok(Some((ec_store.borrow().clone(), 1))),
+                &mut |json, _, _| {
+                    *ec_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                lf_out,
+                super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert_eq!(after_lf.transcript_status, Some(TranscriptStatus::Processing));
+            assert_eq!(
+                after_lf.transcript_dispatch_claim_id.as_deref(),
+                Some("eager-claim-1")
+            );
+            assert_eq!(after_lf.transcript_retry_after, Some(t0 + merged_fence_secs));
+
+            // 2. Synchronous dispatch fails -> exact-owner Pending compensation.
+            let comp_upd = super::TranscriptMetadataUpdate {
+                last_attempt_at: None,
+                retry_after: None,
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: None,
+                now_epoch_secs: Some(t0 + 1),
+                expected_processing_claim_id: Some("eager-claim-1".to_string()),
+                ..Default::default()
+            };
+            let (comp_out, after_comp) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Pending,
+                &comp_upd,
+                &mut || Ok(Some((ec_store.borrow().clone(), 2))),
+                &mut |json, _, _| {
+                    *ec_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                comp_out,
+                super::StatusUpdateOutcome::Applied,
+                "exact-owner Pending compensation must not be blocked by merged fence ({merged_fence_secs}s)"
+            );
+            assert_eq!(after_comp.transcript_status, Some(TranscriptStatus::Pending));
+            assert_eq!(after_comp.transcript_dispatch_claim_id, None);
+            assert_eq!(
+                after_comp.transcript_retry_after,
+                Some(t0 + merged_fence_secs),
+                "compensation must preserve the longest active retry fence ({merged_fence_secs}s)"
+            );
+
+            // 3. While fence is active, subsequent playback admission defers.
+            let mid_admit = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some(t0_iso.to_string()),
+                now_epoch_secs: Some(t0 + 2),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                    observed_status: Some(TranscriptStatus::Pending),
+                    observed_generation: Some(500),
+                }),
+                dispatch_claim_id: Some("playback-during-fence".to_string()),
+                ..Default::default()
+            };
+            let (mid_out, _) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &mid_admit,
+                &mut || Ok(Some((ec_store.borrow().clone(), 3))),
+                &mut |_, _, _| panic!("active fence on Pending must defer admission"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                mid_out,
+                super::StatusUpdateOutcome::DeferredActiveRetryFence {
+                    retry_after: t0 + merged_fence_secs
+                }
+            );
+
+            // 4. Immediately after the fence expires, playback admits cleanly
+            //    (NOT stranded in Processing for 900s).
+            let post_admit = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some(t0_iso.to_string()),
+                now_epoch_secs: Some(t0 + merged_fence_secs + 1),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::MissingVtt {
+                    observed_status: Some(TranscriptStatus::Pending),
+                    observed_generation: Some(500),
+                }),
+                dispatch_claim_id: Some("playback-after-fence".to_string()),
+                ..Default::default()
+            };
+            let (post_out, after_post) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &post_admit,
+                &mut || Ok(Some((ec_store.borrow().clone(), 3))),
+                &mut |json, _, _| {
+                    *ec_store.borrow_mut() = json.to_string();
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(post_out, super::StatusUpdateOutcome::Applied);
+            assert_eq!(after_post.transcript_status, Some(TranscriptStatus::Processing));
+            assert_eq!(
+                after_post.transcript_dispatch_claim_id.as_deref(),
+                Some("playback-after-fence")
+            );
+        }
+
+        // Fastly KV 1-write/sec throttling recovery for transcript_status and
+        // subtitle_job: verify policy routing AND generation-preserving retry
+        // on BOTH eager admission and immediate compensation (including
+        // reloading on ItemPreconditionFailed if a concurrent writer raced
+        // during the throttle sleep).
+        assert!(super::should_retry_throttled_json_write(
+            Some("transcript_status"),
+            None
+        ));
+        assert!(super::should_retry_throttled_json_write(
+            Some("subtitle_job"),
+            None
+        ));
+        assert!(!super::should_retry_throttled_json_write(None, None));
+        for throttle_err in [
+            KVStoreError::TooManyRequests,
+            KVStoreError::Unexpected(fastly_shared::FastlyStatus::LIMITEXCEEDED),
+        ] {
+            let mut pending_blob = super::tests::status_fixture();
+            pending_blob.transcript_status = Some(TranscriptStatus::Pending);
+            pending_blob.transcript_generation = Some(10);
+            let kv_state = std::cell::RefCell::new((
+                serde_json::to_string(&Some(pending_blob)).unwrap(),
+                1u64,
+            ));
+            let sleeps = std::cell::RefCell::new(Vec::<Duration>::new());
+            let write_gens = std::cell::RefCell::new(Vec::<Option<u64>>::new());
+
+            // Phase 1: Eager upload admission right after upload write hits
+            // throttle once, sleeps 1050ms, and retries with the EXACT SAME
+            // generation (1) -> succeeds cleanly.
+            let throttle_once = std::cell::Cell::new(true);
+            let eager_claim = super::TranscriptMetadataUpdate {
+                last_attempt_at: Some(t0_iso.to_string()),
+                now_epoch_secs: Some(t0),
+                playback_admission: Some(super::PlaybackTranscriptAdmissionMode::EagerUpload),
+                dispatch_claim_id: Some("eager-throttled-1".to_string()),
+                ..Default::default()
+            };
+            let (admit_out, after_admit) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Processing,
+                &eager_claim,
+                &mut || {
+                    let s = kv_state.borrow();
+                    Ok(Some((s.0.clone(), s.1)))
+                },
+                &mut |json, expected_gen, _| {
+                    let res = super::retry_throttled_write_with_sleep(
+                        || {
+                            write_gens.borrow_mut().push(expected_gen);
+                            if throttle_once.replace(false) {
+                                return Err(match throttle_err {
+                                    KVStoreError::TooManyRequests => KVStoreError::TooManyRequests,
+                                    _ => KVStoreError::Unexpected(
+                                        fastly_shared::FastlyStatus::LIMITEXCEEDED,
+                                    ),
+                                });
+                            }
+                            let mut s = kv_state.borrow_mut();
+                            if expected_gen != Some(s.1) {
+                                return Err(KVStoreError::ItemPreconditionFailed);
+                            }
+                            s.0 = json.to_string();
+                            s.1 += 1;
+                            Ok(())
+                        },
+                        |d| sleeps.borrow_mut().push(d),
+                    );
+                    match res {
+                        Ok(()) => Ok(true),
+                        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+                        Err(e) => Err(format!("store error: {e}")),
+                    }
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(admit_out, super::StatusUpdateOutcome::Applied);
+            assert_eq!(
+                after_admit.transcript_dispatch_claim_id.as_deref(),
+                Some("eager-throttled-1")
+            );
+            assert_eq!(write_gens.borrow().as_slice(), &[Some(1), Some(1)]);
+            assert_eq!(sleeps.borrow().as_slice(), &[Duration::from_millis(1050)]);
+
+            // Phase 2: Immediate compensation right after admission ALSO hits
+            // throttle once; if a concurrent worker commits Complete during the
+            // throttle sleep (bumping generation 2 -> 3), the generation-checked
+            // retry gets ItemPreconditionFailed, reloads, and preserves Complete!
+            let comp_throttle = std::cell::Cell::new(true);
+            let comp_upd = super::TranscriptMetadataUpdate {
+                last_attempt_at: None,
+                retry_after: None,
+                terminal: Some(false),
+                increment_attempt_count: false,
+                generation: None,
+                now_epoch_secs: Some(t0 + 1),
+                expected_processing_claim_id: Some("eager-throttled-1".to_string()),
+                ..Default::default()
+            };
+            let (comp_out, after_comp) = super::update_transcript_status_with_io_and_observed(
+                TranscriptStatus::Pending,
+                &comp_upd,
+                &mut || {
+                    let s = kv_state.borrow();
+                    Ok(Some((s.0.clone(), s.1)))
+                },
+                &mut |json, expected_gen, _| {
+                    let res = super::retry_throttled_write_with_sleep(
+                        || {
+                            if comp_throttle.replace(false) {
+                                return Err(match throttle_err {
+                                    KVStoreError::TooManyRequests => KVStoreError::TooManyRequests,
+                                    _ => KVStoreError::Unexpected(
+                                        fastly_shared::FastlyStatus::LIMITEXCEEDED,
+                                    ),
+                                });
+                            }
+                            let mut s = kv_state.borrow_mut();
+                            if expected_gen != Some(s.1) {
+                                return Err(KVStoreError::ItemPreconditionFailed);
+                            }
+                            s.0 = json.to_string();
+                            s.1 += 1;
+                            Ok(())
+                        },
+                        |_| {
+                            // Simulate concurrent worker committing Complete
+                            // while compensation waited out KV rate limit.
+                            let mut s = kv_state.borrow_mut();
+                            let mut b: Option<BlobMetadata> = serde_json::from_str(&s.0).unwrap();
+                            if let Some(ref mut meta) = b {
+                                meta.transcript_status = Some(TranscriptStatus::Complete);
+                                meta.transcript_dispatch_claim_id = None;
+                                meta.transcript_generation = Some(50);
+                            }
+                            s.0 = serde_json::to_string(&b).unwrap();
+                            s.1 += 1;
+                        },
+                    );
+                    match res {
+                        Ok(()) => Ok(true),
+                        Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+                        Err(e) => Err(format!("store error: {e}")),
+                    }
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                comp_out,
+                super::StatusUpdateOutcome::IgnoredNonAuthoritative { .. }
+            ));
+            assert_eq!(after_comp.transcript_status, Some(TranscriptStatus::Complete));
+            assert_eq!(after_comp.transcript_generation, Some(50));
         }
 
         // Out-of-order lock_lease_expired (no retry_after, gen 1002) arriving
