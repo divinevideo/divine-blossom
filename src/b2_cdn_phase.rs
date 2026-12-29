@@ -756,16 +756,53 @@ pub(crate) fn mark_final_purged(store: &KVStore, hash: &str, epoch: &str) -> Res
     }
 }
 
+fn record_is_complete_ready(record: &Record) -> bool {
+    record.complete || (record.physical == Physical::Absent && record.final_acked)
+}
+
 /// Whether erasure for this hash may be reported complete.
 ///
 /// True only when the bytes are proven absent and the final purge is
 /// acknowledged. A completed record stays true; a failed physical wave can never
 /// become true.
 pub(crate) fn complete_ready(hash: &str) -> Result<bool> {
-    Ok(observed_strict(hash)?.is_some_and(|observed| {
-        observed.record.complete
-            || (observed.record.physical == Physical::Absent && observed.record.final_acked)
-    }))
+    Ok(observed_strict(hash)?.is_some_and(|observed| record_is_complete_ready(&observed.record)))
+}
+
+/// Pipelined batch check of [`complete_ready`] using async edge KV lookups.
+///
+/// Missing, invalid, oversized, or unreadable records yield `false`, matching
+/// `complete_ready(hash).unwrap_or(false)`.
+pub(crate) fn complete_ready_batch(hashes: &[String]) -> Vec<bool> {
+    if hashes.is_empty() {
+        return Vec::new();
+    }
+    let mut ready = vec![false; hashes.len()];
+    let Ok(store) = open_store() else {
+        return ready;
+    };
+    let mut pending = Vec::with_capacity(hashes.len());
+    for (idx, hash) in hashes.iter().enumerate() {
+        let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
+            continue;
+        };
+        if let Ok(handle) = store.build_lookup().execute_async(&key) {
+            pending.push((idx, handle));
+        }
+    }
+    for (idx, handle) in pending {
+        if let Ok(mut response) = store.pending_lookup_wait(handle) {
+            let body = response.take_body_bytes();
+            if body.len() <= MAX_RECORD_BYTES {
+                if let Ok(value) = std::str::from_utf8(&body) {
+                    if let Some(record) = parse(value) {
+                        ready[idx] = record_is_complete_ready(&record);
+                    }
+                }
+            }
+        }
+    }
+    ready
 }
 
 /// Mark a fully purged, physically absent hash complete. Idempotent.

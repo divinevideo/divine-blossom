@@ -4213,6 +4213,12 @@ pub(crate) fn vanish_complete(hash: &str) -> bool {
     crate::b2_cdn_phase::complete_ready(hash).unwrap_or(false)
 }
 
+/// Pipelined batch version of [`vanish_complete`] for scanning retry windows
+/// without issuing serial KV round-trips.
+pub(crate) fn vanish_complete_batch(hashes: &[String]) -> Vec<bool> {
+    crate::b2_cdn_phase::complete_ready_batch(hashes)
+}
+
 /// One full vanish attempt for one hash, in the same order `execute_vanish`
 /// uses: open the attempt, run the bounded wave only if still needed, record
 /// the outcome, and report whether the hash may be finalized.
