@@ -463,8 +463,7 @@ pub(crate) fn fail_enqueue_for_test(fail: bool) {
     FAIL_ENQUEUE_FOR_TEST.with(|flag| flag.set(fail));
 }
 
-/// Make [`commit`] on this thread fail until reset, so tests can exercise a
-/// commit failure after `begin_phase` succeeded.
+/// Make a commit or a single committed insert fail on this thread until reset.
 #[cfg(test)]
 pub(crate) fn fail_commit_for_test(fail: bool) {
     FAIL_COMMIT_FOR_TEST.with(|flag| flag.set(fail));
@@ -493,6 +492,10 @@ pub(crate) fn enqueue_final_after_wave(hash: &str) -> Result<()> {
         state: RecordState::Committed,
     };
     crate::storage::retain_bunny_delivery_zones()?;
+    #[cfg(test)]
+    if FAIL_COMMIT_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(unavailable());
+    }
     open_store()?
         .build_insert()
         .mode(InsertMode::Add)

@@ -596,13 +596,7 @@ pub(crate) fn record_physical_with_final_intent_for_attempt(
         outcome,
         created_at.is_some(),
         || observed_strict(&hash),
-        || {
-            if created_at.is_some() {
-                crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
-            } else {
-                crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final).map(|_| ())
-            }
-        },
+        || crate::b2_cdn_purge::enqueue_final_after_wave(&hash),
         |updated, generation| match generation {
             Some(generation) => store
                 .build_insert()
@@ -875,7 +869,7 @@ pub(crate) fn ensure_final_intent_by_stage(
     // rather than marking the new state covered by an older intent.
     let epoch = observed.record.epoch.clone();
     let generation = observed.generation;
-    crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final)
+    crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
         .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
     mark_final_queued_observed(&store, &hash, &epoch, generation).map_err(record)
 }
@@ -1693,7 +1687,7 @@ mod tests {
             let hash = "fd".repeat(32);
             let epoch = begin_erase(&hash).unwrap();
 
-            // Inject a commit failure after begin_phase succeeds: final_queued
+            // Inject a failed committed insert after the wave: final_queued
             // must stay false so retry can enqueue and acknowledge cleanly.
             crate::b2_cdn_purge::fail_commit_for_test(true);
             let result = record_physical_with_final_intent(&hash, &epoch, Physical::Absent);
@@ -1709,6 +1703,16 @@ mod tests {
                 "failed commit must never leave final_queued=true"
             );
             assert!(!needs_physical(&hash).unwrap());
+
+            // A failed post-wave write must not strand a prepared intent.
+            assert!(store
+                .build_list()
+                .limit(10)
+                .prefix(&format!("b2-cdn-purge:v1:{hash}:"))
+                .execute()
+                .unwrap()
+                .keys()
+                .is_empty());
 
             // Retry enqueues a committed intent, marks final_queued=true, and acks.
             assert!(ensure_final_intent_by_stage(&hash).unwrap());
