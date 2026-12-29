@@ -17,6 +17,7 @@ import {
   type ListPage,
   MAX_QUARANTINE_HOLDS,
   normalizeStatus,
+  ownerOnlyStatus,
   type PurgeItem,
   type QuarantineAction,
   QuarantineConflictError,
@@ -136,7 +137,11 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
     const lower = o.toLowerCase();
     if (!owners.includes(lower)) owners.push(lower);
   }
-  const status = normalizeStatus(String(parsed.status ?? "pending"));
+  const ownerPrivate = parsed.ownerPrivate === true;
+  const status = ownerOnlyStatus(
+    normalizeStatus(String(parsed.status ?? "pending")),
+    ownerPrivate,
+  );
   const ageRestricted = Boolean(parsed.ageRestricted) || status === "age_restricted";
   const held = Boolean(parsed.held);
   const cleanupPending = Boolean(parsed.cleanupPending);
@@ -160,6 +165,7 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
     held,
     gate,
     cleanupPending,
+    ownerPrivate: ownerPrivate ? true : undefined,
     thumbnail: typeof parsed.thumbnail === "string" ? parsed.thumbnail : undefined,
     dim: typeof parsed.dim === "string" ? parsed.dim : undefined,
     c2paManifestId: typeof parsed.c2paManifestId === "string" ? parsed.c2paManifestId : undefined,
@@ -1178,6 +1184,10 @@ export function parseFastlyKvBlob(
 ): BlobRecord {
   const normalizedHash = hash.toLowerCase();
   if (!HASH.test(normalizedHash)) throw new Error("corrupt metadata hash");
+  if (raw.owner_private !== undefined && typeof raw.owner_private !== "boolean") {
+    throw new Error("corrupt metadata owner_private");
+  }
+  const ownerPrivate = raw.owner_private === true;
   let status: BlobRecord["status"];
   if (isTombstone) {
     status = "deleted";
@@ -1185,7 +1195,7 @@ export function parseFastlyKvBlob(
     if (typeof raw.status !== "string" || !raw.status.trim()) {
       throw new Error("corrupt metadata status");
     }
-    status = normalizeStatus(raw.status.trim());
+    status = ownerOnlyStatus(normalizeStatus(raw.status.trim()), ownerPrivate);
   }
   const rawSize = Number(raw.size ?? 0);
   const size = Number.isInteger(rawSize) && rawSize >= 0 ? rawSize : 0;
@@ -1237,6 +1247,7 @@ export function parseFastlyKvBlob(
     held: isTombstone,
     gate: null,
     cleanupPending: false,
+    ownerPrivate: ownerPrivate ? true : undefined,
     thumbnail: typeof raw.thumbnail === "string" ? raw.thumbnail : undefined,
     dim: typeof raw.dim === "string" ? raw.dim : undefined,
     c2paManifestId: typeof raw.c2pa_manifest_id === "string"

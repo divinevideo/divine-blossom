@@ -519,6 +519,33 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(inconsistent.presence, MODULE.Presence.PRESENT)
         self.assertFalse(inconsistent.consistent)
 
+    def test_probe_metadata_expects_owner_private_media_to_be_hidden(self):
+        record = {
+            "sha256": "a" * 64,
+            "type": "video/mp4",
+            "uploaded": "2026-08-30T00:00:00Z",
+            "owner": "b" * 64,
+            "size": 1,
+            "owner_private": True,
+        }
+        for stored, expected in [
+            ("active", MODULE.MODERATION_HIDDEN),
+            ("age_restricted", MODULE.MODERATION_HIDDEN),
+            ("banned", MODULE.MODERATION_HIDDEN),
+            ("deleted", MODULE.DELETED),
+        ]:
+            response = Mock(status_code=200, json=Mock(return_value={**record, "status": stored}))
+            session = Mock(get=Mock(return_value=response))
+            probe = MODULE.probe_metadata(session, "store", "a" * 64)
+            self.assertEqual(
+                MODULE.classify_blob(probe, MODULE.Presence.PRESENT, 404), expected, stored
+            )
+            self.assertEqual(
+                MODULE.classify_blob(probe, MODULE.Presence.PRESENT, 200),
+                MODULE.DELIVERY_PATH_FAILURE,
+                stored,
+            )
+
     def test_probe_metadata_turns_request_failures_into_probe_errors(self):
         session = Mock()
         session.get.side_effect = MODULE.requests.RequestException("rate limited")

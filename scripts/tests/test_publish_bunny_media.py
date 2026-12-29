@@ -506,9 +506,12 @@ class EnrollmentTests(unittest.TestCase):
             State(Path(self.tmp.name) / 'progress.sqlite', {'source': 'other'})
 
     def test_pending_public_video_enrolls_while_gated_statuses_stay_ineligible(self):
-        for idx, blocked in enumerate(('age_restricted', 'restricted', 'banned', 'deleted')):
+        for idx, blocked in enumerate(('age_restricted', 'restricted', 'banned', 'deleted', 'owner_private')):
             fresh_parent = format(idx + 1, '064x')
-            self.kv.record['status'] = blocked
+            if blocked == 'owner_private':
+                self.kv.record.update(status='active', owner_private=True)
+            else:
+                self.kv.record['status'] = blocked
             self.kv.pages = [([fresh_parent], None)]
             self.state.set_setting('cursor', None)
             rep = self.worker.cycle(max_pages=1, page_size=100, max_parents=10, max_bytes=2 * 1024 ** 3)
@@ -516,6 +519,7 @@ class EnrollmentTests(unittest.TestCase):
             self.assertIsNone(rep.get('ready'), blocked)
             self.assertEqual(self.state.status(fresh_parent), 'observed', blocked)
         self.kv.record['status'] = 'pending'
+        del self.kv.record['owner_private']
         self.kv.pages = [([PARENT], None)]
         self.state.set_setting('cursor', None)
         report = self.worker.cycle(max_pages=1, page_size=100, max_parents=10, max_bytes=2 * 1024 ** 3)

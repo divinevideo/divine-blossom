@@ -89,6 +89,16 @@ fn media_status_reports_active_quarantine_holds() {
 
 #[test]
 #[ignore = "requires synthetic Viceroy KV"]
+fn media_status_never_reports_owner_private_media_as_active() {
+    let hash = "4".repeat(64);
+    assert_eq!(
+        body(status_request(&hash, Some(TOKEN))),
+        serde_json::json!({"sha256": hash, "status": "restricted", "quarantined": false})
+    );
+}
+
+#[test]
+#[ignore = "requires synthetic Viceroy KV"]
 fn media_status_reads_the_origin_not_stale_pop_metadata() {
     // The local POP copy still says active; the origin has since banned it.
     let hash = "3".repeat(64);

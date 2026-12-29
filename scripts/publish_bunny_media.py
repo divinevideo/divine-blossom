@@ -354,6 +354,8 @@ class Reconciler:
         record = self.kv.metadata(parent)
         if (not isinstance(record, dict) or record.get('sha256') != parent
                 or record.get('status') not in ('active', 'pending')
+                # The owner hid it from everyone else.
+                or record.get('owner_private')
                 or record.get('transcode_status') != 'complete'
                 or not isinstance(record.get('type'), str) or not record['type'].startswith('video/')
                 or type(record.get('transcode_generation')) is not int or record['transcode_generation'] <= 0):

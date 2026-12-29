@@ -58,6 +58,11 @@ pub struct BlobMetadata {
     pub owner: String,
     /// Content status for moderation
     pub status: BlobStatus,
+    /// The owner hid this blob from everyone else ("Only me"). Independent of
+    /// moderation: neither side can undo the other's decision. Decide access
+    /// and caching from [`BlobMetadata::serving_status`], not from `status`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_private: bool,
     /// Authoritative review holds loaded separately from base blob metadata.
     /// Never accept or persist this overlay through ordinary metadata writes.
     #[serde(skip)]
@@ -227,6 +232,17 @@ impl BlobMetadata {
         self.video_encoding_allowed && self.archive_storage.is_none()
     }
 
+    /// The status that decides who may read this blob and whether a response
+    /// may enter a shared cache. Media the owner made private is served like
+    /// `Restricted` media whenever moderation would let it through.
+    pub fn serving_status(&self) -> BlobStatus {
+        match self.status {
+            BlobStatus::Banned | BlobStatus::Deleted => self.status,
+            _ if self.owner_private => BlobStatus::Restricted,
+            status => status,
+        }
+    }
+
     /// Decide whether a viewer is allowed to access this blob.
     ///
     /// `requester_pubkey` is the authenticated viewer's pubkey, if any.
@@ -244,7 +260,7 @@ impl BlobMetadata {
             .map(|p| p.eq_ignore_ascii_case(&self.owner))
             .unwrap_or(false);
 
-        match self.status {
+        match self.serving_status() {
             BlobStatus::Active | BlobStatus::Pending => BlobAccess::Allowed,
             BlobStatus::Banned | BlobStatus::Deleted => BlobAccess::NotFound,
             BlobStatus::Restricted => {
@@ -262,6 +278,20 @@ impl BlobMetadata {
                 }
             }
         }
+    }
+
+    /// Whether `/list/<pubkey>` shows this blob. `is_viewer` is true when the
+    /// request is signed by `pubkey`, who also sees media that is not public.
+    /// That list may hold bytes somebody else owns, so being its viewer is not
+    /// enough to see media its owner made private.
+    pub fn is_listed_for(&self, pubkey: &str, is_viewer: bool) -> bool {
+        if !self.quarantine_hold_ids.is_empty() {
+            return false;
+        }
+        if self.owner_private && !(is_viewer && self.owner.eq_ignore_ascii_case(pubkey)) {
+            return false;
+        }
+        is_viewer || self.status == BlobStatus::Active
     }
 }
 
@@ -577,6 +607,7 @@ pub enum AuthAction {
     Upload,
     Delete,
     List,
+    Visibility,
 }
 
 impl BlossomAuthEvent {
@@ -592,6 +623,7 @@ impl BlossomAuthEvent {
                     "upload" => Some(AuthAction::Upload),
                     "delete" => Some(AuthAction::Delete),
                     "list" => Some(AuthAction::List),
+                    "visibility" => Some(AuthAction::Visibility),
                     _ => None,
                 };
             }
@@ -955,6 +987,16 @@ pub fn is_sound_analysis_path(path: &str) -> bool {
     parse_sound_analysis_path(path).is_some()
 }
 
+/// Parse owner visibility path: /{sha256}/visibility.
+pub fn parse_visibility_path(path: &str) -> Option<String> {
+    let hash = path.trim_start_matches('/').strip_suffix("/visibility")?;
+    if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hash.to_lowercase())
+    } else {
+        None
+    }
+}
+
 /// Valid quality variant suffixes: (url_suffix, gcs_filename, content_type).
 /// Shared by the Compute router and request_diagnostics::route_category so the
 /// diagnostic category cannot drift from actual routing.
@@ -1084,6 +1126,7 @@ mod tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "b".repeat(64),
             status: BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -1288,6 +1331,7 @@ mod tests {
             uploaded: "2026-04-10T00:00:00Z".into(),
             owner: owner.into(),
             status,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,

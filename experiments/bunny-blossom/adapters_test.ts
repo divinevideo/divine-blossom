@@ -10,7 +10,7 @@ import {
   normalizeCachedMediaRange,
   SqlCatalog,
 } from "./adapters.ts";
-import { type BlobRecord, type Catalog, QuarantineConflictError } from "./types.ts";
+import { type BlobRecord, type Catalog, evaluateAccess, QuarantineConflictError } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) {
@@ -620,6 +620,59 @@ Deno.test("FastlyKvOverlayCatalog serves KV misses copy-on-write, enforces tombs
 
     // 9. Fastly KV 5xx fails closed instead of pretending the blob does not exist.
     await rejects(() => overlay.get(brokenHash));
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("media its owner made private stays owner-only through promotion and moderation", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const sqlCatalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  let blob: Record<string, unknown> = {};
+  const overlay = new FastlyKvOverlayCatalog(
+    sqlCatalog,
+    { storeId: "store12345678", apiToken: "synthetic-fastly-token" },
+    (input) => {
+      const url = new URL(typeof input === "string" ? input : (input as Request).url);
+      const found = decodeURIComponent(url.pathname).endsWith(`/blob:${HASH}`);
+      return Promise.resolve(
+        found
+          ? new Response(JSON.stringify(blob), { status: 200 })
+          : new Response(null, { status: 404 }),
+      );
+    },
+  );
+  const stranger = "e".repeat(64);
+  try {
+    for (const status of ["active", "pending", "age_restricted", "restricted"]) {
+      blob = { sha256: HASH, size: 3, owner: OWNER, status, owner_private: true };
+      const row = await overlay.get(HASH);
+      if (!row) throw new Error("missing overlay row");
+      equal(row.status, "restricted");
+      equal(evaluateAccess(row, [], OWNER, false), "allowed");
+      equal(evaluateAccess(row, [], stranger, false), "not_found");
+      equal(evaluateAccess(row, [], null, false), "not_found");
+    }
+    for (const status of ["banned", "deleted"]) {
+      blob = { sha256: HASH, size: 3, owner: OWNER, status, owner_private: true };
+      equal((await overlay.get(HASH))?.status, status);
+    }
+    blob = { sha256: HASH, size: 3, owner: OWNER, status: "active", owner_private: "yes" };
+    await rejects(() => overlay.get(HASH));
+
+    // An approval promotes the row into SQL without publishing it.
+    blob = { sha256: HASH, size: 3, owner: OWNER, status: "active", owner_private: true };
+    const row = await overlay.get(HASH);
+    if (!row) throw new Error("missing overlay row");
+    equal(await overlay.cas(HASH, 0, { ...row, revision: 1, status: "active" }), true);
+    const approved = await sqlCatalog.get(HASH);
+    equal([approved?.status, approved?.ownerPrivate], ["restricted", true]);
+    equal((await sqlCatalog.list(OWNER, 10)).items.length, 0);
+    equal(
+      (await sqlCatalog.list(OWNER, 10, undefined, { includeRestricted: true })).items.length,
+      1,
+    );
   } finally {
     db.close();
   }

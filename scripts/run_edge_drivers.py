@@ -63,6 +63,7 @@ GROUPS = {
         _invalidation("soft_delete_cdn_failure_cannot_be_acknowledged_before_eviction"),
         _invalidation("restore_cdn_failure_keeps_durable_retry_after_status_commits"),
         _invalidation("bulk_approve_skip_purge_reports_durable_pending_hashes"),
+        _invalidation("owner_visibility_cdn_failure_is_durable_and_retry_purges"),
         _invalidation("cdn_purge_drain_requires_admin_and_rejects_oversized_batches"),
         _invalidation("cdn_drain_service_token_is_not_an_admin_credential"),
         _invalidation("creator_physical_delete_waits_for_final_purge_without_replaying_absent_bytes"),
@@ -120,6 +121,8 @@ GROUPS = {
         ("run-b2-segmented-policy-races.py", {}),
         # Named media holds preserve base policy and enforce every derived route.
         ("run-quarantine-tests.py", {}),
+        # An owner-private blob is hidden on every route and never enters a shared cache.
+        ("run-owner-visibility-tests.py", {}),
         # A slow public origin read must not refill the CDN after a concurrent hold.
         ("run-quarantine-race-tests.py", {}),
         # Opt-in delivery correlation uses request-local observations and never

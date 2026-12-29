@@ -37,7 +37,8 @@ pub fn existing_blob_upload_eligibility(
     if !metadata.quarantine_hold_ids.is_empty() {
         return UploadEligibility::Refused;
     }
-    match metadata.status {
+    // Media its owner made private counts as restricted here.
+    match metadata.serving_status() {
         BlobStatus::Banned => UploadEligibility::Refused,
         BlobStatus::Deleted => UploadEligibility::Deleted,
         // The owner already sees their restricted media, so their re-upload
@@ -148,6 +149,44 @@ mod tests {
             existing_blob_upload_eligibility(Some(&restricted), false, false, &OWNER.to_uppercase()),
             UploadEligibility::Allowed
         );
+    }
+
+    #[test]
+    fn owner_private_is_refused_for_non_owners_only() {
+        for status in [
+            BlobStatus::Active,
+            BlobStatus::Pending,
+            BlobStatus::AgeRestricted,
+            BlobStatus::Restricted,
+        ] {
+            let mut private = metadata(status, &[]);
+            private.owner_private = true;
+            assert_eq!(
+                existing_blob_upload_eligibility(Some(&private), false, false, OTHER),
+                UploadEligibility::Refused,
+                "{status:?}"
+            );
+            assert_eq!(
+                existing_blob_upload_eligibility(Some(&private), false, false, OWNER),
+                UploadEligibility::Allowed,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_private_never_softens_a_removal() {
+        for (status, expected) in [
+            (BlobStatus::Banned, UploadEligibility::Refused),
+            (BlobStatus::Deleted, UploadEligibility::Deleted),
+        ] {
+            let mut removed = metadata(status, &[]);
+            removed.owner_private = true;
+            assert_eq!(
+                existing_blob_upload_eligibility(Some(&removed), false, false, OWNER),
+                expected
+            );
+        }
     }
 
     #[test]

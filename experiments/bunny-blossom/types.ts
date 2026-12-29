@@ -73,6 +73,8 @@ export interface BlobRecord {
   held: boolean;
   gate: string | null;
   cleanupPending: boolean;
+  /** Set on Fastly by the owner. Such a row stays `restricted`, see `ownerOnlyStatus`. */
+  ownerPrivate?: boolean;
   thumbnail?: string;
   dim?: string;
   c2paManifestId?: string;
@@ -387,6 +389,14 @@ export function normalizeStatus(raw: string): BlobStatus {
     default:
       throw new Error(`invalid blob status: ${raw}`);
   }
+}
+
+/**
+ * Map media its owner made private to the owner-only `restricted` state, matching
+ * blossom-core BlobMetadata::serving_status. A moderation decision never publishes it.
+ */
+export function ownerOnlyStatus(status: BlobStatus, ownerPrivate: boolean): BlobStatus {
+  return ownerPrivate && status !== "banned" && status !== "deleted" ? "restricted" : status;
 }
 
 /**

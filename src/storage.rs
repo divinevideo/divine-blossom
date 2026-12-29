@@ -3413,6 +3413,13 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
         return Ok(());
     }
     validate_b2_cdn_purge_batch(hashes)?;
+    // A POP that read the record before the change reached it may have cached
+    // the old policy again, and would refill the CDN after this eviction.
+    for hash in hashes {
+        if let Err(error) = crate::metadata::invalidate_metadata_cache_everywhere(hash) {
+            eprintln!("[PURGE] {error}");
+        }
+    }
     let fastly = crate::b2_cdn_purge::fastly_configured();
     let bunny = bunny_pilot_configured();
     let delivery = bunny_delivery_configured();
@@ -3824,6 +3831,16 @@ pub(crate) fn purge_blob_delivery_headers(hash: &str) -> Result<()> {
 pub(crate) fn purge_policy_cache(hash: &str) -> Result<()> {
     if b2_cdn_invalidation_enabled() { invalidate_b2_cdn(&[hash.to_string()]) }
     else { crate::purge_edge_cache(hash); Ok(()) }
+}
+
+/// Evict every cached copy after an owner changed who may read the blob. The
+/// owner is told the change is complete, so unlike `purge_policy_cache` an
+/// eviction that did not happen is an error in the legacy mode as well.
+pub(crate) fn purge_owner_visibility_cache(hash: &str) -> Result<()> {
+    if !b2_cdn_invalidation_enabled() && !is_local_mode() {
+        return purge_blob_delivery_headers(hash);
+    }
+    purge_policy_cache(hash)
 }
 
 fn vanish_inline_fastly_purge_has_budget() -> bool {

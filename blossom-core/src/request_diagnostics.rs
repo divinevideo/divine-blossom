@@ -106,6 +106,8 @@ pub fn route_category(path: &str) -> &'static str {
         "subtitle_api"
     } else if path.ends_with("/provenance") {
         "provenance"
+    } else if path.ends_with("/visibility") {
+        "visibility"
     } else if is_audio_path(path) {
         "audio"
     } else if is_quality_variant_path(path) {
@@ -333,6 +335,7 @@ mod tests {
         assert_eq!(route_category("/not-a-hash.vtt"), "other");
         assert_eq!(route_category(&format!("/{hash}/sound")), "sound");
         assert_eq!(route_category("/not-a-hash/sound"), "other");
+        assert_eq!(route_category(&format!("/{hash}/visibility")), "visibility");
         // Router arm order: /hls/ wins over a /provenance suffix.
         assert_eq!(
             route_category(&format!("/{hash}/hls/provenance")),

@@ -14,6 +14,7 @@ use blossom_core::quarantine::{
     mutate_holds, QuarantineAction, QuarantineHolds, HOLD_CAPACITY_EXCEEDED, HOLD_VERSION_CONFLICT,
 };
 use blossom_core::upload_eligibility::{existing_blob_upload_eligibility, UploadEligibility};
+use blossom_core::visibility::{visibility_mutation, Visibility, VisibilityRefusal};
 use fastly::cache::simple as simple_cache;
 use fastly::kv_store::{
     InsertMode, KVStore, KVStoreError, LookupResponse, PendingDeleteHandle, PendingInsertHandle,
@@ -1953,8 +1954,11 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
     }
     // Reactive moderation serves Active and Pending public videos; age-gated,
     // restricted, banned, deleted, and quarantined blobs stay off Bunny.
-    if !matches!(metadata.status, BlobStatus::Active | BlobStatus::Pending)
-        || !metadata.mime_type.starts_with("video/")
+    // So does media its owner made private.
+    if !matches!(
+        metadata.serving_status(),
+        BlobStatus::Active | BlobStatus::Pending
+    ) || !metadata.mime_type.starts_with("video/")
     {
         return Ok(None);
     }
@@ -2065,6 +2069,48 @@ pub fn invalidate_metadata_cache(hash: &str) {
     let _ = simple_cache::purge(cache_key);
 }
 
+/// Drop the cached record at every POP. A change that must not be answered from
+/// another POP's copy needs this rather than `invalidate_metadata_cache`.
+pub(crate) fn invalidate_metadata_cache_everywhere(hash: &str) -> Result<()> {
+    simple_cache::purge_with_opts(
+        format!("meta:{}", hash.to_lowercase()),
+        simple_cache::PurgeOptions::global_scope(),
+    )
+    .map_err(|error| BlossomError::MetadataError(format!("Failed to purge blob metadata: {error}")))
+}
+
+/// Store the owner's choice of who may read `blob:<hash>`, leaving moderation
+/// state untouched. The caller still has to evict cached copies, also when the
+/// stored choice did not change: an earlier eviction may have failed.
+pub(crate) fn set_owner_visibility(
+    hash: &str,
+    signer: &str,
+    requested: Visibility,
+) -> Result<std::result::Result<(), VisibilityRefusal>> {
+    let key = format!("{BLOB_PREFIX}{}", hash.to_lowercase());
+    let operation = "owner visibility";
+    let outcome = with_policy_purge_intent(hash, || {
+        with_json_store_io(
+            &key,
+            operation,
+            JsonRead::OriginPreferred,
+            None,
+            None,
+            |lookup, write, _| {
+                update_json_conditionally_with_io(
+                    5,
+                    operation,
+                    |current| visibility_mutation(current, signer, requested),
+                    lookup,
+                    write,
+                )
+            },
+        )
+    })?;
+    invalidate_metadata_cache_everywhere(hash)?;
+    Ok(outcome)
+}
+
 /// Correct the MIME of a previously verified MP4 without replacing any other
 /// field or recreating metadata that has since been erased.
 pub(crate) fn repair_mp4_type(hash: &str, verified_size: u64) -> Result<bool> {
@@ -2086,11 +2132,7 @@ pub(crate) fn repair_mp4_type(hash: &str, verified_size: u64) -> Result<bool> {
             )
         },
     )??;
-    simple_cache::purge_with_opts(
-        format!("meta:{hash}"),
-        simple_cache::PurgeOptions::global_scope(),
-    )
-    .map_err(|error| BlossomError::MetadataError(format!("Failed to purge blob metadata: {error}")))?;
+    invalidate_metadata_cache_everywhere(hash)?;
     Ok(changed)
 }
 
@@ -2565,6 +2607,9 @@ fn put_blob_metadata_with_observed_state_io(
                     // A delayed webhook or duplicate upload cannot upgrade legacy
                     // media or erase an archive restriction recorded after its read.
                     next.video_encoding_allowed &= existing.video_encoding_allowed;
+                    // Only `set_owner_visibility` changes the owner's choice, so
+                    // no moderation action or re-upload can publish the blob.
+                    next.owner_private = existing.owner_private;
                     // A writer holding the old generic descriptor must not
                     // undo a verified MP4 correction.
                     if next.mime_type == "application/octet-stream"
@@ -7139,11 +7184,8 @@ pub fn list_blobs_with_metadata(
 
     for hash in hashes {
         if let Some(metadata) = get_blob_metadata(&hash)? {
-            if !metadata.quarantine_hold_ids.is_empty() {
-                continue;
-            }
             // Include if active, or if include_restricted is true
-            if metadata.status == BlobStatus::Active || include_restricted {
+            if metadata.is_listed_for(pubkey, include_restricted) {
                 results.push(metadata);
             }
         }
@@ -7584,6 +7626,18 @@ pub fn get_blob_refs(hash: &str) -> Result<Vec<String>> {
     parse_blob_refs_lookup(store.lookup(&key))
 }
 
+/// Everyone who uploaded these bytes, read at the KV origin when it is
+/// configured, so an upload another POP just recorded is not missed.
+pub(crate) fn get_blob_refs_authoritative(hash: &str) -> Result<Vec<String>> {
+    match crate::kv_origin::lookup(&blob_refs_key(hash))? {
+        Some(Some(entry)) => serde_json::from_slice(&entry.body).map_err(|error| {
+            BlossomError::MetadataError(format!("Failed to parse blob refs: {error}"))
+        }),
+        Some(None) => Ok(Vec::new()),
+        None => get_blob_refs(hash),
+    }
+}
+
 /// A duplicate response needs a bounded check for in-progress account erasure.
 pub(crate) fn blob_uploaders_allow_dedup(metadata: &BlobMetadata) -> Result<bool> {
     let mut uploaders = get_blob_refs(&metadata.sha256)?;
@@ -8015,6 +8069,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.mime_type, "video/mp4");
+    }
+
+    #[test]
+    fn whole_record_writes_keep_the_owners_visibility_choice() {
+        use crate::blossom::{BlobMetadata, BlobStatus};
+
+        for owner_private in [true, false] {
+            let mut stored = status_fixture();
+            stored.owner_private = owner_private;
+            // A moderation action or re-upload that read the record before the
+            // owner changed it must neither publish nor hide the blob.
+            let mut stale = status_fixture();
+            stale.owner_private = !owner_private;
+            stale.status = BlobStatus::AgeRestricted;
+            let committed = super::put_blob_metadata_with_io(
+                &stale,
+                &mut || Ok(Some((serde_json::to_string(&stored).unwrap(), 5))),
+                &mut |json, _, _| {
+                    let written: BlobMetadata = serde_json::from_str(&json).unwrap();
+                    assert_eq!(written.owner_private, owner_private);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(committed.owner_private, owner_private);
+            assert_eq!(committed.status, BlobStatus::AgeRestricted);
+        }
     }
 
     fn fallback_io<'a, 'b>(

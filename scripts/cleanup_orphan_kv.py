@@ -237,6 +237,9 @@ def probe_metadata(
         if not isinstance(payload, dict):
             return MetadataProbe(Presence.PRESENT, consistent=False)
         status = payload.get("status")
+        if payload.get("owner_private") and status in {"active", "pending", "age_restricted"}:
+            # The owner hid it, so the public 404 is expected, as for `restricted`.
+            status = "restricted"
         required_strings = ("sha256", "type", "uploaded", "owner")
         consistent = (
             isinstance(status, str)

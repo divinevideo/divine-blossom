@@ -327,8 +327,10 @@ fn copy_settlement_policy(i: &Item) -> Result<()> {
 
 fn media_policy(i: &Item, metadata: Option<BlobMetadata>) -> Result<()> {
     if metadata.is_some_and(|meta| {
-        !matches!(meta.status, BlobStatus::Active | BlobStatus::Pending)
-            || meta.size != i.size
+        !matches!(
+            meta.serving_status(),
+            BlobStatus::Active | BlobStatus::Pending
+        ) || meta.size != i.size
             || meta.mime_type != i.content_type
     }) {
         return Err(denied());
@@ -609,8 +611,10 @@ fn register_original_with_batch(
                 return Ok(Mutation::Complete(Err(denied())));
             }
             let mut meta: BlobMetadata = current.flatten().unwrap_or_else(|| new_metadata.clone());
-            if !matches!(meta.status, BlobStatus::Active | BlobStatus::Pending)
-                || meta.size != i.size
+            if !matches!(
+                meta.serving_status(),
+                BlobStatus::Active | BlobStatus::Pending
+            ) || meta.size != i.size
                 || meta.mime_type != i.content_type
             {
                 return Err("Archive metadata conflict".into());
@@ -1042,6 +1046,20 @@ mod tests {
             bucket: None,
         }
     }
+
+    #[test]
+    fn archive_policy_refuses_media_its_owner_made_private() {
+        let item = sample("a", "b", "c");
+        let mut existing: BlobMetadata = serde_json::from_value(serde_json::json!({
+            "sha256": item.sha256, "size": item.size, "type": item.content_type,
+            "uploaded": "2026-01-01T00:00:00Z", "owner": item.owner, "status": "active"
+        }))
+        .unwrap();
+        assert!(media_policy(&item, Some(existing.clone())).is_ok());
+        existing.owner_private = true;
+        assert!(media_policy(&item, Some(existing)).is_err());
+    }
+
     #[test]
     #[ignore = "requires synthetic KV; scripts/run-archive-import-tests.py"]
     fn archive_vanish_resumes_fenced_operation_with_b2_budget() {
