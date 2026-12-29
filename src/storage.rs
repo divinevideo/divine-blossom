@@ -4154,7 +4154,7 @@ pub(crate) enum BeginVanishPhase {
     /// Phased CDN invalidation is inactive for this hash.
     Inactive,
     /// A durable phase record is open for this attempt.
-    Opened { epoch: String, newly_created: bool },
+    Opened { epoch: String, created_at: Option<u64> },
     /// A parent-gate or phase record already exists at KV origin but has not
     /// yet propagated to edge KV. Hold the hash as pending without erasing or
     /// raising a hard error.
@@ -4173,10 +4173,10 @@ pub(crate) fn begin_vanish_phase_state(hash: &str) -> Result<BeginVanishPhase> {
     match crate::b2_cdn_phase::begin_erase_state(hash)? {
         crate::b2_cdn_phase::BeginErase::Opened {
             epoch,
-            newly_created,
+            created_at,
         } => Ok(BeginVanishPhase::Opened {
             epoch,
-            newly_created,
+            created_at,
         }),
         crate::b2_cdn_phase::BeginErase::Propagating => Ok(BeginVanishPhase::Propagating),
     }
@@ -4242,7 +4242,7 @@ pub(crate) fn finish_vanish_phase_by_stage(
     failed: &HashSet<String>,
     remaining: &HashSet<String>,
 ) -> std::result::Result<bool, (VanishFinishStage, BlossomError)> {
-    finish_vanish_phase_for_attempt_by_stage(hash, epoch, false, failed, remaining)
+    finish_vanish_phase_for_attempt_by_stage(hash, epoch, None, failed, remaining)
 }
 
 /// [`finish_vanish_phase_by_stage`], carrying whether `begin_vanish_phase_state`
@@ -4251,7 +4251,7 @@ pub(crate) fn finish_vanish_phase_by_stage(
 pub(crate) fn finish_vanish_phase_for_attempt_by_stage(
     hash: &str,
     epoch: &str,
-    newly_created: bool,
+    created_at: Option<u64>,
     failed: &HashSet<String>,
     remaining: &HashSet<String>,
 ) -> std::result::Result<bool, (VanishFinishStage, BlossomError)> {
@@ -4264,7 +4264,7 @@ pub(crate) fn finish_vanish_phase_for_attempt_by_stage(
         hash,
         epoch,
         outcome,
-        newly_created,
+        created_at,
     )
 }
 

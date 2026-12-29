@@ -8975,10 +8975,14 @@ fn vanish_blob_disposition(
     remaining_hashes: &HashSet<String>,
     failed_derived_sources: &HashSet<String>,
     deferred_derived_sources: &HashSet<String>,
+    source_or_audio_held: bool,
 ) -> VanishBlobDisposition {
     if failed_hashes.contains(hash) || failed_derived_sources.contains(hash) {
         VanishBlobDisposition::Failed
-    } else if remaining_hashes.contains(hash) || deferred_derived_sources.contains(hash) {
+    } else if source_or_audio_held
+        || remaining_hashes.contains(hash)
+        || deferred_derived_sources.contains(hash)
+    {
         VanishBlobDisposition::Deferred
     } else {
         VanishBlobDisposition::Finalize
@@ -9247,17 +9251,17 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         // Open a phased attempt for each hash before the physical wave. The
         // epoch binds this wave's outcome and its final acknowledgement.
         let mut wave_epochs: HashMap<String, String> = HashMap::new();
-        let mut wave_newly_created: HashSet<String> = HashSet::new();
+        let mut wave_created_at = HashMap::new();
         for hash in &erase_hashes {
             match begin_vanish_phase_state(hash) {
                 Ok(BeginVanishPhase::Opened {
                     epoch,
-                    newly_created,
+                    created_at,
                 }) => {
                     let lower = hash.to_lowercase();
                     wave_epochs.insert(lower.clone(), epoch);
-                    if newly_created {
-                        wave_newly_created.insert(lower.clone());
+                    if let Some(stamp) = created_at {
+                        wave_created_at.insert(lower.clone(), stamp);
                     }
                     phase_blocked.insert(lower);
                 }
@@ -9385,11 +9389,11 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             let Some(epoch) = wave_epochs.get(&lower) else {
                 continue;
             };
-            let newly_created = wave_newly_created.contains(&lower);
+            let created_at = wave_created_at.get(&lower).copied();
             match finish_vanish_phase_for_attempt_by_stage(
                 hash,
                 epoch,
-                newly_created,
+                created_at,
                 &storage_result.failed_hashes,
                 &storage_result.remaining_hashes,
             ) {
@@ -9481,13 +9485,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             let refused = budget_refused_hashes.contains(&blob.hash.to_lowercase())
                 || budget_refused_sources.contains(&blob.hash);
             match vanish_refusal_outcome(refused, source_held) {
-                VanishRefusalOutcome::Proceed => {
-                    if source_held {
-                        retry_hashes.push(blob.hash);
-                        deferred_pending = deferred_pending.saturating_add(1);
-                        continue;
-                    }
-                }
+                VanishRefusalOutcome::Proceed => {}
                 VanishRefusalOutcome::Refused => {
                     execution.budget_refused = execution.budget_refused.saturating_add(1);
                     retry_hashes.push(blob.hash);
@@ -9505,6 +9503,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 &storage_result.remaining_hashes,
                 &failed_derived_sources,
                 &deferred_derived_sources,
+                source_held,
             ) {
                 VanishBlobDisposition::Failed => {
                     eprintln!(
@@ -12687,8 +12686,7 @@ mod tests {
         assert_eq!(vanish_refusal_outcome(false, false), VanishRefusalOutcome::Proceed);
         assert_eq!(vanish_refusal_outcome(false, true), VanishRefusalOutcome::Proceed);
         assert_eq!(vanish_refusal_outcome(true, false), VanishRefusalOutcome::Refused);
-        // Held and refused: already pending from the held loop, so neither a
-        // second pending nor a refusal, and no fall-through to finalization.
+        // Held and refused counts once as pending, without finalization.
         assert_eq!(
             vanish_refusal_outcome(true, true),
             VanishRefusalOutcome::AlreadyPending
@@ -13198,24 +13196,35 @@ mod tests {
         let failed = HashSet::from([hash.clone()]);
         let remaining = HashSet::from([hash.clone()]);
 
+        // A propagating counterpart must not hide a real erase failure.
+        for (source, audio) in [(&failed, &empty), (&empty, &failed)] {
+            assert_eq!(
+                vanish_blob_disposition(&hash, source, &empty, audio, &empty, true),
+                VanishBlobDisposition::Failed
+            );
+        }
         assert_eq!(
-            vanish_blob_disposition(&hash, &failed, &remaining, &empty, &empty),
-            VanishBlobDisposition::Failed
-        );
-        assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &remaining, &empty, &empty),
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty, true),
             VanishBlobDisposition::Deferred
         );
         assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &empty, &remaining),
-            VanishBlobDisposition::Deferred
-        );
-        assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &remaining, &empty),
+            vanish_blob_disposition(&hash, &failed, &remaining, &empty, &empty, false),
             VanishBlobDisposition::Failed
         );
         assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty),
+            vanish_blob_disposition(&hash, &empty, &remaining, &empty, &empty, false),
+            VanishBlobDisposition::Deferred
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &remaining, false),
+            VanishBlobDisposition::Deferred
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &remaining, &empty, false),
+            VanishBlobDisposition::Failed
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty, false),
             VanishBlobDisposition::Finalize
         );
     }
