@@ -7884,7 +7884,7 @@ mod tests {
                     &result.failed_hashes,
                     &result.remaining_hashes,
                     &HashSet::new(),
-                    &deferred
+                    &deferred, false,
                 ),
                 if attempt < 2 {
                     crate::VanishBlobDisposition::Deferred
