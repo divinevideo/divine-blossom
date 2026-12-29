@@ -381,6 +381,11 @@ class MigrateKvToSqlTests(unittest.TestCase):
             self.assertFalse(db.in_transaction)
             self.assertEqual(db.execute("SELECT hash FROM blobs WHERE hash = ?", (H2,)).fetchall(), [])
             self.assertEqual(db.execute("SELECT owner FROM blob_owners WHERE hash = ?", (H2,)).fetchall(), [])
+            remote = dict(sql_url="https://catalog.invalid", sql_token="synthetic")
+            migrate_entries([new_blob], **remote)
+            now_private = (new_blob[0], {**new_blob[1], "owner_private": True})
+            with self.assertRaisesRegex(RuntimeError, "owner-only"):
+                migrate_entries([now_private], **remote)
 
     def test_index_embedded_owners_alongside_primary_and_refs(self):
         shared, ref = "d" * 64, "e" * 64
@@ -429,6 +434,50 @@ class MigrateKvToSqlTests(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual((status, held), ("deleted", 1))
                 self.assertEqual(json.loads(body)["owners"], [OWNER])
+            finally:
+                conn.close()
+
+    def test_owner_private_media_imports_as_owner_only(self):
+        # No state may import as something a stranger can read, or lift a moderation decision.
+        expected = {
+            "active": "restricted",
+            "pending": "restricted",
+            "age_restricted": "restricted",
+            "restricted": "restricted",
+            "banned": "banned",
+            "deleted": "deleted",
+        }
+        for source, status in expected.items():
+            with self.subTest(source=source):
+                meta = {"owner": OWNER, "status": source, "uploaded": 123, "owner_private": True}
+                rec = transform_kv_blob(f"blob:{H1}", meta)
+                assert rec is not None
+                self.assertEqual((rec["status"], rec["ownerPrivate"]), (status, True))
+                public = transform_kv_blob(f"blob:{H1}", {**meta, "owner_private": False})
+                assert public is not None
+                self.assertEqual(public["status"], source)
+                self.assertNotIn("ownerPrivate", public)
+        for corrupt in (None, "true", 1):
+            with self.subTest(corrupt=corrupt), self.assertRaisesRegex(ValueError, "owner_private"):
+                transform_kv_blob(
+                    f"blob:{H1}", {"owner": OWNER, "status": "active", "owner_private": corrupt}
+                )
+
+    def test_import_aborts_when_a_seeded_row_became_owner_private(self):
+        public = {"owner": OWNER, "status": "active", "uploaded": 123}
+        private = {**public, "owner_private": True}
+        with tempfile.TemporaryDirectory() as folder:
+            stale = Path(folder) / "stale.db"
+            migrate_entries([(f"blob:{H1}", public)], sqlite_path=stale)
+            with self.assertRaisesRegex(RuntimeError, "owner-only"):
+                migrate_entries([(f"blob:{H1}", private)], sqlite_path=stale)
+            fresh = Path(folder) / "fresh.db"
+            for _ in range(2):
+                migrate_entries([(f"blob:{H1}", private)], sqlite_path=fresh)
+            conn = sqlite3.connect(fresh)
+            try:
+                status, body = conn.execute("SELECT status, body FROM blobs").fetchone()
+                self.assertEqual((status, json.loads(body)["status"]), ("restricted", "restricted"))
             finally:
                 conn.close()
 

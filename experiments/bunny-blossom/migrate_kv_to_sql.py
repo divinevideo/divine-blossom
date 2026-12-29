@@ -72,6 +72,12 @@ def transform_kv_blob(
     if not status and not is_tombstone:
         kind = "unrecognized" if has_raw_status else "missing"
         raise ValueError(f"{kind} blob status for {hash_val}, reconcile before import")
+    owner_private = raw_meta.get("owner_private", False)
+    if not isinstance(owner_private, bool):
+        raise ValueError(f"invalid owner_private for {hash_val}, reconcile before import")
+    # Bunny hides "Only me" media through its owner-only state (ownerOnlyStatus in types.ts).
+    if owner_private and status not in ("banned", "deleted"):
+        status = "restricted"
 
     owners: list[str] = []
     has_owner_key = "owner" in raw_meta
@@ -107,6 +113,8 @@ def transform_kv_blob(
         "gate": None,
         "cleanupPending": False,
     }
+    if owner_private:
+        record["ownerPrivate"] = True
     for src, dst in (
         ("thumbnail", "thumbnail"),
         ("dim", "dim"),
@@ -158,6 +166,16 @@ SELECT NULL WHERE NOT EXISTS (
       )
 )
 """
+# The upsert keeps an existing row, so a row seeded before its owner chose
+# "Only me" would stay public. Abort the import instead.
+OWNER_PRIVATE_CONFLICT = """
+INSERT INTO blobs(hash)
+SELECT NULL WHERE NOT EXISTS (
+    SELECT 1 FROM blobs b WHERE b.hash = ?
+      AND (b.status IN ('banned', 'deleted') OR json_extract(b.body, '$.ownerPrivate') = 1)
+)
+"""
+OWNER_PRIVATE_ERROR = "SQL row predates its owner-only source state, reconcile before import"
 RECONCILE_ERROR = "SQL tombstone differs from source, reconcile ownership and holds before enabling deletes"
 ORPHAN_REFS_ERROR = "nonempty Fastly owner references lack blob metadata or tombstone, reconcile before import"
 QUARANTINE_CONFLICT = """
@@ -254,6 +272,8 @@ def build_upsert_statements(record: dict[str, Any]) -> list[tuple[str, list[Any]
     ))
     if record["held"]:
         stmts.append((TOMBSTONE_CONFLICT, [record["hash"], json.dumps(record["owners"])]))
+    if record.get("ownerPrivate"):
+        stmts.append((OWNER_PRIVATE_CONFLICT, [record["hash"]]))
     return stmts
 
 
@@ -309,6 +329,8 @@ def execute_libsql_batch(sql_url: str, token: str, stmts: list[tuple[str, list[A
         if i < len(step_errors) and _is_constraint_step_error(step_errors[i]):
             if sql == TOMBSTONE_CONFLICT:
                 raise RuntimeError(RECONCILE_ERROR)
+            if sql == OWNER_PRIVATE_CONFLICT:
+                raise RuntimeError(OWNER_PRIVATE_ERROR)
             if sql == QUARANTINE_CONFLICT:
                 raise RuntimeError(QUARANTINE_CONFLICT_ERROR)
             if sql == QUARANTINE_CAPACITY:
@@ -710,6 +732,8 @@ def migrate_entries(
                             except sqlite3.IntegrityError as exc:
                                 if sql == TOMBSTONE_CONFLICT:
                                     raise RuntimeError(RECONCILE_ERROR) from exc
+                                if sql == OWNER_PRIVATE_CONFLICT:
+                                    raise RuntimeError(OWNER_PRIVATE_ERROR) from exc
                                 raise
                         written += 1
                     for group in hold_groups.values():

@@ -351,6 +351,27 @@ class MigrateKvToB2Test(unittest.TestCase):
             stream_fastly_blobs_to_b2("store", "synthetic", client, tombstones={h}, skip_existing=True)
         self.assertEqual(store.objects[key], b'{"status":"active"}')
 
+    def test_owner_private_media_is_never_left_public(self):
+        h, owner = "a" * 64, "b" * 64
+        public = {"owner": owner, "status": "active", "uploaded": 1}
+        private = {**public, "owner_private": True}
+        key = f"blob/{h}.json"
+        stored = json.loads(self.import_backup({f"blob:{h}": private})[key])
+        self.assertEqual((stored["status"], stored["ownerPrivate"]), ("restricted", True))
+
+        # A resumed scan must not accept the public row an earlier pass seeded.
+        store = FakeB2Store("synthetic-bucket")
+        client = B2S3Client(region="us-east-005", bucket=store.bucket,
+                            key_id="synthetic", app_key="synthetic", opener=store.opener)
+        migrate_to_b2([(f"blob:{h}", public)], b2=client)
+        with patch(
+            "migrate_kv_to_b2.fetch_fastly_key",
+            side_effect=lambda _store, _token, k: private if k.startswith("blob:") else None,
+        ), patch(
+            "urllib.request.urlopen", side_effect=_fastly_list_router([f"blob:{h}"])
+        ), self.assertRaisesRegex(RuntimeError, "conflicts with a Fastly blob"):
+            stream_fastly_blobs_to_b2("store", "synthetic", client, skip_existing=True)
+
     def test_live_retry_repairs_tombstone_indexes_without_replacing_metadata(self):
         h, owner = "a" * 64, "b" * 64
         store = FakeB2Store("synthetic-bucket")
