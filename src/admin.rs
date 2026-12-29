@@ -362,15 +362,22 @@ mod tests {
     #[test]
     fn conditional_status_update_refuses_mismatch_and_applies_match_against_uncached_kv() {
         let hash = "f".repeat(64);
-        let mut initial = sample_metadata(&hash);
-        initial.status = BlobStatus::Banned;
-        crate::metadata::put_blob_metadata(&initial).expect("seed banned metadata");
+        let mut stored = sample_metadata(&hash);
+        stored.status = BlobStatus::Banned;
+        let mut writes = 0usize;
 
-        // Caller expects active/pending: must conflict without mutating KV.
-        let outcome = crate::metadata::update_blob_status_conditional(
+        // Caller expects active/pending: must conflict without writing.
+        let snapshot = stored.clone();
+        let outcome = crate::metadata::update_blob_status_conditional_with(
             &hash,
             BlobStatus::AgeRestricted,
             Some(&[BlobStatus::Active, BlobStatus::Pending]),
+            |_| Ok(Some(snapshot.clone())),
+            |updated| {
+                writes += 1;
+                stored = updated.clone();
+                Ok(())
+            },
         )
         .expect("conditional update should return Conflict outcome");
         assert_eq!(
@@ -379,16 +386,21 @@ mod tests {
                 current_status: BlobStatus::Banned,
             }
         );
-        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
-            .expect("read uncached")
-            .expect("metadata exists");
+        assert_eq!(writes, 0);
         assert_eq!(stored.status, BlobStatus::Banned);
 
         // Matching expected_status applies the transition.
-        let outcome = crate::metadata::update_blob_status_conditional(
+        let snapshot = stored.clone();
+        let outcome = crate::metadata::update_blob_status_conditional_with(
             &hash,
             BlobStatus::AgeRestricted,
             Some(&[BlobStatus::Banned]),
+            |_| Ok(Some(snapshot.clone())),
+            |updated| {
+                writes += 1;
+                stored = updated.clone();
+                Ok(())
+            },
         )
         .expect("matching conditional update should succeed");
         assert_eq!(
@@ -397,25 +409,46 @@ mod tests {
                 old_status: BlobStatus::Banned,
             }
         );
-        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
-            .expect("read uncached")
-            .expect("metadata exists");
+        assert_eq!(writes, 1);
         assert_eq!(stored.status, BlobStatus::AgeRestricted);
 
         // Omitting expected_status keeps unconditional behavior.
-        let outcome =
-            crate::metadata::update_blob_status_conditional(&hash, BlobStatus::Active, None)
-                .expect("unconditional update should succeed");
+        let snapshot = stored.clone();
+        let outcome = crate::metadata::update_blob_status_conditional_with(
+            &hash,
+            BlobStatus::Active,
+            None,
+            |_| Ok(Some(snapshot.clone())),
+            |updated| {
+                writes += 1;
+                stored = updated.clone();
+                Ok(())
+            },
+        )
+        .expect("unconditional update should succeed");
         assert_eq!(
             outcome,
             crate::metadata::ConditionalStatusUpdate::Updated {
                 old_status: BlobStatus::AgeRestricted,
             }
         );
-        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
-            .expect("read uncached")
-            .expect("metadata exists");
+        assert_eq!(writes, 2);
         assert_eq!(stored.status, BlobStatus::Active);
+
+        // Missing blob returns NotFound without writing.
+        let err = crate::metadata::update_blob_status_conditional_with(
+            &hash,
+            BlobStatus::Banned,
+            Some(&[BlobStatus::Active]),
+            |_| Ok(None),
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .expect_err("missing blob must return NotFound");
+        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(writes, 2);
     }
 }
 

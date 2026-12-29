@@ -3753,8 +3753,28 @@ pub fn update_blob_status_conditional(
     status: BlobStatus,
     expected: Option<&[BlobStatus]>,
 ) -> Result<ConditionalStatusUpdate> {
-    let mut metadata = get_blob_metadata_uncached(hash)?
-        .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    update_blob_status_conditional_with(
+        hash,
+        status,
+        expected,
+        get_blob_metadata_uncached,
+        |updated| with_policy_purge_intent(hash, || put_blob_metadata(updated)),
+    )
+}
+
+pub(crate) fn update_blob_status_conditional_with<FGet, FPut>(
+    hash: &str,
+    status: BlobStatus,
+    expected: Option<&[BlobStatus]>,
+    mut fetch_uncached: FGet,
+    mut persist: FPut,
+) -> Result<ConditionalStatusUpdate>
+where
+    FGet: FnMut(&str) -> Result<Option<BlobMetadata>>,
+    FPut: FnMut(&BlobMetadata) -> Result<()>,
+{
+    let mut metadata =
+        fetch_uncached(hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     let old_status = metadata.status;
 
     if let Some(allowed) = expected {
@@ -3766,7 +3786,7 @@ pub fn update_blob_status_conditional(
     }
 
     metadata.status = status;
-    with_policy_purge_intent(hash, || put_blob_metadata(&metadata))?;
+    persist(&metadata)?;
 
     Ok(ConditionalStatusUpdate::Updated { old_status })
 }
