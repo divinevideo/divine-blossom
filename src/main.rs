@@ -48,8 +48,9 @@ use crate::blossom::{
 };
 use crate::delete_policy::{
     apply_vanish_shared_updates_with_ops, build_creator_delete_response,
-    finalize_erased_vanish_wave_with_ops, handle_creator_delete, map_webhook_moderate_action,
-    plan_user_delete, prepare_vanish_blob_with_ops, soft_delete_blob, validate_sha256_format,
+    build_status_conflict_response, finalize_erased_vanish_wave_with_ops, handle_creator_delete,
+    map_webhook_moderate_action, parse_expected_statuses, plan_user_delete,
+    prepare_vanish_blob_with_ops, soft_delete_blob, validate_sha256_format,
     DefaultVanishSharedKeyOps, DefaultVanishWaveOps, DeletePlan, PrefetchedVanishOps,
     PreparedVanishBlob, PreparedVanishBlobOrOutcome, VanishBlobOutcome, VanishSharedUpdates,
 };
@@ -72,11 +73,11 @@ use crate::metadata::{
     put_blob_metadata, put_subtitle_job_if_absent, refresh_vanish_audit_state,
     remove_from_audio_source_refs, remove_from_user_index, set_subtitle_job_id_for_hash,
     set_subtitle_job_id_for_hash_if_absent, start_vanish_blob_lookup, update_blob_status,
-    update_stats_on_add,
+    update_blob_status_conditional, update_stats_on_add,
     update_subtitle_job_conditionally_origin_preferred,
     update_subtitle_job_conditionally_origin_preferred_status, AuthoritativeSubtitleMapping,
-    PlaybackTranscriptAdmissionMode, StatusUpdateOutcome, SubtitleJobCasOutcome,
-    TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
+    ConditionalStatusUpdate, PlaybackTranscriptAdmissionMode, StatusUpdateOutcome,
+    SubtitleJobCasOutcome, TranscodeMetadataUpdate, TranscriptMetadataUpdate, VanishAuditState,
 };
 use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
@@ -10884,6 +10885,7 @@ fn handle_admin_moderate(mut req: Request) -> Result<Response> {
     );
 
     validate_sha256_format(sha256)?;
+    let expected_statuses = parse_expected_statuses(payload.get("expected_status"))?;
 
     // Creator-delete: thin adapter over handle_creator_delete so /admin/moderate
     // and /admin/api/moderate produce the same response contract.
@@ -10895,8 +10897,17 @@ fn handle_admin_moderate(mut req: Request) -> Result<Response> {
     // succeeded but the physical byte delete failed (soft-delete is durable
     // even though we propagate the error to the caller).
     if action.eq_ignore_ascii_case("DELETE") {
-        let metadata = get_blob_metadata(sha256)?
+        let metadata = get_blob_metadata_uncached(sha256)?
             .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+
+        if let Some(ref allowed) = expected_statuses {
+            if !allowed.contains(&metadata.status) {
+                let response = build_status_conflict_response(sha256, metadata.status, allowed);
+                let mut resp = json_response(StatusCode::CONFLICT, &response);
+                add_cors_headers(&mut resp);
+                return Ok(resp);
+            }
+        }
 
         let reason = payload["reason"]
             .as_str()
@@ -10942,9 +10953,9 @@ fn handle_admin_moderate(mut req: Request) -> Result<Response> {
 
     let new_status = map_webhook_moderate_action(action)?;
 
-    // Update blob status
-    match update_blob_status(sha256, new_status) {
-        Ok(()) => {
+    // Update blob status conditionally against an uncached KV read.
+    match update_blob_status_conditional(sha256, new_status, expected_statuses.as_deref()) {
+        Ok(ConditionalStatusUpdate::Updated { .. }) => {
             eprintln!("[ADMIN] Updated blob {} to status {:?}", sha256, new_status);
 
             // Purge VCL cache so the new status takes effect immediately.
@@ -10958,6 +10969,21 @@ fn handle_admin_moderate(mut req: Request) -> Result<Response> {
                 "message": "Blob status updated"
             });
             let mut resp = json_response(StatusCode::OK, &response);
+            add_cors_headers(&mut resp);
+            Ok(resp)
+        }
+        Ok(ConditionalStatusUpdate::Conflict { current_status }) => {
+            eprintln!(
+                "[ADMIN] Refused conditional update on blob {}: current_status={}",
+                sha256,
+                current_status.as_api_str()
+            );
+            let response = build_status_conflict_response(
+                sha256,
+                current_status,
+                expected_statuses.as_deref().unwrap_or(&[]),
+            );
+            let mut resp = json_response(StatusCode::CONFLICT, &response);
             add_cors_headers(&mut resp);
             Ok(resp)
         }

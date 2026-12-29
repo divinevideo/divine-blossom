@@ -3,8 +3,9 @@
 
 use crate::blossom::{BlobMetadata, BlobStatus, GlobalStats, RecentIndex};
 use crate::delete_policy::{
-    build_creator_delete_response, handle_creator_delete, map_admin_api_action,
-    parse_restore_status, restore_soft_deleted_blob, validate_sha256_format,
+    build_creator_delete_response, build_status_conflict_response, handle_creator_delete,
+    map_admin_api_action, parse_expected_statuses, parse_restore_status, restore_soft_deleted_blob,
+    validate_sha256_format,
 };
 use crate::error::{BlossomError, Result};
 use crate::metadata::{
@@ -356,6 +357,65 @@ mod tests {
         .expect_err("503 KV error must propagate");
 
         assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn conditional_status_update_refuses_mismatch_and_applies_match_against_uncached_kv() {
+        let hash = "f".repeat(64);
+        let mut initial = sample_metadata(&hash);
+        initial.status = BlobStatus::Banned;
+        crate::metadata::put_blob_metadata(&initial).expect("seed banned metadata");
+
+        // Caller expects active/pending: must conflict without mutating KV.
+        let outcome = crate::metadata::update_blob_status_conditional(
+            &hash,
+            BlobStatus::AgeRestricted,
+            Some(&[BlobStatus::Active, BlobStatus::Pending]),
+        )
+        .expect("conditional update should return Conflict outcome");
+        assert_eq!(
+            outcome,
+            crate::metadata::ConditionalStatusUpdate::Conflict {
+                current_status: BlobStatus::Banned,
+            }
+        );
+        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
+            .expect("read uncached")
+            .expect("metadata exists");
+        assert_eq!(stored.status, BlobStatus::Banned);
+
+        // Matching expected_status applies the transition.
+        let outcome = crate::metadata::update_blob_status_conditional(
+            &hash,
+            BlobStatus::AgeRestricted,
+            Some(&[BlobStatus::Banned]),
+        )
+        .expect("matching conditional update should succeed");
+        assert_eq!(
+            outcome,
+            crate::metadata::ConditionalStatusUpdate::Updated {
+                old_status: BlobStatus::Banned,
+            }
+        );
+        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
+            .expect("read uncached")
+            .expect("metadata exists");
+        assert_eq!(stored.status, BlobStatus::AgeRestricted);
+
+        // Omitting expected_status keeps unconditional behavior.
+        let outcome =
+            crate::metadata::update_blob_status_conditional(&hash, BlobStatus::Active, None)
+                .expect("unconditional update should succeed");
+        assert_eq!(
+            outcome,
+            crate::metadata::ConditionalStatusUpdate::Updated {
+                old_status: BlobStatus::AgeRestricted,
+            }
+        );
+        let stored = crate::metadata::get_blob_metadata_uncached(&hash)
+            .expect("read uncached")
+            .expect("metadata exists");
+        assert_eq!(stored.status, BlobStatus::Active);
     }
 }
 
@@ -1028,6 +1088,8 @@ struct ModerateRequest {
     action: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expected_status: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1105,11 +1167,21 @@ pub fn handle_admin_moderate_action(mut req: Request) -> Result<Response> {
         .map_err(|e| BlossomError::BadRequest(format!("Invalid JSON: {}", e)))?;
 
     validate_sha256_format(&moderate_req.sha256)?;
+    let expected_statuses = parse_expected_statuses(moderate_req.expected_status.as_ref())?;
 
-    // Get current metadata to track status change
-    let metadata = get_blob_metadata(&moderate_req.sha256)?
+    // Read uncached metadata so conditional status checks cannot be defeated by
+    // POP-local metadata cache staleness.
+    let metadata = get_blob_metadata_uncached(&moderate_req.sha256)?
         .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
     let old_status = metadata.status;
+
+    if let Some(ref allowed) = expected_statuses {
+        if !allowed.contains(&old_status) {
+            let response =
+                build_status_conflict_response(&moderate_req.sha256, old_status, allowed);
+            return json_response(StatusCode::CONFLICT, &response);
+        }
+    }
 
     // Creator-delete: thin adapter over handle_creator_delete so /admin/moderate
     // and /admin/api/moderate produce the same response contract.

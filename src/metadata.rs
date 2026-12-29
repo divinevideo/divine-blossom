@@ -3732,15 +3732,43 @@ fn vanish_user_list_mutation<'a>(
     }
 }
 
+/// Outcome of a conditional moderation status update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionalStatusUpdate {
+    Updated { old_status: BlobStatus },
+    Conflict { current_status: BlobStatus },
+}
+
 /// Update blob status (for moderation)
 pub fn update_blob_status(hash: &str, status: BlobStatus) -> Result<()> {
-    let mut metadata =
-        get_blob_metadata(hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    let _ = update_blob_status_conditional(hash, status, None)?;
+    Ok(())
+}
+
+/// Update blob status against an uncached KV read, refusing the write without
+/// modifying metadata or scheduling cache purges if `expected` is provided and
+/// does not contain the blob's current status.
+pub fn update_blob_status_conditional(
+    hash: &str,
+    status: BlobStatus,
+    expected: Option<&[BlobStatus]>,
+) -> Result<ConditionalStatusUpdate> {
+    let mut metadata = get_blob_metadata_uncached(hash)?
+        .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    let old_status = metadata.status;
+
+    if let Some(allowed) = expected {
+        if !allowed.contains(&old_status) {
+            return Ok(ConditionalStatusUpdate::Conflict {
+                current_status: old_status,
+            });
+        }
+    }
 
     metadata.status = status;
     with_policy_purge_intent(hash, || put_blob_metadata(&metadata))?;
 
-    Ok(())
+    Ok(ConditionalStatusUpdate::Updated { old_status })
 }
 
 /// Update transcode status for a video blob
