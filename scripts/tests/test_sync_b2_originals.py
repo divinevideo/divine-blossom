@@ -503,6 +503,10 @@ class WorkerTests(unittest.TestCase):
             self.assertIsNone(mirror.approved_metadata(self.kv, HASH))
         self.kv.values["blob:" + HASH]["status"] = "active"
         self.assertIsNotNone(mirror.approved_metadata(self.kv, HASH))
+        self.kv.values["blob:" + HASH]["owner_private"] = True
+        self.assertIsNone(mirror.approved_metadata(self.kv, HASH))
+        self.kv.values["blob:" + HASH]["owner_private"] = False
+        self.assertIsNotNone(mirror.approved_metadata(self.kv, HASH))
         self.kv.values["refs:" + HASH] = ["b" * 64]
         self.kv.values["vanish_in_progress:v1:" + "b" * 64] = {}
         self.assertIsNone(mirror.approved_metadata(self.kv, HASH))

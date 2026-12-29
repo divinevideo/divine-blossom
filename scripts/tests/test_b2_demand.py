@@ -231,7 +231,9 @@ class DemandTests(WorkerFixture):
                                  ("banned", "terminal"), ("deleted", "terminal")]:
             self.kv.values["blob:" + HASH]["status"] = status
             self.assertEqual(self.process(), expected)
-        self.kv.values["blob:" + HASH]["status"] = "active"
+        self.kv.values["blob:" + HASH].update(status="active", owner_private=True)
+        self.assertEqual(self.process(), "terminal")
+        self.kv.values["blob:" + HASH].pop("owner_private")
         self.kv.values["quarantine:v1:" + HASH] = {"version": 1, "holds": {"review": {"version": 1, "active": True}}}
         self.assertEqual(self.process(), "deferred")
         self.kv.values.pop("quarantine:v1:" + HASH)

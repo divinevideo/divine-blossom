@@ -212,6 +212,8 @@ def approved_metadata(kv, key):
         return None
     if meta.get("status") not in ("active", "pending") or not str(meta.get("type", "")).startswith("video/"):
         return None
+    if meta.get("owner_private"):  # The owner hid it from everyone else.
+        return None
     if not quarantine_allows_copy(kv.get("quarantine:v1:" + key)):
         return None
     owner = meta.get("owner")
@@ -239,7 +241,7 @@ def demand_policy(kv, key):
         return "terminal"
     if not isinstance(meta, dict) or meta.get("sha256") != key:
         return "deferred"
-    if meta.get("status") in ("restricted", "age_restricted", "banned", "deleted"):
+    if meta.get("status") in ("restricted", "age_restricted", "banned", "deleted") or meta.get("owner_private"):
         return "terminal"
     mime = meta.get("type")
     if isinstance(mime, str) and "/" in mime and not mime.startswith("video/"):
