@@ -1,3 +1,4 @@
+import { metadataHandler } from "./metadata.ts";
 import { mediaOrigin } from "./media_origin.ts";
 const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const base = "https://writer.example";
@@ -110,7 +111,7 @@ Deno.test("quality paths keep transport formats, no shared auth or query caching
   }
 });
 Deno.test("a missing public 720p MP4 briefly shares the verified original under the parent tag", async () => {
-  for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=1-2" } }]) {
+  for (const init of [{}, { headers: { range: "bytes=1-2" } }]) {
     const f = fixture(undefined, "abc", true);
     const r = await f.serve(request("/720p.mp4", init));
     eq(f.keys.join(), [hash + "/hls/stream_720p.mp4", hash].join());
@@ -121,7 +122,7 @@ Deno.test("a missing public 720p MP4 briefly shares the verified original under 
     eq(r.headers.get("cdn-cache-control"), "public, max-age=60");
     eq(r.headers.get("cdn-tag"), hash);
     eq(r.headers.get("content-range"), init.headers ? "bytes 1-2/3" : null);
-    eq(await r.text(), init.method ? "" : init.headers ? "bc" : "abc");
+    eq(await r.text(), init.headers ? "bc" : "abc");
   }
 });
 
@@ -165,7 +166,7 @@ Deno.test("empty renditions cannot be cached, MP4 falls back to verified origina
     eq(ts.headers.get("cache-control"), "private, no-store");
   }
 });
-Deno.test("writer cache policies and original HEAD length", async () => {
+Deno.test("writer cache policies and original length", async () => {
   for (
     const [cache, expected] of [[
       "public, max-age=31536000, immutable",
@@ -175,11 +176,61 @@ Deno.test("writer cache policies and original HEAD length", async () => {
       "public, max-age=300, s-maxage=2592000",
     ], ["private, no-store", "private, no-store"]]
   ) {
-    const r = await fixture(undefined, "abc", false, cache).serve(request("", { method: "HEAD" }));
+    const r = await fixture(undefined, "abc", false, cache).serve(request());
     eq(r.headers.get("x-content-length"), "3");
     eq(r.headers.get("cache-control"), expected);
   }
 });
+Deno.test("HEAD returns only metadata with no GET, thumbnail generation or cache fill", async () => {
+  for (const suffix of ["", ".mp4", "/720p.mp4", ".jpg", "/thumbnail", "/hls/stream_720p.mp4"]) {
+    const original = !suffix || suffix === ".mp4";
+    const f = fixture();
+    const r = await f.serve(request(suffix, { method: "HEAD", headers: { range: "bytes=1-2" } }));
+    eq(r.status, 200);
+    eq(r.body, null);
+    eq(f.checks(), 2);
+    eq(f.keys.length, original ? 0 : 1);
+    eq(r.headers.get("content-length"), "3");
+    eq(r.headers.get("cache-control"), "private, no-store");
+    eq(r.headers.get("cdn-cache-control"), "no-store");
+    eq(r.headers.get("cdn-tag"), null);
+    eq(r.headers.get("x-sha256"), hash);
+    eq(r.headers.get("content-range"), null);
+    eq(r.headers.get("x-blossom-metadata"), "head");
+  }
+  const missing = fixture(undefined, "abc", true);
+  const fallback = await missing.serve(request("/720p.mp4", { method: "HEAD" }));
+  eq(missing.keys.join(), hash + "/hls/stream_720p.mp4");
+  eq(fallback.headers.get("x-blossom-fallback"), "original");
+  eq(fallback.headers.get("content-length"), "3");
+  eq(fallback.headers.get("cache-control"), "private, no-store");
+  const denied = await fixture([200, 404]).serve(request("", { method: "HEAD" }));
+  eq(denied.status, 404);
+  eq(denied.headers.get("content-length"), null);
+  eq(denied.headers.get("x-sha256"), null);
+});
+
+Deno.test("missing poster HEAD never runs the generator or requests a storage body", async () => {
+  let methods = "";
+  const serve = mediaOrigin(base, {
+    read: (_key, req) => {
+      methods += req.method;
+      eq(req.headers.has("range"), false);
+      return Promise.resolve(new Response(null, { status: 404 }));
+    },
+  }, (_url, init) => {
+    methods += init?.method;
+    return Promise.resolve(
+      new Response(null, {
+        headers: { "x-sha256": hash, "content-type": "video/mp4", "x-content-length": "3" },
+      }),
+    );
+  }, { origin: "https://upload.example", token: "fixture" });
+  const r = await serve(request(".jpg", { method: "HEAD", headers: { range: "bytes=0-0" } }));
+  eq(r.status, 404);
+  eq(methods, "HEADHEAD");
+});
+
 Deno.test("thumbnail misses use only the generator credential and recheck policy", async () => {
   for (
     const [status, revoked, expected] of [[200, false, 200], [200, true, 404], [503, false, 503], [
@@ -262,7 +313,7 @@ Deno.test("verified originals outlive replaceable derivatives under the same pur
     ] as const
   ) {
     for (const suffix of suffixes) {
-      for (const init of [{}, { method: "HEAD" }, { headers: { range: "bytes=0-1" } }]) {
+      for (const init of [{}, { headers: { range: "bytes=0-1" } }]) {
         const r = await fixture().serve(request(suffix, init));
         eq(r.headers.get("cache-control"), `public, max-age=300, s-maxage=${seconds}`);
         eq(r.headers.get("cdn-cache-control"), `public, max-age=${seconds}`);
@@ -353,4 +404,85 @@ Deno.test("private and authenticated requests never join a public fill", async (
   const privateRead = fixture([200, 200, 200, 200], "abc", false, "private, no-store");
   await Promise.all([privateRead.serve(request()), privateRead.serve(request())]);
   eq(privateRead.keys.length, 2);
+});
+
+Deno.test("the client hook preserves HEAD when the CDN converts its origin request to GET", async () => {
+  for (const [suffix, missing] of [["", false], [".jpg", false], ["/720p.mp4", true]] as const) {
+    const f = fixture(undefined, "abc", missing);
+    const handle = metadataHandler(base, (url, init) => {
+      eq(url, base + "/_metadata/" + hash + suffix);
+      eq(init?.method, "HEAD");
+      eq(init?.headers, undefined);
+      eq(init?.redirect, "error");
+      return f.serve(new Request(String(url), { headers: { range: "bytes=0-5242879" } })).then(
+        (r) => {
+          eq(r.body, null);
+          eq(r.headers.get("content-length"), "0");
+          eq(r.headers.get("cdn-cache-control"), "no-store");
+          return r;
+        },
+      );
+    });
+    const r = await handle(request(suffix, { method: "HEAD", headers: { range: "bytes=2-2" } }));
+    if (!(r instanceof Response)) throw Error("expected metadata response");
+    eq(r.status, 200);
+    eq(r.headers.get("content-length"), "3");
+    eq(r.headers.get("x-sha256"), hash);
+    eq(r.headers.get("x-blossom-fallback"), missing ? "original" : null);
+    eq(r.headers.get("cache-control"), "private, no-store");
+    eq(r.body, null);
+    eq(f.keys.includes(hash), false);
+    eq(f.checks(), 2);
+  }
+});
+
+Deno.test("the client hook passes through non-media, auth and ordinary GET or write requests untouched", async () => {
+  const handle = metadataHandler(base, () => {
+    throw Error("unexpected lookup");
+  });
+  for (
+    const req of [
+      request(),
+      request(".jpg"),
+      request("/720p.mp4", { method: "HEAD", headers: { authorization: "test" } }),
+      request("", { method: "HEAD", headers: { cookie: "viewer" } }),
+      request("?signed=test", { method: "HEAD" }),
+      request("", { method: "DELETE" }),
+      new Request(base + "/upload", { method: "PUT", body: "upload" }),
+      new Request(base + "/.well-known/acme-challenge/foo", { method: "HEAD" }),
+      new Request(base + "/upload", { method: "HEAD" }),
+    ]
+  ) {
+    eq(await handle(req), req);
+    eq(req.bodyUsed, false);
+  }
+});
+Deno.test("untrusted metadata, denial and upstream errors cannot populate a cache or disclose length", async () => {
+  for (
+    const [status, expected] of [[401, 401], [404, 404], [503, 503], [200, 502], [206, 502], [
+      302,
+      502,
+    ], [0, 503]]
+  ) {
+    const handle = metadataHandler(base, () => {
+      if (!status) throw Error("timeout");
+      return Promise.resolve(
+        new Response(null, {
+          status,
+          headers: {
+            "content-type": "video/mp4",
+            "x-blossom-metadata": "head",
+            "x-blossom-metadata-length": "3",
+            "x-sha256": "a".repeat(64),
+          },
+        }),
+      );
+    });
+    const r = await handle(request("", { method: "HEAD" }));
+    if (!(r instanceof Response)) throw Error("missing denial");
+    eq(r.status, expected);
+    eq(r.headers.get("content-length"), null);
+    eq(r.headers.get("cdn-cache-control"), "no-store");
+    eq(r.body, null);
+  }
 });

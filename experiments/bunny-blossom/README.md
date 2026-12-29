@@ -536,3 +536,24 @@ Check an anonymous GET, a subsequent range beyond the browser lifetime and a thu
 cache timestamp remains unchanged on a hit. Confirm a denied object stays unavailable. To roll back,
 republish the previous read bundle and invalidate affected hash prefixes as needed. Changing headers
 alone does not shorten the lifetime of existing entries.
+
+### Metadata-only media reads
+
+Cache slicing can turn a client HEAD into a ranged GET before it reaches the read origin, even when
+the response is marked BYPASS. The optional `bunny_metadata.ts` pull-zone middleware handles
+canonical anonymous media HEAD requests before cache lookup. All other traffic keeps the original
+request, including uploads, credentials, ACME challenges and ordinary playback. Configure
+`BLOSSOM_READ_ORIGIN` with the standalone read script's direct HTTPS origin, never the public media
+zone. The pre-cache hook runs on every request and incurs scripting charges.
+
+Deploy `bunny_read.ts` first. Its reserved `/_metadata/` prefix is scoped to the existing binary
+routes and never returns file bytes, even on GET. Both visibility checks still apply. Original
+length comes from the writer, derivative metadata uses storage HEAD, and missing posters return 404
+without generating an image. An MP4 fallback is identified as such. Metadata is private and
+uncached. The content digest is checked against bytes on original GET, never inferred from HEAD.
+
+Rehearse on an isolated zone before attaching the middleware with before-cache execution. Verify
+bodyless HEAD, correct length, missing and restricted responses, cold origin transfer size, warm
+GETs, range integrity, signed upload and removal. Check any existing middleware, bot policy and
+certificate handling before rollout. Verify the same checks again after attaching. For rollback
+restore the prior middleware and execution phase before reverting the read script.
