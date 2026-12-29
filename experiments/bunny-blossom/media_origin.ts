@@ -17,7 +17,9 @@ function deny(status: number) {
   return new Response(null, { status, headers: common });
 }
 
-function route(path: string) {
+export const metadataPath = "/_metadata";
+
+export function route(path: string) {
   const m = /^\/([0-9a-fA-F]{64})(.*)$/.exec(path);
   if (!m) return;
   const hash = m[1].toLowerCase();
@@ -157,9 +159,12 @@ export function mediaOrigin(
   return async (req: Request): Promise<Response> => {
     if (req.method !== "GET" && req.method !== "HEAD") return deny(405);
     const url = new URL(req.url);
+    const metadata = url.pathname.startsWith(metadataPath + "/");
+    if (metadata) url.pathname = url.pathname.slice(metadataPath.length);
     const media = route(url.pathname);
     if (!media) return deny(404);
     const { hash } = media;
+    const head = metadata || req.method === "HEAD";
     const check = async () => {
       const res = await fetcher(base.origin + "/" + hash, {
         method: "HEAD",
@@ -180,7 +185,10 @@ export function mediaOrigin(
       const size = Number(policy.headers.get("x-content-length"));
       let missing720p = false;
       if (key !== hash) {
-        source = await blobs.read(key, req);
+        // HEAD describes the full representation. Never forward a slice range
+        // or start a generator that would fetch and decode the original.
+        const read = head ? new Request(req.url, { method: "HEAD", signal: req.signal }) : req;
+        source = await blobs.read(key, read);
         const empty = (source.status === 200 && source.headers.get("content-length") === "0") ||
           (source.status === 416 &&
             source.headers.get("content-range")?.toLowerCase() === "bytes */0");
@@ -189,7 +197,8 @@ export function mediaOrigin(
           source = deny(404);
         }
         if (
-          source.status === 404 && media.type === "image/jpeg" && type.startsWith("video/") &&
+          !head && source.status === 404 && media.type === "image/jpeg" &&
+          type.startsWith("video/") &&
           thumbnail
         ) {
           await source.body?.cancel();
@@ -227,9 +236,22 @@ export function mediaOrigin(
         }
       }
       const fallback = key !== hash && !source;
-      const canShare = !url.search && url.pathname === url.pathname.toLowerCase() &&
+      const canShare = !head && !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
         (!fallback || missing720p) && publicPolicy(policy);
+      if (!source && head) {
+        // A writer can confirm catalog metadata even after storage disappears.
+        // Check presence and length without opening a GET or joining a fill.
+        if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ORIGINAL) return deny(503);
+        source = await blobs.read(
+          hash,
+          new Request(req.url, { method: "HEAD", signal: req.signal }),
+        );
+        if (source.status !== 200 || source.headers.get("content-length") !== String(size)) {
+          await source.body?.cancel();
+          return deny(source.status === 404 ? 404 : 502);
+        }
+      }
       if (!source) {
         const result = canShare
           ? await sharedRead(hash, size, req)
@@ -288,8 +310,19 @@ export function mediaOrigin(
         headers.set("cdn-cache-control", `public, max-age=${seconds}`);
         headers.set("cdn-tag", hash);
       }
-      if (req.method === "HEAD") await source.body?.cancel();
-      return new Response(req.method === "HEAD" ? null : source.body, {
+      if (head) {
+        await source.body?.cancel();
+        const length = headers.get("content-length");
+        if (source.status !== 200 || !length || !/^[1-9][0-9]*$/.test(length)) return deny(502);
+        headers.set("x-blossom-metadata", "head");
+        if (metadata) {
+          // This internal representation always has an empty body. Preserve
+          // the real length separately even when a proxy normalizes it to 0.
+          headers.set("x-blossom-metadata-length", length);
+          headers.set("content-length", "0");
+        }
+      }
+      return new Response(head ? null : source.body, {
         status: source.status,
         headers,
       });
