@@ -17,6 +17,9 @@ use crate::metadata::{
 };
 use crate::storage::{download_blob_with_fallback, write_audit_log};
 use blossom_core::quarantine::{validate_hold_id, validate_hold_version, QuarantineAction};
+use blossom_core::user_blobs_page::{
+    parse_user_blobs_page_query, slice_user_blobs_page, UserBlobsPageQuery,
+};
 use fastly::http::{header, Method, StatusCode};
 use fastly::kv_store::KVStore;
 use fastly::{Request, Response};
@@ -83,9 +86,9 @@ pub fn validate_admin_auth_prefer_webhook(req: &Request) -> Result<()> {
 /// Never add this secret to the general admin/webhook credential list.
 pub(crate) fn validate_b2_cdn_purge_drain_auth(req: &Request) -> Result<()> {
     if let Some(provided) = extract_bearer_token(req) {
-        if validate_bearer_token_against_secret_keys(
-            &provided, &["b2_cdn_purge_drain_token"],
-        ).is_ok() {
+        if validate_bearer_token_against_secret_keys(&provided, &["b2_cdn_purge_drain_token"])
+            .is_ok()
+        {
             return Ok(());
         }
     }
@@ -114,7 +117,11 @@ pub fn validate_bearer_token_against_secret_keys(provided: &str, keys: &[&str]) 
     for key in keys {
         let token = crate::request_bindings::secret(key)
             .map_err(|_| BlossomError::Forbidden("Secret store not available".into()))?;
-        if token.as_deref().map(str::trim).is_some_and(|token| !token.is_empty() && provided == token) {
+        if token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|token| !token.is_empty() && provided == token)
+        {
             return Ok(());
         }
     }
@@ -187,8 +194,8 @@ fn get_session_cookie(req: &Request) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_user_blob_metadata, extract_bearer_token, get_session_cookie,
-        set_admin_blob_response_headers, ConditionalStatusUpdate,
+        collect_user_blob_metadata, collect_user_blob_metadata_page, extract_bearer_token,
+        get_session_cookie, set_admin_blob_response_headers, ConditionalStatusUpdate,
     };
     use crate::blossom::{BlobMetadata, BlobStatus};
     use crate::error::BlossomError;
@@ -360,6 +367,62 @@ mod tests {
         .expect_err("503 KV error must propagate");
 
         assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn collect_user_blob_metadata_page_fetches_only_slice_and_advances_past_missing_tail() {
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let hashes = vec![h3.clone(), h1.clone(), h2.clone()];
+
+        let mut fetched = Vec::new();
+        let page1 = collect_user_blob_metadata_page(
+            &hashes,
+            &blossom_core::user_blobs_page::UserBlobsPageQuery {
+                after: None,
+                limit: 2,
+            },
+            |hash| {
+                fetched.push(hash.to_string());
+                match hash {
+                    h if h == h1 => Ok(Some(sample_metadata(&h1))),
+                    // Simulate a dangling index entry on the last hash of page 1.
+                    h if h == h2 => Ok(None),
+                    other => panic!("must not fetch out-of-page hash {other}"),
+                }
+            },
+        )
+        .expect("page 1 should succeed");
+
+        assert_eq!(fetched, vec![h1.clone(), h2.clone()]);
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].sha256, h1);
+        assert!(page1.pagination.has_more);
+        assert_eq!(page1.pagination.total, 3);
+        assert_eq!(page1.pagination.limit, 2);
+        // Cursor advances to h2 (last hash in slice), not h1, so h2 is never re-read.
+        assert_eq!(page1.pagination.next_after.as_deref(), Some(h2.as_str()));
+
+        fetched.clear();
+        let page2 = collect_user_blob_metadata_page(
+            &hashes,
+            &blossom_core::user_blobs_page::UserBlobsPageQuery {
+                after: page1.pagination.next_after.clone(),
+                limit: 2,
+            },
+            |hash| {
+                fetched.push(hash.to_string());
+                Ok(Some(sample_metadata(hash)))
+            },
+        )
+        .expect("page 2 should succeed");
+
+        assert_eq!(fetched, vec![h3.clone()]);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].sha256, h3);
+        assert!(!page2.pagination.has_more);
+        assert_eq!(page2.pagination.next_after, None);
     }
 
     #[test]
@@ -1051,14 +1114,69 @@ struct UserSummary {
     blob_count: u64,
 }
 
+#[derive(Serialize)]
+struct UserBlobsPagination {
+    after: Option<String>,
+    next_after: Option<String>,
+    limit: usize,
+    total: usize,
+    has_more: bool,
+}
+
+#[derive(Serialize)]
+struct UserBlobsPageResponse {
+    items: Vec<BlobMetadata>,
+    pagination: UserBlobsPagination,
+}
+
 /// GET /admin/api/user/{pubkey} - User's blobs
+///
+/// Supports optional keyset pagination with `?limit=N` and/or `?after=<sha256>`
+/// (sorted in ascending `sha256` order), returning `{ items, pagination }` and
+/// fetching metadata only for the requested page. Callers that omit both
+/// parameters receive the legacy full JSON array response.
 pub fn handle_admin_user_blobs(req: Request, pubkey: &str) -> Result<Response> {
     validate_admin_auth(&req)?;
 
-    let hashes = get_user_blobs(pubkey)?;
-    let blobs = collect_user_blob_metadata(&hashes, get_blob_metadata)?;
+    let url = req.get_url();
+    let query_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let page_query =
+        parse_user_blobs_page_query(query_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .map_err(BlossomError::BadRequest)?;
 
+    let hashes = get_user_blobs(pubkey)?;
+    if let Some(query) = page_query {
+        let response = collect_user_blob_metadata_page(&hashes, &query, get_blob_metadata)?;
+        return json_response(StatusCode::OK, &response);
+    }
+
+    let blobs = collect_user_blob_metadata(&hashes, get_blob_metadata)?;
     json_response(StatusCode::OK, &blobs)
+}
+
+fn collect_user_blob_metadata_page<F>(
+    hashes: &[String],
+    query: &UserBlobsPageQuery,
+    fetch_metadata: F,
+) -> Result<UserBlobsPageResponse>
+where
+    F: FnMut(&str) -> Result<Option<BlobMetadata>>,
+{
+    let hash_page = slice_user_blobs_page(hashes, query);
+    let items = collect_user_blob_metadata(&hash_page.hashes, fetch_metadata)?;
+    Ok(UserBlobsPageResponse {
+        items,
+        pagination: UserBlobsPagination {
+            after: hash_page.after,
+            next_after: hash_page.next_after,
+            limit: hash_page.limit,
+            total: hash_page.total,
+            has_more: hash_page.has_more,
+        },
+    })
 }
 
 fn collect_user_blob_metadata<F>(
@@ -1147,11 +1265,8 @@ pub fn handle_admin_blob_content(req: Request, hash: &str) -> Result<Response> {
         .map(|s| s.to_string());
 
     // Download from storage (GCS with CDN fallback) — no moderation gating
-    let result = download_blob_with_fallback(
-        hash,
-        range.as_deref(),
-        metadata.as_ref().map(|m| m.size),
-    )?;
+    let result =
+        download_blob_with_fallback(hash, range.as_deref(), metadata.as_ref().map(|m| m.size))?;
     let mut resp = result.response;
     set_admin_blob_response_headers(&mut resp, metadata.as_ref(), hash);
 
