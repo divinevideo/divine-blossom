@@ -267,6 +267,7 @@ mod tests {
             uploaded: "2026-04-14T00:00:00Z".to_string(),
             owner: "c".repeat(64),
             status: BlobStatus::AgeRestricted,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,

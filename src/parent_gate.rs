@@ -158,7 +158,10 @@ fn eligible(hash: &str) -> Result<()> {
     let denied = || BlossomError::Forbidden("Parent policy denied".into());
     let meta = crate::metadata::get_blob_metadata_uncached(hash)?.ok_or_else(denied)?;
     if meta.sha256 != hash
-        || !matches!(meta.status, BlobStatus::Active | BlobStatus::Pending)
+        || !matches!(
+            meta.serving_status(),
+            BlobStatus::Active | BlobStatus::Pending
+        )
         || !meta.mime_type.starts_with("video/")
         || meta.size == 0
         || !meta.quarantine_hold_ids.is_empty()

@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Origin statuses by repeated hex digit. "1" is active but held for review in the
 # local quarantine store; "3" is banned at the origin while the POP copy says active;
-# "2" does not exist at the origin.
+# "4" is active but its owner made it private; "2" does not exist at the origin.
 ORIGIN_STATUS = {
     "a": "active",
     "b": "pending",
@@ -22,6 +22,7 @@ ORIGIN_STATUS = {
     "f": "age_restricted",
     "1": "active",
     "3": "banned",
+    "4": "active",
 }
 KEY_PREFIX = "/resources/stores/kv/synthetic-store/keys/blob:"
 
@@ -41,10 +42,13 @@ class Origin(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        payload = json.dumps({
+        record = {
             "sha256": media_hash, "size": 10, "type": "video/mp4",
             "uploaded": "2026-01-01T00:00:00Z", "owner": "b" * 64, "status": status,
-        }).encode()
+        }
+        if media_hash[0] == "4":
+            record["owner_private"] = True
+        payload = json.dumps(record).encode()
         self.send_response(200)
         self.send_header("generation", "1")
         self.send_header("Content-Length", str(len(payload)))
@@ -96,7 +100,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 repo = Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory(prefix="media-status-") as directory:
     run(repo, Path(directory), server, origin_configured=True, test_filter="media_status_",
-        extra=["--skip", "media_status_unconfigured"], expected=6)
+        extra=["--skip", "media_status_unconfigured"], expected=7)
     assert server.reads > 0, "status reads never reached the origin"
 with tempfile.TemporaryDirectory(prefix="media-status-unconfigured-") as directory:
     before = server.reads

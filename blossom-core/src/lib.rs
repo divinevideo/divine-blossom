@@ -22,5 +22,6 @@ pub mod delivery_telemetry;
 
 pub mod upload_eligibility;
 pub mod upload_routing;
+pub mod visibility;
 
 pub mod s3_signing;

@@ -36,15 +36,19 @@ mod viewer_auth;
 #[cfg(test)]
 mod quarantine_tests;
 
+#[cfg(test)]
+mod visibility_tests;
+
 use crate::auth::{diagnose_viewer_auth, validate_auth, validate_hash_match, viewer_pubkey};
 use crate::blossom::{
     is_audio_path, is_hash_path, is_quality_variant_path, is_sound_analysis_path,
     is_transcribable_mime_type, is_transcript_path, is_video_mime_type, is_vtt_file_path,
     parse_audio_path, parse_hash_from_path, parse_quality_variant_path, parse_sound_analysis_path,
-    parse_thumbnail_path, parse_transcript_path, parse_vtt_file_path, AudioMapping, AuthAction,
-    BlobAccess, BlobDescriptor, BlobMetadata, BlobStatus, ResumableUploadCompleteResponse,
-    ResumableUploadInitRequest, ResumableUploadInitResponse, SubtitleJob, SubtitleJobCreateRequest,
-    SubtitleJobStatus, TranscodeStatus, TranscriptStatus, UploadRequirements, QUALITY_VARIANTS,
+    parse_thumbnail_path, parse_transcript_path, parse_visibility_path, parse_vtt_file_path,
+    AudioMapping, AuthAction, BlobAccess, BlobDescriptor, BlobMetadata, BlobStatus,
+    ResumableUploadCompleteResponse, ResumableUploadInitRequest, ResumableUploadInitResponse,
+    SubtitleJob, SubtitleJobCreateRequest, SubtitleJobStatus, TranscodeStatus, TranscriptStatus,
+    UploadRequirements, QUALITY_VARIANTS,
 };
 use crate::delete_policy::{
     apply_vanish_shared_updates_with_ops, build_creator_delete_response,
@@ -101,6 +105,9 @@ use blossom_core::subtitle_lang::sanitize_subtitle_lang;
 use blossom_core::upload_log::{
     record_failure, record_response, record_send_attempt, OriginSendResult, UploadLogRecord,
     UploadRoute,
+};
+use blossom_core::visibility::{
+    refuse_shared_upload, validate_visibility_token, visibility_target, Visibility,
 };
 use fastly_blossom::resumable_complete::parse_resumable_complete_request_body;
 
@@ -328,7 +335,7 @@ fn route_request(req: Request) -> Result<Response> {
         }
 
         // Provenance: /{sha256}/provenance - get cryptographic proof of upload
-        (Method::GET, p) if p.ends_with("/provenance") => handle_get_provenance(p),
+        (Method::GET, p) if p.ends_with("/provenance") => handle_get_provenance(&req, p),
 
         // Audio extraction: /{sha256}.audio.m4a
         (Method::GET, p) if is_audio_path(p) => handle_get_audio(req, p),
@@ -364,6 +371,9 @@ fn route_request(req: Request) -> Result<Response> {
 
         // BUD-02: Delete
         (Method::DELETE, p) if is_hash_path(p) => handle_delete(req, p),
+
+        // Owner visibility: /{sha256}/visibility - "Only me" and back to public
+        (Method::PUT, p) if p.ends_with("/visibility") => handle_set_visibility(req, p),
 
         // GDPR Right to Erasure: user-initiated vanish
         (Method::DELETE, "/vanish") => handle_vanish(req),
@@ -786,7 +796,7 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
                 match meta.access_for(requester_pk.as_deref(), is_admin) {
                     BlobAccess::Allowed => {
                         log_media_outcome("thumbnail", &auth_diagnostics, "allowed");
-                        cache_status = Some(meta.status);
+                        cache_status = Some(meta.serving_status());
                     }
                     BlobAccess::NotFound => {
                         log_media_outcome("thumbnail", &auth_diagnostics, "not_found");
@@ -989,7 +999,11 @@ fn handle_get_blob(req: Request, path: &str) -> Result<Response> {
     } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE {
         add_private_cache_headers(&mut resp, &hash);
     } else {
-        add_blob_response_cache_headers(&mut resp, &hash, metadata.as_ref().map(|m| m.status));
+        add_blob_response_cache_headers(
+            &mut resp,
+            &hash,
+            metadata.as_ref().map(BlobMetadata::serving_status),
+        );
     }
 
     if let Some(c2pa) = c2pa_manifest_id {
@@ -1036,7 +1050,7 @@ fn handle_head_blob(path: &str, request_id: Option<&str>) -> Result<Response> {
         let mut head_resp = Response::from_status(StatusCode::OK);
         head_resp.set_header("Content-Type", "image/jpeg");
         head_resp.set_header("Content-Length", &content_length);
-        add_blob_response_cache_headers(&mut head_resp, thumb_hash, Some(meta.status));
+        add_blob_response_cache_headers(&mut head_resp, thumb_hash, Some(meta.serving_status()));
         head_resp.set_header("Accept-Ranges", "bytes");
         add_cors_headers(&mut head_resp);
         return Ok(head_resp);
@@ -1068,7 +1082,7 @@ fn handle_head_blob(path: &str, request_id: Option<&str>) -> Result<Response> {
     resp.set_header(header::CONTENT_LENGTH, metadata.size.to_string());
     resp.set_header("X-Sha256", &metadata.sha256);
     resp.set_header("X-Content-Length", metadata.size.to_string());
-    add_blob_response_cache_headers(&mut resp, &hash, Some(metadata.status));
+    add_blob_response_cache_headers(&mut resp, &hash, Some(metadata.serving_status()));
     resp.set_header("Accept-Ranges", "bytes");
     add_cors_headers(&mut resp);
 
@@ -1152,7 +1166,7 @@ fn handle_get_hls_master(req: Request, path: &str) -> Result<Response> {
             let mut resp = Response::from_status(StatusCode::OK);
             resp.set_body(body);
             resp.set_header("Content-Type", "application/vnd.apple.mpegurl");
-            if is_admin || status_requires_private_response(meta.status) {
+            if is_admin || status_requires_private_response(meta.serving_status()) {
                 add_private_cache_headers(&mut resp, &hash);
             } else {
                 add_derivative_cache_headers(&mut resp, &hash);
@@ -1331,7 +1345,7 @@ fn handle_get_hls_content(req: Request, path: &str) -> Result<Response> {
             match meta.access_for(requester_pk.as_deref(), is_admin) {
                 BlobAccess::Allowed => {
                     log_media_outcome("hls_content", &auth_diagnostics, "allowed");
-                    if status_requires_private_response(meta.status) {
+                    if status_requires_private_response(meta.serving_status()) {
                         is_restricted = true;
                     }
                 }
@@ -1773,7 +1787,7 @@ fn apply_readable_vtt_cache_headers(
     // `with_quarantine_response_guard` recognizes authorized admin reviewers
     // even while backup verification is still pending (`private, no-store` is
     // both uncached and satisfies the quarantine guard).
-    if is_admin || status_requires_private_response(metadata.status) {
+    if is_admin || status_requires_private_response(metadata.serving_status()) {
         add_private_cache_headers(resp, hash);
     } else if !should_cache_readable_vtt_response(metadata, reconciliation) {
         add_no_cache_headers(resp);
@@ -2457,7 +2471,7 @@ fn serve_transcript_by_hash(
                 let mut translated =
                     serve_translated_transcript(req, hash, target, &source_bytes, secret)?;
                 if translated.get_status() == StatusCode::OK {
-                    if is_admin || status_requires_private_response(metadata.status) {
+                    if is_admin || status_requires_private_response(metadata.serving_status()) {
                         add_private_cache_headers(&mut translated, hash);
                     } else if translated.get_header_str("Surrogate-Control") != Some("no-store") {
                         add_derivative_cache_headers(&mut translated, hash);
@@ -2661,7 +2675,7 @@ fn serve_sound_analysis(req: Option<&Request>, hash: &str) -> Result<Response> {
     resp.set_body(stored.take_body());
     // An owner or admin may read a restricted blob's verdict; never let a
     // shared cache keep that copy, as for transcripts.
-    if is_admin || status_requires_private_response(metadata.status) {
+    if is_admin || status_requires_private_response(metadata.serving_status()) {
         add_private_cache_headers(&mut resp, hash);
     } else {
         add_derivative_cache_headers(&mut resp, hash);
@@ -4888,7 +4902,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
     let audio_cache_policy = if is_admin {
         BlobCachePolicy::PrivateNoStore
     } else {
-        blob_cache_policy(metadata.status)
+        blob_cache_policy(metadata.serving_status())
     };
 
     // 4. Must be a video source
@@ -4974,6 +4988,7 @@ fn handle_get_audio(req: Request, path: &str) -> Result<Response> {
         uploaded: current_timestamp(),
         owner: metadata.owner.clone(),
         status: BlobStatus::Active,
+        owner_private: false,
         quarantine_hold_ids: Vec::new(),
         thumbnail: None,
         moderation: None,
@@ -5076,7 +5091,7 @@ fn handle_head_audio(path: &str) -> Result<Response> {
                 add_audio_response_headers(
                     &mut resp,
                     &hash,
-                    blob_cache_policy(metadata.status),
+                    blob_cache_policy(metadata.serving_status()),
                     &mapping.mime_type,
                     mapping.size_bytes,
                     mapping.duration_seconds,
@@ -5144,7 +5159,7 @@ fn serve_original_as_quality_variant(
         resp.set_header("X-Moderation-Status", format!("{:?}", meta.status));
         add_private_cache_headers(&mut resp, hash);
     } else if resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
-        || status_requires_private_response(meta.status)
+        || status_requires_private_response(meta.serving_status())
     {
         add_private_cache_headers(&mut resp, hash);
     } else {
@@ -5342,7 +5357,7 @@ fn handle_get_quality_variant(req: Request, path: &str) -> Result<Response> {
             }
             resp.set_header("Content-Type", content_type);
             if is_admin
-                || status_requires_private_response(meta.status)
+                || status_requires_private_response(meta.serving_status())
                 || resp.get_status() == StatusCode::RANGE_NOT_SATISFIABLE
             {
                 add_private_cache_headers(&mut resp, &hash);
@@ -6961,6 +6976,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         uploaded: current_timestamp(),
         owner: auth.pubkey.clone(),
         status: BlobStatus::Pending, // Start as pending for moderation
+        owner_private: false,
         quarantine_hold_ids: Vec::new(),
         thumbnail: None,
         moderation: None,
@@ -7480,6 +7496,7 @@ fn publish_upload_service_upload_with_policy(
         uploaded: current_timestamp(),
         owner: auth.pubkey.clone(),
         status: BlobStatus::Pending,
+        owner_private: false,
         quarantine_hold_ids: Vec::new(),
         thumbnail: thumbnail_url,
         moderation: None,
@@ -8396,8 +8413,67 @@ fn handle_delete(req: Request, path: &str) -> Result<Response> {
     Ok(resp)
 }
 
+/// PUT /<sha256>/visibility - Hide a blob from everyone but its owner, or undo
+/// that. Bytes and derivatives stay, and moderation decisions are never changed.
+fn handle_set_visibility(mut req: Request, path: &str) -> Result<Response> {
+    let hash = parse_visibility_path(path)
+        .ok_or_else(|| BlossomError::BadRequest("Invalid hash in visibility path".into()))?;
+
+    let auth = validate_auth(&req, AuthAction::Visibility)?;
+    validate_visibility_token(&auth, &hash, unix_timestamp_secs())?;
+    refuse_write_during_vanish(&auth.pubkey, "visibility")?;
+    let requested = Visibility::from_request_body(&req.take_body().into_bytes())?;
+
+    let tombstoned = get_tombstone(&hash)?.is_some();
+    let (metadata, quarantined) =
+        crate::metadata::get_blob_metadata_uncached_with_hold_state(&hash)?;
+    let metadata = visibility_target(metadata.as_ref(), tombstoned, quarantined, &auth.pubkey)?;
+    if requested.is_owner_private() {
+        let uploaders = crate::metadata::get_blob_refs_authoritative(&hash)?;
+        refuse_shared_upload(&metadata.owner, &uploaders)?;
+    }
+
+    write_audit_log(
+        &hash,
+        requested.audit_action(),
+        &auth.pubkey,
+        Some(&auth_event_without_signature(&auth)),
+        serde_json::to_string(metadata).ok().as_deref(),
+        None,
+    );
+
+    crate::metadata::set_owner_visibility(&hash, &auth.pubkey, requested)??;
+    storage::purge_owner_visibility_cache(&hash).map_err(|error| {
+        eprintln!(
+            "[VISIBILITY] hash={hash} visibility={requested:?} cache eviction incomplete: {error}"
+        );
+        // The choice is stored, and repeating the request evicts again.
+        BlossomError::ServiceUnavailable {
+            message: "Visibility saved, but cached copies are not cleared yet; please retry".into(),
+            retry_after: Some("5".into()),
+        }
+    })?;
+
+    let mut resp = json_response(
+        StatusCode::OK,
+        &serde_json::json!({ "sha256": hash, "visibility": requested }),
+    );
+    add_cors_headers(&mut resp);
+    Ok(resp)
+}
+
+/// A signed visibility event is a credential until it expires, so the audit
+/// trail keeps what was authorized but not the signature that could replay it.
+fn auth_event_without_signature(auth: &crate::blossom::BlossomAuthEvent) -> String {
+    let mut event = serde_json::to_value(auth).unwrap_or_default();
+    if let Some(fields) = event.as_object_mut() {
+        fields.remove("sig");
+    }
+    event.to_string()
+}
+
 /// GET /{sha256}/provenance - Get cryptographic proof of upload authorization
-fn handle_get_provenance(path: &str) -> Result<Response> {
+fn handle_get_provenance(req: &Request, path: &str) -> Result<Response> {
     let hash = path
         .trim_start_matches('/')
         .strip_suffix("/provenance")
@@ -8410,14 +8486,23 @@ fn handle_get_provenance(path: &str) -> Result<Response> {
         })
         .ok_or_else(|| BlossomError::BadRequest("Invalid hash in provenance path".into()))?;
 
+    // Get current metadata if it exists
+    let metadata = get_blob_metadata(&hash)?;
+    // The proof names who posted the file, which its owner has now hidden.
+    let owner_private = metadata.as_ref().filter(|m| m.owner_private);
+    if let Some(metadata) = owner_private {
+        let is_admin = admin::validate_bearer_token(req).is_ok();
+        let (requester_pk, _) = media_viewer_context(req, "provenance")?;
+        if metadata.access_for(requester_pk.as_deref(), is_admin) != BlobAccess::Allowed {
+            return Err(BlossomError::NotFound("Blob not found".into()));
+        }
+    }
+
     let upload_auth = get_auth_event(&hash, "upload")?;
     let delete_auth = get_auth_event(&hash, "delete")?;
 
     // Get blob refs (all uploaders)
     let refs = get_blob_refs(&hash).unwrap_or_default();
-
-    // Get current metadata if it exists
-    let metadata = get_blob_metadata(&hash)?;
     let owner = metadata.as_ref().map(|m| m.owner.as_str());
 
     let mut provenance = serde_json::json!({
@@ -8445,6 +8530,12 @@ fn handle_get_provenance(path: &str) -> Result<Response> {
     }
 
     let mut resp = json_response(StatusCode::OK, &provenance);
+    if owner_private.is_some() {
+        add_private_cache_headers(&mut resp, &hash);
+    } else {
+        // The outer CDN stores this response, so a policy purge must reach it.
+        resp.set_header("Surrogate-Key", &hash);
+    }
     add_cors_headers(&mut resp);
     Ok(resp)
 }
@@ -10197,6 +10288,7 @@ fn handle_mirror(mut req: Request) -> Result<Response> {
         uploaded: current_timestamp(),
         owner: auth.pubkey.clone(),
         status: BlobStatus::Pending,
+        owner_private: false,
         quarantine_hold_ids: Vec::new(),
         thumbnail: None,
         moderation: None,
@@ -11025,7 +11117,8 @@ fn handle_media_processing_policy(req: &Request, path: &str) -> Result<Response>
 /// webhook secret nor the admin token grants it. The record comes from the KV
 /// origin, never the POP-local cache, which can still say `active` after a ban.
 /// Callers must treat anything other than a 200 with `status: "active"` and
-/// `quarantined: false` as ineligible.
+/// `quarantined: false` as ineligible. Media its owner made private is reported
+/// as `restricted`.
 fn handle_media_status(req: &Request, path: &str) -> Result<Response> {
     let Some(provided) = admin::extract_bearer_token(req) else {
         return Err(BlossomError::AuthRequired("Media status token required".into()));
@@ -11061,7 +11154,9 @@ fn handle_media_status(req: &Request, path: &str) -> Result<Response> {
         StatusCode::OK,
         &serde_json::json!({
             "sha256": hash,
-            "status": metadata.status.as_api_str(),
+            // Callers know only the moderation states, so media its owner made
+            // private must not read as `active`.
+            "status": metadata.serving_status().as_api_str(),
             "quarantined": quarantined,
         }),
     ))
@@ -18303,6 +18398,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner".to_string(),
             status: crate::blossom::BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -18434,6 +18530,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner".to_string(),
             status: crate::blossom::BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -18800,6 +18897,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-12-28T00:00:00Z".to_string(),
             owner: "owner".to_string(),
             status: crate::blossom::BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -18927,6 +19025,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner".to_string(),
             status: crate::blossom::BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -19265,6 +19364,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner_pk".to_string(),
             status: crate::blossom::BlobStatus::Banned,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -19524,6 +19624,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner_pk".to_string(),
             status: BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -19962,6 +20063,7 @@ mod transcoder_origin_tests {
             uploaded: "2026-01-01T00:00:00Z".to_string(),
             owner: "owner_pk".to_string(),
             status: BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
@@ -20669,6 +20771,7 @@ mod transcoder_origin_tests {
             uploaded: "2027-01-15T08:00:00Z".to_string(),
             owner: "a".repeat(64),
             status: crate::blossom::BlobStatus::Active,
+            owner_private: false,
             quarantine_hold_ids: Vec::new(),
             thumbnail: None,
             moderation: None,
