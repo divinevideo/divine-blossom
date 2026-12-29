@@ -352,38 +352,88 @@ pub(crate) fn epoch(hash: &str) -> Result<Option<String>> {
     Ok(observed(hash)?.map(|observed| observed.record.epoch))
 }
 
-/// Open one physical attempt and return its epoch.
-///
-/// Idempotent for a hash that is already mid-attempt: the existing epoch is
-/// returned so a retry continues the same attempt instead of orphaning a pending
-/// final acknowledgement. A completed hash keeps its epoch and is never reopened.
-pub(crate) fn begin_erase(hash: &str) -> Result<String> {
-    let hash = hash.to_ascii_lowercase();
-    let key =
-        phase_key(&hash).ok_or_else(|| BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()))?;
-    let store = open_store()?;
-    if let Some(existing) = lookup(&store, &key)? {
-        return Ok(existing.record.epoch);
+/// Outcome of opening a phased physical attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BeginErase {
+    /// A durable phase record is open for this attempt.
+    /// `newly_created` is `true` when this call just created the record via
+    /// `InsertMode::Add`, so an immediate edge KV lookup in the same execution
+    /// may still miss before edge propagation completes.
+    Opened { epoch: String, newly_created: bool },
+    /// `InsertMode::Add` returned `ItemPreconditionFailed`, proving a phase
+    /// record already exists at KV origin while edge KV has not yet propagated
+    /// it to this POP. Callers must hold the hash as pending rather than
+    /// erasing or failing the sweep.
+    Propagating,
+}
+
+fn begin_erase_with_io(
+    mut read: impl FnMut() -> Result<Option<Observed>>,
+    add: impl FnOnce(&Record) -> std::result::Result<(), KVStoreError>,
+    new_epoch: impl FnOnce() -> Result<String>,
+) -> Result<BeginErase> {
+    if let Some(existing) = read()? {
+        return Ok(BeginErase::Opened {
+            epoch: existing.record.epoch,
+            newly_created: false,
+        });
     }
     let record = Record {
-        epoch: epoch_nonce()?,
+        epoch: new_epoch()?,
         physical: Physical::Pending,
         final_queued: false,
         final_acked: false,
         complete: false,
         updated_at: now(),
     };
-    match store
-        .build_insert()
-        .mode(InsertMode::Add)
-        .execute(&key, encode(&record))
-    {
-        Ok(()) => Ok(record.epoch),
-        // A concurrent writer opened the attempt first. Use theirs.
-        Err(KVStoreError::ItemPreconditionFailed) => lookup(&store, &key)?
-            .map(|observed| observed.record.epoch)
-            .ok_or_else(|| BlossomError::MetadataError("B2 CDN phase unavailable".into())),
+    match add(&record) {
+        Ok(()) => Ok(BeginErase::Opened {
+            epoch: record.epoch,
+            newly_created: true,
+        }),
+        // A concurrent writer or an earlier attempt opened the phase first.
+        // Use theirs if visible at edge; otherwise hold as propagating instead
+        // of failing the sweep on eventual-consistency lag.
+        Err(KVStoreError::ItemPreconditionFailed) => match read()? {
+            Some(observed) => Ok(BeginErase::Opened {
+                epoch: observed.record.epoch,
+                newly_created: false,
+            }),
+            None => Ok(BeginErase::Propagating),
+        },
         Err(_) => Err(BlossomError::MetadataError(
+            "B2 CDN phase unavailable".into(),
+        )),
+    }
+}
+
+/// Propagation-aware [`begin_erase`] for phased vanish waves.
+pub(crate) fn begin_erase_state(hash: &str) -> Result<BeginErase> {
+    let hash = hash.to_ascii_lowercase();
+    let key = phase_key(&hash)
+        .ok_or_else(|| BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()))?;
+    let store = open_store()?;
+    begin_erase_with_io(
+        || lookup(&store, &key),
+        |record| {
+            store
+                .build_insert()
+                .mode(InsertMode::Add)
+                .execute(&key, encode(record))
+        },
+        epoch_nonce,
+    )
+}
+
+/// Open one physical attempt and return its epoch.
+///
+/// Idempotent for a hash that is already mid-attempt: the existing epoch is
+/// returned so a retry continues the same attempt instead of orphaning a pending
+/// final acknowledgement. A completed hash keeps its epoch and is never reopened.
+pub(crate) fn begin_erase(hash: &str) -> Result<String> {
+    match begin_erase_state(hash)? {
+        BeginErase::Opened { epoch, .. } => Ok(epoch),
+        BeginErase::Propagating => Err(BlossomError::MetadataError(
             "B2 CDN phase unavailable".into(),
         )),
     }
@@ -461,16 +511,93 @@ pub(crate) fn record_physical_with_final_intent(
     epoch: &str,
     outcome: Physical,
 ) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
+    record_physical_with_final_intent_for_attempt(hash, epoch, outcome, false)
+}
+
+/// [`record_physical_with_final_intent`], carrying whether `begin_erase_state`
+/// just created `epoch` via `InsertMode::Add` in this same request.
+///
+/// Fastly edge KV is eventually consistent, so an immediate edge `lookup` after
+/// `InsertMode::Add` can miss (`Ok(None)`). Without this fallback, every fresh
+/// physical wave on a cold edge POP silently dropped both the `Physical::Absent`
+/// write and its `Phase::Final` purge intent. When `newly_created` is `true`,
+/// this request exclusively created `epoch` at `Physical::Pending` with no
+/// queued or acknowledged intent, so enqueueing `Phase::Final` first and
+/// writing `final_queued: true` with `InsertMode::Overwrite` is safe without
+/// reading a stale edge generation.
+pub(crate) fn record_physical_with_final_intent_for_attempt(
+    hash: &str,
+    epoch: &str,
+    outcome: Physical,
+    newly_created: bool,
+) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
     use crate::storage::VanishFinishStage;
     let record = |error| (VanishFinishStage::PhaseRecord, error);
-    let intent = |error| (VanishFinishStage::FinalIntent, error);
     let hash = hash.to_ascii_lowercase();
     let Some(key) = phase_key(&hash) else {
         return Ok(false);
     };
     let store = open_store().map_err(record)?;
-    let Some(observed) = lookup(&store, &key).map_err(record)? else {
-        return Ok(false);
+    record_physical_with_final_intent_with_io(
+        &hash,
+        epoch,
+        outcome,
+        newly_created,
+        || lookup(&store, &key),
+        || crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final).map(|_| ()),
+        |updated, generation| {
+            let mut builder = store.build_insert().mode(InsertMode::Overwrite);
+            if let Some(generation) = generation {
+                builder = builder.if_generation_match(generation);
+            }
+            builder.execute(&key, encode(updated))
+        },
+    )
+}
+
+fn record_physical_with_final_intent_with_io(
+    hash: &str,
+    epoch: &str,
+    outcome: Physical,
+    newly_created: bool,
+    read: impl FnOnce() -> Result<Option<Observed>>,
+    enqueue_final: impl FnOnce() -> Result<()>,
+    mut write: impl FnMut(&Record, Option<u64>) -> std::result::Result<(), KVStoreError>,
+) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
+    use crate::storage::VanishFinishStage;
+    let record_err = |error| (VanishFinishStage::PhaseRecord, error);
+    let intent_err = |error| (VanishFinishStage::FinalIntent, error);
+    let observed = read().map_err(record_err)?;
+    let Some(observed) = observed else {
+        if !newly_created || outcome == Physical::Pending {
+            return Ok(false);
+        }
+        if let Err(enqueue_error) = enqueue_final() {
+            let fallback = Record {
+                epoch: epoch.to_string(),
+                physical: outcome,
+                final_queued: false,
+                final_acked: false,
+                complete: false,
+                updated_at: now(),
+            };
+            let _ = write(&fallback, None);
+            return Err(intent_err(enqueue_error));
+        }
+        let updated = Record {
+            epoch: epoch.to_string(),
+            physical: outcome,
+            final_queued: true,
+            final_acked: false,
+            complete: false,
+            updated_at: now(),
+        };
+        return match write(&updated, None) {
+            Ok(()) => Ok(true),
+            Err(_) => Err(record_err(BlossomError::MetadataError(
+                "B2 CDN phase unavailable".into(),
+            ))),
+        };
     };
     if observed.record.epoch != epoch || observed.record.complete {
         return Ok(false);
@@ -491,14 +618,9 @@ pub(crate) fn record_physical_with_final_intent(
             updated_at: now(),
             ..observed.record
         };
-        return match store
-            .build_insert()
-            .mode(InsertMode::Overwrite)
-            .if_generation_match(observed.generation)
-            .execute(&key, encode(&updated))
-        {
+        return match write(&updated, Some(observed.generation)) {
             Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
-            Err(_) => Err(record(BlossomError::MetadataError(
+            Err(_) => Err(record_err(BlossomError::MetadataError(
                 "B2 CDN phase unavailable".into(),
             ))),
         };
@@ -521,22 +643,15 @@ pub(crate) fn record_physical_with_final_intent(
             updated_at: now(),
             ..observed.record
         };
-        return match store
-            .build_insert()
-            .mode(InsertMode::Overwrite)
-            .if_generation_match(observed.generation)
-            .execute(&key, encode(&reset))
-        {
+        return match write(&reset, Some(observed.generation)) {
             Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
-            Err(_) => Err(record(BlossomError::MetadataError(
+            Err(_) => Err(record_err(BlossomError::MetadataError(
                 "B2 CDN phase unavailable".into(),
             ))),
         };
     }
 
-    if let Err(enqueue_error) =
-        crate::b2_cdn_purge::enqueue(&hash, crate::b2_cdn_purge::Phase::Final)
-    {
+    if let Err(enqueue_error) = enqueue_final() {
         if !unchanged {
             let fallback = Record {
                 physical: outcome,
@@ -545,13 +660,9 @@ pub(crate) fn record_physical_with_final_intent(
                 updated_at: now(),
                 ..observed.record
             };
-            let _ = store
-                .build_insert()
-                .mode(InsertMode::Overwrite)
-                .if_generation_match(observed.generation)
-                .execute(&key, encode(&fallback));
+            let _ = write(&fallback, Some(observed.generation));
         }
-        return Err(intent(enqueue_error));
+        return Err(intent_err(enqueue_error));
     }
 
     let updated = Record {
@@ -561,12 +672,7 @@ pub(crate) fn record_physical_with_final_intent(
         updated_at: now(),
         ..observed.record
     };
-    match store
-        .build_insert()
-        .mode(InsertMode::Overwrite)
-        .if_generation_match(observed.generation)
-        .execute(&key, encode(&updated))
-    {
+    match write(&updated, Some(observed.generation)) {
         Ok(()) => Ok(true),
         Err(KVStoreError::ItemPreconditionFailed) => {
             // The committed intent stays outstanding until a later attempt
@@ -577,7 +683,7 @@ pub(crate) fn record_physical_with_final_intent(
             );
             Ok(false)
         }
-        Err(_) => Err(record(BlossomError::MetadataError(
+        Err(_) => Err(record_err(BlossomError::MetadataError(
             "B2 CDN phase unavailable".into(),
         ))),
     }
@@ -1614,6 +1720,86 @@ mod tests {
                 let _ = store.build_delete().execute(key);
             }
             reset_all();
+        }
+
+        #[test]
+        fn begin_erase_reports_propagating_when_edge_misses_after_add_conflict() {
+            let mut reads = 0usize;
+            let outcome = begin_erase_with_io(
+                || {
+                    reads += 1;
+                    Ok(None)
+                },
+                |_| Err(KVStoreError::ItemPreconditionFailed),
+                || Ok("a".repeat(32)),
+            )
+            .unwrap();
+            assert_eq!(outcome, BeginErase::Propagating);
+            assert_eq!(reads, 2);
+        }
+
+        #[test]
+        fn freshly_created_phase_enqueues_final_intent_even_when_edge_lookup_misses() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let mut enqueued = 0usize;
+            let mut written: Option<(Record, Option<u64>)> = None;
+
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                true,
+                || Ok(None),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |record, generation| {
+                    written = Some((record.clone(), generation));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert!(queued);
+            assert_eq!(enqueued, 1);
+            let (record, generation) = written.expect("must write Absent + final_queued");
+            assert_eq!(generation, None);
+            assert_eq!(record.epoch, epoch);
+            assert_eq!(record.physical, Physical::Absent);
+            assert!(record.final_queued);
+            assert!(!record.final_acked);
+            assert!(!record.complete);
+        }
+
+        #[test]
+        fn non_fresh_phase_does_not_overwrite_when_edge_lookup_misses() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let mut enqueued = 0usize;
+            let mut writes = 0usize;
+
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                false,
+                || Ok(None),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    writes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert!(!queued);
+            assert_eq!(enqueued, 0);
+            assert_eq!(writes, 0);
         }
     }
 }

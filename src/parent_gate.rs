@@ -125,22 +125,73 @@ fn insert(store: &KVStore, hash: &str, gate: &Gate, expected: Option<u64>) -> Re
     })
 }
 
-/// Existing erasure callers must understand released before any emitter is enabled.
-pub(crate) fn claim_erasure(store: &KVStore, hash: &str) -> Result<()> {
-    if !hex(hash, 64) {
-        return Err(unavailable());
-    }
-    match lookup(store, hash)? {
-        None => insert(store, hash, &Gate::Erasing {}, None),
+/// Outcome of claiming the parent gate for erasure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErasureClaim {
+    /// Gate is durably in `Gate::Erasing`.
+    Claimed,
+    /// `InsertMode::Add` hit `ItemPreconditionFailed` while edge KV still
+    /// returns `ItemNotFound`: a gate record exists at KV origin but has not
+    /// yet propagated to this POP. Callers must hold erasure as pending rather
+    /// than erasing or failing the sweep on propagation lag.
+    Propagating,
+}
+
+fn claim_erasure_with_io(
+    mut read: impl FnMut() -> Result<Option<Observed>>,
+    mut write: impl FnMut(&Gate, Option<u64>) -> Result<()>,
+) -> Result<ErasureClaim> {
+    match read()? {
+        None => match write(&Gate::Erasing {}, None) {
+            Ok(()) => Ok(ErasureClaim::Claimed),
+            Err(BlossomError::StorageError(_)) => match read()? {
+                None => Ok(ErasureClaim::Propagating),
+                Some(Observed {
+                    gate: Gate::Erasing {},
+                    ..
+                }) => Ok(ErasureClaim::Claimed),
+                Some(Observed {
+                    gate: Gate::Released { .. },
+                    generation: g,
+                }) => {
+                    write(&Gate::Erasing {}, generation(&g))?;
+                    Ok(ErasureClaim::Claimed)
+                }
+                Some(_) => Err(stale()),
+            },
+            Err(error) => Err(error),
+        },
         Some(Observed {
             gate: Gate::Erasing {},
             ..
-        }) => Ok(()),
+        }) => Ok(ErasureClaim::Claimed),
         Some(Observed {
             gate: Gate::Released { .. },
             generation: g,
-        }) => insert(store, hash, &Gate::Erasing {}, generation(&g)),
+        }) => {
+            write(&Gate::Erasing {}, generation(&g))?;
+            Ok(ErasureClaim::Claimed)
+        }
         Some(_) => Err(stale()),
+    }
+}
+
+/// Existing erasure callers must understand released before any emitter is enabled.
+pub(crate) fn claim_erasure_state(store: &KVStore, hash: &str) -> Result<ErasureClaim> {
+    if !hex(hash, 64) {
+        return Err(unavailable());
+    }
+    claim_erasure_with_io(
+        || lookup(store, hash),
+        |gate, expected| insert(store, hash, gate, expected),
+    )
+}
+
+/// Existing erasure callers must understand released before any emitter is enabled.
+pub(crate) fn claim_erasure(store: &KVStore, hash: &str) -> Result<()> {
+    match claim_erasure_state(store, hash)? {
+        ErasureClaim::Claimed => Ok(()),
+        ErasureClaim::Propagating => Err(stale()),
     }
 }
 
@@ -2485,5 +2536,46 @@ mod tests {
         );
         let store = crate::metadata::open_store().unwrap();
         assert!(lookup(&store, &"c3".repeat(32)).unwrap().is_none());
+    }
+
+    #[test]
+    fn claim_erasure_reports_propagating_on_stale_edge_add_conflict_without_erasing() {
+        let mut reads = 0usize;
+        let outcome = claim_erasure_with_io(
+            || {
+                reads += 1;
+                Ok(None)
+            },
+            |_, expected| {
+                assert_eq!(expected, None);
+                Err(stale())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ErasureClaim::Propagating);
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn claim_erasure_still_rejects_visible_copying_gate_after_add_conflict() {
+        let mut reads = 0usize;
+        let err = claim_erasure_with_io(
+            || {
+                reads += 1;
+                if reads == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(Observed {
+                        gate: Gate::Copying {
+                            attempt_id: A.into(),
+                        },
+                        generation: "7".into(),
+                    }))
+                }
+            },
+            |_, _| Err(stale()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BlossomError::StorageError(_)));
     }
 }

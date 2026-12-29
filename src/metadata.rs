@@ -3391,10 +3391,9 @@ pub(crate) fn get_vanish_blobs(pubkey: &str) -> Result<Vec<String>> {
     merged_user_blobs(pubkey, true)
 }
 
-/// Pending purges rotate behind untouched blobs, and the outer CDN purge drain
-/// acknowledges intents in KV key order rather than FIFO. Scan backwards from
-/// the tail in pipelined KV chunks so already-acknowledged erasures — including
-/// backlogs buried behind newer un-acked retries on large-uploader accounts —
+/// Pending purges rotate behind untouched blobs. Scan backwards from the tail
+/// in pipelined KV chunks so already-acknowledged erasures — including entries
+/// pushed more than 7 positions behind the tail on large-uploader accounts —
 /// are promoted in batches up to one call's KV-only finalization cap instead of
 /// waiting for a full pass over the account list. Leave the newest retry
 /// (`hashes[len - 1]`) alone so a failed finalization cannot immediately put
@@ -8031,6 +8030,11 @@ pub fn delete_audio_source_refs(audio_hash: &str) -> Result<()> {
 /// must keep erasure pending until it is drained. Erasing remains permanent.
 pub(crate) fn claim_b2_erasure(hash: &str) -> Result<()> {
     crate::parent_gate::claim_erasure(&open_store()?, &hash.to_lowercase())
+}
+
+/// Propagation-aware variant of [`claim_b2_erasure`] for phased vanish waves.
+pub(crate) fn claim_b2_erasure_state(hash: &str) -> Result<crate::parent_gate::ErasureClaim> {
+    crate::parent_gate::claim_erasure_state(&open_store()?, &hash.to_lowercase())
 }
 
 #[cfg(test)]

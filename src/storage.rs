@@ -4138,6 +4138,40 @@ pub(crate) fn vanish_physical_secret_budget_for(
     }
 }
 
+/// Outcome of opening a phased vanish attempt for one hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BeginVanishPhase {
+    /// Phased CDN invalidation is inactive for this hash.
+    Inactive,
+    /// A durable phase record is open for this attempt.
+    Opened { epoch: String, newly_created: bool },
+    /// A parent-gate or phase record already exists at KV origin but has not
+    /// yet propagated to edge KV. Hold the hash as pending without erasing or
+    /// raising a hard error.
+    Propagating,
+}
+
+/// Propagation-aware [`begin_vanish_phase`] for phased vanish waves.
+pub(crate) fn begin_vanish_phase_state(hash: &str) -> Result<BeginVanishPhase> {
+    if !phase_or_cdn_invalidation_active(hash) {
+        return Ok(BeginVanishPhase::Inactive);
+    }
+    if crate::metadata::claim_b2_erasure_state(hash)? == crate::parent_gate::ErasureClaim::Propagating
+    {
+        return Ok(BeginVanishPhase::Propagating);
+    }
+    match crate::b2_cdn_phase::begin_erase_state(hash)? {
+        crate::b2_cdn_phase::BeginErase::Opened {
+            epoch,
+            newly_created,
+        } => Ok(BeginVanishPhase::Opened {
+            epoch,
+            newly_created,
+        }),
+        crate::b2_cdn_phase::BeginErase::Propagating => Ok(BeginVanishPhase::Propagating),
+    }
+}
+
 /// Persist the deny/erasing gate and open a phased physical attempt for a hash
 /// the caller is about to erase. Must run before the physical wave so a warm
 /// outer entry is invalidated even if the wave is interrupted.
@@ -4198,12 +4232,30 @@ pub(crate) fn finish_vanish_phase_by_stage(
     failed: &HashSet<String>,
     remaining: &HashSet<String>,
 ) -> std::result::Result<bool, (VanishFinishStage, BlossomError)> {
+    finish_vanish_phase_for_attempt_by_stage(hash, epoch, false, failed, remaining)
+}
+
+/// [`finish_vanish_phase_by_stage`], carrying whether `begin_vanish_phase_state`
+/// just created `epoch` in this request so an immediate edge KV miss does not
+/// drop the physical outcome and final purge intent.
+pub(crate) fn finish_vanish_phase_for_attempt_by_stage(
+    hash: &str,
+    epoch: &str,
+    newly_created: bool,
+    failed: &HashSet<String>,
+    remaining: &HashSet<String>,
+) -> std::result::Result<bool, (VanishFinishStage, BlossomError)> {
     if !phase_or_cdn_invalidation_active(hash) {
         return Ok(false);
     }
     let replica_satisfied = b2_replica_enabled() || !b2_replica_required_for_cdn();
     let outcome = vanish_physical_outcome(hash, failed, remaining, replica_satisfied);
-    crate::b2_cdn_phase::record_physical_with_final_intent(hash, epoch, outcome)
+    crate::b2_cdn_phase::record_physical_with_final_intent_for_attempt(
+        hash,
+        epoch,
+        outcome,
+        newly_created,
+    )
 }
 
 /// Whether erasure for this hash may be reported complete: bytes proven absent
