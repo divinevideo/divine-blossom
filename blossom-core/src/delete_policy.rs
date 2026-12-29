@@ -75,6 +75,79 @@ pub fn parse_restore_status(status: Option<&str>) -> Result<BlobStatus> {
     }
 }
 
+/// Parses an optional `expected_status` precondition list on moderation writes.
+///
+/// Omitting the field or passing `null` returns `Ok(None)` (unconditional write).
+/// Passing a JSON array validates every entry against canonical `BlobStatus` API names
+/// (case-insensitive) and rejects empty arrays or non-array values with 400 Bad Request.
+pub fn parse_expected_statuses(raw: Option<&serde_json::Value>) -> Result<Option<Vec<BlobStatus>>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(items) = value.as_array() else {
+        return Err(BlossomError::BadRequest(
+            "expected_status must be an array of status strings".into(),
+        ));
+    };
+    if items.is_empty() {
+        return Err(BlossomError::BadRequest(
+            "expected_status must be a non-empty array of status strings".into(),
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return Err(BlossomError::BadRequest(
+                "expected_status entries must be strings".into(),
+            ));
+        };
+        let status = match s.trim().to_ascii_lowercase().as_str() {
+            "active" => BlobStatus::Active,
+            "restricted" => BlobStatus::Restricted,
+            "pending" => BlobStatus::Pending,
+            "banned" => BlobStatus::Banned,
+            "deleted" => BlobStatus::Deleted,
+            "age_restricted" => BlobStatus::AgeRestricted,
+            other => {
+                return Err(BlossomError::BadRequest(format!(
+                    "Unknown expected_status value: {other}"
+                )));
+            }
+        };
+        if !parsed.contains(&status) {
+            parsed.push(status);
+        }
+    }
+
+    Ok(Some(parsed))
+}
+
+/// Builds the 409 Conflict JSON body returned when a conditional moderation write
+/// finds a blob whose uncached current status is not in `expected_status`.
+pub fn build_status_conflict_response(
+    sha256: &str,
+    current_status: BlobStatus,
+    expected_status: &[BlobStatus],
+) -> serde_json::Value {
+    let expected_names: Vec<&'static str> =
+        expected_status.iter().map(|s| s.as_api_str()).collect();
+    serde_json::json!({
+        "success": false,
+        "sha256": sha256,
+        "code": "status_mismatch",
+        "current_status": current_status.as_api_str(),
+        "expected_status": expected_names,
+        "error": format!(
+            "Blob status is '{}', which is not in expected_status",
+            current_status.as_api_str()
+        ),
+    })
+}
+
 /// Outcome of a successful creator-initiated delete.
 #[derive(Debug, Clone)]
 pub struct CreatorDeleteOutcome {
@@ -1451,5 +1524,76 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn parse_expected_statuses_treats_none_and_null_as_unconditional() {
+        assert_eq!(parse_expected_statuses(None).unwrap(), None);
+        assert_eq!(
+            parse_expected_statuses(Some(&serde_json::Value::Null)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_expected_statuses_accepts_all_canonical_statuses_and_deduplicates() {
+        let raw = serde_json::json!([
+            "active",
+            "PENDING",
+            "restricted",
+            "age_restricted",
+            "banned",
+            "deleted",
+            "active"
+        ]);
+        let parsed = parse_expected_statuses(Some(&raw))
+            .unwrap()
+            .expect("expected Some");
+        assert_eq!(
+            parsed,
+            vec![
+                BlobStatus::Active,
+                BlobStatus::Pending,
+                BlobStatus::Restricted,
+                BlobStatus::AgeRestricted,
+                BlobStatus::Banned,
+                BlobStatus::Deleted,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_expected_statuses_rejects_empty_non_array_and_unknown_entries() {
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!("active"),
+            serde_json::json!(123),
+            serde_json::json!(["active", 42]),
+            serde_json::json!(["active", "not_a_status"]),
+        ] {
+            assert!(
+                matches!(
+                    parse_expected_statuses(Some(&bad)),
+                    Err(BlossomError::BadRequest(_))
+                ),
+                "expected BadRequest for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_status_conflict_response_names_current_and_expected_statuses() {
+        let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let body = build_status_conflict_response(
+            hash,
+            BlobStatus::Banned,
+            &[BlobStatus::Active, BlobStatus::Pending],
+        );
+        assert_eq!(body["success"], false);
+        assert_eq!(body["sha256"], hash);
+        assert_eq!(body["code"], "status_mismatch");
+        assert_eq!(body["current_status"], "banned");
+        assert_eq!(body["expected_status"], serde_json::json!(["active", "pending"]));
+        assert!(body["error"].as_str().unwrap().contains("banned"));
     }
 }

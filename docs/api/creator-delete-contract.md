@@ -112,6 +112,8 @@ Moderation-service can safely retry on 5xx:
 
 Callers should treat partial failure as non-terminal and retry with the same request body.
 
+If the caller supplies `expected_status`, note that a phased physical `DELETE` can take multiple attempts and transitions the blob to `deleted` on the first attempt. A retry that still passes `expected_status: ["active"]` will receive `409 Conflict` with `"code": "status_mismatch"` instead of completing erasure; callers using `expected_status` should distinguish `status_mismatch` (terminal precondition refusal) from a retry-required `409` (no `status_mismatch` code) and include `"deleted"` in `expected_status` (or omit `expected_status`) on subsequent retry attempts.
+
 ### Response variance across retries
 
 Retry responses are not byte-equivalent to the original request's response — they describe the current operation, not the aggregate history:
