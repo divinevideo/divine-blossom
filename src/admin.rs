@@ -183,8 +183,12 @@ fn get_session_cookie(req: &Request) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_bearer_token, get_session_cookie, set_admin_blob_response_headers};
+    use super::{
+        collect_user_blob_metadata, extract_bearer_token, get_session_cookie,
+        set_admin_blob_response_headers,
+    };
     use crate::blossom::{BlobMetadata, BlobStatus};
+    use crate::error::BlossomError;
     use fastly::http::header;
     use fastly::http::StatusCode;
     use fastly::{Request, Response};
@@ -297,6 +301,61 @@ mod tests {
             resp.get_header_str("X-Moderation-Status"),
             Some("AgeRestricted")
         );
+    }
+
+    fn sample_metadata(sha256: &str) -> BlobMetadata {
+        serde_json::from_value(serde_json::json!({
+            "sha256": sha256,
+            "size": 123,
+            "type": "video/mp4",
+            "uploaded": "2026-12-29T00:00:00Z",
+            "owner": "a".repeat(64),
+            "status": "active"
+        }))
+        .expect("valid sample BlobMetadata JSON")
+    }
+
+    #[test]
+    fn collect_user_blob_metadata_returns_present_rows_and_skips_missing() {
+        let hashes = vec!["h1".to_string(), "missing".to_string(), "h2".to_string()];
+        let blobs = collect_user_blob_metadata(&hashes, |hash| match hash {
+            "h1" => Ok(Some(sample_metadata("h1"))),
+            "missing" => Ok(None),
+            "h2" => Ok(Some(sample_metadata("h2"))),
+            other => panic!("unexpected hash {other}"),
+        })
+        .expect("missing metadata should not fail collection");
+
+        let collected: Vec<&str> = blobs.iter().map(|b| b.sha256.as_str()).collect();
+        assert_eq!(collected, vec!["h1", "h2"]);
+    }
+
+    #[test]
+    fn collect_user_blob_metadata_propagates_kv_lookup_error_as_5xx() {
+        let hashes = vec!["h1".to_string(), "h2".to_string(), "h3".to_string()];
+        let err = collect_user_blob_metadata(&hashes, |hash| match hash {
+            "h1" => Ok(Some(sample_metadata("h1"))),
+            "h2" => Err(BlossomError::MetadataError("transient kv failure".into())),
+            other => panic!("should stop after error, got {other}"),
+        })
+        .expect_err("transient KV lookup error must not be swallowed");
+
+        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.message().contains("transient kv failure"));
+    }
+
+    #[test]
+    fn collect_user_blob_metadata_preserves_service_unavailable_503() {
+        let hashes = vec!["h1".to_string()];
+        let err = collect_user_blob_metadata(&hashes, |_| {
+            Err(BlossomError::ServiceUnavailable {
+                message: "kv rate limited".into(),
+                retry_after: Some("2".into()),
+            })
+        })
+        .expect_err("503 KV error must propagate");
+
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
 
@@ -860,16 +919,27 @@ pub fn handle_admin_user_blobs(req: Request, pubkey: &str) -> Result<Response> {
     validate_admin_auth(&req)?;
 
     let hashes = get_user_blobs(pubkey)?;
+    let blobs = collect_user_blob_metadata(&hashes, get_blob_metadata)?;
 
-    // Fetch metadata for each blob
-    let mut blobs: Vec<BlobMetadata> = Vec::new();
-    for hash in &hashes {
-        if let Ok(Some(metadata)) = get_blob_metadata(hash) {
+    json_response(StatusCode::OK, &blobs)
+}
+
+fn collect_user_blob_metadata<F>(
+    hashes: &[String],
+    mut fetch_metadata: F,
+) -> Result<Vec<BlobMetadata>>
+where
+    F: FnMut(&str) -> Result<Option<BlobMetadata>>,
+{
+    let mut blobs = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        // Propagate transient KV/storage lookup errors (5xx) rather than
+        // returning a silently incomplete 200 list to bulk-action callers.
+        if let Some(metadata) = fetch_metadata(hash)? {
             blobs.push(metadata);
         }
     }
-
-    json_response(StatusCode::OK, &blobs)
+    Ok(blobs)
 }
 
 /// GET /admin/api/blob/{hash} - Single blob detail
