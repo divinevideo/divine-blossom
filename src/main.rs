@@ -48,11 +48,12 @@ use crate::blossom::{
 };
 use crate::delete_policy::{
     apply_vanish_shared_updates_with_ops, build_creator_delete_response,
-    build_status_conflict_response, finalize_erased_vanish_wave_with_ops, handle_creator_delete,
-    map_webhook_moderate_action, parse_expected_statuses, plan_user_delete,
-    prepare_vanish_blob_with_ops, soft_delete_blob, validate_sha256_format,
-    DefaultVanishSharedKeyOps, DefaultVanishWaveOps, DeletePlan, PrefetchedVanishOps,
-    PreparedVanishBlob, PreparedVanishBlobOrOutcome, VanishBlobOutcome, VanishSharedUpdates,
+    build_status_conflict_response, finalize_erased_vanish_wave_with_ops,
+    handle_creator_delete_conditional, map_webhook_moderate_action, parse_expected_statuses,
+    plan_user_delete, prepare_vanish_blob_with_ops, soft_delete_blob, validate_sha256_format,
+    ConditionalCreatorDeleteOutcome, DefaultVanishSharedKeyOps, DefaultVanishWaveOps, DeletePlan,
+    PrefetchedVanishOps, PreparedVanishBlob, PreparedVanishBlobOrOutcome, VanishBlobOutcome,
+    VanishSharedUpdates,
 };
 use crate::error::{BlossomError, Result};
 use crate::media_auth_log::format_media_auth_log;
@@ -10926,15 +10927,33 @@ fn handle_admin_moderate(mut req: Request) -> Result<Response> {
             Some(reason),
         );
 
-        let outcome =
-            handle_creator_delete(sha256, &metadata, reason, physical_delete_enabled, &req_id)
-                .map_err(|e| {
-                    eprintln!(
-                        "[req={}] [CREATOR-DELETE] handle_creator_delete failed for {}: {}",
-                        req_id, sha256, e
-                    );
-                    e
-                })?;
+        let outcome = match handle_creator_delete_conditional(
+            sha256,
+            &metadata,
+            reason,
+            physical_delete_enabled,
+            &req_id,
+            expected_statuses.as_deref(),
+        )
+        .map_err(|e| {
+            eprintln!(
+                "[req={}] [CREATOR-DELETE] handle_creator_delete failed for {}: {}",
+                req_id, sha256, e
+            );
+            e
+        })? {
+            ConditionalCreatorDeleteOutcome::Deleted(outcome) => outcome,
+            ConditionalCreatorDeleteOutcome::Conflict { current_status } => {
+                let response = build_status_conflict_response(
+                    sha256,
+                    current_status,
+                    expected_statuses.as_deref().unwrap_or(&[]),
+                );
+                let mut resp = json_response(StatusCode::CONFLICT, &response);
+                add_cors_headers(&mut resp);
+                return Ok(resp);
+            }
+        };
 
         write_audit_log(
             sha256,

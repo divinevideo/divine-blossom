@@ -3,15 +3,17 @@
 
 use crate::blossom::{BlobMetadata, BlobStatus, GlobalStats, RecentIndex};
 use crate::delete_policy::{
-    build_creator_delete_response, build_status_conflict_response, handle_creator_delete,
-    map_admin_api_action, parse_expected_statuses, parse_restore_status, restore_soft_deleted_blob,
-    validate_sha256_format,
+    build_creator_delete_response, build_status_conflict_response,
+    handle_creator_delete_conditional, map_admin_api_action, parse_expected_statuses,
+    parse_restore_status, restore_soft_deleted_blob, restore_soft_deleted_blob_conditional,
+    validate_sha256_format, ConditionalCreatorDeleteOutcome,
 };
 use crate::error::{BlossomError, Result};
 use crate::metadata::{
     get_blob_metadata, get_blob_metadata_uncached, get_global_stats, get_quarantine_holds,
     get_recent_index, get_user_blobs, get_user_index, replace_global_stats, replace_recent_index,
-    update_blob_status, update_quarantine_holds, update_stats_on_status_change,
+    update_blob_status, update_blob_status_conditional, update_quarantine_holds,
+    update_stats_on_status_change, ConditionalStatusUpdate,
 };
 use crate::storage::{download_blob_with_fallback, write_audit_log};
 use blossom_core::quarantine::{validate_hold_id, validate_hold_version, QuarantineAction};
@@ -186,7 +188,7 @@ fn get_session_cookie(req: &Request) -> Option<String> {
 mod tests {
     use super::{
         collect_user_blob_metadata, extract_bearer_token, get_session_cookie,
-        set_admin_blob_response_headers,
+        set_admin_blob_response_headers, ConditionalStatusUpdate,
     };
     use crate::blossom::{BlobMetadata, BlobStatus};
     use crate::error::BlossomError;
@@ -360,95 +362,136 @@ mod tests {
     }
 
     #[test]
-    fn conditional_status_update_refuses_mismatch_and_applies_match_against_uncached_kv() {
+    fn conditional_status_update_refuses_mismatch_and_applies_match_via_cas() {
         let hash = "f".repeat(64);
-        let mut stored = sample_metadata(&hash);
-        stored.status = BlobStatus::Banned;
-        let mut writes = 0usize;
+        let mut initial = sample_metadata(&hash);
+        initial.status = BlobStatus::Banned;
+        let state = std::cell::RefCell::new((initial, 1u64));
+        let writes = std::cell::Cell::new(0usize);
+
+        let lookup_state = || {
+            let (ref stored, generation) = *state.borrow();
+            Ok(Some((
+                serde_json::to_string(&Some(stored)).unwrap(),
+                generation,
+            )))
+        };
+        let write_state = |body: String, expected_gen: Option<u64>, _| {
+            let mut guard = state.borrow_mut();
+            assert_eq!(expected_gen, Some(guard.1));
+            writes.set(writes.get() + 1);
+            guard.0 = serde_json::from_str::<Option<BlobMetadata>>(&body)
+                .unwrap()
+                .unwrap();
+            guard.1 += 1;
+            Ok(true)
+        };
 
         // Caller expects active/pending: must conflict without writing.
-        let snapshot = stored.clone();
-        let outcome = crate::metadata::update_blob_status_conditional_with(
-            &hash,
+        let outcome = crate::metadata::update_blob_status_conditional_with_io(
             BlobStatus::AgeRestricted,
             Some(&[BlobStatus::Active, BlobStatus::Pending]),
-            |_| Ok(Some(snapshot.clone())),
-            |updated| {
-                writes += 1;
-                stored = updated.clone();
-                Ok(())
-            },
+            &mut || lookup_state(),
+            &mut |body, expected_gen, ttl| write_state(body, expected_gen, ttl),
         )
+        .expect("CAS loop should succeed")
         .expect("conditional update should return Conflict outcome");
         assert_eq!(
             outcome,
-            crate::metadata::ConditionalStatusUpdate::Conflict {
+            ConditionalStatusUpdate::Conflict {
                 current_status: BlobStatus::Banned,
             }
         );
-        assert_eq!(writes, 0);
-        assert_eq!(stored.status, BlobStatus::Banned);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(state.borrow().0.status, BlobStatus::Banned);
 
         // Matching expected_status applies the transition.
-        let snapshot = stored.clone();
-        let outcome = crate::metadata::update_blob_status_conditional_with(
-            &hash,
+        let outcome = crate::metadata::update_blob_status_conditional_with_io(
             BlobStatus::AgeRestricted,
             Some(&[BlobStatus::Banned]),
-            |_| Ok(Some(snapshot.clone())),
-            |updated| {
-                writes += 1;
-                stored = updated.clone();
-                Ok(())
-            },
+            &mut || lookup_state(),
+            &mut |body, expected_gen, ttl| write_state(body, expected_gen, ttl),
         )
+        .expect("CAS loop should succeed")
         .expect("matching conditional update should succeed");
         assert_eq!(
             outcome,
-            crate::metadata::ConditionalStatusUpdate::Updated {
+            ConditionalStatusUpdate::Updated {
                 old_status: BlobStatus::Banned,
             }
         );
-        assert_eq!(writes, 1);
-        assert_eq!(stored.status, BlobStatus::AgeRestricted);
+        assert_eq!(writes.get(), 1);
+        assert_eq!(state.borrow().0.status, BlobStatus::AgeRestricted);
 
         // Omitting expected_status keeps unconditional behavior.
-        let snapshot = stored.clone();
-        let outcome = crate::metadata::update_blob_status_conditional_with(
-            &hash,
+        let outcome = crate::metadata::update_blob_status_conditional_with_io(
             BlobStatus::Active,
             None,
-            |_| Ok(Some(snapshot.clone())),
-            |updated| {
-                writes += 1;
-                stored = updated.clone();
-                Ok(())
-            },
+            &mut || lookup_state(),
+            &mut |body, expected_gen, ttl| write_state(body, expected_gen, ttl),
         )
+        .expect("CAS loop should succeed")
         .expect("unconditional update should succeed");
         assert_eq!(
             outcome,
-            crate::metadata::ConditionalStatusUpdate::Updated {
+            ConditionalStatusUpdate::Updated {
                 old_status: BlobStatus::AgeRestricted,
             }
         );
-        assert_eq!(writes, 2);
-        assert_eq!(stored.status, BlobStatus::Active);
+        assert_eq!(writes.get(), 2);
+        assert_eq!(state.borrow().0.status, BlobStatus::Active);
 
-        // Missing blob returns NotFound without writing.
-        let err = crate::metadata::update_blob_status_conditional_with(
-            &hash,
-            BlobStatus::Banned,
-            Some(&[BlobStatus::Active]),
-            |_| Ok(None),
-            |_| {
-                writes += 1;
-                Ok(())
+        // Concurrent moderation race: first lookup sees Active (matches), write
+        // loses CAS because another writer committed Banned, retry sees Banned
+        // and refuses with Conflict without overwriting Banned.
+        let attempt = std::cell::Cell::new(0usize);
+        let race_writes = std::cell::Cell::new(0usize);
+        let outcome = crate::metadata::update_blob_status_conditional_with_io(
+            BlobStatus::AgeRestricted,
+            Some(&[BlobStatus::Active, BlobStatus::Pending]),
+            &mut || {
+                attempt.set(attempt.get() + 1);
+                lookup_state()
+            },
+            &mut |_body, expected_gen, _| {
+                let mut guard = state.borrow_mut();
+                assert_eq!(expected_gen, Some(guard.1));
+                race_writes.set(race_writes.get() + 1);
+                // Simulate concurrent BAN winning before our write landed.
+                guard.0.status = BlobStatus::Banned;
+                guard.1 += 1;
+                Ok(false)
             },
         )
-        .expect_err("missing blob must return NotFound");
-        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
-        assert_eq!(writes, 2);
+        .expect("CAS loop should succeed")
+        .expect("raced conditional update should return Conflict");
+        assert_eq!(attempt.get(), 2);
+        assert_eq!(race_writes.get(), 1);
+        assert_eq!(
+            outcome,
+            ConditionalStatusUpdate::Conflict {
+                current_status: BlobStatus::Banned,
+            }
+        );
+        assert_eq!(state.borrow().0.status, BlobStatus::Banned);
+
+        // Missing blob and JSON null erasure fence both return NotFound without writing.
+        let current_gen = state.borrow().1;
+        for missing_body in [None, Some(("null".to_string(), current_gen))] {
+            let err = crate::metadata::update_blob_status_conditional_with_io(
+                BlobStatus::Banned,
+                Some(&[BlobStatus::Active]),
+                &mut || Ok(missing_body.clone()),
+                &mut |_, _, _| {
+                    writes.set(writes.get() + 1);
+                    Ok(true)
+                },
+            )
+            .expect("CAS loop should succeed")
+            .expect_err("missing or erased blob must return NotFound");
+            assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(writes.get(), 2);
     }
 }
 
@@ -1203,10 +1246,10 @@ pub fn handle_admin_moderate_action(mut req: Request) -> Result<Response> {
     let expected_statuses = parse_expected_statuses(moderate_req.expected_status.as_ref())?;
 
     // Read uncached metadata so conditional status checks cannot be defeated by
-    // POP-local metadata cache staleness.
+    // POP-local metadata cache staleness, without spending a kv_origin secret slot.
     let metadata = get_blob_metadata_uncached(&moderate_req.sha256)?
         .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
-    let old_status = metadata.status;
+    let mut old_status = metadata.status;
 
     if let Some(ref allowed) = expected_statuses {
         if !allowed.contains(&old_status) {
@@ -1245,12 +1288,13 @@ pub fn handle_admin_moderate_action(mut req: Request) -> Result<Response> {
             Some(reason),
         );
 
-        let outcome = handle_creator_delete(
+        let outcome = match handle_creator_delete_conditional(
             &moderate_req.sha256,
             &metadata,
             reason,
             physical_delete_enabled,
             &req_id,
+            expected_statuses.as_deref(),
         )
         .map_err(|e| {
             eprintln!(
@@ -1258,7 +1302,17 @@ pub fn handle_admin_moderate_action(mut req: Request) -> Result<Response> {
                 req_id, moderate_req.sha256, e
             );
             e
-        })?;
+        })? {
+            ConditionalCreatorDeleteOutcome::Deleted(outcome) => outcome,
+            ConditionalCreatorDeleteOutcome::Conflict { current_status } => {
+                let response = build_status_conflict_response(
+                    &moderate_req.sha256,
+                    current_status,
+                    expected_statuses.as_deref().unwrap_or(&[]),
+                );
+                return json_response(StatusCode::CONFLICT, &response);
+            }
+        };
 
         write_audit_log(
             &moderate_req.sha256,
@@ -1277,10 +1331,47 @@ pub fn handle_admin_moderate_action(mut req: Request) -> Result<Response> {
 
     if old_status != new_status {
         if old_status == BlobStatus::Deleted {
-            restore_soft_deleted_blob(&moderate_req.sha256, &metadata, new_status)?;
+            match restore_soft_deleted_blob_conditional(
+                &moderate_req.sha256,
+                &metadata,
+                new_status,
+                expected_statuses.as_deref(),
+            )? {
+                ConditionalStatusUpdate::Updated {
+                    old_status: actual_old_status,
+                } => {
+                    old_status = actual_old_status;
+                }
+                ConditionalStatusUpdate::Conflict { current_status } => {
+                    let response = build_status_conflict_response(
+                        &moderate_req.sha256,
+                        current_status,
+                        expected_statuses.as_deref().unwrap_or(&[]),
+                    );
+                    return json_response(StatusCode::CONFLICT, &response);
+                }
+            }
         } else {
-            update_blob_status(&moderate_req.sha256, new_status)?;
-            let _ = update_stats_on_status_change(old_status, new_status);
+            match update_blob_status_conditional(
+                &moderate_req.sha256,
+                new_status,
+                expected_statuses.as_deref(),
+            )? {
+                ConditionalStatusUpdate::Updated {
+                    old_status: actual_old_status,
+                } => {
+                    old_status = actual_old_status;
+                    let _ = update_stats_on_status_change(old_status, new_status);
+                }
+                ConditionalStatusUpdate::Conflict { current_status } => {
+                    let response = build_status_conflict_response(
+                        &moderate_req.sha256,
+                        current_status,
+                        expected_statuses.as_deref().unwrap_or(&[]),
+                    );
+                    return json_response(StatusCode::CONFLICT, &response);
+                }
+            }
         }
     }
     // Repeat eviction even when a prior attempt already committed the status

@@ -3745,50 +3745,85 @@ pub fn update_blob_status(hash: &str, status: BlobStatus) -> Result<()> {
     Ok(())
 }
 
-/// Update blob status against an uncached KV read, refusing the write without
-/// modifying metadata or scheduling cache purges if `expected` is provided and
-/// does not contain the blob's current status.
+/// Update blob status against an uncached KV read inside a generation-conditional
+/// CAS loop (`JsonRead::EdgeFirst`), refusing the write without modifying metadata
+/// or scheduling cache purges if `expected` is provided and does not contain the
+/// blob's current status. On a lost CAS write against a stale edge copy, the loop
+/// re-reads from KV origin when configured and re-evaluates `expected`.
 pub fn update_blob_status_conditional(
     hash: &str,
     status: BlobStatus,
     expected: Option<&[BlobStatus]>,
 ) -> Result<ConditionalStatusUpdate> {
-    update_blob_status_conditional_with(
-        hash,
-        status,
-        expected,
-        get_blob_metadata_uncached,
-        |updated| with_policy_purge_intent(hash, || put_blob_metadata(updated)),
-    )
-}
-
-pub(crate) fn update_blob_status_conditional_with<FGet, FPut>(
-    hash: &str,
-    status: BlobStatus,
-    expected: Option<&[BlobStatus]>,
-    mut fetch_uncached: FGet,
-    mut persist: FPut,
-) -> Result<ConditionalStatusUpdate>
-where
-    FGet: FnMut(&str) -> Result<Option<BlobMetadata>>,
-    FPut: FnMut(&BlobMetadata) -> Result<()>,
-{
-    let mut metadata =
-        fetch_uncached(hash)?.ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
-    let old_status = metadata.status;
-
-    if let Some(allowed) = expected {
-        if !allowed.contains(&old_status) {
-            return Ok(ConditionalStatusUpdate::Conflict {
-                current_status: old_status,
-            });
+    if crate::b2_cdn_purge::configured() {
+        let current = get_blob_metadata_uncached(hash)?
+            .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+        if let Some(allowed) = expected {
+            if !allowed.contains(&current.status) {
+                return Ok(ConditionalStatusUpdate::Conflict {
+                    current_status: current.status,
+                });
+            }
         }
     }
 
-    metadata.status = status;
-    persist(&metadata)?;
+    let outcome = with_policy_purge_intent(hash, || {
+        let key = format!("{}{}", BLOB_PREFIX, hash.to_lowercase());
+        with_json_store_io(
+            &key,
+            "blob status update",
+            JsonRead::EdgeFirst,
+            None,
+            None,
+            |lookup, write, _| {
+                update_blob_status_conditional_with_io(status, expected, lookup, write)
+            },
+        )?
+    })?;
 
-    Ok(ConditionalStatusUpdate::Updated { old_status })
+    if matches!(outcome, ConditionalStatusUpdate::Updated { .. }) {
+        invalidate_metadata_cache(hash);
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn update_blob_status_conditional_with_io(
+    status: BlobStatus,
+    expected: Option<&[BlobStatus]>,
+    lookup: &mut JsonLookup<'_>,
+    write: &mut JsonWrite<'_>,
+) -> std::result::Result<Result<ConditionalStatusUpdate>, String> {
+    update_json_conditionally_with_io(
+        8,
+        "blob status update",
+        |current: Option<Option<BlobMetadata>>| {
+            let Some(Some(mut metadata)) = current else {
+                return Ok(ConditionalJsonMutation::Complete(Err(
+                    BlossomError::NotFound("Blob not found".into()),
+                )));
+            };
+            let old_status = metadata.status;
+
+            if let Some(allowed) = expected {
+                if !allowed.contains(&old_status) {
+                    return Ok(ConditionalJsonMutation::Complete(Ok(
+                        ConditionalStatusUpdate::Conflict {
+                            current_status: old_status,
+                        },
+                    )));
+                }
+            }
+
+            metadata.status = status;
+            Ok(ConditionalJsonMutation::Write {
+                value: Some(metadata),
+                result: Ok(ConditionalStatusUpdate::Updated { old_status }),
+                time_to_live: None,
+            })
+        },
+        lookup,
+        write,
+    )
 }
 
 /// Update transcode status for a video blob
