@@ -3391,41 +3391,85 @@ pub(crate) fn get_vanish_blobs(pubkey: &str) -> Result<Vec<String>> {
     merged_user_blobs(pubkey, true)
 }
 
-/// Pending purges rotate behind untouched blobs. Look at one sweep's worth
-/// of recent retries so acknowledged erasures need not wait for a full pass
-/// over a large account. Leave the newest retry alone so a failed finalization
-/// cannot immediately put itself back at the front.
+/// Pending purges rotate behind untouched blobs. Scan backwards from the tail
+/// in pipelined KV chunks so already-acknowledged erasures — including entries
+/// pushed more than 7 positions behind the tail on large-uploader accounts —
+/// are promoted in batches up to one call's KV-only finalization cap instead of
+/// waiting for a full pass over the account list. Leave the newest retry
+/// (`hashes[len - 1]`) alone so a failed finalization cannot immediately put
+/// itself back at the front.
 ///
 /// This is only a scheduling hint. The normal wave still checks ownership,
 /// derived audio, physical absence and the purge acknowledgement.
+const VANISH_RETRY_PROMOTE_LIMIT: usize = crate::VANISH_PHASED_KV_ONLY_WAVES_PER_EXECUTION;
+const VANISH_RETRY_PROBE_CHUNK: usize = 20;
+const VANISH_RETRY_MAX_PROBES: usize = 200;
+
 fn prioritize_vanish_retries(
     hashes: &mut [String],
-    mut ready: impl FnMut(&str) -> bool,
+    mut ready_batch: impl FnMut(&[String]) -> Vec<bool>,
+    mut ready_single: impl FnMut(&str) -> bool,
     audio: impl Fn(&str) -> Result<Option<String>>,
 ) {
-    const RETRY_PROBES: usize = 7;
-    if hashes.len() <= RETRY_PROBES + 1 {
+    if hashes.len() <= 2 {
         return;
     }
     let end = hashes.len() - 1;
-    let start = end - RETRY_PROBES;
-    let mut promoted = 0;
-    for i in start..end {
-        if !ready(&hashes[i]) {
-            continue;
+    let start = end.saturating_sub(VANISH_RETRY_MAX_PROBES);
+    let mut promoted_indices = Vec::with_capacity(VANISH_RETRY_PROMOTE_LIMIT);
+    let mut chunk_end = end;
+    while chunk_end > start && promoted_indices.len() < VANISH_RETRY_PROMOTE_LIMIT {
+        let chunk_start = chunk_end
+            .saturating_sub(VANISH_RETRY_PROBE_CHUNK)
+            .max(start);
+        let ready = ready_batch(&hashes[chunk_start..chunk_end]);
+        for (offset, is_ready) in ready
+            .into_iter()
+            .take(chunk_end - chunk_start)
+            .enumerate()
+        {
+            if !is_ready {
+                continue;
+            }
+            let idx = chunk_start + offset;
+            // Two acknowledged sources with unfinished audio could otherwise
+            // alternate forever, consuming the sole physical wave on every call.
+            match audio(&hashes[idx]) {
+                Ok(None) => {}
+                Ok(Some(hash)) if ready_single(&hash) => {}
+                _ => continue,
+            }
+            promoted_indices.push(idx);
+            if promoted_indices.len() >= VANISH_RETRY_PROMOTE_LIMIT {
+                break;
+            }
         }
-        // Two acknowledged sources with unfinished audio could otherwise
-        // alternate forever, consuming the sole physical wave on every call.
-        match audio(&hashes[i]) {
-            Ok(None) => {}
-            Ok(Some(hash)) if ready(&hash) => {}
-            _ => continue,
-        }
-        hashes[start + promoted..=i].rotate_right(1);
-        promoted += 1;
+        chunk_end = chunk_start;
     }
-    // Shift the untouched prefix only once, regardless of the list size.
-    hashes[..start + promoted].rotate_right(promoted);
+    if promoted_indices.is_empty() {
+        return;
+    }
+    promoted_indices.sort_unstable();
+    let mut is_promoted = vec![false; end];
+    for idx in &promoted_indices {
+        is_promoted[*idx] = true;
+    }
+    let mut promoted = Vec::with_capacity(promoted_indices.len());
+    let mut rest = Vec::with_capacity(end - promoted_indices.len());
+    for (idx, slot) in hashes[..end].iter_mut().enumerate() {
+        let hash = std::mem::take(slot);
+        if is_promoted[idx] {
+            promoted.push(hash);
+        } else {
+            rest.push(hash);
+        }
+    }
+    for (slot, hash) in hashes[..end]
+        .iter_mut()
+        .zip(promoted.into_iter().chain(rest))
+    {
+        *slot = hash;
+    }
 }
 
 fn merged_user_blobs(pubkey: &str, erasing: bool) -> Result<Vec<String>> {
@@ -3458,9 +3502,14 @@ fn merged_user_blobs(pubkey: &str, erasing: bool) -> Result<Vec<String>> {
         } else {
             &mut hashes
         };
-        prioritize_vanish_retries(leading, crate::storage::vanish_complete, |hash| {
-            get_audio_mapping(hash).map(|mapping| mapping.map(|audio| audio.audio_sha256))
-        });
+        prioritize_vanish_retries(
+            leading,
+            crate::storage::vanish_complete_batch,
+            crate::storage::vanish_complete,
+            |hash| {
+                get_audio_mapping(hash).map(|mapping| mapping.map(|audio| audio.audio_sha256))
+            },
+        );
     }
     hashes.extend(extra);
     let mut seen = HashSet::new();
@@ -7981,6 +8030,11 @@ pub fn delete_audio_source_refs(audio_hash: &str) -> Result<()> {
 /// must keep erasure pending until it is drained. Erasing remains permanent.
 pub(crate) fn claim_b2_erasure(hash: &str) -> Result<()> {
     crate::parent_gate::claim_erasure(&open_store()?, &hash.to_lowercase())
+}
+
+/// Propagation-aware variant of [`claim_b2_erasure`] for phased vanish waves.
+pub(crate) fn claim_b2_erasure_state(hash: &str) -> Result<crate::parent_gate::ErasureClaim> {
+    crate::parent_gate::claim_erasure_state(&open_store()?, &hash.to_lowercase())
 }
 
 #[cfg(test)]
@@ -13519,15 +13573,17 @@ mod tests {
         assert_eq!(hashes[0], original[7]);
 
         let mut probes = 0;
+        let is_ready = |hash: &str| hash == retries[0] || hash == retries[3] || hash == retries[6];
         super::prioritize_vanish_retries(
             &mut hashes,
-            |hash| {
-                probes += 1;
-                hash == retries[0] || hash == retries[3] || hash == retries[6]
+            |chunk| {
+                probes += chunk.len();
+                chunk.iter().map(|hash| is_ready(hash)).collect()
             },
+            is_ready,
             |_| Ok(None),
         );
-        assert_eq!(probes, 7);
+        assert_eq!(probes, super::VANISH_RETRY_MAX_PROBES);
         assert_eq!(&hashes[..2], &[retries[0].clone(), retries[3].clone()]);
         let untouched = &original[retries.len()..];
         assert_eq!(&hashes[2..2 + untouched.len()], untouched);
@@ -13537,14 +13593,78 @@ mod tests {
     }
 
     #[test]
+    fn vanish_large_uploader_backlog_promotes_full_batch_beyond_recent_tail_window() {
+        let mut hashes: Vec<_> = (0..700).map(|i| format!("{i:064x}")).collect();
+        let original = hashes.clone();
+        // Simulate 80 blobs rotated to the tail across prior sweeps: the oldest
+        // 35 are already purge-acknowledged while the newest 45 are still
+        // un-acked (completely pushing the acked blobs past the old 7-item tail
+        // window).
+        let retries = &original[..80];
+        let acked: HashSet<String> = retries[..35].iter().cloned().collect();
+        apply_vanish_user_list_update(&mut hashes, &[], retries);
+
+        let mut probes = 0;
+        let mut chunks = 0;
+        super::prioritize_vanish_retries(
+            &mut hashes,
+            |chunk| {
+                chunks += 1;
+                probes += chunk.len();
+                chunk.iter().map(|hash| acked.contains(hash)).collect()
+            },
+            |hash| acked.contains(hash),
+            |_| Ok(None),
+        );
+
+        let cap = super::VANISH_RETRY_PROMOTE_LIMIT;
+        assert_eq!(cap, crate::VANISH_PHASED_KV_ONLY_WAVES_PER_EXECUTION);
+        // Stopped early once a full batch was collected rather than scanning
+        // all 200 entries.
+        assert!(probes < super::VANISH_RETRY_MAX_PROBES);
+        assert!(chunks <= 5);
+        assert!(hashes[..cap].iter().all(|hash| acked.contains(hash)));
+        assert_eq!(hashes.last(), retries.last());
+        hashes.sort();
+        assert_eq!(hashes, original);
+    }
+
+    #[test]
+    fn vanish_promotes_acked_retries_on_small_lists_and_skips_unready_tail_blockers() {
+        let mut hashes: Vec<_> = (0..5).map(|i| format!("{i:064x}")).collect();
+        let original = hashes.clone();
+        // Index 0 is untouched, index 1 is a failing/unready retry, indices 2..=3
+        // are acknowledged, and index 4 is the newest retry (kept at the end).
+        let ready = HashSet::from([original[2].clone(), original[3].clone()]);
+        super::prioritize_vanish_retries(
+            &mut hashes,
+            |chunk| chunk.iter().map(|hash| ready.contains(hash)).collect(),
+            |hash| ready.contains(hash),
+            |_| Ok(None),
+        );
+        assert_eq!(
+            hashes,
+            vec![
+                original[2].clone(),
+                original[3].clone(),
+                original[0].clone(),
+                original[1].clone(),
+                original[4].clone(),
+            ]
+        );
+    }
+
+    #[test]
     fn vanish_unfinished_derived_audio_cannot_displace_untouched_entries() {
         let mut hashes: Vec<_> = (0..20).map(|i| format!("{i:064x}")).collect();
         let original = hashes.clone();
         let audio = "a".repeat(64);
         for _ in 0..2 {
+            let is_ready = |hash: &str| original[17..].iter().any(|item| item == hash);
             super::prioritize_vanish_retries(
                 &mut hashes,
-                |hash| original[17..].iter().any(|item| item == hash),
+                |chunk| chunk.iter().map(|hash| is_ready(hash)).collect(),
+                is_ready,
                 |hash| {
                     if hash == original[17] {
                         Err(super::BlossomError::MetadataError("unavailable".into()))
@@ -13556,9 +13676,11 @@ mod tests {
             assert_eq!(hashes[0], original[0]);
             hashes[18..].rotate_left(1);
         }
+        let is_ready = |hash: &str| hash == original[18] || hash == audio;
         super::prioritize_vanish_retries(
             &mut hashes,
-            |hash| hash == original[18] || hash == audio,
+            |chunk| chunk.iter().map(|hash| is_ready(hash)).collect(),
+            is_ready,
             |_| Ok(Some(audio.clone())),
         );
         assert_eq!(hashes[0], original[18]);
@@ -13569,7 +13691,12 @@ mod tests {
         for size in [0, 1, 2, 7, 8, 9, 100] {
             let mut hashes: Vec<_> = (0..size).map(|i| format!("{i:064x}")).collect();
             let original = hashes.clone();
-            super::prioritize_vanish_retries(&mut hashes, |_| false, |_| unreachable!());
+            super::prioritize_vanish_retries(
+                &mut hashes,
+                |chunk| vec![false; chunk.len()],
+                |_| false,
+                |_| unreachable!(),
+            );
             assert_eq!(hashes, original);
         }
     }

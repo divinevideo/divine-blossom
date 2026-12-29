@@ -463,11 +463,44 @@ pub(crate) fn fail_enqueue_for_test(fail: bool) {
     FAIL_ENQUEUE_FOR_TEST.with(|flag| flag.set(fail));
 }
 
-/// Make [`commit`] on this thread fail until reset, so tests can exercise a
-/// commit failure after `begin_phase` succeeded.
+/// Make a commit or a single committed insert fail on this thread until reset.
 #[cfg(test)]
 pub(crate) fn fail_commit_for_test(fail: bool) {
     FAIL_COMMIT_FOR_TEST.with(|flag| flag.set(fail));
+}
+
+/// A finished physical wave has no outstanding mutation to protect. Commit
+/// its final purge with one Add under a fresh key. Reading a just-created
+/// Prepared key at the edge could miss and strand it permanently. Keep the
+/// two-step protocol for mutations that have not happened yet.
+pub(crate) fn enqueue_final_after_wave(hash: &str) -> Result<()> {
+    let unavailable = || BlossomError::MetadataError("B2 CDN purge intent unavailable".into());
+    #[cfg(test)]
+    if FAIL_ENQUEUE_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(unavailable());
+    }
+    let attempt = attempt_nonce()?;
+    let key = queue_key(hash, &attempt).ok_or_else(unavailable)?;
+    let timestamp = requested_at();
+    let record = Record {
+        attempt,
+        phase: Phase::Final,
+        requested_at: timestamp,
+        committed_at: Some(timestamp),
+        cleared_at: None,
+        attempts: 0,
+        state: RecordState::Committed,
+    };
+    crate::storage::retain_bunny_delivery_zones()?;
+    #[cfg(test)]
+    if FAIL_COMMIT_FOR_TEST.with(std::cell::Cell::get) {
+        return Err(unavailable());
+    }
+    open_store()?
+        .build_insert()
+        .mode(InsertMode::Add)
+        .execute(&key, encode(&record))
+        .map_err(|_| unavailable())
 }
 
 /// Begin and commit an intent in one step for a caller that already persisted

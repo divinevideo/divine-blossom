@@ -1446,6 +1446,123 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
             crate::metadata::get_user_blobs(&owner_d).unwrap(),
             vec![stuck_copying, erasable]
         );
+
+        // 5. Large-uploader backlog: untouched blobs sit at the front while
+        // already-purged blobs sit buried behind >7 un-acked retries at the
+        // tail. `execute_vanish` must promote and batch-finalize up to the
+        // per-call KV-only cap instead of stalling on untouched blobs.
+        let owner_e = "5".repeat(64);
+        let mut untouched_e = Vec::new();
+        for idx in 0..10 {
+            let blob_hash = make_hash("e0", idx);
+            seed_blob(&owner_e, &blob_hash);
+            untouched_e.push(blob_hash);
+        }
+        let ready_count = cap + 3;
+        for idx in 0..ready_count {
+            let blob_hash = make_hash("e1", idx);
+            seed_blob(&owner_e, &blob_hash);
+            mark_complete_ready(&blob_hash);
+        }
+        let unacked_tail = 12usize;
+        for idx in 0..unacked_tail {
+            let blob_hash = make_hash("e2", idx);
+            seed_blob(&owner_e, &blob_hash);
+            let epoch = b2_cdn_phase::begin_erase(&blob_hash).unwrap();
+            b2_cdn_phase::record_physical(&blob_hash, &epoch, b2_cdn_phase::Physical::Absent)
+                .unwrap();
+            b2_cdn_phase::ensure_final_intent(&blob_hash).unwrap();
+        }
+
+        let mut exec_e1 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-large-backlog-1", || {
+            exec_e1 = Some(crate::execute_vanish(&owner_e));
+        });
+        let exec_e1 = exec_e1.unwrap();
+        assert_eq!(exec_e1.fully_deleted, cap as u32);
+        assert_eq!(exec_e1.errors, 0);
+        assert_eq!(
+            exec_e1.pending,
+            (untouched_e.len() + (ready_count - cap) + unacked_tail) as u32
+        );
+        assert!(!exec_e1.vanished());
+        // None of the untouched front blobs ran a physical wave while the
+        // acknowledged backlog was draining.
+        assert!(!b2_cdn_phase::physical_absent(&untouched_e[0]).unwrap());
+
+        let mut exec_e2 = None;
+        crate::request_bindings::metered_scoped("vanish-batch-large-backlog-2", || {
+            exec_e2 = Some(crate::execute_vanish(&owner_e));
+        });
+        let exec_e2 = exec_e2.unwrap();
+        assert_eq!(exec_e2.fully_deleted, (ready_count - cap) as u32);
+        assert_eq!(exec_e2.errors, 0);
+        assert_eq!(exec_e2.pending, (untouched_e.len() + unacked_tail) as u32);
+        assert!(!exec_e2.vanished());
+
+        // 6. Same-request edge-KV lag after InsertMode::Add on BOTH the parent
+        // gate and phase record: a fresh wave must not fail re-claiming the
+        // gate, must still record Physical::Absent + final_queued via
+        // `newly_created`, and a subsequent call seeing a propagating hash at
+        // index 0 must count it pending exactly once and advance to index 1.
+        let owner_f = "6".repeat(64);
+        let lag_fresh_1 = make_hash("f0", 0);
+        let lag_fresh_2 = make_hash("f0", 1);
+        seed_blob(&owner_f, &lag_fresh_1);
+        seed_blob(&owner_f, &lag_fresh_2);
+        // Keep `cdn_invalidation_configured()` off the cold-POP origin lookup
+        // path so fresh waves stay inside the 5-secret B2 budget (matching
+        // production where delivery/Fastly purge config is present locally).
+        store
+            .insert(
+                "bunny-delivery-retained-zones:v1",
+                "media.divine.video,divine-media-cdn.b-cdn.net",
+            )
+            .unwrap();
+
+        b2_cdn_phase::set_miss_edge_lookups_for_test(true);
+        crate::parent_gate::set_miss_gate_lookups_for_test(true);
+        let mut exec_f1 = None;
+        crate::request_bindings::metered_scoped("vanish-edge-lag-fresh-1", || {
+            exec_f1 = Some(crate::execute_vanish(&owner_f));
+        });
+        b2_cdn_phase::set_miss_edge_lookups_for_test(false);
+        crate::parent_gate::set_miss_gate_lookups_for_test(false);
+
+        let exec_f1 = exec_f1.unwrap();
+        assert_eq!(exec_f1.errors, 0);
+        assert_eq!(exec_f1.error_stages.storage_failed, 0);
+        assert_eq!(exec_f1.error_stages.phase_begin, 0);
+        assert_eq!(exec_f1.pending, 2);
+        assert!(b2_cdn_phase::physical_absent(&lag_fresh_1).unwrap());
+        assert!(b2_cdn_phase::final_queued(&lag_fresh_1).unwrap());
+
+        // Simulate stale edge list still returning lag_fresh_1 at index 0 while
+        // edge KV still misses both its gate and phase record: attempt 2 must
+        // hold lag_fresh_1 as Propagating (0 errors, counted pending ONCE) and
+        // advance to erase lag_fresh_2 in the same call.
+        store
+            .insert(
+                &format!("list:{owner_f}"),
+                serde_json::json!([lag_fresh_1, lag_fresh_2]).to_string(),
+            )
+            .unwrap();
+        b2_cdn_phase::set_miss_edge_lookups_for_test(true);
+        crate::parent_gate::set_miss_gate_lookups_for_test(true);
+        let mut exec_f2 = None;
+        crate::request_bindings::metered_scoped("vanish-edge-lag-propagating-2", || {
+            exec_f2 = Some(crate::execute_vanish(&owner_f));
+        });
+        b2_cdn_phase::set_miss_edge_lookups_for_test(false);
+        crate::parent_gate::set_miss_gate_lookups_for_test(false);
+
+        let exec_f2 = exec_f2.unwrap();
+        assert_eq!(exec_f2.errors, 0);
+        assert_eq!(exec_f2.error_stages.phase_begin, 0);
+        assert_eq!(exec_f2.error_stages.storage_failed, 0);
+        assert_eq!(exec_f2.pending, 2);
+        assert!(b2_cdn_phase::physical_absent(&lag_fresh_2).unwrap());
+        assert!(b2_cdn_phase::final_queued(&lag_fresh_2).unwrap());
         return;
     }
 

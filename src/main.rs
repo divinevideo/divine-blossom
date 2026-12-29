@@ -88,7 +88,8 @@ use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
     delete_blob as storage_delete, delivery_probe_sample, dispatch_vanish_timing_log,
     download_blob_read_through, download_blob_with_fallback, download_thumbnail,
-    begin_vanish_phase, erase_vanish_batch, finish_vanish_phase_by_stage, plan_vanish_physical,
+    begin_vanish_phase_state, erase_vanish_batch_with_claimed_gates,
+    finish_vanish_phase_for_attempt_by_stage, plan_vanish_physical, BeginVanishPhase,
     probe_erased_delivery,
     trigger_audio_extraction, vanish_complete, vanish_needs_physical,
     trigger_cloud_run_delete_blob, upload_blob, write_audit_log, write_vanish_audit_log,
@@ -8974,10 +8975,14 @@ fn vanish_blob_disposition(
     remaining_hashes: &HashSet<String>,
     failed_derived_sources: &HashSet<String>,
     deferred_derived_sources: &HashSet<String>,
+    source_or_audio_held: bool,
 ) -> VanishBlobDisposition {
     if failed_hashes.contains(hash) || failed_derived_sources.contains(hash) {
         VanishBlobDisposition::Failed
-    } else if remaining_hashes.contains(hash) || deferred_derived_sources.contains(hash) {
+    } else if source_or_audio_held
+        || remaining_hashes.contains(hash)
+        || deferred_derived_sources.contains(hash)
+    {
         VanishBlobDisposition::Deferred
     } else {
         VanishBlobDisposition::Finalize
@@ -9068,6 +9073,8 @@ struct VanishTimingCounters {
     budget_refused: u32,
     error_stages: VanishErrorStages,
     list_reorder_deferred: u32,
+    phase_propagating: u32,
+    final_intents_queued: u32,
     prepare_ms: u128,
     kv_finalize_ms: u128,
     total_ms: u128,
@@ -9095,6 +9102,8 @@ fn vanish_timing_record(
         "final_intent_errors": counters.error_stages.final_intent,
         "list_update_errors": counters.error_stages.list_update,
         "list_reorder_deferred": counters.list_reorder_deferred,
+        "phase_propagating": counters.phase_propagating,
+        "final_intents_queued": counters.final_intents_queued,
         "other_errors": counters.error_stages.other,
         "prepare_ms": counters.prepare_ms.min(u128::from(u64::MAX)) as u64,
         "cloud_run_cleanup_ms": storage_timings.cloud_run_cleanup_ms,
@@ -9167,6 +9176,8 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
     let mut b2_waves_started = 0usize;
     let mut kv_only_waves_started = 0usize;
     let mut physical_wave_ran = false;
+    let mut phase_propagating = 0u32;
+    let mut final_intents_queued = 0u32;
     // Hashes whose final purge is not yet acknowledged. They must remain
     // pending even when their bytes are already absent, because a warm outer
     // CDN entry can still serve them until the bounded drain purges.
@@ -9240,13 +9251,28 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         // Open a phased attempt for each hash before the physical wave. The
         // epoch binds this wave's outcome and its final acknowledgement.
         let mut wave_epochs: HashMap<String, String> = HashMap::new();
+        let mut wave_created_at = HashMap::new();
         for hash in &erase_hashes {
-            match begin_vanish_phase(hash) {
-                Ok(Some(epoch)) => {
-                    wave_epochs.insert(hash.to_lowercase(), epoch);
+            match begin_vanish_phase_state(hash) {
+                Ok(BeginVanishPhase::Opened {
+                    epoch,
+                    created_at,
+                }) => {
+                    let lower = hash.to_lowercase();
+                    wave_epochs.insert(lower.clone(), epoch);
+                    if let Some(stamp) = created_at {
+                        wave_created_at.insert(lower.clone(), stamp);
+                    }
+                    phase_blocked.insert(lower);
+                }
+                Ok(BeginVanishPhase::Propagating) => {
+                    // Record exists at KV origin but has not propagated to edge
+                    // KV yet. Leave out of `wave_epochs` so `plan_vanish_physical`
+                    // holds it as pending without erasing or failing the sweep.
+                    phase_propagating = phase_propagating.saturating_add(1);
                     phase_blocked.insert(hash.to_lowercase());
                 }
-                Ok(None) => {}
+                Ok(BeginVanishPhase::Inactive) => {}
                 Err(error) => {
                     eprintln!(
                         "[VANISH] pubkey={} hash={} failed to open purge phase: {}",
@@ -9270,14 +9296,12 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             |hash| vanish_needs_physical(hash),
         );
         // Held: no durable epoch or unreadable phase. Never erase without a
-        // record, so this stays pending.
+        // record, so this stays pending (counted once per source blob below).
         for hash in &physical_plan.held {
             eprintln!(
                 "[VANISH] pubkey={} hash={} held: no durable purge phase",
                 pubkey, hash
             );
-            retry_hashes.push(hash.clone());
-            deferred_pending = deferred_pending.saturating_add(1);
             phase_blocked.insert(hash.to_lowercase());
         }
         // Skipped: the phase says the wave already finished (Absent/Complete).
@@ -9311,7 +9335,9 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         } else {
             match crate::storage::vanish_physical_secret_budget() {
                 crate::storage::VanishPhysicalSecretBudget::Ready => {
-                    let result = erase_vanish_batch(&physical_plan.run);
+                    let claimed_gates: HashSet<String> = wave_epochs.keys().cloned().collect();
+                    let result =
+                        erase_vanish_batch_with_claimed_gates(&physical_plan.run, &claimed_gates);
                     (physical_plan.run, result)
                 }
                 crate::storage::VanishPhysicalSecretBudget::DeferForKvOriginRetry => {
@@ -9363,13 +9389,16 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             let Some(epoch) = wave_epochs.get(&lower) else {
                 continue;
             };
-            match finish_vanish_phase_by_stage(
+            let created_at = wave_created_at.get(&lower).copied();
+            match finish_vanish_phase_for_attempt_by_stage(
                 hash,
                 epoch,
+                created_at,
                 &storage_result.failed_hashes,
                 &storage_result.remaining_hashes,
             ) {
                 Ok(true) => {
+                    final_intents_queued = final_intents_queued.saturating_add(1);
                     final_intent_ensured.insert(lower);
                 }
                 Ok(false) => {}
@@ -9464,6 +9493,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
                 VanishRefusalOutcome::AlreadyPending => {
                     retry_hashes.push(blob.hash);
+                    deferred_pending = deferred_pending.saturating_add(1);
                     continue;
                 }
             }
@@ -9473,6 +9503,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 &storage_result.remaining_hashes,
                 &failed_derived_sources,
                 &deferred_derived_sources,
+                source_held,
             ) {
                 VanishBlobDisposition::Failed => {
                     eprintln!(
@@ -9636,6 +9667,8 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             budget_refused: execution.budget_refused,
             error_stages: execution.error_stages,
             list_reorder_deferred: execution.list_reorder_deferred,
+            phase_propagating,
+            final_intents_queued,
             prepare_ms,
             kv_finalize_ms,
             total_ms: started.elapsed().as_millis(),
@@ -12653,8 +12686,7 @@ mod tests {
         assert_eq!(vanish_refusal_outcome(false, false), VanishRefusalOutcome::Proceed);
         assert_eq!(vanish_refusal_outcome(false, true), VanishRefusalOutcome::Proceed);
         assert_eq!(vanish_refusal_outcome(true, false), VanishRefusalOutcome::Refused);
-        // Held and refused: already pending from the held loop, so neither a
-        // second pending nor a refusal, and no fall-through to finalization.
+        // Held and refused counts once as pending, without finalization.
         assert_eq!(
             vanish_refusal_outcome(true, true),
             VanishRefusalOutcome::AlreadyPending
@@ -13164,24 +13196,35 @@ mod tests {
         let failed = HashSet::from([hash.clone()]);
         let remaining = HashSet::from([hash.clone()]);
 
+        // A propagating counterpart must not hide a real erase failure.
+        for (source, audio) in [(&failed, &empty), (&empty, &failed)] {
+            assert_eq!(
+                vanish_blob_disposition(&hash, source, &empty, audio, &empty, true),
+                VanishBlobDisposition::Failed
+            );
+        }
         assert_eq!(
-            vanish_blob_disposition(&hash, &failed, &remaining, &empty, &empty),
-            VanishBlobDisposition::Failed
-        );
-        assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &remaining, &empty, &empty),
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty, true),
             VanishBlobDisposition::Deferred
         );
         assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &empty, &remaining),
-            VanishBlobDisposition::Deferred
-        );
-        assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &remaining, &empty),
+            vanish_blob_disposition(&hash, &failed, &remaining, &empty, &empty, false),
             VanishBlobDisposition::Failed
         );
         assert_eq!(
-            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty),
+            vanish_blob_disposition(&hash, &empty, &remaining, &empty, &empty, false),
+            VanishBlobDisposition::Deferred
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &remaining, false),
+            VanishBlobDisposition::Deferred
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &remaining, &empty, false),
+            VanishBlobDisposition::Failed
+        );
+        assert_eq!(
+            vanish_blob_disposition(&hash, &empty, &empty, &empty, &empty, false),
             VanishBlobDisposition::Finalize
         );
     }
@@ -14336,6 +14379,8 @@ mod tests {
                 other: 6,
             },
             list_reorder_deferred: 7,
+            phase_propagating: 2,
+            final_intents_queued: 1,
             prepare_ms: 12,
             kv_finalize_ms: 34,
             total_ms: 56,
@@ -14375,6 +14420,8 @@ mod tests {
         assert_eq!(record["final_intent_errors"], 4);
         assert_eq!(record["list_update_errors"], 5);
         assert_eq!(record["list_reorder_deferred"], 7);
+        assert_eq!(record["phase_propagating"], 2);
+        assert_eq!(record["final_intents_queued"], 1);
         assert_eq!(record["other_errors"], 6);
     }
 
