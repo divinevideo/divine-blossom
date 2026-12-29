@@ -2293,11 +2293,17 @@ enum B2HashErasure {
     MoreRemaining,
 }
 
-fn erase_b2_hash_versions(authorization: &B2Authorization, hash: &str) -> Result<B2HashErasure> {
+fn erase_b2_hash_versions(
+    authorization: &B2Authorization,
+    hash: &str,
+    gate_already_claimed: bool,
+) -> Result<B2HashErasure> {
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(BlossomError::StorageError("Invalid B2 erasure hash".into()));
     }
-    crate::metadata::claim_b2_erasure(hash)?;
+    if !gate_already_claimed {
+        crate::metadata::claim_b2_erasure(hash)?;
+    }
     // The private parent namespace is deliberately outside the media prefix.
     // The trailing slash isolates adjacent parent names and includes every
     // control object, including retained completion-marker versions.
@@ -2339,7 +2345,10 @@ fn erase_b2_hash_versions(authorization: &B2Authorization, hash: &str) -> Result
 
 /// Returns `(failed, remaining)` hashes. `remaining` hashes made bounded
 /// progress and are counted as pending, not failed.
-fn erase_b2_replica_hashes(hashes: &[String]) -> (HashSet<String>, HashSet<String>) {
+fn erase_b2_replica_hashes(
+    hashes: &[String],
+    claimed_gates: &HashSet<String>,
+) -> (HashSet<String>, HashSet<String>) {
     if !b2_replica_enabled() || hashes.is_empty() {
         return (HashSet::new(), HashSet::new());
     }
@@ -2353,7 +2362,8 @@ fn erase_b2_replica_hashes(hashes: &[String]) -> (HashSet<String>, HashSet<Strin
     let mut failed = HashSet::new();
     let mut remaining = HashSet::new();
     for hash in hashes {
-        match erase_b2_hash_versions(&authorization, hash) {
+        let already_claimed = claimed_gates.contains(&hash.to_ascii_lowercase());
+        match erase_b2_hash_versions(&authorization, hash, already_claimed) {
             Ok(B2HashErasure::Erased) => {}
             Ok(B2HashErasure::MoreRemaining) => {
                 remaining.insert(hash.clone());
@@ -2369,7 +2379,7 @@ fn erase_b2_replica_hashes(hashes: &[String]) -> (HashSet<String>, HashSet<Strin
 
 /// Creator deletion must erase the same B2 version set as account vanish.
 pub(crate) fn erase_b2_creator_replica(hash: &str) -> Result<()> {
-    let (failed, remaining) = erase_b2_replica_hashes(&[hash.to_string()]);
+    let (failed, remaining) = erase_b2_replica_hashes(&[hash.to_string()], &HashSet::new());
     if failed.is_empty() && remaining.is_empty() {
         Ok(())
     } else {
@@ -4406,6 +4416,16 @@ mod vanish_phase_tests {
 
 /// Erase one bounded vanish batch from every enabled origin and CDN service.
 pub(crate) fn erase_vanish_batch(hashes: &[String]) -> VanishStorageResult {
+    erase_vanish_batch_with_claimed_gates(hashes, &HashSet::new())
+}
+
+/// [`erase_vanish_batch`], skipping redundant parent-gate re-claims for hashes
+/// whose permanent `Gate::Erasing` claim was already established earlier in
+/// this same request by `begin_vanish_phase_state`.
+pub(crate) fn erase_vanish_batch_with_claimed_gates(
+    hashes: &[String],
+    claimed_gates: &HashSet<String>,
+) -> VanishStorageResult {
     let mut result = VanishStorageResult::default();
     let mut main_origin_failures = HashSet::new();
     if hashes.is_empty() {
@@ -4526,7 +4546,7 @@ pub(crate) fn erase_vanish_batch(hashes: &[String]) -> VanishStorageResult {
     }
 
     let b2_started = Instant::now();
-    let (b2_failures, b2_remaining) = erase_b2_replica_hashes(hashes);
+    let (b2_failures, b2_remaining) = erase_b2_replica_hashes(hashes, claimed_gates);
     result.timings.b2_replica_ms = elapsed_ms(b2_started);
     result.failed_hashes.extend(b2_failures.iter().cloned());
     main_origin_failures.extend(b2_failures);
@@ -7918,7 +7938,7 @@ mod tests {
                         .get_status(),
                         200
                     );
-                    let result = super::erase_b2_hash_versions(&authorization, &hash);
+                    let result = super::erase_b2_hash_versions(&authorization, &hash, false);
                     assert_eq!(
                         Request::get("https://api001.backblazeb2.com/fixture/end")
                             .send("b2_api")

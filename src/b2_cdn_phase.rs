@@ -176,7 +176,26 @@ struct Observed {
     generation: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MISS_EDGE_LOOKUPS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_miss_edge_lookups_for_test(miss: bool) {
+    MISS_EDGE_LOOKUPS_FOR_TEST.with(|flag| flag.set(miss));
+}
+
+#[cfg(test)]
+fn should_miss_edge_lookup_for_test() -> bool {
+    MISS_EDGE_LOOKUPS_FOR_TEST.with(|flag| flag.get())
+}
+
 fn lookup(store: &KVStore, key: &str) -> Result<Option<Observed>> {
+    #[cfg(test)]
+    if should_miss_edge_lookup_for_test() {
+        return Ok(None);
+    }
     let mut response = match store.build_lookup().execute(key) {
         Ok(response) => response,
         Err(KVStoreError::ItemNotFound) => return Ok(None),
@@ -208,6 +227,10 @@ fn lookup(store: &KVStore, key: &str) -> Result<Option<Observed>> {
 /// Destructive decisions must not treat a malformed record as "no record", or a
 /// corrupt phase would look like a fresh hash and re-run the wave.
 fn observed_strict(hash: &str) -> Result<Option<Observed>> {
+    #[cfg(test)]
+    if should_miss_edge_lookup_for_test() {
+        return Ok(None);
+    }
     let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
         return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
     };

@@ -88,8 +88,8 @@ use crate::storage::{
     audio_blob_presence, b2_replica_enabled, check_funnelcake_audio_reuse, current_timestamp,
     delete_blob as storage_delete, delivery_probe_sample, dispatch_vanish_timing_log,
     download_blob_read_through, download_blob_with_fallback, download_thumbnail,
-    begin_vanish_phase_state, erase_vanish_batch, finish_vanish_phase_for_attempt_by_stage,
-    plan_vanish_physical, BeginVanishPhase,
+    begin_vanish_phase_state, erase_vanish_batch_with_claimed_gates,
+    finish_vanish_phase_for_attempt_by_stage, plan_vanish_physical, BeginVanishPhase,
     probe_erased_delivery,
     trigger_audio_extraction, vanish_complete, vanish_needs_physical,
     trigger_cloud_run_delete_blob, upload_blob, write_audit_log, write_vanish_audit_log,
@@ -9292,14 +9292,12 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             |hash| vanish_needs_physical(hash),
         );
         // Held: no durable epoch or unreadable phase. Never erase without a
-        // record, so this stays pending.
+        // record, so this stays pending (counted once per source blob below).
         for hash in &physical_plan.held {
             eprintln!(
                 "[VANISH] pubkey={} hash={} held: no durable purge phase",
                 pubkey, hash
             );
-            retry_hashes.push(hash.clone());
-            deferred_pending = deferred_pending.saturating_add(1);
             phase_blocked.insert(hash.to_lowercase());
         }
         // Skipped: the phase says the wave already finished (Absent/Complete).
@@ -9333,7 +9331,9 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
         } else {
             match crate::storage::vanish_physical_secret_budget() {
                 crate::storage::VanishPhysicalSecretBudget::Ready => {
-                    let result = erase_vanish_batch(&physical_plan.run);
+                    let claimed_gates: HashSet<String> = wave_epochs.keys().cloned().collect();
+                    let result =
+                        erase_vanish_batch_with_claimed_gates(&physical_plan.run, &claimed_gates);
                     (physical_plan.run, result)
                 }
                 crate::storage::VanishPhysicalSecretBudget::DeferForKvOriginRetry => {
@@ -9481,7 +9481,13 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
             let refused = budget_refused_hashes.contains(&blob.hash.to_lowercase())
                 || budget_refused_sources.contains(&blob.hash);
             match vanish_refusal_outcome(refused, source_held) {
-                VanishRefusalOutcome::Proceed => {}
+                VanishRefusalOutcome::Proceed => {
+                    if source_held {
+                        retry_hashes.push(blob.hash);
+                        deferred_pending = deferred_pending.saturating_add(1);
+                        continue;
+                    }
+                }
                 VanishRefusalOutcome::Refused => {
                     execution.budget_refused = execution.budget_refused.saturating_add(1);
                     retry_hashes.push(blob.hash);
@@ -9489,6 +9495,7 @@ fn execute_vanish(pubkey: &str) -> VanishExecution {
                 }
                 VanishRefusalOutcome::AlreadyPending => {
                     retry_hashes.push(blob.hash);
+                    deferred_pending = deferred_pending.saturating_add(1);
                     continue;
                 }
             }

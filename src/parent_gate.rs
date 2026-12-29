@@ -79,7 +79,26 @@ fn key(hash: &str) -> String {
     format!("b2-sync:v1:{hash}")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MISS_GATE_LOOKUPS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_miss_gate_lookups_for_test(miss: bool) {
+    MISS_GATE_LOOKUPS_FOR_TEST.with(|flag| flag.set(miss));
+}
+
+#[cfg(test)]
+fn should_miss_gate_lookup_for_test() -> bool {
+    MISS_GATE_LOOKUPS_FOR_TEST.with(|flag| flag.get())
+}
+
 fn lookup(store: &KVStore, hash: &str) -> Result<Option<Observed>> {
+    #[cfg(test)]
+    if should_miss_gate_lookup_for_test() {
+        return Ok(None);
+    }
     let mut entry = match observe_kv(KvOperation::Lookup, store.lookup(&key(hash))) {
         Ok(entry) => entry,
         Err(KVStoreError::ItemNotFound) => return Ok(None),
