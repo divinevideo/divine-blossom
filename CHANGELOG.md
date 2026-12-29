@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Owner visibility** - `PUT /<sha256>/visibility` lets an owner switch a blob to "Only me" and back
+  - The original and every derivative answer 404 to everyone but the owner and admins, and public replicas and cached copies are evicted
+  - Independent of moderation: going back to public never lifts a restriction, and an admin approval never publishes a private blob
+  - Refused with 409 while another user has uploaded the same bytes
+  - Contract: `docs/api/owner-visibility.md`
 - **Provenance & Audit System** (v126)
   - `GET /<sha256>/provenance` endpoint - returns owner, uploaders list, stored auth events, and tombstone status
   - Signed Nostr auth events (kind 24242) stored in KV as cryptographic proof of upload/delete authorization

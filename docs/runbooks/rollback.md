@@ -65,6 +65,15 @@ before rolling Cloud Run back. The vanish batch v2 edge requires the
 `main_deleted_or_absent` result field and fails erasure closed if a v1 backend is
 restored beneath it.
 
+### Media its owner made private
+
+`PUT /<sha256>/visibility` stores `owner_private` in the blob record. A Compute
+version without that field serves such a blob to everyone and drops the field on
+its next write to the record. Deploy Compute to every POP before a client can
+call the route. Once owners have used it, do not roll Compute back past the
+release that introduced it. Fix forward instead. Restoring a KV backup likewise
+undoes every choice made after the backup was taken.
+
 ## Prepare an outer VCL version
 
 For snippets managed in `vcl/snippets.json`, use the repository sync tool. It

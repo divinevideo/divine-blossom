@@ -13,6 +13,7 @@ Content-addressed media storage for the [Divine](https://divine.video) platform,
 - **Provenance & audit** — uploads and object deletes retain signed-event provenance; account vanish uses minimal retry-safe authorization and completion records in Cloud Logging
 - **Moderation** — SafeSearch (Vision API) screening plus shadow restriction, so restricted content is visible only to its owner or an admin
 - **Age restriction** — `age_restricted` blobs serve to any authenticated viewer and return `401` to anonymous requests
+- **Owner visibility** — the owner can switch a blob to "Only me" and back without touching its bytes or any moderation decision
 - **Admin soft-delete & restore** — DMCA/legal removal with a full audit trail while preserving recoverable storage, plus re-index/restore
 - **Tombstones & legal hold** — legally removed content is blocked from re-upload (returns 403)
 - **GDPR vanish** — user- and admin-initiated erasure of a pubkey's content
@@ -309,6 +310,7 @@ would require a separate follow-up). Rotate receivers before the sender:
 | `PUT` | `/upload` | Required | Upload blob |
 | `HEAD` | `/upload` | None | Upload requirements (BUD-06) |
 | `DELETE` | `/<sha256>` | Required | Permanently delete your own blob |
+| `PUT` | `/<sha256>/visibility` | Required | Hide your own blob from everyone else (`{"visibility":"owner"}`), or undo that (`"public"`); see the [contract](docs/api/owner-visibility.md) |
 | `DELETE` | `/vanish` | Required | GDPR erasure of your content |
 | `GET` | `/list/<pubkey>` | Optional | List a user's blobs |
 | `PUT` | `/mirror` | Required | Mirror a blob from another server (BUD-04) |
@@ -367,7 +369,7 @@ Management operations (`PUT /upload`, `DELETE /<sha256>`, vanish) use Blossom au
 }
 ```
 
-Send as `Authorization: Nostr <base64_encoded_signed_event>`.
+Send as `Authorization: Nostr <base64_encoded_signed_event>`. `PUT /<sha256>/visibility` takes `["t","visibility"]` and requires both the `x` and the `expiration` tag.
 
 Viewer/list requests also accept NIP-98 HTTP auth (kind 27235) for the exact request URL and method. Protected media GET routes additionally accept Blossom GET auth (kind 24242 with `["t","get"]`). When multiple `Authorization` headers are present, viewer auth succeeds if any valid NIP-98 or Blossom GET header matches. `age_restricted` blobs serve to any authenticated viewer and return `401 {"error":"age_restricted"}` to anonymous requests; `restricted` blobs remain shadow-banned and serve only to the owner or an admin.
 
