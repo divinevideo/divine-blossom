@@ -16,9 +16,11 @@ function fixture(
 ) {
   const keys: string[] = [];
   let checks = 0;
+  const methods: string[] = [];
   const serve = mediaOrigin(base, {
     read(key, req) {
       keys.push(key);
+      methods.push(req.method);
       if (key === hash) eq(req.headers.has("range"), false);
       if (key !== hash && missing === 200) {
         return Promise.resolve(new Response(null, { headers: { "content-length": "0" } }));
@@ -50,7 +52,7 @@ function fixture(
       }),
     );
   });
-  return { serve, keys, checks: () => checks };
+  return { serve, keys, methods, checks: () => checks };
 }
 Deno.test("only explicit binary routes, never writes or derived audio aliases", async () => {
   const f = fixture();
@@ -189,7 +191,9 @@ Deno.test("HEAD returns only metadata with no GET, thumbnail generation or cache
     eq(r.status, 200);
     eq(r.body, null);
     eq(f.checks(), 2);
-    eq(f.keys.length, original ? 0 : 1);
+    eq(f.keys.length, 1);
+    eq(f.methods.join(), "HEAD");
+    if (original) eq(f.keys[0], hash);
     eq(r.headers.get("content-length"), "3");
     eq(r.headers.get("cache-control"), "private, no-store");
     eq(r.headers.get("cdn-cache-control"), "no-store");
@@ -200,7 +204,8 @@ Deno.test("HEAD returns only metadata with no GET, thumbnail generation or cache
   }
   const missing = fixture(undefined, "abc", true);
   const fallback = await missing.serve(request("/720p.mp4", { method: "HEAD" }));
-  eq(missing.keys.join(), hash + "/hls/stream_720p.mp4");
+  eq(missing.keys.join(), [hash + "/hls/stream_720p.mp4", hash].join());
+  eq(missing.methods.join(), "HEAD,HEAD");
   eq(fallback.headers.get("x-blossom-fallback"), "original");
   eq(fallback.headers.get("content-length"), "3");
   eq(fallback.headers.get("cache-control"), "private, no-store");
@@ -431,7 +436,7 @@ Deno.test("the client hook preserves HEAD when the CDN converts its origin reque
     eq(r.headers.get("x-blossom-fallback"), missing ? "original" : null);
     eq(r.headers.get("cache-control"), "private, no-store");
     eq(r.body, null);
-    eq(f.keys.includes(hash), false);
+    eq(f.methods.join(), missing ? "HEAD,HEAD" : "HEAD");
     eq(f.checks(), 2);
   }
 });
@@ -484,5 +489,36 @@ Deno.test("untrusted metadata, denial and upstream errors cannot populate a cach
     eq(r.headers.get("content-length"), null);
     eq(r.headers.get("cdn-cache-control"), "no-store");
     eq(r.body, null);
+  }
+});
+
+Deno.test("catalog metadata cannot hide missing or truncated storage on original and fallback HEAD", async () => {
+  for (const suffix of ["", ".mp4", "/720p.mp4"]) {
+    for (const [storage, expected] of [[404, 404], [200, 502]]) {
+      const serve = mediaOrigin(
+        base,
+        {
+          read: (key, req) => {
+            if (req.method !== "HEAD" || req.headers.has("range")) {
+              throw Error("unexpected body request");
+            }
+            if (key !== hash) return Promise.resolve(new Response(null, { status: 404 }));
+            return Promise.resolve(
+              new Response(null, { status: storage, headers: { "content-length": "2" } }),
+            );
+          },
+        },
+        () =>
+          Promise.resolve(
+            new Response(null, {
+              headers: { "x-sha256": hash, "x-content-length": "3", "content-type": "video/mp4" },
+            }),
+          ),
+      );
+      const res = await serve(request(suffix, { method: "HEAD", headers: { range: "bytes=0-1" } }));
+      eq(res.status, expected);
+      eq(res.headers.get("x-sha256"), null);
+      eq(res.headers.get("cdn-cache-control"), "no-store");
+    }
   }
 });

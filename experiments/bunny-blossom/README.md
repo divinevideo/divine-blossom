@@ -548,9 +548,10 @@ zone. The pre-cache hook runs on every request and incurs scripting charges.
 
 Deploy `bunny_read.ts` first. Its reserved `/_metadata/` prefix is scoped to the existing binary
 routes and never returns file bytes, even on GET. Both visibility checks still apply. Original
-length comes from the writer, derivative metadata uses storage HEAD, and missing posters return 404
-without generating an image. An MP4 fallback is identified as such. Metadata is private and
-uncached. The content digest is checked against bytes on original GET, never inferred from HEAD.
+length must agree between the writer and storage HEAD, derivative metadata uses storage HEAD, and
+missing posters return 404 without generating an image. An MP4 fallback is identified as such.
+Metadata is private and uncached. The content digest is checked against bytes on original GET, never
+inferred from HEAD.
 
 Rehearse on an isolated zone before attaching the middleware with before-cache execution. Verify
 bodyless HEAD, correct length, missing and restricted responses, cold origin transfer size, warm

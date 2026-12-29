@@ -240,10 +240,17 @@ export function mediaOrigin(
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
         (!fallback || missing720p) && publicPolicy(policy);
       if (!source && head) {
-        // The writer already checked storage. This is metadata, never a
-        // verified byte response or a candidate to populate the GET cache.
+        // A writer can confirm catalog metadata even after storage disappears.
+        // Check presence and length without opening a GET or joining a fill.
         if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ORIGINAL) return deny(503);
-        source = new Response(null, { headers: { "content-length": String(size) } });
+        source = await blobs.read(
+          hash,
+          new Request(req.url, { method: "HEAD", signal: req.signal }),
+        );
+        if (source.status !== 200 || source.headers.get("content-length") !== String(size)) {
+          await source.body?.cancel();
+          return deny(source.status === 404 ? 404 : 502);
+        }
       }
       if (!source) {
         const result = canShare
