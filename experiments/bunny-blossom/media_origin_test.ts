@@ -600,7 +600,7 @@ Deno.test("verified storage versions stream partial original ranges directly wit
   eq(fallback.status, 206);
   eq(await fallback.text(), "head");
   eq(fallback.headers.get("x-blossom-fallback"), "original");
-  eq(fallback.headers.get("cdn-cache-control"), "public, max-age=60");
+  eq(fallback.headers.get("cdn-cache-control"), "public, max-age=604800");
   eq(fullReads, 0);
 
   // HEAD on a 40 MiB verified original also uses pinned HEAD without hitting the 24 MiB cap.

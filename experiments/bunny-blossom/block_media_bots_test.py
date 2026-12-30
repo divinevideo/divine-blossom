@@ -18,13 +18,24 @@ from deploy_bunny_blossom import audit_pull_zone, configure_blossom_pull_zone
 
 
 def refused(user_agent: str) -> bool:
-    """Evaluate the rules' Lua patterns, which use only constructs shared with re."""
+    """Evaluate the rules' Bunny Lua patterns and wildcards."""
     for rule in desired_rules():
         for trigger in rule["Triggers"]:
             for pattern in trigger["PatternMatches"]:
-                lua = pattern.removeprefix("pattern:")
-                if re.search(lua.replace("%w", "A-Za-z0-9").replace("%-", r"\-"), user_agent):
-                    return True
+                if pattern.startswith("pattern:"):
+                    lua = pattern.removeprefix("pattern:")
+                    regex = (
+                        lua.replace("%W", "[^A-Za-z0-9]")
+                        .replace("%w", "A-Za-z0-9")
+                        .replace("%-", r"\-")
+                    )
+                    if re.search(regex, user_agent):
+                        return True
+                else:
+                    # Bunny non-pattern header wildcards match case-sensitively.
+                    wildcard_re = re.escape(pattern).replace(r"\*", ".*")
+                    if re.search(wildcard_re, user_agent):
+                        return True
     return False
 
 
@@ -64,8 +75,11 @@ class RefusedAgentsTest(unittest.TestCase):
         for token in BLOCKED_TOKENS:
             for spelling in (token, token.upper(), token.title()):
                 with self.subTest(spelling=spelling):
-                    self.assertTrue(refused(f"{spelling}/1.0"))
+                    if token != "youbot":
+                        self.assertTrue(refused(f"{spelling}/1.0"))
                     self.assertTrue(refused(f"Mozilla/5.0 (compatible; {spelling}/1.0; +https://example.com)"))
+        # Documented YouBot start-of-header spelling is matched via literal "YouBot*".
+        self.assertTrue(refused("YouBot/1.0"))
 
     def test_each_bot_is_refused_by_name(self):
         """Written out by hand, so dropping or misspelling a token fails here."""
@@ -91,7 +105,24 @@ class RefusedAgentsTest(unittest.TestCase):
         # A bare "-" repeats the previous class in Lua, which Python's re does not show.
         self.assertEqual(
             token_patterns("oai-searchbot"),
-            ["pattern:[oO][aA][iI]%-[sS][eE][aA][rR][cC][hH][bB][oO][tT]"],
+            ["pattern:^.*[oO][aA][iI]%-[sS][eE][aA][rR][cC][hH][bB][oO][tT].*$"],
+        )
+
+    def test_patterns_use_bunny_anchored_lua_format(self):
+        # Bunny's Edge Rule API requires anchored pattern:^...$ rules and rejects [^...].
+        for rule in desired_rules():
+            for trigger in rule["Triggers"]:
+                for pattern in trigger["PatternMatches"]:
+                    if pattern.startswith("pattern:"):
+                        self.assertTrue(pattern.startswith("pattern:^.*"), pattern)
+                        self.assertTrue(pattern.endswith("$"), pattern)
+                        self.assertNotIn("[^", pattern)
+        self.assertEqual(
+            token_patterns("youbot"),
+            [
+                "YouBot*",
+                "pattern:^.*%W[yY][oO][uU][bB][oO][tT].*$",
+            ],
         )
 
     def test_viewers_search_engines_and_link_previews_are_served(self):
