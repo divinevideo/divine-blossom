@@ -408,6 +408,7 @@ fn canonical_upload_routing_contract() {
                 content_type: "image/jpeg".into(),
                 thumbnail_url: Some("https://media.divine.video/synthetic.jpg".into()),
                 dim: Some("40x30".into()),
+                storage_generation: None,
                 transcode_observation: DerivativeObservation::Unavailable,
                 transcode_error_code: None,
                 transcode_error_message: None,

@@ -61,6 +61,28 @@ export interface ModerationResult {
   };
 }
 
+export const READ_ORIGIN_TOKEN_HEADER = "x-blossom-read-origin-token";
+export const VERIFIED_B2_VERSION_HEADER = "x-blossom-verified-b2-version";
+export const VERIFIED_GCS_GENERATION_HEADER = "x-blossom-verified-gcs-generation";
+
+export function isValidB2VersionId(value: unknown): value is string {
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 1024 &&
+    value !== "null" &&
+    /^[\x21-\x7E]+$/.test(value);
+}
+
+export function isValidGcsGeneration(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,19}$/.test(value)) return false;
+  try {
+    const parsed = BigInt(value);
+    return parsed > 0n && parsed <= 18_446_744_073_709_551_615n;
+  } catch {
+    return false;
+  }
+}
+
 export interface BlobRecord {
   revision: number;
   hash: string;
@@ -75,6 +97,8 @@ export interface BlobRecord {
   cleanupPending: boolean;
   /** Set on Fastly by the owner. Such a row stays `restricted`, see `ownerOnlyStatus`. */
   ownerPrivate?: boolean;
+  /** Verified immutable B2 object version captured when Blossom verified and wrote this original. */
+  verifiedB2Version?: string;
   thumbnail?: string;
   dim?: string;
   c2paManifestId?: string;
@@ -296,11 +320,34 @@ export interface Catalog {
 /** The storage service explicitly refused the write. Timeouts are not rejections. */
 export class StorageWriteRejected extends Error {}
 
+export interface PinnedReadOptions {
+  expectedSize: number;
+  b2Version?: string;
+  gcsGeneration?: string;
+}
+
+export interface PinnedReadResult {
+  response: Response;
+  provider: "b2" | "gcs";
+  version: string;
+}
+
 export interface Blobs {
   /** A configured media store is outside deletePrefix's erasure scope. */
   readonly hasUncoveredStorage?: boolean;
   read(key: string, request: Request, options?: { expectedSize?: number }): Promise<Response>;
-  write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void>;
+  /**
+   * Read a verified immutable storage version directly (streaming the requested
+   * byte range without full-object buffering). Returns `null` only when no
+   * requested pinned version exists in configured storage; integrity or framing
+   * mismatches return a 502 response instead of falling back.
+   */
+  readPinned?(
+    key: string,
+    request: Request,
+    options: PinnedReadOptions,
+  ): Promise<PinnedReadResult | null>;
+  write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<string | void>;
   deletePrefix?(
     prefix: string,
     stillDeletable?: () => Promise<boolean>,
@@ -330,6 +377,7 @@ export interface AuthSecrets {
   purgeDrainToken?: string;
   thumbnailServiceToken?: string;
   mediaStatusReadToken?: string;
+  readOriginToken?: string;
   transcodeAdmissionSecret?: string;
 }
 

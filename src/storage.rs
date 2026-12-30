@@ -955,7 +955,8 @@ fn set_unsatisfied_range_headers(response: &mut Response, size: u64) {
     response.set_header("Content-Range", format!("bytes */{size}"));
 }
 
-/// Upload a blob to GCS (simple PUT for small files)
+/// Upload a blob to GCS (simple PUT for small files), returning the verified
+/// immutable `x-goog-generation` header when GCS reports one.
 /// owner: pubkey of the blob owner (stored in x-amz-meta-owner for durability)
 pub fn upload_blob(
     hash: &str,
@@ -963,7 +964,7 @@ pub fn upload_blob(
     content_type: &str,
     size: u64,
     owner: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let config = S3Config::load_gcs()?;
 
     // For large files, use multipart upload
@@ -996,7 +997,10 @@ pub fn upload_blob(
         )));
     }
 
-    Ok(())
+    Ok(resp
+        .get_header_str("x-goog-generation")
+        .filter(|value| blossom_core::canary::is_valid_gcs_generation(value))
+        .map(str::to_owned))
 }
 
 /// Download a thumbnail from the independently selected derived-media origin,
@@ -4729,7 +4733,7 @@ fn complete_multipart_upload(
     hash: &str,
     upload_id: &str,
     parts: &[(u32, String)], // (part_number, etag)
-) -> Result<()> {
+) -> Result<Option<String>> {
     let config = S3Config::load_gcs()?;
     let path = format!("/{}/{}?uploadId={}", config.bucket, hash, upload_id);
 
@@ -4765,7 +4769,10 @@ fn complete_multipart_upload(
         )));
     }
 
-    Ok(())
+    Ok(resp
+        .get_header_str("x-goog-generation")
+        .filter(|value| blossom_core::canary::is_valid_gcs_generation(value))
+        .map(str::to_owned))
 }
 
 /// Upload a large blob using multipart upload (legacy - buffers entire body)
@@ -4776,7 +4783,7 @@ fn upload_blob_multipart(
     content_type: &str,
     size: u64,
     owner: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // Read entire body into memory (required for chunking)
     let body_bytes = body.into_bytes();
 
@@ -4806,9 +4813,7 @@ fn upload_blob_multipart(
     }
 
     // Complete multipart upload
-    complete_multipart_upload(hash, &upload_id, &parts)?;
-
-    Ok(())
+    complete_multipart_upload(hash, &upload_id, &parts)
 }
 
 /// Streaming chunk size for reading body (256KB - safe for WASM memory)
@@ -8625,6 +8630,427 @@ mod tests {
                 super::VanishPhysicalSecretBudget::Ready
             );
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentSyncGate {
+    Clear,
+    Copying,
+    ErasingOrInvalid,
+    LookupError,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedStorageVersions {
+    pub b2_version: Option<String>,
+    pub gcs_generation: Option<String>,
+    pub erasing: bool,
+}
+
+fn inspect_parent_sync_gate(hash: &str) -> ParentSyncGate {
+    let store = match crate::metadata::open_store() {
+        Ok(store) => store,
+        Err(_) => return ParentSyncGate::LookupError,
+    };
+    let mut lookup = match store.lookup(&format!("b2-sync:v1:{hash}")) {
+        Ok(lookup) => lookup,
+        Err(fastly::kv_store::KVStoreError::ItemNotFound) => return ParentSyncGate::Clear,
+        Err(_) => return ParentSyncGate::LookupError,
+    };
+    match crate::parent_gate::parse(&lookup.take_body().into_bytes()) {
+        Some(crate::parent_gate::Gate::Released { .. }) => ParentSyncGate::Clear,
+        Some(crate::parent_gate::Gate::Copying { .. }) => ParentSyncGate::Copying,
+        Some(crate::parent_gate::Gate::Erasing {}) | None => ParentSyncGate::ErasingOrInvalid,
+    }
+}
+
+fn resolve_verified_storage_versions(
+    hash: &str,
+    metadata: &crate::blossom::BlobMetadata,
+    configured_b2_bucket: Option<&str>,
+    configured_gcs_bucket: Option<&str>,
+    b2_replica_enabled: bool,
+    gate: ParentSyncGate,
+    b2_ready_body: Option<&[u8]>,
+) -> VerifiedStorageVersions {
+    use blossom_core::canary::{is_valid_b2_version_id, is_valid_gcs_generation, Readiness};
+
+    if metadata.size == 0 || metadata.sha256 != hash {
+        return VerifiedStorageVersions::default();
+    }
+    match gate {
+        ParentSyncGate::ErasingOrInvalid => {
+            return VerifiedStorageVersions {
+                b2_version: None,
+                gcs_generation: None,
+                erasing: true,
+            };
+        }
+        ParentSyncGate::LookupError => return VerifiedStorageVersions::default(),
+        ParentSyncGate::Clear | ParentSyncGate::Copying => {}
+    }
+    let b2_bucket = if gate == ParentSyncGate::Clear {
+        configured_b2_bucket
+    } else {
+        None
+    };
+
+    match metadata.archive_storage.as_ref() {
+        Some(receipt) if receipt.provider == StorageProvider::B2 => {
+            let b2_version = b2_bucket
+                .filter(|&bucket| {
+                    bucket == receipt.bucket && is_valid_b2_version_id(&receipt.file_id)
+                })
+                .map(|_| receipt.file_id.clone());
+            VerifiedStorageVersions {
+                b2_version,
+                gcs_generation: None,
+                erasing: false,
+            }
+        }
+        Some(receipt) if receipt.provider == StorageProvider::Gcs => {
+            let gcs_generation = configured_gcs_bucket
+                .filter(|&bucket| {
+                    bucket == receipt.bucket && is_valid_gcs_generation(&receipt.file_id)
+                })
+                .map(|_| receipt.file_id.clone());
+            let b2_version = if b2_replica_enabled {
+                b2_bucket.and_then(|bucket| {
+                    #[derive(Deserialize)]
+                    struct ArchiveReadiness {
+                        #[serde(flatten)]
+                        ready: Readiness,
+                        source_bucket: String,
+                        source_generation: String,
+                    }
+                    let body = b2_ready_body.filter(|body| body.len() <= 8192)?;
+                    let record: ArchiveReadiness = serde_json::from_slice(body).ok()?;
+                    (record.source_bucket == receipt.bucket
+                        && record.source_generation == receipt.file_id
+                        && record.ready.matches(hash, bucket, metadata.size)
+                        && is_valid_b2_version_id(&record.ready.destination_version_id))
+                    .then_some(record.ready.destination_version_id)
+                })
+            } else {
+                None
+            };
+            VerifiedStorageVersions {
+                b2_version,
+                gcs_generation,
+                erasing: false,
+            }
+        }
+        _ => {
+            let b2_version = b2_bucket.and_then(|bucket| {
+                let body = b2_ready_body.filter(|body| body.len() <= 8192)?;
+                let ready: Readiness = serde_json::from_slice(body).ok()?;
+                (ready.matches(hash, bucket, metadata.size)
+                    && is_valid_b2_version_id(&ready.destination_version_id))
+                .then_some(ready.destination_version_id)
+            });
+            let gcs_generation = configured_gcs_bucket.and_then(|_| {
+                metadata
+                    .verified_gcs_generation
+                    .as_deref()
+                    .filter(|generation| is_valid_gcs_generation(generation))
+                    .map(str::to_owned)
+            });
+            VerifiedStorageVersions {
+                b2_version,
+                gcs_generation,
+                erasing: false,
+            }
+        }
+    }
+}
+
+/// Resolve SHA-256-verified immutable storage versions for authenticated bare
+/// `HEAD /<hash>` requests from the read-only media origin. Any missing config,
+/// active copy/erasure gate, malformed record, or KV error fails closed to
+/// omitting that provider's header (and flags `erasing` on `Gate::Erasing` or
+/// malformed gate so the caller denies access).
+pub(crate) fn verified_storage_versions(
+    hash: &str,
+    metadata: &crate::blossom::BlobMetadata,
+) -> VerifiedStorageVersions {
+    let configured_b2_bucket = get_config("b2_media_bucket").ok();
+    let configured_gcs_bucket = get_config("gcs_bucket").ok();
+    if configured_b2_bucket.is_none() && configured_gcs_bucket.is_none() {
+        return VerifiedStorageVersions::default();
+    }
+    let gate = inspect_parent_sync_gate(hash);
+    let is_b2_archive = metadata
+        .archive_storage
+        .as_ref()
+        .is_some_and(|receipt| receipt.provider == StorageProvider::B2);
+    let b2_replica = b2_replica_enabled();
+    let b2_ready_body = if gate == ParentSyncGate::Clear
+        && configured_b2_bucket.is_some()
+        && !is_b2_archive
+    {
+        crate::metadata::open_store()
+            .ok()
+            .and_then(|store| store.lookup(&format!("b2-ready:{hash}")).ok())
+            .map(|mut entry| entry.take_body().into_bytes())
+    } else {
+        None
+    };
+    resolve_verified_storage_versions(
+        hash,
+        metadata,
+        configured_b2_bucket.as_deref(),
+        configured_gcs_bucket.as_deref(),
+        b2_replica,
+        gate,
+        b2_ready_body.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod verified_storage_version_tests {
+    use super::{resolve_verified_storage_versions, ParentSyncGate, VerifiedStorageVersions};
+    use crate::blossom::{ArchiveStorage, BlobMetadata};
+    use blossom_core::storage_origin::StorageProvider;
+
+    fn sample_meta(hash: &str) -> BlobMetadata {
+        serde_json::from_value(serde_json::json!({
+            "sha256": hash,
+            "size": 10_485_760_u64,
+            "type": "video/mp4",
+            "uploaded": "2026-12-30T00:00:00Z",
+            "owner": "b".repeat(64),
+            "status": "active"
+        }))
+        .unwrap()
+    }
+
+    fn ready_json(hash: &str, bucket: &str, size: u64, version: &str) -> Vec<u8> {
+        serde_json::json!({
+            "version": 1,
+            "sha256": hash,
+            "verified_sha256": hash,
+            "bucket": bucket,
+            "key": hash,
+            "size": size,
+            "verified_at": 1_767_000_000_u64,
+            "destination_version_id": version
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn resolves_b2_ready_and_verified_gcs_generation_for_regular_uploads() {
+        let hash = "a".repeat(64);
+        let mut meta = sample_meta(&hash);
+        meta.verified_gcs_generation = Some("1712345678901234".into());
+        let ready = ready_json(&hash, "b2-media", meta.size, "4_zVerifiedVersion");
+
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &meta,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::Clear,
+                Some(&ready),
+            ),
+            VerifiedStorageVersions {
+                b2_version: Some("4_zVerifiedVersion".into()),
+                gcs_generation: Some("1712345678901234".into()),
+                erasing: false,
+            }
+        );
+
+        // Active copy gate or mismatched B2 bucket suppresses B2 version while
+        // preserving verified GCS generation.
+        for (bucket, gate) in [
+            (Some("other-b2"), ParentSyncGate::Clear),
+            (Some("b2-media"), ParentSyncGate::Copying),
+        ] {
+            assert_eq!(
+                resolve_verified_storage_versions(
+                    &hash,
+                    &meta,
+                    bucket,
+                    Some("gcs-media"),
+                    true,
+                    gate,
+                    Some(&ready),
+                ),
+                VerifiedStorageVersions {
+                    b2_version: None,
+                    gcs_generation: Some("1712345678901234".into()),
+                    erasing: false,
+                }
+            );
+        }
+
+        // Erasing or malformed gate suppresses BOTH B2 and GCS versions and
+        // flags erasing so the caller denies access.
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &meta,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::ErasingOrInvalid,
+                Some(&ready),
+            ),
+            VerifiedStorageVersions {
+                b2_version: None,
+                gcs_generation: None,
+                erasing: true,
+            }
+        );
+
+        // Gate KV lookup error fails closed for BOTH B2 and GCS versions.
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &meta,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::LookupError,
+                Some(&ready),
+            ),
+            VerifiedStorageVersions::default()
+        );
+
+        // Invalid or null readiness version and invalid GCS generation fail closed.
+        meta.verified_gcs_generation = Some("0".into());
+        let null_ready = ready_json(&hash, "b2-media", meta.size, "null");
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &meta,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::Clear,
+                Some(&null_ready),
+            ),
+            VerifiedStorageVersions::default()
+        );
+    }
+
+    #[test]
+    fn resolves_b2_and_gcs_archive_receipts_only_when_buckets_and_generations_match() {
+        let hash = "c".repeat(64);
+        let mut b2_archive = sample_meta(&hash);
+        b2_archive.archive_storage = Some(ArchiveStorage {
+            provider: StorageProvider::B2,
+            bucket: "b2-media".into(),
+            file_id: "4_zArchiveB2".into(),
+        });
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &b2_archive,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::Clear,
+                None,
+            ),
+            VerifiedStorageVersions {
+                b2_version: Some("4_zArchiveB2".into()),
+                gcs_generation: None,
+                erasing: false,
+            }
+        );
+
+        let mut gcs_archive = sample_meta(&hash);
+        gcs_archive.archive_storage = Some(ArchiveStorage {
+            provider: StorageProvider::Gcs,
+            bucket: "gcs-media".into(),
+            file_id: "987654321".into(),
+        });
+        let matched_ready = serde_json::json!({
+            "version": 1,
+            "sha256": hash,
+            "verified_sha256": hash,
+            "bucket": "b2-media",
+            "key": hash,
+            "size": gcs_archive.size,
+            "verified_at": 1_767_000_000_u64,
+            "destination_version_id": "4_zMirrorOfGcsArchive",
+            "source_bucket": "gcs-media",
+            "source_generation": "987654321"
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &gcs_archive,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::Clear,
+                Some(&matched_ready),
+            ),
+            VerifiedStorageVersions {
+                b2_version: Some("4_zMirrorOfGcsArchive".into()),
+                gcs_generation: Some("987654321".into()),
+                erasing: false,
+            }
+        );
+
+        // b2_replica_enabled=false kill-switch suppresses B2 archive replica
+        // while keeping the authoritative GCS archive generation.
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &gcs_archive,
+                Some("b2-media"),
+                Some("gcs-media"),
+                false,
+                ParentSyncGate::Clear,
+                Some(&matched_ready),
+            ),
+            VerifiedStorageVersions {
+                b2_version: None,
+                gcs_generation: Some("987654321".into()),
+                erasing: false,
+            }
+        );
+
+        // Stale archive b2-ready pointing at a different GCS generation must be ignored.
+        let stale_ready = serde_json::json!({
+            "version": 1,
+            "sha256": hash,
+            "verified_sha256": hash,
+            "bucket": "b2-media",
+            "key": hash,
+            "size": gcs_archive.size,
+            "verified_at": 1_767_000_000_u64,
+            "destination_version_id": "4_zStaleMirror",
+            "source_bucket": "gcs-media",
+            "source_generation": "111"
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            resolve_verified_storage_versions(
+                &hash,
+                &gcs_archive,
+                Some("b2-media"),
+                Some("gcs-media"),
+                true,
+                ParentSyncGate::Clear,
+                Some(&stale_ready),
+            ),
+            VerifiedStorageVersions {
+                b2_version: None,
+                gcs_generation: Some("987654321".into()),
+                erasing: false,
+            }
+        );
     }
 }
 

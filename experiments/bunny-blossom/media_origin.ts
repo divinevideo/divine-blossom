@@ -1,6 +1,13 @@
 // A read-only origin. The writer remains the authority for visibility, including
 // quarantine and audio-only aliases. No catalog snapshot or write credentials needed.
-import type { Blobs } from "./types.ts";
+import {
+  type Blobs,
+  isValidB2VersionId,
+  isValidGcsGeneration,
+  READ_ORIGIN_TOKEN_HEADER,
+  VERIFIED_B2_VERSION_HEADER,
+  VERIFIED_GCS_GENERATION_HEADER,
+} from "./types.ts";
 
 const MAX_ORIGINAL = 24 * 1024 * 1024;
 const common = {
@@ -104,9 +111,10 @@ function sliceOriginal(bytes: Uint8Array<ArrayBuffer>, req: Request) {
 
 export function mediaOrigin(
   policyOrigin: string,
-  blobs: Pick<Blobs, "read">,
+  blobs: Pick<Blobs, "read" | "readPinned">,
   fetcher: typeof fetch = fetch,
   thumbnail?: { origin: string; token: string },
+  readOriginToken?: string,
 ) {
   const base = new URL(policyOrigin);
   if (base.protocol !== "https:" || base.origin !== policyOrigin) {
@@ -116,6 +124,9 @@ export function mediaOrigin(
     thumbnail && (new URL(thumbnail.origin).origin !== thumbnail.origin ||
       !thumbnail.origin.startsWith("https://") || !/^[!-~]+$/.test(thumbnail.token))
   ) throw new Error("Invalid thumbnail configuration");
+  if (readOriginToken !== undefined && !/^[!-~]+$/.test(readOriginToken)) {
+    throw new Error("Invalid read origin token");
+  }
   // Only share concurrent reads within this origin instance. Never retain completed
   // bytes or share a Response stream, range, or visibility decision across callers.
   type Fill = {
@@ -166,11 +177,15 @@ export function mediaOrigin(
     const { hash } = media;
     const head = metadata || req.method === "HEAD";
     const check = async () => {
-      const res = await fetcher(base.origin + "/" + hash, {
+      const init: RequestInit = {
         method: "HEAD",
         redirect: "error",
         signal: AbortSignal.timeout(6000),
-      });
+      };
+      if (readOriginToken) {
+        init.headers = { [READ_ORIGIN_TOKEN_HEADER]: readOriginToken };
+      }
+      const res = await fetcher(base.origin + "/" + hash, init);
       if (res.status !== 200) return deny([401, 403, 404].includes(res.status) ? res.status : 503);
       if (res.headers.get("x-sha256") !== hash) return deny(503);
       return res;
@@ -182,7 +197,8 @@ export function mediaOrigin(
       const type = policy.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
       // A native JPEG uses the same object and digest for both extensions.
       const key = type === "image/jpeg" && url.pathname.endsWith(".jpg") ? hash : media.key;
-      const size = Number(policy.headers.get("x-content-length"));
+      const rawSize = policy.headers.get("x-content-length");
+      const size = rawSize && /^[1-9][0-9]*$/.test(rawSize) ? Number(rawSize) : NaN;
       let missing720p = false;
       if (key !== hash) {
         // HEAD describes the full representation. Never forward a slice range
@@ -239,6 +255,30 @@ export function mediaOrigin(
       const canShare = !head && !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
         (!fallback || missing720p) && publicPolicy(policy);
+      const rawB2Version = policy.headers.get(VERIFIED_B2_VERSION_HEADER);
+      const verifiedB2 = isValidB2VersionId(rawB2Version) ? rawB2Version : undefined;
+      const rawGcsGen = policy.headers.get(VERIFIED_GCS_GENERATION_HEADER);
+      const verifiedGcs = isValidGcsGeneration(rawGcsGen) ? rawGcsGen : undefined;
+      let pinnedUsed: { provider: "b2" | "gcs"; version: string } | undefined;
+      if (!source && blobs.readPinned && (verifiedB2 || verifiedGcs)) {
+        if (!Number.isSafeInteger(size) || size < 1) return deny(503);
+        const pinnedReq = head ? new Request(req.url, { method: "HEAD", signal: req.signal }) : req;
+        const pinned = await blobs.readPinned(hash, pinnedReq, {
+          expectedSize: size,
+          b2Version: verifiedB2,
+          gcsGeneration: verifiedGcs,
+        });
+        if (pinned) {
+          pinnedUsed = { provider: pinned.provider, version: pinned.version };
+          source = pinned.response;
+          if (
+            head && (source.status !== 200 || source.headers.get("content-length") !== String(size))
+          ) {
+            await source.body?.cancel();
+            return deny(502);
+          }
+        }
+      }
       if (!source && head) {
         // A writer can confirm catalog metadata even after storage disappears.
         // Check presence and length without opening a GET or joining a fill.
@@ -272,9 +312,21 @@ export function mediaOrigin(
         return deny(source.status);
       }
       const latest = await check();
+      const latestPinnedVersion = pinnedUsed
+        ? (pinnedUsed.provider === "b2"
+          ? (() => {
+            const v = latest.headers.get(VERIFIED_B2_VERSION_HEADER);
+            return isValidB2VersionId(v) ? v : undefined;
+          })()
+          : (() => {
+            const v = latest.headers.get(VERIFIED_GCS_GENERATION_HEADER);
+            return isValidGcsGeneration(v) ? v : undefined;
+          })())
+        : undefined;
       if (
         !latest.ok || latest.headers.get("content-type") !== policy.headers.get("content-type") ||
-        latest.headers.get("x-content-length") !== policy.headers.get("x-content-length")
+        latest.headers.get("x-content-length") !== policy.headers.get("x-content-length") ||
+        (pinnedUsed && latestPinnedVersion !== pinnedUsed.version)
       ) {
         await source.body?.cancel();
         return latest.ok ? deny(503) : latest;

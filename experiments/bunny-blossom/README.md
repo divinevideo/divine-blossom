@@ -492,9 +492,17 @@ capability endpoint. Remove the rule to roll back. There is no writer migration 
 
 To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct HTTPS origin) and
 `BLOSSOM_THUMBNAIL_TOKEN`. Without both bindings missing thumbnails return 404. This path requires
-stored video derivatives. Missing MP4 renditions can use the verified MP4 original as a fallback.
-Originals, including range reads, are verified in memory up to 24 MiB. Larger originals return 503.
-Prefer renditions for large videos.
+stored video derivatives. Missing MP4 renditions can use the verified MP4 original as a fallback. To
+enable direct range streaming from verified immutable storage versions, bind a shared
+`BLOSSOM_READ_ORIGIN_TOKEN` on `bunny_read.ts` and the matching `read_origin_token` secret on the
+writer. When the writer's authenticated bare `HEAD /<hash>` response includes a verified immutable
+storage version (`X-Blossom-Verified-B2-Version` and/or `X-Blossom-Verified-Gcs-Generation`), the
+read origin streams requested byte ranges directly from that pinned version (verifying the returned
+version header, framing, length, and `Content-Range`, and rechecking that the verified version did
+not change before releasing bytes). Public viewer `HEAD` requests never receive those internal
+version headers. Legacy or unversioned originals fall back to in-memory full-object SHA-256
+verification up to 24 MiB; larger unversioned originals return 503. Prefer renditions for large
+videos.
 
 A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
 origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
