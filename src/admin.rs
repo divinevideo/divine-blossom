@@ -270,6 +270,7 @@ mod tests {
         let hash = "b".repeat(64);
         let metadata = BlobMetadata {
             archive_storage: None,
+            verified_gcs_generation: None,
             video_encoding_allowed: false,
             sha256: hash.clone(),
             size: 1234,

@@ -8,6 +8,7 @@ import {
   isArchiveImportAuthorized,
   isMediaStatusAuthorized,
   isPurgeDrainAuthorized,
+  isReadOriginAuthorized,
   isTranscodeWebhook,
   optionalViewerPubkey,
   requireNostrAuth,
@@ -23,16 +24,19 @@ import {
   type Catalog,
   type Config,
   evaluateAccess,
+  isValidB2VersionId,
   normalizeStatus,
   type PurgeItem,
   type QuarantineAction,
   QuarantineConflictError,
   type QuarantineHoldEntry,
+  READ_ORIGIN_TOKEN_HEADER,
   StorageWriteRejected,
   type SubtitleJob,
   validateQuarantineHoldId,
   validateQuarantineVersion,
   type VanishLease,
+  VERIFIED_B2_VERSION_HEADER,
 } from "./types.ts";
 
 export type { BlobRecord as RecordState, Blobs, Catalog, Config } from "./types.ts";
@@ -987,6 +991,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       return jsonResp(404, { error: "blob bytes not found" });
     }
 
+    const isVerifiedReadOrigin = req.method === "HEAD" &&
+      media.kind === "original" &&
+      !isVideoThumbnail &&
+      new URL(req.url).pathname.toLowerCase() === `/${media.hash}` &&
+      isReadOriginAuthorized(req, config.secrets);
+
     const headers = new Headers(storageResp.headers);
     if (isVideoThumbnail) {
       headers.set("content-type", "image/jpeg");
@@ -995,6 +1005,16 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       headers.set("x-blossom-fallback", "original");
       if (latest.size > 0) {
         headers.set("x-content-length", String(latest.size));
+      }
+    } else if (media.kind === "original") {
+      if (latest.size > 0) {
+        headers.set("x-content-length", String(latest.size));
+      }
+      if (isVerifiedReadOrigin && isValidB2VersionId(latest.verifiedB2Version)) {
+        headers.set(VERIFIED_B2_VERSION_HEADER, latest.verifiedB2Version);
+      }
+      if (!headers.has("content-type") && media.defaultContentType) {
+        headers.set("content-type", media.defaultContentType);
       }
     } else if (!headers.has("content-type") && media.defaultContentType) {
       headers.set("content-type", media.defaultContentType);
@@ -1022,7 +1042,15 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       latestHolds.length === 0 &&
       (storageResp.status === 200 || storageResp.status === 206);
 
-    if (isPubliclyCacheable) {
+    if (isVerifiedReadOrigin) {
+      headers.set(
+        "cache-control",
+        isPubliclyCacheable ? "public, max-age=86400" : "private, no-store",
+      );
+      headers.set("cdn-cache-control", "no-store");
+      headers.set("surrogate-control", "no-store");
+      headers.set("vary", READ_ORIGIN_TOKEN_HEADER);
+    } else if (isPubliclyCacheable) {
       headers.set("cache-control", `public, max-age=${browserMaxAge}, s-maxage=${edgeMaxAge}`);
       headers.set("cdn-cache-control", `public, max-age=${edgeMaxAge}`);
       headers.delete("surrogate-control");
@@ -1505,8 +1533,12 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
 
     // Only a confirmed outcome lets cleanup proceed. An ambiguous reply
     // retains the live gate for offline reconciliation.
+    let verifiedB2Version: string | undefined;
     try {
-      await config.blobs.write(hash, body, row.type);
+      const writtenVersion = await config.blobs.write(hash, body, row.type);
+      if (isValidB2VersionId(writtenVersion)) {
+        verifiedB2Version = writtenVersion;
+      }
     } catch (error) {
       if (error instanceof StorageWriteRejected) {
         await withdrawSettledWrite(config.catalog, hash, publication);
@@ -1530,6 +1562,7 @@ export function createApp(config: Config): (req: Request) => Promise<Response> {
       revision: current.revision + 1,
       gate: null,
       owners: [...new Set([...current.owners, owner])],
+      verifiedB2Version,
     };
     if (
       !await config.catalog.cas(hash, current.revision, ready, {

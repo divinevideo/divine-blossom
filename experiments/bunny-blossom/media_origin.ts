@@ -1,6 +1,13 @@
 // A read-only origin. The writer remains the authority for visibility, including
 // quarantine and audio-only aliases. No catalog snapshot or write credentials needed.
-import type { Blobs } from "./types.ts";
+import {
+  type Blobs,
+  isValidB2VersionId,
+  isValidGcsGeneration,
+  READ_ORIGIN_TOKEN_HEADER,
+  VERIFIED_B2_VERSION_HEADER,
+  VERIFIED_GCS_GENERATION_HEADER,
+} from "./types.ts";
 
 const MAX_ORIGINAL = 24 * 1024 * 1024;
 const common = {
@@ -50,9 +57,18 @@ export function route(path: string) {
 const ORIGINAL_SECONDS = 30 * 86400;
 const DERIVATIVE_SECONDS = 7 * 86400;
 const BROWSER_SECONDS = 300;
-const MP4_FALLBACK_SECONDS = 60;
+// A missing /720p.mp4 falls back to the verified MP4 original under the parent
+// purge tag. Transcode completion and revocation both purge the parent hash on
+// Bunny, so the fallback shares the derivative lifetime instead of expiring
+// every minute on un-transcoded archive clips.
+const MP4_FALLBACK_SECONDS = DERIVATIVE_SECONDS;
 // Keep the single-check window strictly below the 2,000 ms gap between durable
-// Bunny purge rounds so any concurrent revocation sweeps a fast cache fill.
+// Bunny purge rounds. For buffered originals (and unpinned MP4 fallbacks), this
+// bounds full download and SHA-256 verification before Round 2. For streamed
+// derivatives and pinned-version originals, it bounds policy-to-storage-headers
+// only; body streaming still runs afterward (same post-header window as before,
+// plus this pre-header interval if a slow stream outlasts Round 2 and Bunny
+// commits post-purge).
 export const DEFAULT_RECHECK_AFTER_MS = 500;
 export const MAX_RECHECK_AFTER_MS = 1000;
 
@@ -104,7 +120,6 @@ export function parseRecheckAfterMs(raw?: string): number | undefined {
   }
   return value;
 }
-
 function publicPolicy(r: Response) {
   return /^public, max-age=(?:86400|31536000, immutable)$/.test(
     r.headers.get("cache-control") ?? "",
@@ -158,9 +173,10 @@ function sliceOriginal(bytes: Uint8Array<ArrayBuffer>, req: Request) {
 
 export function mediaOrigin(
   policyOrigin: string,
-  blobs: Pick<Blobs, "read">,
+  blobs: Pick<Blobs, "read" | "readPinned">,
   fetcher: typeof fetch = fetch,
   thumbnail?: { origin: string; token: string },
+  readOriginToken?: string,
   options?: MediaOriginOptions,
 ) {
   const base = new URL(policyOrigin);
@@ -171,6 +187,9 @@ export function mediaOrigin(
     thumbnail && (new URL(thumbnail.origin).origin !== thumbnail.origin ||
       !thumbnail.origin.startsWith("https://") || !/^[!-~]+$/.test(thumbnail.token))
   ) throw new Error("Invalid thumbnail configuration");
+  if (readOriginToken !== undefined && !/^[!-~]+$/.test(readOriginToken)) {
+    throw new Error("Invalid read origin token");
+  }
   const recheckAfterMs = options?.recheckAfterMs ?? DEFAULT_RECHECK_AFTER_MS;
   if (
     !Number.isInteger(recheckAfterMs) || recheckAfterMs < 0 || recheckAfterMs > MAX_RECHECK_AFTER_MS
@@ -237,14 +256,20 @@ export function mediaOrigin(
         size: number;
         rawContentLength: string | null;
         isPublic: boolean;
+        verifiedB2?: string;
+        verifiedGcs?: string;
       }
       | { ok: false; response: Response };
     const checkLive = async (): Promise<PolicyVerdict> => {
-      const res = await fetcher(base.origin + "/" + hash, {
+      const init: RequestInit = {
         method: "HEAD",
         redirect: "error",
         signal: AbortSignal.timeout(6000),
-      });
+      };
+      if (readOriginToken) {
+        init.headers = { [READ_ORIGIN_TOKEN_HEADER]: readOriginToken };
+      }
+      const res = await fetcher(base.origin + "/" + hash, init);
       if (res.status !== 200) {
         return {
           ok: false,
@@ -254,13 +279,19 @@ export function mediaOrigin(
       if (res.headers.get("x-sha256") !== hash) return { ok: false, response: deny(503) };
       const rawContentType = res.headers.get("content-type");
       const rawContentLength = res.headers.get("x-content-length");
+      const rawB2Version = res.headers.get(VERIFIED_B2_VERSION_HEADER);
+      const rawGcsGen = res.headers.get(VERIFIED_GCS_GENERATION_HEADER);
       return {
         ok: true,
         type: rawContentType?.split(";")[0].trim().toLowerCase() ?? "",
         rawContentType,
-        size: Number(rawContentLength),
+        size: rawContentLength && /^[1-9][0-9]*$/.test(rawContentLength)
+          ? Number(rawContentLength)
+          : NaN,
         rawContentLength,
         isPublic: publicPolicy(res),
+        verifiedB2: isValidB2VersionId(rawB2Version) ? rawB2Version : undefined,
+        verifiedGcs: isValidGcsGeneration(rawGcsGen) ? rawGcsGen : undefined,
       };
     };
     const checkInitial = async (): Promise<PolicyVerdict> => {
@@ -289,7 +320,7 @@ export function mediaOrigin(
               ok: true,
               type: data.content_type.split(";")[0].trim().toLowerCase(),
               rawContentType: data.content_type,
-              size: data.size,
+              size: data.size > 0 ? data.size : NaN,
               rawContentLength: String(data.size),
               isPublic: data.public_cache,
             };
@@ -369,6 +400,28 @@ export function mediaOrigin(
       const canShare = !head && !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
         (!fallback || missing720p) && policy.isPublic;
+      const verifiedB2 = policy.verifiedB2;
+      const verifiedGcs = policy.verifiedGcs;
+      let pinnedUsed: { provider: "b2" | "gcs"; version: string } | undefined;
+      if (!source && blobs.readPinned && (verifiedB2 || verifiedGcs)) {
+        if (!Number.isSafeInteger(size) || size < 1) return deny(503);
+        const pinnedReq = head ? new Request(req.url, { method: "HEAD", signal: req.signal }) : req;
+        const pinned = await blobs.readPinned(hash, pinnedReq, {
+          expectedSize: size,
+          b2Version: verifiedB2,
+          gcsGeneration: verifiedGcs,
+        });
+        if (pinned) {
+          pinnedUsed = { provider: pinned.provider, version: pinned.version };
+          source = pinned.response;
+          if (
+            head && (source.status !== 200 || source.headers.get("content-length") !== String(size))
+          ) {
+            await source.body?.cancel();
+            return deny(502);
+          }
+        }
+      }
       if (!source && head) {
         // A writer can confirm catalog metadata even after storage disappears.
         // Check presence and length without opening a GET or joining a fill.
@@ -402,9 +455,13 @@ export function mediaOrigin(
         return deny(source.status);
       }
       // Uncached HEAD responses carry no bytes and never populate shared cache.
-      // Fast GET fills within the freshness window rely on the writer's ordered
-      // two-round purge (2 s spacing) to sweep concurrent revocations; slow
-      // fills, clock anomalies, and thumbnail generation always recheck live.
+      // For buffered originals (including unpinned MP4 fallbacks), elapsedMs
+      // covers full download and SHA-256 verification before the writer's 2 s
+      // Round 2 Bunny purge. For streamed derivatives and pinned-version
+      // originals, elapsedMs covers policy check through storage response
+      // headers (body streaming happens after returning source.body, accepting
+      // the narrow pre-header race if a slow stream outlasts Round 2). Slow
+      // reads, clock anomalies, and thumbnail generation always recheck live.
       const elapsedMs = now() - checkStartedAt;
       const needsRecheck = !head && (
         generatedThumbnail ||
@@ -415,9 +472,13 @@ export function mediaOrigin(
       let latest: PolicyVerdict = policy;
       if (needsRecheck) {
         latest = await checkLive();
+        const latestPinnedVersion = pinnedUsed && latest.ok
+          ? (pinnedUsed.provider === "b2" ? latest.verifiedB2 : latest.verifiedGcs)
+          : undefined;
         if (
           !latest.ok || latest.rawContentType !== policy.rawContentType ||
-          latest.rawContentLength !== policy.rawContentLength
+          latest.rawContentLength !== policy.rawContentLength ||
+          (pinnedUsed && latestPinnedVersion !== pinnedUsed.version)
         ) {
           await source.body?.cancel();
           return latest.ok ? deny(503) : latest.response;
@@ -440,17 +501,15 @@ export function mediaOrigin(
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
       if (canShare && latest.isPublic) {
-        // The alias can switch to a real rendition at any time. Only the
-        // shared cache gets a short lifetime for the verified stand-in.
+        // The /720p.mp4 alias can switch to a real rendition once transcoding
+        // finishes, which purges the parent hash. Share the derivative TTL and
+        // browser lifetime so archive clips without a 720p rendition stay warm.
         const seconds = fallback
           ? MP4_FALLBACK_SECONDS
           : key === hash
           ? ORIGINAL_SECONDS
           : DERIVATIVE_SECONDS;
-        const cache = fallback
-          ? `public, max-age=0, s-maxage=${seconds}, must-revalidate`
-          : `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`;
-        headers.set("cache-control", cache);
+        headers.set("cache-control", `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`);
         headers.set("cdn-cache-control", `public, max-age=${seconds}`);
         headers.set("cdn-tag", hash);
       }

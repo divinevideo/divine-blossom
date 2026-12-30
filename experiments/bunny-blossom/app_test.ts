@@ -63,7 +63,7 @@ class FakeBlobs implements Blobs {
     );
   }
 
-  write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void> {
+  write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<string | void> {
     this.store.set(key, { body: body.slice(), type });
     return Promise.resolve();
   }
@@ -8034,4 +8034,91 @@ Deno.test("transfer: slow upload cancel, abort during cleanup, and racing maxBod
     equal(earlyBody.locked, false);
     equal(forwardedReadSettled, false);
   });
+});
+
+Deno.test("app records verifiedB2Version on direct upload and exposes it only on token-authenticated bare HEAD", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(await Deno.readTextFile("schema.sql"));
+  const catalog = new SqlCatalog("https://primary.invalid", "synthetic", sqliteExecutor(db));
+  const blobs = new FakeBlobs();
+  const origWrite = blobs.write.bind(blobs);
+  blobs.write = async (key, body, type) => {
+    await origWrite(key, body, type);
+    return "4_zAppDirectUploadVer";
+  };
+  const nowSecs = 1_767_000_000;
+  const app = createApp({
+    origin: "https://media.example",
+    catalog,
+    blobs,
+    secrets: { readOriginToken: "synthetic-read-origin-token" },
+    now: () => nowSecs,
+    writesEnabled: true,
+    cache: { publicMediaCaching: true },
+  });
+  const sk = generateSecretKey();
+  const bytes = new TextEncoder().encode("synthetic clip bytes");
+  const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  const auth = blossomAuth(sk, "upload", nowSecs, digest);
+
+  const put = await app(
+    new Request("https://media.example/upload", {
+      method: "PUT",
+      headers: { authorization: auth, "content-type": "video/mp4" },
+      body: bytes,
+    }),
+  );
+  equal(put.status, 201);
+  const stored = await catalog.get(digest);
+  equal(stored?.verifiedB2Version, "4_zAppDirectUploadVer");
+
+  // Unauthenticated and wrong-token HEAD never expose the internal B2 version.
+  const anonHead = await app(new Request(`https://media.example/${digest}`, { method: "HEAD" }));
+  equal(anonHead.status, 200);
+  equal(anonHead.headers.get("x-content-length"), String(bytes.length));
+  equal(anonHead.headers.get("x-blossom-verified-b2-version"), null);
+
+  const wrongTokHead = await app(
+    new Request(`https://media.example/${digest}`, {
+      method: "HEAD",
+      headers: { "x-blossom-read-origin-token": "wrong-token" },
+    }),
+  );
+  equal(wrongTokHead.status, 200);
+  equal(wrongTokHead.headers.get("x-blossom-verified-b2-version"), null);
+
+  // Extension HEAD does not expose it even with the token; only bare HEAD /<hash> does,
+  // and marks the response uncacheable at shared CDN layers.
+  const extHead = await app(
+    new Request(`https://media.example/${digest}.mp4`, {
+      method: "HEAD",
+      headers: { "x-blossom-read-origin-token": "synthetic-read-origin-token" },
+    }),
+  );
+  equal(extHead.status, 200);
+  equal(extHead.headers.get("x-blossom-verified-b2-version"), null);
+
+  const authHead = await app(
+    new Request(`https://media.example/${digest}`, {
+      method: "HEAD",
+      headers: { "x-blossom-read-origin-token": "synthetic-read-origin-token" },
+    }),
+  );
+  equal(authHead.status, 200);
+  equal(authHead.headers.get("x-content-length"), String(bytes.length));
+  equal(authHead.headers.get("x-blossom-verified-b2-version"), "4_zAppDirectUploadVer");
+  equal(authHead.headers.get("cdn-cache-control"), "no-store");
+  equal(authHead.headers.get("surrogate-control"), "no-store");
+  equal(authHead.headers.get("vary"), "x-blossom-read-origin-token");
+
+  const get = await app(
+    new Request(`https://media.example/${digest}`, {
+      method: "GET",
+      headers: { "x-blossom-read-origin-token": "synthetic-read-origin-token" },
+    }),
+  );
+  equal(get.status, 200);
+  equal(get.headers.get("x-content-length"), String(bytes.length));
+  equal(get.headers.get("x-blossom-verified-b2-version"), null);
+  await get.body?.cancel();
 });

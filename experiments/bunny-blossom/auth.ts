@@ -2,7 +2,7 @@
 // Matches src/viewer_auth.rs and src/admin.rs semantics.
 
 import { verifyEvent } from "nostr-tools/pure";
-import type { AuthSecrets } from "./types.ts";
+import { type AuthSecrets, READ_ORIGIN_TOKEN_HEADER } from "./types.ts";
 
 const MAX_AUTH_HEADER = 16 * 1024;
 const NIP98_MAX_AGE_SECS = 60;
@@ -86,6 +86,16 @@ export function isArchiveImportAuthorized(req: Request, secrets?: AuthSecrets): 
  */
 export function isMediaStatusAuthorized(req: Request, secrets?: AuthSecrets): boolean {
   return hasValidBearer(req, [secrets?.mediaStatusReadToken]);
+}
+
+/**
+ * Internal read-origin policy checks (`HEAD /<hash>`) authenticate with the dedicated
+ * readOriginToken header so internal storage version IDs never leak to public viewers.
+ */
+export function isReadOriginAuthorized(req: Request, secrets?: AuthSecrets): boolean {
+  const expected = validVisibleAsciiToken(secrets?.readOriginToken);
+  const provided = validVisibleAsciiToken(req.headers.get(READ_ORIGIN_TOKEN_HEADER) ?? undefined);
+  return Boolean(expected && provided && timingSafeEqual(provided, expected));
 }
 
 /** Validate a service-to-service header token contains only visible ASCII (0x21..=0x7E). */

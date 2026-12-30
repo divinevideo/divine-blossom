@@ -2681,6 +2681,11 @@ fn put_blob_metadata_with_observed_state_io(
                     if existing.archive_storage.is_some() {
                         next.archive_storage = existing.archive_storage.clone();
                     }
+                    if next.verified_gcs_generation.is_none()
+                        && existing.verified_gcs_generation.is_some()
+                    {
+                        next.verified_gcs_generation = existing.verified_gcs_generation.clone();
+                    }
                     if let Some((obs_status, obs_gen)) = observed_transcode {
                         if obs_gen.is_some_and(|obs| {
                             existing.transcode_generation.is_none_or(|seen| seen < obs)
@@ -16253,5 +16258,42 @@ mod archive_list_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn whole_record_write_preserves_existing_verified_gcs_generation() {
+        let mut existing = crate::metadata::tests::status_fixture();
+        existing.verified_gcs_generation = Some("1712345678901234".to_string());
+        let existing_json = serde_json::to_string(&existing).unwrap();
+
+        let mut incoming = crate::metadata::tests::status_fixture();
+        incoming.verified_gcs_generation = None;
+        incoming.dim = Some("720x720".to_string());
+
+        let mut written = None;
+        let saved = super::put_blob_metadata_with_observed_state_io(
+            &incoming,
+            None,
+            super::WholeRecordTranscriptIntent::PreserveLive,
+            &mut || Ok(Some((existing_json.clone(), 5))),
+            &mut |value, expected_gen, _| {
+                assert_eq!(expected_gen, Some(5));
+                written = Some(value);
+                Ok(true)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            saved.verified_gcs_generation.as_deref(),
+            Some("1712345678901234")
+        );
+        assert_eq!(saved.dim.as_deref(), Some("720x720"));
+        let persisted: crate::blossom::BlobMetadata =
+            serde_json::from_str(written.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            persisted.verified_gcs_generation.as_deref(),
+            Some("1712345678901234")
+        );
     }
 }
