@@ -68,6 +68,8 @@ pub struct CompleteUploadResponse {
     pub thumbnail_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dim: Option<String>,
+    #[serde(default, alias = "storage_generation", skip_serializing_if = "Option::is_none")]
+    pub storage_generation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +95,8 @@ pub struct UploadSession {
     pub temp_object: String,
     pub storage_complete: bool,
     pub finalized_object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_generation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,17 +185,21 @@ pub trait ResumableBackend: Clone + Send + Sync + 'static {
 
     async fn cancel_session(&self, session: &UploadSession) -> Result<()>;
 
-    async fn stream_object(&self, object_key: &str) -> Result<BoxStream<'static, Result<Bytes>>>;
+    async fn stream_object(
+        &self,
+        object_key: &str,
+    ) -> Result<(BoxStream<'static, Result<Bytes>>, Option<i64>)>;
 
     async fn object_exists(&self, object_key: &str) -> Result<bool>;
 
     async fn copy_to_final(
         &self,
         source_key: &str,
+        source_generation: Option<i64>,
         destination_key: &str,
         content_type: &str,
         owner: &str,
-    ) -> Result<()>;
+    ) -> Result<Option<String>>;
 
     async fn delete_object(&self, object_key: &str) -> Result<()>;
 }
@@ -256,6 +264,7 @@ where
             temp_object: backend_session.temp_object,
             storage_complete: false,
             finalized_object: None,
+            finalized_generation: None,
         };
 
         self.store.save(&session).await.map_err(internal_error)?;
@@ -387,10 +396,11 @@ where
                 content_type: session.content_type.clone(),
                 thumbnail_url: None,
                 dim: None,
+                storage_generation: session.finalized_generation.clone(),
             });
         }
 
-        let (computed_hash, computed_size) = self
+        let (computed_hash, computed_size, source_generation) = self
             .hash_temp_object(&session.temp_object)
             .await
             .map_err(internal_error)?;
@@ -409,7 +419,7 @@ where
             )));
         }
 
-        if !self
+        let finalized_generation = if !self
             .backend
             .object_exists(&session.final_sha256)
             .await
@@ -418,17 +428,22 @@ where
             self.backend
                 .copy_to_final(
                     &session.temp_object,
+                    source_generation,
                     &session.final_sha256,
                     &session.content_type,
                     &session.owner,
                 )
                 .await
-                .map_err(internal_error)?;
-        }
+                .map_err(internal_error)?
+        } else {
+            // Never claim an unverified pre-existing object's generation is verified.
+            None
+        };
 
         let _ = self.backend.delete_object(&session.temp_object).await;
         session.storage_complete = true;
         session.finalized_object = Some(session.final_sha256.clone());
+        session.finalized_generation = finalized_generation.clone();
         self.store.save(&session).await.map_err(internal_error)?;
 
         Ok(CompleteUploadResponse {
@@ -437,6 +452,7 @@ where
             content_type: session.content_type.clone(),
             thumbnail_url: None,
             dim: None,
+            storage_generation: finalized_generation,
         })
     }
 
@@ -498,8 +514,8 @@ where
         let _ = self.store.delete(&session.upload_id).await;
     }
 
-    async fn hash_temp_object(&self, object_key: &str) -> Result<(String, u64)> {
-        let mut stream = self.backend.stream_object(object_key).await?;
+    async fn hash_temp_object(&self, object_key: &str) -> Result<(String, u64, Option<i64>)> {
+        let (mut stream, source_generation) = self.backend.stream_object(object_key).await?;
         let mut hasher = Sha256::new();
         let mut size = 0u64;
 
@@ -509,7 +525,7 @@ where
             hasher.update(&chunk);
         }
 
-        Ok((hex::encode(hasher.finalize()), size))
+        Ok((hex::encode(hasher.finalize()), size, source_generation))
     }
 }
 
@@ -684,22 +700,39 @@ impl ResumableBackend for GcsResumableBackend {
             .map_err(|error| anyhow!("Failed to cancel resumable upload: {}", error))
     }
 
-    async fn stream_object(&self, object_key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+    async fn stream_object(
+        &self,
+        object_key: &str,
+    ) -> Result<(BoxStream<'static, Result<Bytes>>, Option<i64>)> {
+        let metadata = self
+            .client
+            .get_object(&GetObjectRequest {
+                bucket: self.bucket.clone(),
+                object: object_key.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| anyhow!("Failed to stat temp object {}: {}", object_key, error))?;
+        let source_generation = (metadata.generation > 0).then_some(metadata.generation);
         let stream = self
             .client
             .download_streamed_object(
                 &GetObjectRequest {
                     bucket: self.bucket.clone(),
                     object: object_key.to_string(),
+                    generation: source_generation,
                     ..Default::default()
                 },
                 &DownloadRange::default(),
             )
             .await
             .map_err(|error| anyhow!("Failed to stream object {}: {}", object_key, error))?;
-        Ok(stream
-            .map(|chunk| chunk.map_err(anyhow::Error::from))
-            .boxed())
+        Ok((
+            stream
+                .map(|chunk| chunk.map_err(anyhow::Error::from))
+                .boxed(),
+            source_generation,
+        ))
     }
 
     async fn object_exists(&self, object_key: &str) -> Result<bool> {
@@ -721,18 +754,29 @@ impl ResumableBackend for GcsResumableBackend {
     async fn copy_to_final(
         &self,
         source_key: &str,
+        source_generation: Option<i64>,
         destination_key: &str,
         content_type: &str,
         owner: &str,
-    ) -> Result<()> {
-        self.client
+    ) -> Result<Option<String>> {
+        let copied = match self
+            .client
             .copy_object(&build_copy_to_final_request(
                 &self.bucket,
                 source_key,
+                source_generation,
                 destination_key,
             ))
             .await
-            .map_err(|error| anyhow!("Failed to copy final object: {}", error))?;
+        {
+            Ok(object) => object,
+            // A concurrent upload or retry can create `destination_key` between
+            // `object_exists` and `copy_object` (`if_generation_match: Some(0)`).
+            // Skip metadata patching and omit `storage_generation` rather than
+            // returning HTTP 500 or certifying an unverified existing object.
+            Err(error) if is_precondition_failed_error(&error) => return Ok(None),
+            Err(error) => return Err(anyhow!("Failed to copy final object: {}", error)),
+        };
 
         self.client
             .patch_object(&build_finalize_metadata_patch_request(
@@ -744,7 +788,12 @@ impl ResumableBackend for GcsResumableBackend {
             .await
             .map_err(|error| anyhow!("Failed to patch final object metadata: {}", error))?;
 
-        Ok(())
+        // Only certify the copied generation when both the hashed source temp
+        // generation and the newly created destination generation are pinned.
+        Ok(
+            (source_generation.is_some() && copied.generation > 0)
+                .then(|| copied.generation.to_string()),
+        )
     }
 
     async fn delete_object(&self, object_key: &str) -> Result<()> {
@@ -852,14 +901,26 @@ fn is_not_found_error(error: &impl std::fmt::Display) -> bool {
     message.contains("404") || message.contains("Not Found") || message.contains("No such object")
 }
 
+fn is_precondition_failed_error(error: &google_cloud_storage::http::Error) -> bool {
+    match error {
+        google_cloud_storage::http::Error::Response(response) => response.code == 412,
+        google_cloud_storage::http::Error::HttpClient(err) => {
+            err.status() == Some(reqwest::StatusCode::PRECONDITION_FAILED)
+        }
+        _ => false,
+    }
+}
+
 fn build_copy_to_final_request(
     bucket: &str,
     source_key: &str,
+    source_generation: Option<i64>,
     destination_key: &str,
 ) -> CopyObjectRequest {
     CopyObjectRequest {
         source_bucket: bucket.to_string(),
         source_object: source_key.to_string(),
+        source_generation,
         destination_bucket: bucket.to_string(),
         destination_object: destination_key.to_string(),
         if_generation_match: Some(0),
@@ -973,7 +1034,7 @@ mod tests {
         async fn stream_object(
             &self,
             object_key: &str,
-        ) -> Result<BoxStream<'static, Result<Bytes>>> {
+        ) -> Result<(BoxStream<'static, Result<Bytes>>, Option<i64>)> {
             let data = self
                 .temp_objects
                 .lock()
@@ -981,7 +1042,7 @@ mod tests {
                 .get(object_key)
                 .cloned()
                 .ok_or_else(|| anyhow!("missing temp object {}", object_key))?;
-            Ok(stream::iter(vec![Ok(Bytes::from(data))]).boxed())
+            Ok((stream::iter(vec![Ok(Bytes::from(data))]).boxed(), Some(1001)))
         }
 
         async fn object_exists(&self, object_key: &str) -> Result<bool> {
@@ -991,10 +1052,11 @@ mod tests {
         async fn copy_to_final(
             &self,
             source_key: &str,
+            source_generation: Option<i64>,
             destination_key: &str,
             _content_type: &str,
             _owner: &str,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             let data = self
                 .temp_objects
                 .lock()
@@ -1006,7 +1068,7 @@ mod tests {
                 .lock()
                 .await
                 .insert(destination_key.to_string(), data);
-            Ok(())
+            Ok(source_generation.map(|_| "2002".to_string()))
         }
 
         async fn delete_object(&self, object_key: &str) -> Result<()> {
@@ -1031,11 +1093,13 @@ mod tests {
         let request = build_copy_to_final_request(
             "divine-blossom-media",
             "__resumable/uploads/up_123/blob",
+            Some(9001),
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         );
 
         assert_eq!(request.source_bucket, "divine-blossom-media");
         assert_eq!(request.source_object, "__resumable/uploads/up_123/blob");
+        assert_eq!(request.source_generation, Some(9001));
         assert_eq!(
             request.destination_bucket,
             "divine-blossom-media"
@@ -1247,5 +1311,136 @@ mod tests {
             .expect_err("non-contiguous chunk should fail");
 
         assert!(matches!(error, ResumableError::RangeNotSatisfiable(_)));
+    }
+
+    #[tokio::test]
+    async fn complete_session_returns_verified_generation_only_when_newly_copied_and_preserves_on_retry(
+    ) {
+        let payload = b"synthetic resumable media payload".to_vec();
+        let sha256 = hex::encode(Sha256::digest(&payload));
+
+        // 1. Fresh copy produces verified storage_generation and preserves it on retry.
+        let mgr = manager();
+        let init = mgr
+            .init_session(
+                "owner_pubkey",
+                ResumableUploadInitRequest {
+                    sha256: sha256.clone(),
+                    size: payload.len() as u64,
+                    content_type: "video/mp4".to_string(),
+                    file_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        let auth = init.required_headers.get("Authorization").unwrap().clone();
+        mgr.upload_chunk(
+            &init.upload_id,
+            Some(&auth),
+            &format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+            Bytes::from(payload.clone()),
+        )
+        .await
+        .unwrap();
+
+        let first = mgr
+            .complete_session(&init.upload_id, "owner_pubkey")
+            .await
+            .unwrap();
+        assert_eq!(first.storage_generation.as_deref(), Some("2002"));
+        let wire = serde_json::to_value(&first).unwrap();
+        assert_eq!(wire["storageGeneration"], "2002");
+
+        let retry = mgr
+            .complete_session(&init.upload_id, "owner_pubkey")
+            .await
+            .unwrap();
+        assert_eq!(retry.storage_generation.as_deref(), Some("2002"));
+
+        // 2. When destination already existed before completion, omit storage_generation
+        // so an unverified pre-existing object is never marked verified.
+        let backend = FakeBackend::default();
+        backend
+            .final_objects
+            .lock()
+            .await
+            .insert(sha256.clone(), payload.clone());
+        let existing_mgr = ResumableManager::new(
+            backend,
+            InMemoryStore::default(),
+            "https://upload.divine.video",
+            DEFAULT_RESUMABLE_CHUNK_SIZE,
+            DEFAULT_RESUMABLE_SESSION_TTL_SECS,
+        );
+        let init2 = existing_mgr
+            .init_session(
+                "owner_pubkey",
+                ResumableUploadInitRequest {
+                    sha256: sha256.clone(),
+                    size: payload.len() as u64,
+                    content_type: "video/mp4".to_string(),
+                    file_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        let auth2 = init2.required_headers.get("Authorization").unwrap().clone();
+        existing_mgr
+            .upload_chunk(
+                &init2.upload_id,
+                Some(&auth2),
+                &format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+                Bytes::from(payload),
+            )
+            .await
+            .unwrap();
+        let existing_resp = existing_mgr
+            .complete_session(&init2.upload_id, "owner_pubkey")
+            .await
+            .unwrap();
+        assert_eq!(existing_resp.storage_generation, None);
+    }
+
+    #[test]
+    fn legacy_upload_session_json_without_finalized_generation_deserializes_to_none() {
+        let legacy: UploadSession = serde_json::from_value(serde_json::json!({
+            "upload_id": "up_legacy",
+            "owner": "owner_pubkey",
+            "final_sha256": "a".repeat(64),
+            "declared_size": 1024,
+            "content_type": "video/mp4",
+            "file_name": null,
+            "expires_at_epoch_secs": 1_800_000_000_u64,
+            "next_offset": 1024,
+            "session_url": "https://storage.example/session",
+            "session_token": "tok",
+            "temp_object": "__resumable/uploads/up_legacy/blob",
+            "storage_complete": true,
+            "finalized_object": "a".repeat(64)
+        }))
+        .expect("legacy session JSON must deserialize");
+        assert_eq!(legacy.finalized_generation, None);
+    }
+
+    #[test]
+    fn is_precondition_failed_error_detects_gcs_412_response() {
+        let err: google_cloud_storage::http::Error = google_cloud_storage::http::Error::Response(
+            google_cloud_storage::http::error::ErrorResponse {
+                code: 412,
+                errors: Vec::new(),
+                message: "At least one of the pre-conditions you specified did not hold."
+                    .to_string(),
+            },
+        );
+        assert!(is_precondition_failed_error(&err));
+
+        let other = google_cloud_storage::http::Error::Response(
+            google_cloud_storage::http::error::ErrorResponse {
+                code: 500,
+                errors: Vec::new(),
+                message: "Internal error".to_string(),
+            },
+        );
+        assert!(!is_precondition_failed_error(&other));
     }
 }

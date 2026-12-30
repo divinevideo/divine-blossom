@@ -198,6 +198,8 @@ struct UploadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     dim: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    storage_generation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transcode_error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transcode_error_message: Option<String>,
@@ -228,6 +230,12 @@ struct MigrateResponse {
     content_type: String,
     migrated: bool,
     source_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_generation: Option<String>,
+}
+
+fn positive_storage_generation(generation: i64) -> Option<String> {
+    (generation > 0).then(|| generation.to_string())
 }
 
 #[derive(Deserialize)]
@@ -1295,14 +1303,15 @@ async fn process_upload(
         .to_string();
 
     // Stream body while hashing (with owner metadata for durability)
-    let (sha256_hash, size, all_bytes, sanitize_error) = stream_to_gcs_with_hash(
-        &state.gcs_client,
-        &state.config.gcs_bucket,
-        &content_type,
-        body,
-        &auth_event.pubkey,
-    )
-    .await?;
+    let (sha256_hash, size, all_bytes, sanitize_error, storage_generation) =
+        stream_to_gcs_with_hash(
+            &state.gcs_client,
+            &state.config.gcs_bucket,
+            &content_type,
+            body,
+            &auth_event.pubkey,
+        )
+        .await?;
 
     // The poster is no longer extracted here. Clients supply their own cover
     // (mobile uploads the frame the user picked and prefers it over ours), and
@@ -1443,6 +1452,7 @@ async fn process_upload(
         ),
         thumbnail_url,
         dim,
+        storage_generation,
         transcode_error_code,
         transcode_error_message,
         transcode_terminal,
@@ -1482,7 +1492,7 @@ async fn stream_to_gcs_with_hash(
     content_type: &str,
     body: Body,
     owner: &str,
-) -> Result<(String, u64, Bytes, Option<String>)> {
+) -> Result<(String, u64, Bytes, Option<String>, Option<String>)> {
     let mut original_bytes = Vec::new();
 
     // Collect body stream first; original bytes remain the source of truth for hashing/storage.
@@ -1549,7 +1559,8 @@ async fn stream_to_gcs_with_hash(
 
     if exists {
         info!("Blob {} already exists, skipping upload", sha256_hash);
-        return Ok((sha256_hash, total_size, derivative_bytes, sanitize_error));
+        // Never claim an unverified pre-existing object's generation is verified.
+        return Ok((sha256_hash, total_size, derivative_bytes, sanitize_error, None));
     }
 
     // Upload to GCS
@@ -1559,10 +1570,11 @@ async fn stream_to_gcs_with_hash(
         ..Default::default()
     };
 
-    client
+    let uploaded = client
         .upload_object(&req, original_bytes.clone(), &upload_type)
         .await
         .map_err(|e| anyhow!("GCS upload failed: {}", e))?;
+    let storage_generation = positive_storage_generation(uploaded.generation);
 
     // Set content type and owner metadata for durability
     let mut metadata_map = std::collections::HashMap::new();
@@ -1571,6 +1583,7 @@ async fn stream_to_gcs_with_hash(
     let update_req = google_cloud_storage::http::objects::patch::PatchObjectRequest {
         bucket: bucket.to_string(),
         object: sha256_hash.clone(),
+        if_generation_match: (uploaded.generation > 0).then_some(uploaded.generation),
         metadata: Some(Object {
             content_type: Some(content_type.to_string()),
             metadata: Some(metadata_map),
@@ -1584,7 +1597,13 @@ async fn stream_to_gcs_with_hash(
         "Uploaded {} bytes as {} (owner: {})",
         total_size, sha256_hash, owner
     );
-    Ok((sha256_hash, total_size, derivative_bytes, sanitize_error))
+    Ok((
+        sha256_hash,
+        total_size,
+        derivative_bytes,
+        sanitize_error,
+        storage_generation,
+    ))
 }
 
 fn media_source_candidates(hash: &str) -> [String; 3] {
@@ -2655,6 +2674,7 @@ mod derivative_trigger_tests {
             content_type: content_type.to_string(),
             thumbnail_url: None,
             dim: None,
+            storage_generation: None,
         }
     }
 
@@ -3350,6 +3370,7 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
             content_type,
             migrated: false,
             source_url: request.source_url,
+            storage_generation: None,
         });
     }
 
@@ -3360,11 +3381,12 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
         ..Default::default()
     };
 
-    state
+    let uploaded = state
         .gcs_client
         .upload_object(&req, Bytes::from(all_bytes), &upload_type)
         .await
         .map_err(|e| anyhow!("GCS upload failed: {}", e))?;
+    let storage_generation = positive_storage_generation(uploaded.generation);
 
     // Set content type and owner metadata for durability
     let metadata_map = request.owner.as_ref().map(|owner| {
@@ -3376,6 +3398,7 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
     let update_req = google_cloud_storage::http::objects::patch::PatchObjectRequest {
         bucket: state.config.gcs_bucket.clone(),
         object: sha256_hash.clone(),
+        if_generation_match: (uploaded.generation > 0).then_some(uploaded.generation),
         metadata: Some(Object {
             content_type: Some(content_type.clone()),
             metadata: metadata_map,
@@ -3396,6 +3419,7 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
         content_type,
         migrated: true,
         source_url: request.source_url,
+        storage_generation,
     })
 }
 
@@ -3533,5 +3557,45 @@ mod thumbnail_busy_tests {
             Some("no-store")
         );
         assert_eq!(MAX_CONCURRENT_THUMBNAIL_EXTRACTIONS, 8);
+    }
+
+    #[test]
+    fn storage_generation_helpers_and_responses_only_emit_positive_generations() {
+        assert_eq!(positive_storage_generation(0), None);
+        assert_eq!(positive_storage_generation(-5), None);
+        assert_eq!(
+            positive_storage_generation(1712345678901234).as_deref(),
+            Some("1712345678901234")
+        );
+
+        let upload = UploadResponse {
+            sha256: "a".repeat(64),
+            size: 123,
+            content_type: "video/mp4".to_string(),
+            uploaded: 1_767_000_000,
+            url: format!("https://media.divine.video/{}.mp4", "a".repeat(64)),
+            thumbnail_url: None,
+            dim: None,
+            storage_generation: Some("1712345678901234".to_string()),
+            transcode_error_code: None,
+            transcode_error_message: None,
+            transcode_terminal: false,
+            transcript_error_code: None,
+            transcript_error_message: None,
+            transcript_terminal: false,
+        };
+        let upload_json = serde_json::to_value(&upload).unwrap();
+        assert_eq!(upload_json["storage_generation"], "1712345678901234");
+
+        let skipped_migrate = MigrateResponse {
+            sha256: "b".repeat(64),
+            size: 123,
+            content_type: "video/mp4".to_string(),
+            migrated: false,
+            source_url: "https://cdn.divine.video/test".to_string(),
+            storage_generation: None,
+        };
+        let skipped_json = serde_json::to_value(&skipped_migrate).unwrap();
+        assert!(skipped_json.get("storage_generation").is_none());
     }
 }

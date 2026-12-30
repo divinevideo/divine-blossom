@@ -167,6 +167,7 @@ async fn completion_copy_only_suppresses_hls_but_preserves_transcription_and_com
             temp_object: "synthetic-temp".into(),
             storage_complete: true,
             finalized_object: Some(HASH.into()),
+            finalized_generation: None,
         };
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(&manifest))
