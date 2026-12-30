@@ -60,6 +60,120 @@ CONTROL_DIAGNOSTIC_COUNTERS = frozenset(
     "failure_control_" + operation + "_" + kind
     for operation in CONTROL_OPERATIONS for kind in CONTROL_FAILURES)
 
+DESTINATION_UPLOAD_UNCOMMITTED_FAILURES = frozenset({
+    "http_400", "http_401", "http_403", "http_408", "http_429", "http_5xx", "http_other",
+    "connect_timeout", "dns", "tls", "transport",
+})
+DESTINATION_UPLOAD_FAILURES = DESTINATION_UPLOAD_UNCOMMITTED_FAILURES | frozenset({
+    "read_timeout", "other",
+})
+DESTINATION_UPLOAD_DIAGNOSTIC_COUNTERS = frozenset(
+    "failure_destination_upload_" + kind for kind in DESTINATION_UPLOAD_FAILURES)
+
+
+def _exception_chain(error):
+    chain, seen, current = [], set(), error
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        next_error = None
+        kwargs = getattr(current, "kwargs", None)
+        if isinstance(kwargs, dict) and isinstance(kwargs.get("error"), BaseException):
+            next_error = kwargs["error"]
+        elif isinstance(getattr(current, "reason", None), BaseException):
+            next_error = current.reason
+        elif isinstance(current.__cause__, BaseException):
+            next_error = current.__cause__
+        elif current.args and isinstance(current.args[0], BaseException):
+            next_error = current.args[0]
+        current = next_error
+    return chain
+
+
+def destination_upload_failure(error):
+    """Classify a single-attempt S3 PutObject failure as (kind, definitively_uncommitted).
+
+    Uses only structured exception types and HTTP status codes; never formats
+    SDK exception strings, URLs, headers or hashes.
+    """
+    try:
+        from botocore import exceptions as botocore_exceptions
+    except ImportError:
+        botocore_exceptions = None
+    try:
+        from urllib3 import exceptions as urllib3_exceptions
+    except ImportError:
+        urllib3_exceptions = None
+
+    if botocore_exceptions is not None and isinstance(error, botocore_exceptions.ClientError):
+        response = getattr(error, "response", None)
+        meta = response.get("ResponseMetadata") if isinstance(response, dict) else None
+        status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
+        if type(status) is int and 400 <= status <= 599:
+            if status in (400, 401, 403, 408, 429):
+                return "http_" + str(status), True
+            if 500 <= status <= 599:
+                # Gateway 502/504 can occur after an upstream PUT was forwarded
+                # without a timely/valid upstream reply, so commit is unknown.
+                return "http_5xx", status not in (502, 504)
+            return "http_other", True
+        return "http_other", False
+
+    chain = _exception_chain(error)
+    u3_name_res = getattr(urllib3_exceptions, "NameResolutionError", None)
+    u3_conn_timeout = getattr(urllib3_exceptions, "ConnectTimeoutError", None)
+    u3_new_conn = getattr(urllib3_exceptions, "NewConnectionError", None)
+    u3_ssl = getattr(urllib3_exceptions, "SSLError", None)
+    u3_read_timeout = getattr(urllib3_exceptions, "ReadTimeoutError", None)
+    u3_http = getattr(urllib3_exceptions, "HTTPError", None)
+
+    if any(isinstance(e, socket.gaierror)
+           or (u3_name_res is not None and isinstance(e, u3_name_res))
+           for e in chain):
+        return "dns", True
+
+    if (botocore_exceptions is not None and isinstance(error, botocore_exceptions.ConnectTimeoutError)) or any(
+            u3_conn_timeout is not None
+            and isinstance(e, u3_conn_timeout)
+            and (u3_new_conn is None or not isinstance(e, u3_new_conn))
+            for e in chain):
+        return "connect_timeout", True
+
+    if (botocore_exceptions is not None and isinstance(error, botocore_exceptions.EndpointConnectionError)) or any(
+            isinstance(e, ConnectionRefusedError)
+            or (u3_new_conn is not None and isinstance(e, u3_new_conn))
+            for e in chain):
+        return "transport", True
+
+    if ((botocore_exceptions is not None and isinstance(error, botocore_exceptions.SSLError))
+            or any(isinstance(e, ssl.SSLError)
+                   or (u3_ssl is not None and isinstance(e, u3_ssl))
+                   for e in chain)):
+        pre_send_tls = any(isinstance(e, ssl.SSLCertVerificationError) for e in chain)
+        return "tls", pre_send_tls
+
+    if ((botocore_exceptions is not None and isinstance(error, botocore_exceptions.ReadTimeoutError))
+            or any(isinstance(e, TimeoutError)
+                   or (u3_read_timeout is not None and isinstance(e, u3_read_timeout))
+                   for e in chain)):
+        return "read_timeout", False
+
+    transport_types = [OSError, http.client.HTTPException]
+    if botocore_exceptions is not None:
+        transport_types.extend([
+            botocore_exceptions.ConnectionClosedError,
+            botocore_exceptions.IncompleteReadError,
+            botocore_exceptions.ResponseStreamingError,
+            botocore_exceptions.HTTPClientError,
+            botocore_exceptions.ConnectionError,
+        ])
+    if u3_http is not None:
+        transport_types.append(u3_http)
+    if any(isinstance(e, tuple(transport_types)) for e in chain):
+        return "transport", False
+
+    return "other", False
+
 
 def control_validation_error(kind, message):
     error = ValueError(message)
@@ -325,6 +439,7 @@ class State:
             "claim_confirmed": {"gate_generation"},
             "destination_put_intent": set(),
             "destination_put_returned": {"destination_version_id"},
+            "destination_put_rejected": {"kind"},
             "destination_verified": {"destination_version_id"},
             "readiness_put_intent": {"record"}, "readiness_put_ack": set(),
             "readiness_confirmed": {"record", "kv_generation"},
@@ -359,6 +474,8 @@ class State:
                 raise ValueError("invalid evidence release mode")
             if name == "destination_version_id" and (not isinstance(value, str) or not 1 <= len(value) <= 1024 or value == "null"):
                 raise ValueError("invalid evidence version")
+            if name == "kind" and (not isinstance(value, str) or value not in DESTINATION_UPLOAD_UNCOMMITTED_FAILURES):
+                raise ValueError("invalid destination upload failure kind")
             if name == "record" and (not isinstance(value, dict) or set(value) != {
                     "version", "sha256", "verified_sha256", "source_bucket", "source_generation",
                     "bucket", "key", "size", "destination_version_id", "verified_at"}
@@ -528,6 +645,7 @@ class Worker:
         self.failure_stage = None
         self.failure_detail = None
         self.control_failure_kind = None
+        self.destination_upload_failure_kind = None
         if hasattr(kv, "attempt_journal"):
             kv.attempt_journal = state.attempt_event
 
@@ -559,6 +677,8 @@ class Worker:
                 self.failure_stage = stage
                 if stage == "readiness_read":
                     self.control_failure_kind = control_failure(error)
+                elif stage == "destination_upload":
+                    self.destination_upload_failure_kind = destination_upload_failure(error)[0]
                 detail = getattr(self.kv, "claim_failure", None)
                 if stage == "gate_claim" and isinstance(detail, str) and detail in CLAIM_FAILURES:
                     self.failure_detail = detail
@@ -790,7 +910,14 @@ class Worker:
         budget.spend(size)
         upload_state["uncertain"] = True
         self.state.attempt_event(key, attempt, "destination_put_intent", {})
-        version = self.observe("destination_upload", self.destination.upload, key, path, size)
+        try:
+            version = self.observe("destination_upload", self.destination.upload, key, path, size)
+        except Exception as error:
+            kind, uncommitted = destination_upload_failure(error)
+            if uncommitted:
+                self.state.attempt_event(key, attempt, "destination_put_rejected", {"kind": kind})
+                upload_state["uncertain"] = False
+            raise
         if not isinstance(version, str) or not version or version == "null":
             raise validation_error("destination_version", "destination did not return immutable version")
         self.state.attempt_event(key, attempt, "destination_put_returned", {"destination_version_id": version})
@@ -919,6 +1046,7 @@ class Worker:
             self.failure_stage = None
             self.failure_detail = None
             self.control_failure_kind = None
+            self.destination_upload_failure_kind = None
             try:
                 image_observed = self.observe("readiness_read", self.kv.snapshot, "b2-ready:" + key) if generation is not None and self.kv is not None else None
                 metadata = self.observe("policy_or_gate_read", self.kv.get, "blob:" + key) if generation is not None and self.kv is not None else None
@@ -939,6 +1067,8 @@ class Worker:
                 report["failure_" + (self.failure_stage or "validation_or_state")] += 1
                 if self.control_failure_kind is not None:
                     report["failure_control_readiness_read_" + self.control_failure_kind] += 1
+                if self.destination_upload_failure_kind is not None:
+                    report["failure_destination_upload_" + self.destination_upload_failure_kind] += 1
                 if self.failure_stage is None and type(error) is ValueError:
                     kind = getattr(error, "_b2_validation_kind", None)
                     if isinstance(kind, str) and kind in VALIDATION_FAILURES:
