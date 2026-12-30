@@ -79,12 +79,13 @@ class RefusedAgentsTest(unittest.TestCase):
             "PanguBot", "Reflectionbot/1.0", "ChatGPT-User/1.0", "OAI-SearchBot/1.3", "Claude-Web/1.0",
             "Claude-User/1.0", "Claude-SearchBot/1.0", "meta-externalfetcher/1.1", "PerplexityBot/1.0",
             "Perplexity-User/1.0", "meta-webindexer/1.1", "Google-CloudVertexBot", "MistralAI-User/1.0",
-            "DuckAssistBot/1.2",
+            "DuckAssistBot/1.2", "ExaSearchBot/1.0", "ExaUser/1.0", "ElevenlabsCrawler/1.0",
         ]
         self.assertEqual(len(agents), len(BLOCKED_TOKENS))
         for user_agent in agents:
             with self.subTest(user_agent=user_agent):
                 self.assertTrue(refused(user_agent))
+        self.assertTrue(refused("Mozilla/5.0 (compatible; ExaSearchBot-Images/1.0; +https://images.crawler.exa.ai/)"))
 
     def test_hyphens_are_escaped_for_lua(self):
         # A bare "-" repeats the previous class in Lua, which Python's re does not show.

@@ -112,7 +112,7 @@ Deno.test("quality paths keep transport formats, no shared auth or query caching
     eq(r.headers.get("cache-control"), "private, no-store");
   }
 });
-Deno.test("a missing public 720p MP4 briefly shares the verified original under the parent tag", async () => {
+Deno.test("a missing public 720p MP4 shares the verified original at the derivative TTL under the parent tag", async () => {
   for (const init of [{}, { headers: { range: "bytes=1-2" } }]) {
     const f = fixture(undefined, "abc", true);
     const r = await f.serve(request("/720p.mp4", init));
@@ -120,15 +120,15 @@ Deno.test("a missing public 720p MP4 briefly shares the verified original under 
     eq(f.checks(), 2);
     eq(r.status, init.headers ? 206 : 200);
     eq(r.headers.get("x-blossom-fallback"), "original");
-    eq(r.headers.get("cache-control"), "public, max-age=0, s-maxage=60, must-revalidate");
-    eq(r.headers.get("cdn-cache-control"), "public, max-age=60");
+    eq(r.headers.get("cache-control"), "public, max-age=300, s-maxage=604800");
+    eq(r.headers.get("cdn-cache-control"), "public, max-age=604800");
     eq(r.headers.get("cdn-tag"), hash);
     eq(r.headers.get("content-range"), init.headers ? "bytes 1-2/3" : null);
     eq(await r.text(), init.headers ? "bc" : "abc");
   }
 });
 
-Deno.test("short MP4 caching requires an anonymous canonical request, verified bytes and both public checks", async () => {
+Deno.test("720p MP4 fallback caching requires an anonymous canonical request, verified bytes and both public checks", async () => {
   const path = "/720p.mp4";
   const missing = () => fixture(undefined, "abc", true);
   const pub = "public, max-age=86400";

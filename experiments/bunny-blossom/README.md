@@ -509,15 +509,16 @@ writer checks must allow public caching. Query strings, authorization, cookies, 
 errors and empty renditions remain outside this shared cache.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
-be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
-fallbacks stay uncached. Keep the parent purge tag and invalidate the alias on replacement or
-removal. A fresh rendition may be hidden until cached fallback entries expire across layers.
-
-On a script zone that bypasses its own cache and rewrites the downstream headers, match only the
-exact **response** header `CDN-Cache-Control: public, max-age=60` and restore
-`Cache-Control: public, max-age=0, s-maxage=60, must-revalidate`. Keep the private rule and the
-longer public rules unchanged. Test a missing rendition and its replacement or deletion using
-disposable media. Check the fallback marker, range bytes and cache hit before expiry.
+be cached at that alias for seven days (`DERIVATIVE_SECONDS`, five-minute browser TTL), matching
+replaceable derivatives. All other fallbacks stay uncached. Keep the parent purge tag and invalidate
+the alias on transcode completion, replacement, or removal (`handle_transcode_status` and
+moderation/delete paths purge the parent hash). On a script zone that bypasses its own cache and
+rewrites downstream headers, the existing derivative rule matching
+`CDN-Cache-Control: public,
+max-age=604800` already restores
+`Cache-Control: public, max-age=300, s-maxage=604800`. Test a missing rendition and its replacement
+or deletion using disposable media. Check the fallback marker, range bytes and cache hit before
+expiry.
 
 Overlapping public originals can share an in-flight verified storage read within one instance. Each
 request still checks policy twice and receives its own range. Completed reads leave the in-memory
