@@ -10,6 +10,7 @@ pub enum BlossomError {
     Conflict(String),
     BadRequest(String),
     Gone(String),
+    PayloadTooLarge(String),
     RangeNotSatisfiable(String),
     UnprocessableEntity(String),
     ServiceUnavailable {
@@ -31,6 +32,7 @@ impl BlossomError {
             BlossomError::Conflict(_) => StatusCode::CONFLICT,
             BlossomError::BadRequest(_) => StatusCode::BAD_REQUEST,
             BlossomError::Gone(_) => StatusCode::GONE,
+            BlossomError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             BlossomError::RangeNotSatisfiable(_) => {
                 StatusCode::from_u16(416).expect("416 is a valid HTTP status code")
             }
@@ -57,6 +59,7 @@ impl BlossomError {
             BlossomError::Conflict(_) => "conflict",
             BlossomError::BadRequest(_) => "bad_request",
             BlossomError::Gone(_) => "gone",
+            BlossomError::PayloadTooLarge(_) => "payload_too_large",
             BlossomError::RangeNotSatisfiable(_) => "range_not_satisfiable",
             BlossomError::UnprocessableEntity(_) => "unprocessable_entity",
             BlossomError::ServiceUnavailable { .. } => "service_unavailable",
@@ -75,6 +78,7 @@ impl BlossomError {
             BlossomError::Conflict(msg) => msg,
             BlossomError::BadRequest(msg) => msg,
             BlossomError::Gone(msg) => msg,
+            BlossomError::PayloadTooLarge(msg) => msg,
             BlossomError::RangeNotSatisfiable(msg) => msg,
             BlossomError::UnprocessableEntity(msg) => msg,
             BlossomError::ServiceUnavailable { message, .. } => message,
@@ -130,6 +134,10 @@ mod tests {
             StatusCode::GONE
         );
         assert_eq!(
+            BlossomError::PayloadTooLarge("".into()).status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
             BlossomError::RangeNotSatisfiable("".into()).status_code(),
             StatusCode::from_u16(416).unwrap()
         );
@@ -162,6 +170,10 @@ mod tests {
         assert_eq!(BlossomError::Conflict("".into()).kind(), "conflict");
         assert_eq!(BlossomError::BadRequest("".into()).kind(), "bad_request");
         assert_eq!(BlossomError::Gone("".into()).kind(), "gone");
+        assert_eq!(
+            BlossomError::PayloadTooLarge("".into()).kind(),
+            "payload_too_large"
+        );
         assert_eq!(
             BlossomError::RangeNotSatisfiable("".into()).kind(),
             "range_not_satisfiable"

@@ -454,6 +454,10 @@ fn canonical_upload_routing_contract() {
         request.set_body(vec![0u8; 512_002]);
         request.set_header("Content-Length", "15");
     }
+    if case == "too_large_direct" {
+        request.set_header("Content-Type", "video/mp4");
+        request.set_header("Content-Length", (DIRECT_UPLOAD_MAX_BYTES + 1).to_string());
+    }
     let is_complete = case.starts_with("complete_");
     let route = if is_complete {
         UploadRoute::ResumableComplete
@@ -551,6 +555,13 @@ fn canonical_upload_routing_contract() {
             assert!(!record.proxied_body);
             assert_eq!(record.origin_status, None);
             assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        }
+        "too_large_direct" => {
+            assert!(!record.proxied_body);
+            assert_eq!(record.origin_status, None);
+            assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(error.kind(), "payload_too_large");
+            assert!(error.message().contains("POST /upload/init"));
         }
         "hash_mismatch" => {
             assert!(record.proxied_body);

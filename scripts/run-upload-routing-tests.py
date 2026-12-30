@@ -82,7 +82,7 @@ def main():
         'origin_error', 'hash_mismatch',
     ]
     complete_cases = ['complete_busy', 'complete_origin_error']
-    cases = direct_cases + complete_cases + ['default', 'disabled', 'invalid', 'invalid_auth', 'missing_store', 'tombstone', 'missing_policy', 'dedupe', 'inline_dedupe', 'bad_size'] + GCS_WRITE_CASES
+    cases = direct_cases + complete_cases + ['default', 'disabled', 'invalid', 'invalid_auth', 'missing_store', 'tombstone', 'missing_policy', 'dedupe', 'inline_dedupe', 'bad_size', 'too_large_direct'] + GCS_WRITE_CASES
     parser = argparse.ArgumentParser()
     parser.add_argument('--case', choices=cases)
     selected = parser.parse_args().case

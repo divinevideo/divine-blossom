@@ -131,6 +131,12 @@ const TRANSCRIPT_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Maximum upload size (50 GB) - Cloud Run with HTTP/2 has no size limit
 const MAX_UPLOAD_SIZE: u64 = 50 * 1024 * 1024 * 1024;
+/// Maximum body size accepted by direct PUT /upload (16 MiB), matching the
+/// upload service gateway body cap. Larger files must use resumable sessions.
+const DIRECT_UPLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Recommended size threshold (1 MiB) above which clients should start directly
+/// on resumable sessions to avoid Fastly Compute's 120s direct-upload timeout.
+const RESUMABLE_UPLOAD_THRESHOLD_BYTES: u64 = 1024 * 1024;
 /// Divine upload extension name for resumable session support.
 const DIVINE_UPLOAD_EXTENSION_RESUMABLE: &str = "resumable-sessions";
 /// Max automatic subtitle transcription attempts before poison state.
@@ -6868,6 +6874,22 @@ fn reuse_inline_upload_record(
     Ok(resp)
 }
 
+fn validate_direct_upload_size(content_length: u64) -> Result<()> {
+    if content_length > MAX_UPLOAD_SIZE {
+        return Err(BlossomError::PayloadTooLarge(format!(
+            "File too large. Maximum size is {MAX_UPLOAD_SIZE} bytes"
+        )));
+    }
+
+    if content_length > DIRECT_UPLOAD_MAX_BYTES {
+        return Err(BlossomError::PayloadTooLarge(format!(
+            "Direct upload exceeds {DIRECT_UPLOAD_MAX_BYTES} bytes; use resumable upload via POST /upload/init"
+        )));
+    }
+
+    Ok(())
+}
+
 /// PUT /upload - Upload blob
 fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Response> {
     // Validate auth
@@ -6892,12 +6914,7 @@ fn handle_upload(mut req: Request, record: &mut UploadLogRecord) -> Result<Respo
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| BlossomError::BadRequest("Content-Length required".into()))?;
 
-    if content_length > MAX_UPLOAD_SIZE {
-        return Err(BlossomError::BadRequest(format!(
-            "File too large. Maximum size is {} bytes",
-            MAX_UPLOAD_SIZE
-        )));
-    }
+    validate_direct_upload_size(content_length)?;
 
     let base_url = get_base_url(&req);
 
@@ -7186,6 +7203,16 @@ fn map_upload_service_error(status: StatusCode, body: &str) -> BlossomError {
         StatusCode::NOT_FOUND => BlossomError::NotFound(message),
         StatusCode::CONFLICT => BlossomError::Conflict(message),
         StatusCode::GONE => BlossomError::Gone(message),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            let clean = if message.is_empty() || message.starts_with('<') {
+                format!(
+                    "Direct upload exceeds {DIRECT_UPLOAD_MAX_BYTES} bytes; use resumable upload via POST /upload/init"
+                )
+            } else {
+                message
+            };
+            BlossomError::PayloadTooLarge(clean)
+        }
         s if s == StatusCode::from_u16(416).unwrap() => BlossomError::RangeNotSatisfiable(message),
         s if s == StatusCode::from_u16(422).unwrap() => BlossomError::UnprocessableEntity(message),
         StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => {
@@ -8283,6 +8310,8 @@ fn handle_upload_requirements(req: Request) -> Result<Response> {
         max_size: Some(MAX_UPLOAD_SIZE),
         allowed_types: None, // Accept all types
         extensions: Some(vec![DIVINE_UPLOAD_EXTENSION_RESUMABLE.to_string()]),
+        resumable_threshold_bytes: Some(RESUMABLE_UPLOAD_THRESHOLD_BYTES),
+        direct_upload_max_bytes: Some(DIRECT_UPLOAD_MAX_BYTES),
     };
 
     let mut resp = json_response(StatusCode::OK, &requirements);
@@ -12229,11 +12258,13 @@ struct UploadCapabilityHeaders {
     extensions: &'static str,
     control_host: String,
     data_host: &'static str,
+    resumable_threshold_bytes: u64,
+    direct_upload_max_bytes: u64,
 }
 
 fn upload_exposed_headers() -> &'static str {
     // Retry-After lets a browser client read the throttle backoff on a 429.
-    "X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Reason, Retry-After, Content-Language, X-Divine-Machine-Translated"
+    "X-Sha256, X-Content-Length, X-C2PA-Manifest-Id, X-Source-Sha256, X-Content-SHA256, X-Audio-Duration, X-Audio-Size, X-Divine-Upload-Extensions, X-Divine-Upload-Control-Host, X-Divine-Upload-Data-Host, X-Divine-Upload-Resumable-Threshold, X-Divine-Direct-Upload-Max-Bytes, X-Reason, Retry-After, Content-Language, X-Divine-Machine-Translated"
 }
 
 fn upload_control_host(public_host: Option<&str>) -> String {
@@ -12245,6 +12276,8 @@ fn upload_capability_headers(control_host: &str) -> UploadCapabilityHeaders {
         extensions: DIVINE_UPLOAD_EXTENSION_RESUMABLE,
         control_host: control_host.to_string(),
         data_host: UPLOAD_SERVICE_HOST,
+        resumable_threshold_bytes: RESUMABLE_UPLOAD_THRESHOLD_BYTES,
+        direct_upload_max_bytes: DIRECT_UPLOAD_MAX_BYTES,
     }
 }
 
@@ -12253,6 +12286,14 @@ fn add_upload_capability_headers(resp: &mut Response, control_host: &str) {
     resp.set_header("X-Divine-Upload-Extensions", headers.extensions);
     resp.set_header("X-Divine-Upload-Control-Host", headers.control_host);
     resp.set_header("X-Divine-Upload-Data-Host", headers.data_host);
+    resp.set_header(
+        "X-Divine-Upload-Resumable-Threshold",
+        headers.resumable_threshold_bytes.to_string(),
+    );
+    resp.set_header(
+        "X-Divine-Direct-Upload-Max-Bytes",
+        headers.direct_upload_max_bytes.to_string(),
+    );
     add_no_cache_headers(resp);
 }
 
@@ -14167,6 +14208,8 @@ mod tests {
 
         assert_eq!(resp.control_host, "media.divine.video");
         assert_eq!(resp.data_host, "upload.divine.video");
+        assert_eq!(resp.resumable_threshold_bytes, 1_048_576);
+        assert_eq!(resp.direct_upload_max_bytes, 16_777_216);
     }
 
     #[test]
@@ -14185,8 +14228,90 @@ mod tests {
         assert!(exposed_headers.contains("X-Divine-Upload-Extensions"));
         assert!(exposed_headers.contains("X-Divine-Upload-Control-Host"));
         assert!(exposed_headers.contains("X-Divine-Upload-Data-Host"));
+        assert!(exposed_headers.contains("X-Divine-Upload-Resumable-Threshold"));
+        assert!(exposed_headers.contains("X-Divine-Direct-Upload-Max-Bytes"));
         // Browser clients must be able to read the 429 throttle backoff.
         assert!(exposed_headers.contains("Retry-After"));
+    }
+
+    #[test]
+    fn upload_requirements_advertise_resumable_threshold_and_direct_cap() {
+        use super::{handle_upload_requirements, Method, Request};
+
+        for method in [Method::HEAD, Method::GET] {
+            let req = Request::new(method, "https://media.divine.video/upload");
+            let mut resp = handle_upload_requirements(req).unwrap();
+            assert_eq!(resp.get_status(), StatusCode::OK);
+            assert_eq!(
+                resp.get_header_str("X-Divine-Upload-Resumable-Threshold"),
+                Some("1048576")
+            );
+            assert_eq!(
+                resp.get_header_str("X-Divine-Direct-Upload-Max-Bytes"),
+                Some("16777216")
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&resp.take_body().into_string()).unwrap();
+            assert_eq!(body["resumable_threshold_bytes"], 1_048_576);
+            assert_eq!(body["direct_upload_max_bytes"], 16_777_216);
+        }
+    }
+
+    #[test]
+    fn upload_preflight_accepts_resumable_sized_files_above_direct_cap() {
+        use super::{handle_upload_requirements, Method, Request, DIRECT_UPLOAD_MAX_BYTES};
+
+        let req = Request::new(Method::HEAD, "https://media.divine.video/upload")
+            .with_header("X-SHA-256", "a".repeat(64))
+            .with_header("X-Content-Length", (DIRECT_UPLOAD_MAX_BYTES + 1).to_string());
+        let resp = handle_upload_requirements(req).unwrap();
+        assert_eq!(resp.get_status(), StatusCode::OK);
+        assert_eq!(
+            resp.get_header_str("X-Divine-Upload-Resumable-Threshold"),
+            Some("1048576")
+        );
+        assert_eq!(
+            resp.get_header_str("X-Divine-Direct-Upload-Max-Bytes"),
+            Some("16777216")
+        );
+    }
+
+    #[test]
+    fn map_upload_service_error_preserves_413_payload_too_large() {
+        let html_err = super::map_upload_service_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "<html><head><title>413 Request Entity Too Large</title></head></html>",
+        );
+        assert_eq!(html_err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(html_err.kind(), "payload_too_large");
+        assert!(html_err.message().contains("POST /upload/init"));
+        assert!(!html_err.message().contains("<html>"));
+
+        let json_err = super::map_upload_service_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"Body too large for direct upload"}"#,
+        );
+        assert_eq!(json_err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(json_err.message(), "Body too large for direct upload");
+    }
+
+    #[test]
+    fn direct_upload_size_validation_enforces_direct_and_max_caps() {
+        use super::{validate_direct_upload_size, DIRECT_UPLOAD_MAX_BYTES, MAX_UPLOAD_SIZE};
+
+        assert!(validate_direct_upload_size(0).is_ok());
+        assert!(validate_direct_upload_size(DIRECT_UPLOAD_MAX_BYTES).is_ok());
+
+        let over_direct = validate_direct_upload_size(DIRECT_UPLOAD_MAX_BYTES + 1)
+            .expect_err("direct PUT above direct cap must fail");
+        assert_eq!(over_direct.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(over_direct.kind(), "payload_too_large");
+        assert!(over_direct.message().contains("POST /upload/init"));
+
+        let over_max = validate_direct_upload_size(MAX_UPLOAD_SIZE + 1)
+            .expect_err("direct PUT above max upload size must fail");
+        assert_eq!(over_max.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(over_max.kind(), "payload_too_large");
     }
 
     #[test]
