@@ -113,40 +113,48 @@ def destination_upload_failure(error):
             if status in (400, 401, 403, 408, 429):
                 return "http_" + str(status), True
             if 500 <= status <= 599:
-                return "http_5xx", True
+                # Gateway 502/504 can occur after an upstream PUT was forwarded
+                # without a timely/valid upstream reply, so commit is unknown.
+                return "http_5xx", status not in (502, 504)
             return "http_other", True
         return "http_other", False
 
     chain = _exception_chain(error)
+    u3_name_res = getattr(urllib3_exceptions, "NameResolutionError", None)
+    u3_conn_timeout = getattr(urllib3_exceptions, "ConnectTimeoutError", None)
+    u3_new_conn = getattr(urllib3_exceptions, "NewConnectionError", None)
+    u3_ssl = getattr(urllib3_exceptions, "SSLError", None)
+    u3_read_timeout = getattr(urllib3_exceptions, "ReadTimeoutError", None)
+    u3_http = getattr(urllib3_exceptions, "HTTPError", None)
 
     if any(isinstance(e, socket.gaierror)
-           or (urllib3_exceptions is not None and isinstance(e, urllib3_exceptions.NameResolutionError))
+           or (u3_name_res is not None and isinstance(e, u3_name_res))
            for e in chain):
         return "dns", True
 
     if (botocore_exceptions is not None and isinstance(error, botocore_exceptions.ConnectTimeoutError)) or any(
-            urllib3_exceptions is not None
-            and isinstance(e, urllib3_exceptions.ConnectTimeoutError)
-            and not isinstance(e, urllib3_exceptions.NewConnectionError)
+            u3_conn_timeout is not None
+            and isinstance(e, u3_conn_timeout)
+            and (u3_new_conn is None or not isinstance(e, u3_new_conn))
             for e in chain):
         return "connect_timeout", True
 
     if (botocore_exceptions is not None and isinstance(error, botocore_exceptions.EndpointConnectionError)) or any(
             isinstance(e, ConnectionRefusedError)
-            or (urllib3_exceptions is not None and isinstance(e, urllib3_exceptions.NewConnectionError))
+            or (u3_new_conn is not None and isinstance(e, u3_new_conn))
             for e in chain):
         return "transport", True
 
     if ((botocore_exceptions is not None and isinstance(error, botocore_exceptions.SSLError))
             or any(isinstance(e, ssl.SSLError)
-                   or (urllib3_exceptions is not None and isinstance(e, urllib3_exceptions.SSLError))
+                   or (u3_ssl is not None and isinstance(e, u3_ssl))
                    for e in chain)):
         pre_send_tls = any(isinstance(e, ssl.SSLCertVerificationError) for e in chain)
         return "tls", pre_send_tls
 
     if ((botocore_exceptions is not None and isinstance(error, botocore_exceptions.ReadTimeoutError))
             or any(isinstance(e, TimeoutError)
-                   or (urllib3_exceptions is not None and isinstance(e, urllib3_exceptions.ReadTimeoutError))
+                   or (u3_read_timeout is not None and isinstance(e, u3_read_timeout))
                    for e in chain)):
         return "read_timeout", False
 
@@ -159,8 +167,8 @@ def destination_upload_failure(error):
             botocore_exceptions.HTTPClientError,
             botocore_exceptions.ConnectionError,
         ])
-    if urllib3_exceptions is not None:
-        transport_types.append(urllib3_exceptions.HTTPError)
+    if u3_http is not None:
+        transport_types.append(u3_http)
     if any(isinstance(e, tuple(transport_types)) for e in chain):
         return "transport", False
 

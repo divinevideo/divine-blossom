@@ -220,13 +220,14 @@ all-version erase, beyond the endpoint's independent delivery gate.
 The copying gate has **no TTL**. A successful, definitively completed PUT can
 release its owned gate after verification/publication or a definitive failure
 later in the process. A single-attempt S3 `PutObject` that returns an explicit
-HTTP 4xx/5xx error response or fails before sending request bytes (connect
-timeout, pre-send TCP connection failure, DNS failure, or TLS certificate
-verification failure) records `destination_put_rejected` in `attempt_events`
-and releases its owned gate so the next due retry pass can proceed. Release
-requires a matching attempt ID and the generation marker returned with that
-ownership read; a concurrent replacement rejects the conditional delete.
-Missing or malformed generation markers also block release. A crash, socket
+HTTP 4xx/5xx error response other than gateway `502`/`504`, or fails before
+sending request bytes (connect timeout, pre-send TCP connection failure, DNS
+failure, or TLS certificate verification failure), records
+`destination_put_rejected` in `attempt_events` and releases its owned gate so
+the next due retry pass can proceed. Release requires a matching attempt ID and
+the generation marker returned with that ownership read; a concurrent
+replacement rejects the conditional delete. Missing or malformed generation
+markers also block release. A crash, HTTP `502`/`504` gateway failure, socket
 read timeout, mid-response disconnect, or other uncertain PUT response keeps
 the gate closed indefinitely. No scheduled task or retry is allowed to expire
 or steal it.

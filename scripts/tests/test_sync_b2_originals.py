@@ -1073,7 +1073,9 @@ class SDKHTTPTests(unittest.TestCase):
             (408, ("http_408", True)),
             (429, ("http_429", True)),
             (500, ("http_5xx", True)),
+            (502, ("http_5xx", False)),
             (503, ("http_5xx", True)),
+            (504, ("http_5xx", False)),
             (404, ("http_other", True)),
             (200, ("http_other", False)),
             (302, ("http_other", False)),
@@ -1142,6 +1144,19 @@ class SDKHTTPTests(unittest.TestCase):
             ),
             ("transport", False),
         )
+        # urllib3 1.26 lacks NameResolutionError and chains socket.gaierror via __cause__.
+        with patch.object(urllib3_exceptions, "NameResolutionError", None):
+            new_conn = urllib3_exceptions.NewConnectionError(None, "SYNTHETIC_SECRET")
+            new_conn.__cause__ = socket.gaierror("SYNTHETIC_SECRET")
+            self.assertEqual(
+                mirror.destination_upload_failure(
+                    botocore_exceptions.EndpointConnectionError(
+                        endpoint_url=url,
+                        error=new_conn,
+                    )
+                ),
+                ("dns", True),
+            )
 
     def _released_gate_kv(self):
         class ReleasedKV(KV):
@@ -1213,9 +1228,9 @@ class SDKHTTPTests(unittest.TestCase):
             def do_PUT(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 mode = put_mode_fn()
-                if mode == "503":
+                if mode in ("502", "503", "504"):
                     payload = b"<Error><Code>ServiceUnavailable</Code><Message>SYNTHETIC_SECRET</Message></Error>"
-                    self.send_response(503)
+                    self.send_response(int(mode))
                     self.send_header("Content-Type", "application/xml")
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
@@ -1330,6 +1345,8 @@ class SDKHTTPTests(unittest.TestCase):
         for mode, expected_counter in [
             ("read_timeout", "failure_destination_upload_read_timeout"),
             ("mid_drop", "failure_destination_upload_transport"),
+            ("502", "failure_destination_upload_http_5xx"),
+            ("504", "failure_destination_upload_http_5xx"),
         ]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as scratch_dir:
                 endpoint, _ = self._start_s3_server(lambda: mode)
