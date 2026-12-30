@@ -43,10 +43,11 @@ ASSISTANT_TOKENS = (
     "chatgpt-user", "oai-searchbot", "claude-web", "claude-user",
     "claude-searchbot", "meta-externalfetcher", "perplexitybot",
 )
-# Documented AI agents that divine-router does not list.
+# Documented AI agents and crawlers that divine-router does not list.
 MEDIA_ONLY_TOKENS = (
     "perplexity-user", "meta-webindexer", "google-cloudvertexbot",
-    "mistralai-user", "duckassistbot",
+    "mistralai-user", "duckassistbot", "exasearchbot", "exauser",
+    "elevenlabscrawler",
 )
 BLOCKED_TOKENS = SCRAPER_TOKENS + ASSISTANT_TOKENS + MEDIA_ONLY_TOKENS
 

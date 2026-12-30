@@ -21,6 +21,7 @@ const blobs = new B2Blobs({
 });
 const upload = Deno.env.get("BLOSSOM_UPLOAD_SERVICE_URL")?.trim().replace(/\/+$/, "");
 const token = Deno.env.get("BLOSSOM_THUMBNAIL_TOKEN")?.trim();
+const readOriginToken = Deno.env.get("BLOSSOM_READ_ORIGIN_TOKEN")?.trim() || undefined;
 const recheckAfterMs = parseRecheckAfterMs(Deno.env.get("BLOSSOM_RECHECK_AFTER_MS"));
 BunnySDK.net.http.serve(
   mediaOrigin(
@@ -28,6 +29,7 @@ BunnySDK.net.http.serve(
     blobs,
     fetch,
     upload && token ? { origin: upload, token } : undefined,
+    readOriginToken,
     recheckAfterMs !== undefined ? { recheckAfterMs } : undefined,
   ),
 );

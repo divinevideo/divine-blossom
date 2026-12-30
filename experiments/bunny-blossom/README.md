@@ -492,9 +492,17 @@ capability endpoint. Remove the rule to roll back. There is no writer migration 
 
 To generate missing video thumbnails bind `BLOSSOM_UPLOAD_SERVICE_URL` (direct HTTPS origin) and
 `BLOSSOM_THUMBNAIL_TOKEN`. Without both bindings missing thumbnails return 404. This path requires
-stored video derivatives. Missing MP4 renditions can use the verified MP4 original as a fallback.
-Originals, including range reads, are verified in memory up to 24 MiB. Larger originals return 503.
-Prefer renditions for large videos.
+stored video derivatives. Missing MP4 renditions can use the verified MP4 original as a fallback. To
+enable direct range streaming from verified immutable storage versions, bind a shared
+`BLOSSOM_READ_ORIGIN_TOKEN` on `bunny_read.ts` and the matching `read_origin_token` secret on the
+writer. When the writer's authenticated bare `HEAD /<hash>` response includes a verified immutable
+storage version (`X-Blossom-Verified-B2-Version` and/or `X-Blossom-Verified-Gcs-Generation`), the
+read origin streams requested byte ranges directly from that pinned version (verifying the returned
+version header, framing, length, and `Content-Range`, and rechecking that the verified version did
+not change before releasing bytes). Public viewer `HEAD` requests never receive those internal
+version headers. Legacy or unversioned originals fall back to in-memory full-object SHA-256
+verification up to 24 MiB; larger unversioned originals return 503. Prefer renditions for large
+videos.
 
 A writer-confirmed JPEG resolves to the verified original for both `.jpg` and `.jpeg`. The read
 origin omits optional `X-C2PA-Manifest-Id` and `X-Source-Sha256` storage metadata. Keep the existing
@@ -511,27 +519,30 @@ renditions remain outside this shared cache.
 
 Fast GET reads within `BLOSSOM_RECHECK_AFTER_MS` (default `500` ms, bounded to `0..=1000` ms,
 strictly under the writer's 2 s spacing between durable Bunny purge rounds) skip the post-storage
-recheck. For buffered originals (`key === hash` and verified MP4 fallbacks), the window covers full
+recheck. For buffered originals (`key === hash` and unpinned MP4 fallbacks), the window covers full
 download and SHA-256 verification before Round 2 sweeps any concurrent revocation. For streamed
-derivatives (stored posters, renditions, and HLS assets), the window covers policy check through
-storage response headers only; body transfer streams afterward (preserving the existing post-header
-streaming window and accepting the narrow pre-header race if a slow stream outlasts Round 2 and
-Bunny commits an in-flight fill after purge). Slow GET reads (`>= BLOSSOM_RECHECK_AFTER_MS`) and all
-on-demand thumbnail generations still run a second live policy check before releasing bytes or
-admitting responses to shared cache. Set `BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage
-recheck on every GET; because `bunny_read.ts` reads the binding once at module load, warm script
-instances keep the previous value until they restart or are republished.
+derivatives (stored posters, renditions, and HLS assets) and pinned-version originals, the window
+covers policy check through storage response headers only; body transfer streams afterward
+(preserving the existing post-header streaming window and accepting the narrow pre-header race if a
+slow stream outlasts Round 2 and Bunny commits an in-flight fill after purge). Slow GET reads
+(`>=
+BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations still run a second live
+policy check before releasing bytes or admitting responses to shared cache. Set
+`BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage recheck on every GET; because `bunny_read.ts`
+reads the binding once at module load, warm script instances keep the previous value until they
+restart or are republished.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
-be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
-fallbacks stay uncached. Keep the parent purge tag and invalidate the alias on replacement or
-removal. A fresh rendition may be hidden until cached fallback entries expire across layers.
-
-On a script zone that bypasses its own cache and rewrites the downstream headers, match only the
-exact **response** header `CDN-Cache-Control: public, max-age=60` and restore
-`Cache-Control: public, max-age=0, s-maxage=60, must-revalidate`. Keep the private rule and the
-longer public rules unchanged. Test a missing rendition and its replacement or deletion using
-disposable media. Check the fallback marker, range bytes and cache hit before expiry.
+be cached at that alias for seven days (`DERIVATIVE_SECONDS`, five-minute browser TTL), matching
+replaceable derivatives. All other fallbacks stay uncached. Keep the parent purge tag and invalidate
+the alias on transcode completion, replacement, or removal (`handle_transcode_status` and
+moderation/delete paths purge the parent hash). On a script zone that bypasses its own cache and
+rewrites downstream headers, the existing derivative rule matching
+`CDN-Cache-Control: public,
+max-age=604800` already restores
+`Cache-Control: public, max-age=300, s-maxage=604800`. Test a missing rendition and its replacement
+or deletion using disposable media. Check the fallback marker, range bytes and cache hit before
+expiry.
 
 Overlapping public originals can share an in-flight verified storage read within one instance. Each
 request still runs its own initial policy check, tracks its own freshness window for any slow-fill

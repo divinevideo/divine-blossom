@@ -173,6 +173,7 @@ pub fn persisted_error_categories(error: &BlossomError) -> Option<PersistedError
         | BlossomError::Conflict(_)
         | BlossomError::BadRequest(_)
         | BlossomError::Gone(_)
+        | BlossomError::PayloadTooLarge(_)
         | BlossomError::RangeNotSatisfiable(_)
         | BlossomError::UnprocessableEntity(_) => None,
     }
@@ -287,6 +288,7 @@ mod tests {
             BlossomError::Conflict("x".into()),
             BlossomError::BadRequest("x".into()),
             BlossomError::Gone("x".into()),
+            BlossomError::PayloadTooLarge("x".into()),
             BlossomError::RangeNotSatisfiable("x".into()),
             BlossomError::UnprocessableEntity("x".into()),
             BlossomError::ServiceUnavailable {

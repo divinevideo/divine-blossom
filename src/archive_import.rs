@@ -1368,7 +1368,7 @@ mod tests {
         let path = format!("/{}", i.sha256);
         let store = metadata::open_store().unwrap();
         let hint = format!("b2-demand:v1:{}", i.sha256);
-        let head = crate::handle_head_blob(&path, None).unwrap();
+        let head = crate::handle_head_blob(&path, None, None).unwrap();
         assert_eq!(head.get_header_str("X-Content-Length"), Some("9"));
         assert!(matches!(
             store.lookup(&hint),
@@ -1415,7 +1415,7 @@ mod tests {
         )
         .unwrap();
         assert!(playback().is_err());
-        assert!(crate::handle_head_blob(&path, None).is_err());
+        assert!(crate::handle_head_blob(&path, None, None).is_err());
         assert_eq!(
             call(&i, "register-gcs")["items"][0]["error"],
             "policy_denied"

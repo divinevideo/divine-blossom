@@ -41,6 +41,10 @@ pub struct BlobMetadata {
     /// Private storage receipt for a trusted archive original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_storage: Option<ArchiveStorage>,
+    /// Verified immutable GCS object generation captured when Blossom
+    /// SHA-256-verified and wrote this original to the configured GCS bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_gcs_generation: Option<String>,
     /// Only new authenticated uploads may opt into video encoding. Legacy
     /// records default to stream-copy packaging; trusted archive overrides this.
     #[serde(default)]
@@ -376,6 +380,12 @@ pub struct UploadRequirements {
     /// Supported Divine upload extensions (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
+    /// Recommended byte threshold above which clients should start on resumable uploads
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumable_threshold_bytes: Option<u64>,
+    /// Maximum body size in bytes accepted by direct PUT /upload
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_upload_max_bytes: Option<u64>,
 }
 
 /// Request payload for initializing a resumable upload session.
@@ -423,6 +433,8 @@ pub struct ResumableUploadCompleteResponse {
     pub thumbnail_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dim: Option<String>,
+    #[serde(default, alias = "storage_generation", skip_serializing_if = "Option::is_none")]
+    pub storage_generation: Option<String>,
 }
 
 /// Subtitle job status returned by /v1/subtitles APIs.
@@ -1119,6 +1131,7 @@ mod tests {
     fn test_metadata(mime_type: &str) -> BlobMetadata {
         BlobMetadata {
             archive_storage: None,
+            verified_gcs_generation: None,
             video_encoding_allowed: false,
             sha256: "a".repeat(64),
             size: 1024,
@@ -1324,6 +1337,7 @@ mod tests {
     fn fixture_metadata(status: BlobStatus, owner: &str) -> BlobMetadata {
         BlobMetadata {
             archive_storage: None,
+            verified_gcs_generation: None,
             video_encoding_allowed: false,
             sha256: "x".into(),
             size: 1,
