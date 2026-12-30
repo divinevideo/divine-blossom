@@ -782,6 +782,7 @@ impl ResumableBackend for GcsResumableBackend {
             .patch_object(&build_finalize_metadata_patch_request(
                 &self.bucket,
                 destination_key,
+                copied.generation,
                 content_type,
                 owner,
             ))
@@ -901,7 +902,7 @@ fn is_not_found_error(error: &impl std::fmt::Display) -> bool {
     message.contains("404") || message.contains("Not Found") || message.contains("No such object")
 }
 
-fn is_precondition_failed_error(error: &google_cloud_storage::http::Error) -> bool {
+pub(super) fn is_precondition_failed_error(error: &google_cloud_storage::http::Error) -> bool {
     match error {
         google_cloud_storage::http::Error::Response(response) => response.code == 412,
         google_cloud_storage::http::Error::HttpClient(err) => {
@@ -931,6 +932,7 @@ fn build_copy_to_final_request(
 fn build_finalize_metadata_patch_request(
     bucket: &str,
     object_key: &str,
+    generation: i64,
     content_type: &str,
     owner: &str,
 ) -> PatchObjectRequest {
@@ -940,6 +942,7 @@ fn build_finalize_metadata_patch_request(
     PatchObjectRequest {
         bucket: bucket.to_string(),
         object: object_key.to_string(),
+        if_generation_match: Some(generation),
         metadata: Some(Object {
             content_type: Some(content_type.to_string()),
             metadata: Some(metadata_map),
@@ -1117,6 +1120,7 @@ mod tests {
         let request = build_finalize_metadata_patch_request(
             "divine-blossom-media",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            2002,
             "application/octet-stream",
             "owner_pubkey",
         );
@@ -1127,6 +1131,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
 
+        assert_eq!(request.if_generation_match, Some(2002));
         let metadata = request.metadata.expect("patch metadata");
         assert_eq!(
             metadata.content_type.as_deref(),

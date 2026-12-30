@@ -1486,6 +1486,39 @@ fn needs_derivative_sanitize(content_type: &str, bytes: &[u8]) -> bool {
     thumbnail::is_video_type(content_type) && mp4::is_faststart(bytes) != Some(true)
 }
 
+// The lookup avoids resending a large duplicate, but only the create
+// precondition protects against a concurrent upload winning after the lookup.
+async fn create_original_if_missing(
+    client: &GcsClient,
+    bucket: &str,
+    hash: &str,
+    bytes: Bytes,
+) -> Result<Option<Object>> {
+    if client
+        .get_object(&GetObjectRequest {
+            bucket: bucket.to_string(),
+            object: hash.to_string(),
+            ..Default::default()
+        })
+        .await
+        .is_ok()
+    {
+        return Ok(None);
+    }
+
+    let req = UploadObjectRequest {
+        bucket: bucket.to_string(),
+        if_generation_match: Some(0),
+        ..Default::default()
+    };
+    let upload = UploadType::Simple(Media::new(hash.to_string()));
+    match client.upload_object(&req, bytes, &upload).await {
+        Ok(created) => Ok(Some(created)),
+        Err(error) if resumable::is_precondition_failed_error(&error) => Ok(None),
+        Err(error) => Err(anyhow!("GCS upload failed: {}", error)),
+    }
+}
+
 async fn stream_to_gcs_with_hash(
     client: &GcsClient,
     bucket: &str,
@@ -1545,35 +1578,12 @@ async fn stream_to_gcs_with_hash(
     let total_size = original_bytes.len() as u64;
     let sha256_hash = hex::encode(hasher.finalize());
 
-    // Check if blob already exists
-    let exists = client
-        .get_object(
-            &google_cloud_storage::http::objects::get::GetObjectRequest {
-                bucket: bucket.to_string(),
-                object: sha256_hash.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .is_ok();
-
-    if exists {
+    let Some(uploaded) =
+        create_original_if_missing(client, bucket, &sha256_hash, original_bytes).await?
+    else {
         info!("Blob {} already exists, skipping upload", sha256_hash);
-        // Never claim an unverified pre-existing object's generation is verified.
         return Ok((sha256_hash, total_size, derivative_bytes, sanitize_error, None));
-    }
-
-    // Upload to GCS
-    let upload_type = UploadType::Simple(Media::new(sha256_hash.clone()));
-    let req = UploadObjectRequest {
-        bucket: bucket.to_string(),
-        ..Default::default()
     };
-
-    let uploaded = client
-        .upload_object(&req, original_bytes.clone(), &upload_type)
-        .await
-        .map_err(|e| anyhow!("GCS upload failed: {}", e))?;
     let storage_generation = positive_storage_generation(uploaded.generation);
 
     // Set content type and owner metadata for durability
@@ -3349,20 +3359,14 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
         }
     }
 
-    // Check if blob already exists in GCS
-    let exists = state
-        .gcs_client
-        .get_object(
-            &google_cloud_storage::http::objects::get::GetObjectRequest {
-                bucket: state.config.gcs_bucket.clone(),
-                object: sha256_hash.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .is_ok();
-
-    if exists {
+    let Some(uploaded) = create_original_if_missing(
+        &state.gcs_client,
+        &state.config.gcs_bucket,
+        &sha256_hash,
+        Bytes::from(all_bytes),
+    )
+    .await?
+    else {
         info!("Blob {} already exists, skipping migration", sha256_hash);
         return Ok(MigrateResponse {
             sha256: sha256_hash,
@@ -3372,20 +3376,7 @@ async fn process_migrate(state: Arc<AppState>, request: MigrateRequest) -> Resul
             source_url: request.source_url,
             storage_generation: None,
         });
-    }
-
-    // Upload to GCS
-    let upload_type = UploadType::Simple(Media::new(sha256_hash.clone()));
-    let req = UploadObjectRequest {
-        bucket: state.config.gcs_bucket.clone(),
-        ..Default::default()
     };
-
-    let uploaded = state
-        .gcs_client
-        .upload_object(&req, Bytes::from(all_bytes), &upload_type)
-        .await
-        .map_err(|e| anyhow!("GCS upload failed: {}", e))?;
     let storage_generation = positive_storage_generation(uploaded.generation);
 
     // Set content type and owner metadata for durability

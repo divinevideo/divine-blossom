@@ -264,3 +264,70 @@ printf '%s' '{"streams":[{"codec_type":"video","codec_name":"h264","width":64,"h
             .all(|r| r.method == wiremock::http::Method::Get));
     }
 }
+
+#[tokio::test]
+async fn direct_upload_losing_create_race_skips_patch_and_generation() {
+    let storage = MockServer::start().await;
+    let app = state(&storage, &storage);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&storage)
+        .await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::query_param("ifGenerationMatch", "0"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(&storage)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&storage)
+        .await;
+
+    let (_, _, _, _, generation) = stream_to_gcs_with_hash(
+        &app.gcs_client,
+        &app.config.gcs_bucket,
+        "image/jpeg",
+        Body::from("synthetic poster"),
+        "owner",
+    )
+    .await
+    .unwrap();
+    assert!(generation.is_none());
+}
+
+#[tokio::test]
+async fn resumable_patch_targets_only_the_generation_returned_by_copy() {
+    use crate::resumable::{GcsResumableBackend, ResumableBackend};
+    use wiremock::matchers::query_param;
+
+    let storage = MockServer::start().await;
+    let app = state(&storage, &storage);
+    let backend = GcsResumableBackend::new(app.gcs_client.clone(), &app.config.gcs_bucket);
+    let object = serde_json::json!({
+        "name": HASH, "bucket": "synthetic-media", "size": "123", "generation": "2002",
+        "metageneration": "1", "id": "synthetic", "etag": "synthetic",
+        "selfLink": "", "mediaLink": ""
+    });
+    Mock::given(method("POST"))
+        .and(query_param("sourceGeneration", "1001"))
+        .and(query_param("ifGenerationMatch", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&object))
+        .expect(1)
+        .mount(&storage)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(query_param("ifGenerationMatch", "2002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&object))
+        .expect(1)
+        .mount(&storage)
+        .await;
+
+    let generation = backend
+        .copy_to_final("temp", Some(1001), HASH, "video/mp4", "owner")
+        .await
+        .unwrap();
+    assert_eq!(generation.as_deref(), Some("2002"));
+}
