@@ -52,7 +52,11 @@ const DERIVATIVE_SECONDS = 7 * 86400;
 const BROWSER_SECONDS = 300;
 const MP4_FALLBACK_SECONDS = 60;
 // Keep the single-check window strictly below the 2,000 ms gap between durable
-// Bunny purge rounds so any concurrent revocation sweeps a fast cache fill.
+// Bunny purge rounds. For buffered originals (and verified MP4 fallbacks), this
+// bounds full download and SHA-256 verification before Round 2. For streamed
+// derivatives, it bounds policy-to-storage-headers only; body streaming still
+// runs afterward (same post-header window as before, plus this pre-header
+// interval if a slow stream outlasts Round 2 and Bunny commits post-purge).
 export const DEFAULT_RECHECK_AFTER_MS = 500;
 export const MAX_RECHECK_AFTER_MS = 1000;
 
@@ -304,9 +308,13 @@ export function mediaOrigin(
         return deny(source.status);
       }
       // Uncached HEAD responses carry no bytes and never populate shared cache.
-      // Fast GET fills within the freshness window rely on the writer's
-      // two-round purge (2 s spacing) to sweep concurrent revocations; slow
-      // fills, clock anomalies, and thumbnail generation always recheck.
+      // For buffered originals (including verified MP4 fallbacks), elapsedMs
+      // covers full download and SHA-256 verification before the writer's 2 s
+      // Round 2 Bunny purge. For streamed derivatives, elapsedMs covers policy
+      // check through storage response headers (body streaming happens after
+      // returning source.body, accepting the narrow pre-header race if a slow
+      // stream outlasts Round 2). Slow reads, clock anomalies, and thumbnail
+      // generation always recheck.
       const elapsedMs = now() - checkStartedAt;
       const needsRecheck = !head && (
         generatedThumbnail ||

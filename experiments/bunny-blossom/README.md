@@ -509,12 +509,18 @@ must allow public caching on the initial writer check and, whenever a post-stora
 that recheck too. Query strings, authorization, cookies, private responses, errors and empty
 renditions remain outside this shared cache.
 
-Fast GET reads that finish within `BLOSSOM_RECHECK_AFTER_MS` (default `500` ms, bounded to
-`0..=1000` ms, strictly under the writer's 2 s spacing between durable Bunny purge rounds) skip the
-post-storage recheck and rely on that two-round purge to sweep any concurrent revocation. Slow GET
-reads (`>= BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations still run a second
-live policy check before releasing bytes or admitting responses to shared cache. Set
-`BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage recheck on every GET without redeploying.
+Fast GET reads within `BLOSSOM_RECHECK_AFTER_MS` (default `500` ms, bounded to `0..=1000` ms,
+strictly under the writer's 2 s spacing between durable Bunny purge rounds) skip the post-storage
+recheck. For buffered originals (`key === hash` and verified MP4 fallbacks), the window covers full
+download and SHA-256 verification before Round 2 sweeps any concurrent revocation. For streamed
+derivatives (stored posters, renditions, and HLS assets), the window covers policy check through
+storage response headers only; body transfer streams afterward (preserving the existing post-header
+streaming window and accepting the narrow pre-header race if a slow stream outlasts Round 2 and
+Bunny commits an in-flight fill after purge). Slow GET reads (`>= BLOSSOM_RECHECK_AFTER_MS`) and all
+on-demand thumbnail generations still run a second live policy check before releasing bytes or
+admitting responses to shared cache. Set `BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage
+recheck on every GET; because `bunny_read.ts` reads the binding once at module load, warm script
+instances keep the previous value until they restart or are republished.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
 be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
