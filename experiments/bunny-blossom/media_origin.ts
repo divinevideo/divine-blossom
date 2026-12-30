@@ -51,6 +51,27 @@ const ORIGINAL_SECONDS = 30 * 86400;
 const DERIVATIVE_SECONDS = 7 * 86400;
 const BROWSER_SECONDS = 300;
 const MP4_FALLBACK_SECONDS = 60;
+// Keep the single-check window strictly below the 2,000 ms gap between durable
+// Bunny purge rounds so any concurrent revocation sweeps a fast cache fill.
+export const DEFAULT_RECHECK_AFTER_MS = 500;
+export const MAX_RECHECK_AFTER_MS = 1000;
+
+export interface MediaOriginOptions {
+  recheckAfterMs?: number;
+  now?: () => number;
+}
+
+export function parseRecheckAfterMs(raw?: string): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) throw new Error("Invalid BLOSSOM_RECHECK_AFTER_MS");
+  const value = Number(trimmed);
+  if (!Number.isInteger(value) || value < 0 || value > MAX_RECHECK_AFTER_MS) {
+    throw new Error("Invalid BLOSSOM_RECHECK_AFTER_MS");
+  }
+  return value;
+}
+
 function publicPolicy(r: Response) {
   return /^public, max-age=(?:86400|31536000, immutable)$/.test(
     r.headers.get("cache-control") ?? "",
@@ -107,6 +128,7 @@ export function mediaOrigin(
   blobs: Pick<Blobs, "read">,
   fetcher: typeof fetch = fetch,
   thumbnail?: { origin: string; token: string },
+  options?: MediaOriginOptions,
 ) {
   const base = new URL(policyOrigin);
   if (base.protocol !== "https:" || base.origin !== policyOrigin) {
@@ -116,6 +138,13 @@ export function mediaOrigin(
     thumbnail && (new URL(thumbnail.origin).origin !== thumbnail.origin ||
       !thumbnail.origin.startsWith("https://") || !/^[!-~]+$/.test(thumbnail.token))
   ) throw new Error("Invalid thumbnail configuration");
+  const recheckAfterMs = options?.recheckAfterMs ?? DEFAULT_RECHECK_AFTER_MS;
+  if (
+    !Number.isInteger(recheckAfterMs) || recheckAfterMs < 0 || recheckAfterMs > MAX_RECHECK_AFTER_MS
+  ) {
+    throw new Error("Invalid recheck window");
+  }
+  const now = options?.now ?? (() => performance.now());
   // Only share concurrent reads within this origin instance. Never retain completed
   // bytes or share a Response stream, range, or visibility decision across callers.
   type Fill = {
@@ -177,6 +206,7 @@ export function mediaOrigin(
     };
     let source: Response | undefined;
     try {
+      const checkStartedAt = now();
       const policy = await check();
       if (!policy.ok) return policy;
       const type = policy.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
@@ -184,6 +214,7 @@ export function mediaOrigin(
       const key = type === "image/jpeg" && url.pathname.endsWith(".jpg") ? hash : media.key;
       const size = Number(policy.headers.get("x-content-length"));
       let missing720p = false;
+      let generatedThumbnail = false;
       if (key !== hash) {
         // HEAD describes the full representation. Never forward a slice range
         // or start a generator that would fetch and decode the original.
@@ -201,6 +232,7 @@ export function mediaOrigin(
           type.startsWith("video/") &&
           thumbnail
         ) {
+          generatedThumbnail = true;
           await source.body?.cancel();
           // Use only the service credential, never viewer headers. Treat the
           // generator's response as storage, including the final policy check.
@@ -271,13 +303,27 @@ export function mediaOrigin(
         }
         return deny(source.status);
       }
-      const latest = await check();
-      if (
-        !latest.ok || latest.headers.get("content-type") !== policy.headers.get("content-type") ||
-        latest.headers.get("x-content-length") !== policy.headers.get("x-content-length")
-      ) {
-        await source.body?.cancel();
-        return latest.ok ? deny(503) : latest;
+      // Uncached HEAD responses carry no bytes and never populate shared cache.
+      // Fast GET fills within the freshness window rely on the writer's
+      // two-round purge (2 s spacing) to sweep concurrent revocations; slow
+      // fills, clock anomalies, and thumbnail generation always recheck.
+      const elapsedMs = now() - checkStartedAt;
+      const needsRecheck = !head && (
+        generatedThumbnail ||
+        !Number.isFinite(elapsedMs) ||
+        elapsedMs < 0 ||
+        elapsedMs >= recheckAfterMs
+      );
+      let latest = policy;
+      if (needsRecheck) {
+        latest = await check();
+        if (
+          !latest.ok || latest.headers.get("content-type") !== policy.headers.get("content-type") ||
+          latest.headers.get("x-content-length") !== policy.headers.get("x-content-length")
+        ) {
+          await source.body?.cancel();
+          return latest.ok ? deny(503) : latest;
+        }
       }
       const headers = new Headers(common);
       for (const name of ["content-length", "content-range"]) {

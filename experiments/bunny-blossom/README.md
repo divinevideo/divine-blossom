@@ -504,9 +504,17 @@ provenance endpoint on the writer.
 
 The read origin sets a 30-day shared lifetime for verified public originals and seven days for
 public derivatives. A native JPEG served at its original hash with a JPG suffix is an original. A
-video poster at the same suffix is a derivative. Browsers can reuse either for five minutes. Both
-writer checks must allow public caching. Query strings, authorization, cookies, private responses,
-errors and empty renditions remain outside this shared cache.
+video poster at the same suffix is a derivative. Browsers can reuse either for five minutes. Policy
+must allow public caching on the initial writer check and, whenever a post-storage recheck runs, on
+that recheck too. Query strings, authorization, cookies, private responses, errors and empty
+renditions remain outside this shared cache.
+
+Fast GET reads that finish within `BLOSSOM_RECHECK_AFTER_MS` (default `500` ms, bounded to
+`0..=1000` ms, strictly under the writer's 2 s spacing between durable Bunny purge rounds) skip the
+post-storage recheck and rely on that two-round purge to sweep any concurrent revocation. Slow GET
+reads (`>= BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations still run a second
+live policy check before releasing bytes or admitting responses to shared cache. Set
+`BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage recheck on every GET without redeploying.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
 be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
@@ -520,8 +528,8 @@ longer public rules unchanged. Test a missing rendition and its replacement or d
 disposable media. Check the fallback marker, range bytes and cache hit before expiry.
 
 Overlapping public originals can share an in-flight verified storage read within one instance. Each
-request still checks policy twice and receives its own range. Completed reads leave the in-memory
-map immediately.
+request still runs its own initial policy check, tracks its own freshness window for any slow-fill
+recheck, and receives its own range. Completed reads leave the in-memory map immediately.
 
 Keep stale serving and error caching disabled. Before enabling these lifetimes, upload a disposable
 video, warm its original, MP4 alias, poster, thumbnail and quality URLs, then delete it as the
@@ -547,7 +555,8 @@ request, including uploads, credentials, ACME challenges and ordinary playback. 
 zone. The pre-cache hook runs on every request and incurs scripting charges.
 
 Deploy `bunny_read.ts` first. Its reserved `/_metadata/` prefix is scoped to the existing binary
-routes and never returns file bytes, even on GET. Both visibility checks still apply. Original
+routes and never returns file bytes, even on GET. Because HEAD and metadata responses return no file
+bytes and are always `private, no-store`, they run only the pre-storage policy check. Original
 length must agree between the writer and storage HEAD, derivative metadata uses storage HEAD, and
 missing posters return 404 without generating an image. An MP4 fallback is identified as such.
 Metadata is private and uncached. The content digest is checked against bytes on original GET, never

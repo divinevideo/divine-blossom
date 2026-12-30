@@ -1,5 +1,11 @@
 import { metadataHandler } from "./metadata.ts";
-import { mediaOrigin } from "./media_origin.ts";
+import {
+  DEFAULT_RECHECK_AFTER_MS,
+  MAX_RECHECK_AFTER_MS,
+  mediaOrigin,
+  type MediaOriginOptions,
+  parseRecheckAfterMs,
+} from "./media_origin.ts";
 const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const base = "https://writer.example";
 const request = (suffix = "", init?: RequestInit) =>
@@ -13,47 +19,55 @@ function fixture(
   missing: boolean | 200 | 416 = false,
   cache: string | string[] = "public, max-age=86400",
   mime = "video/mp4",
+  options?: MediaOriginOptions,
 ) {
   const keys: string[] = [];
   let checks = 0;
   const methods: string[] = [];
-  const serve = mediaOrigin(base, {
-    read(key, req) {
-      keys.push(key);
-      methods.push(req.method);
-      if (key === hash) eq(req.headers.has("range"), false);
-      if (key !== hash && missing === 200) {
-        return Promise.resolve(new Response(null, { headers: { "content-length": "0" } }));
-      }
-      if (key !== hash && missing === 416) {
+  const serve = mediaOrigin(
+    base,
+    {
+      read(key, req) {
+        keys.push(key);
+        methods.push(req.method);
+        if (key === hash) eq(req.headers.has("range"), false);
+        if (key !== hash && missing === 200) {
+          return Promise.resolve(new Response(null, { headers: { "content-length": "0" } }));
+        }
+        if (key !== hash && missing === 416) {
+          return Promise.resolve(
+            new Response(null, { status: 416, headers: { "content-range": "bytes */0" } }),
+          );
+        }
+        if (missing && key !== hash) return Promise.resolve(new Response(null, { status: 404 }));
         return Promise.resolve(
-          new Response(null, { status: 416, headers: { "content-range": "bytes */0" } }),
+          new Response(body, { headers: { "content-length": String(body.length) } }),
         );
-      }
-      if (missing && key !== hash) return Promise.resolve(new Response(null, { status: 404 }));
+      },
+    },
+    (url, init) => {
+      eq(url, base + "/" + hash);
+      eq(init?.method, "HEAD");
+      eq(init?.headers, undefined);
+      eq(init?.redirect, "error");
       return Promise.resolve(
-        new Response(body, { headers: { "content-length": String(body.length) } }),
+        new Response(null, {
+          status: statuses[checks++],
+          headers: {
+            "x-sha256": hash,
+            "content-type": mime,
+            "x-content-length": "3",
+            "cache-control": typeof cache === "string" ? cache : cache[checks - 1],
+          },
+        }),
       );
     },
-  }, (url, init) => {
-    eq(url, base + "/" + hash);
-    eq(init?.method, "HEAD");
-    eq(init?.headers, undefined);
-    eq(init?.redirect, "error");
-    return Promise.resolve(
-      new Response(null, {
-        status: statuses[checks++],
-        headers: {
-          "x-sha256": hash,
-          "content-type": mime,
-          "x-content-length": "3",
-          "cache-control": typeof cache === "string" ? cache : cache[checks - 1],
-        },
-      }),
-    );
-  });
+    undefined,
+    options,
+  );
   return { serve, keys, methods, checks: () => checks };
 }
+const slow: MediaOriginOptions = { recheckAfterMs: 0 };
 Deno.test("only explicit binary routes, never writes or derived audio aliases", async () => {
   const f = fixture();
   for (const suffix of ["/provenance", ".audio.m4a", "/hls/unknown", "/admin", ".hls", "/sound"]) {
@@ -68,16 +82,23 @@ Deno.test("original must match its address even for ranges", async () => {
     const r = await f.serve(request(".mp4", { headers: { range } }));
     eq(r.status, 206);
     eq(await r.text(), result);
-    eq(f.checks(), 2);
+    eq(f.checks(), 1);
   }
   eq((await fixture().serve(request("", { headers: { range: "bytes=3-" } }))).status, 416);
   eq((await fixture(undefined, "xyz").serve(request())).status, 502);
   eq((await fixture().serve(request("", { method: "HEAD" }))).body, null);
 });
-Deno.test("deny before opening storage and recheck before releasing bytes", async () => {
+Deno.test("deny before opening storage and recheck slow reads before releasing bytes", async () => {
   for (const code of [401, 403, 404, 503]) {
     for (const early of [true, false]) {
-      const f = fixture(early ? [code] : [200, code]);
+      const f = fixture(
+        early ? [code] : [200, code],
+        "abc",
+        false,
+        "public, max-age=86400",
+        "video/mp4",
+        slow,
+      );
       const r = await f.serve(request("/720p.mp4"));
       eq(r.status, code);
       eq(r.body, null);
@@ -117,7 +138,7 @@ Deno.test("a missing public 720p MP4 briefly shares the verified original under 
     const f = fixture(undefined, "abc", true);
     const r = await f.serve(request("/720p.mp4", init));
     eq(f.keys.join(), [hash + "/hls/stream_720p.mp4", hash].join());
-    eq(f.checks(), 2);
+    eq(f.checks(), 1);
     eq(r.status, init.headers ? 206 : 200);
     eq(r.headers.get("x-blossom-fallback"), "original");
     eq(r.headers.get("cache-control"), "public, max-age=0, s-maxage=60, must-revalidate");
@@ -128,7 +149,7 @@ Deno.test("a missing public 720p MP4 briefly shares the verified original under 
   }
 });
 
-Deno.test("short MP4 caching requires an anonymous canonical request, verified bytes and both public checks", async () => {
+Deno.test("short MP4 caching requires an anonymous canonical request, verified bytes and public checks", async () => {
   const path = "/720p.mp4";
   const missing = () => fixture(undefined, "abc", true);
   const pub = "public, max-age=86400";
@@ -142,9 +163,15 @@ Deno.test("short MP4 caching requires an anonymous canonical request, verified b
         await missing().serve(new Request("https://media.example/" + hash.toUpperCase() + path)),
         200,
       ],
-      [await fixture(undefined, "abc", true, [pub, priv]).serve(request(path)), 200],
-      [await fixture(undefined, "abc", true, [priv, pub]).serve(request(path)), 200],
-      [await fixture([200, 404], "abc", true).serve(request(path)), 404],
+      [
+        await fixture(undefined, "abc", true, [pub, priv], "video/mp4", slow).serve(request(path)),
+        200,
+      ],
+      [
+        await fixture(undefined, "abc", true, [priv, pub], "video/mp4", slow).serve(request(path)),
+        200,
+      ],
+      [await fixture([200, 404], "abc", true, pub, "video/mp4", slow).serve(request(path)), 404],
       [await fixture(undefined, "xyz", true).serve(request(path)), 502],
       [await missing().serve(request(path, { headers: { range: "bytes=4-" } })), 416],
       [await missing().serve(request("/hls/stream_720p.mp4")), 404],
@@ -183,14 +210,14 @@ Deno.test("writer cache policies and original length", async () => {
     eq(r.headers.get("cache-control"), expected);
   }
 });
-Deno.test("HEAD returns only metadata with no GET, thumbnail generation or cache fill", async () => {
+Deno.test("HEAD returns only metadata with no GET, thumbnail generation, recheck or cache fill", async () => {
   for (const suffix of ["", ".mp4", "/720p.mp4", ".jpg", "/thumbnail", "/hls/stream_720p.mp4"]) {
     const original = !suffix || suffix === ".mp4";
-    const f = fixture();
+    const f = fixture([200], "abc", false, "public, max-age=86400", "video/mp4", slow);
     const r = await f.serve(request(suffix, { method: "HEAD", headers: { range: "bytes=1-2" } }));
     eq(r.status, 200);
     eq(r.body, null);
-    eq(f.checks(), 2);
+    eq(f.checks(), 1);
     eq(f.keys.length, 1);
     eq(f.methods.join(), "HEAD");
     if (original) eq(f.keys[0], hash);
@@ -202,14 +229,15 @@ Deno.test("HEAD returns only metadata with no GET, thumbnail generation or cache
     eq(r.headers.get("content-range"), null);
     eq(r.headers.get("x-blossom-metadata"), "head");
   }
-  const missing = fixture(undefined, "abc", true);
+  const missing = fixture([200], "abc", true, "public, max-age=86400", "video/mp4", slow);
   const fallback = await missing.serve(request("/720p.mp4", { method: "HEAD" }));
   eq(missing.keys.join(), [hash + "/hls/stream_720p.mp4", hash].join());
   eq(missing.methods.join(), "HEAD,HEAD");
+  eq(missing.checks(), 1);
   eq(fallback.headers.get("x-blossom-fallback"), "original");
   eq(fallback.headers.get("content-length"), "3");
   eq(fallback.headers.get("cache-control"), "private, no-store");
-  const denied = await fixture([200, 404]).serve(request("", { method: "HEAD" }));
+  const denied = await fixture([404]).serve(request("", { method: "HEAD" }));
   eq(denied.status, 404);
   eq(denied.headers.get("content-length"), null);
   eq(denied.headers.get("x-sha256"), null);
@@ -336,13 +364,25 @@ Deno.test("uncacheable requests, failed checks and private policy never permit s
       await fixture().serve(request("", { headers: { cookie: "session=viewer" } })),
       await fixture().serve(new Request("https://media.example/" + hash.toUpperCase())),
       await fixture(undefined, "abc", true).serve(request("/720p.mp4?version=1")),
-      await fixture([200, 404]).serve(request()),
-      await fixture(undefined, "abc", false, ["public, max-age=86400", "private, no-store"]).serve(
+      await fixture([200, 404], "abc", false, "public, max-age=86400", "video/mp4", slow).serve(
         request(),
       ),
-      await fixture(undefined, "abc", false, ["private, no-store", "public, max-age=86400"]).serve(
-        request(),
-      ),
+      await fixture(
+        undefined,
+        "abc",
+        false,
+        ["public, max-age=86400", "private, no-store"],
+        "video/mp4",
+        slow,
+      ).serve(request()),
+      await fixture(
+        undefined,
+        "abc",
+        false,
+        ["private, no-store", "public, max-age=86400"],
+        "video/mp4",
+        slow,
+      ).serve(request()),
       await fixture(undefined, "xyz").serve(request()),
       await fixture(undefined, "abc", false, "private, no-store").serve(request()),
     ]
@@ -354,7 +394,14 @@ Deno.test("uncacheable requests, failed checks and private policy never permit s
 });
 
 Deno.test("overlapping public ranges share only the verified bytes, never policy decisions", async () => {
-  const f = fixture([200, 200, 200, 200, 200, 200]);
+  const f = fixture(
+    [200, 200, 200, 200, 200, 200],
+    "abc",
+    false,
+    "public, max-age=86400",
+    "video/mp4",
+    slow,
+  );
   const [a, b] = await Promise.all([
     f.serve(request("", { headers: { range: "bytes=0-0" } })),
     f.serve(request(".mp4", { headers: { range: "bytes=1-" } })),
@@ -370,7 +417,7 @@ Deno.test("overlapping public ranges share only the verified bytes, never policy
 });
 
 Deno.test("a late denial affects only its own viewer and failed fills can retry", async () => {
-  const f = fixture([200, 200, 404, 200]);
+  const f = fixture([200, 200, 404, 200], "abc", false, "public, max-age=86400", "video/mp4", slow);
   const responses = await Promise.all([f.serve(request()), f.serve(request())]);
   eq(f.keys.length, 1);
   eq(responses.map((r) => r.status).sort().join(), "200,404");
@@ -437,7 +484,7 @@ Deno.test("the client hook preserves HEAD when the CDN converts its origin reque
     eq(r.headers.get("cache-control"), "private, no-store");
     eq(r.body, null);
     eq(f.methods.join(), missing ? "HEAD,HEAD" : "HEAD");
-    eq(f.checks(), 2);
+    eq(f.checks(), 1);
   }
 });
 
@@ -520,5 +567,143 @@ Deno.test("catalog metadata cannot hide missing or truncated storage on original
       eq(res.headers.get("x-sha256"), null);
       eq(res.headers.get("cdn-cache-control"), "no-store");
     }
+  }
+});
+
+Deno.test("fast GET reads skip post-storage recheck while slow reads and clock anomalies recheck", async () => {
+  for (
+    const [elapsed, expectedChecks, status, expectedStatus] of [
+      [0, 1, [200, 404], 200],
+      [DEFAULT_RECHECK_AFTER_MS - 1, 1, [200, 404], 200],
+      [DEFAULT_RECHECK_AFTER_MS, 2, [200, 404], 404],
+      [-1, 2, [200, 404], 404],
+      [Number.NaN, 2, [200, 404], 404],
+    ] as const
+  ) {
+    let calls = 0;
+    const f = fixture([...status], "abc", false, "public, max-age=86400", "video/mp4", {
+      now: () => (calls++ === 0 ? 1000 : 1000 + elapsed),
+    });
+    const r = await f.serve(request("/720p.mp4"));
+    eq(f.checks(), expectedChecks);
+    eq(r.status, expectedStatus);
+    if (expectedStatus === 200) {
+      eq(r.headers.get("cdn-cache-control"), "public, max-age=604800");
+      eq(r.headers.get("cdn-tag"), hash);
+      eq(await r.text(), "abc");
+    } else {
+      eq(r.headers.get("cdn-cache-control"), "no-store");
+      eq(r.body, null);
+    }
+  }
+});
+
+Deno.test("slow reads recheck metadata drift and fail closed with 503", async () => {
+  let checks = 0;
+  let clock = 0;
+  const serve = mediaOrigin(
+    base,
+    {
+      read: () => {
+        clock += DEFAULT_RECHECK_AFTER_MS;
+        return Promise.resolve(new Response("abc", { headers: { "content-length": "3" } }));
+      },
+    },
+    () => {
+      checks++;
+      return Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": checks === 1 ? "video/mp4" : "video/webm",
+            "x-content-length": "3",
+            "cache-control": "public, max-age=86400",
+          },
+        }),
+      );
+    },
+    undefined,
+    { now: () => clock },
+  );
+  const r = await serve(request("/720p.mp4"));
+  eq(checks, 2);
+  eq(r.status, 503);
+  eq(r.headers.get("cdn-cache-control"), "no-store");
+});
+
+Deno.test("shared original readers enforce independent policy freshness windows", async () => {
+  let nowMs = 0;
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let checks = 0;
+  const serve = mediaOrigin(
+    base,
+    {
+      read: async () => {
+        await readGate;
+        return new Response("abc", { headers: { "content-length": "3" } });
+      },
+    },
+    () => {
+      checks++;
+      return Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": "3",
+            "cache-control": "public, max-age=86400",
+          },
+        }),
+      );
+    },
+    undefined,
+    { now: () => nowMs },
+  );
+  // Viewer A starts at t=0; viewer B joins at t=300; storage finishes at t=600.
+  const aPromise = serve(request("", { headers: { range: "bytes=0-0" } }));
+  await Promise.resolve();
+  nowMs = 300;
+  const bPromise = serve(request(".mp4", { headers: { range: "bytes=1-2" } }));
+  await Promise.resolve();
+  nowMs = 600;
+  releaseRead();
+  const [a, b] = await Promise.all([aPromise, bPromise]);
+  eq(a.status, 206);
+  eq(b.status, 206);
+  eq(await a.text(), "a");
+  eq(await b.text(), "bc");
+  // Viewer A (age 600 >= 500) rechecked; viewer B (age 300 < 500) skipped recheck.
+  eq(checks, 3);
+});
+
+Deno.test("recheck window parser and constructor reject out-of-bounds values", () => {
+  eq(parseRecheckAfterMs(undefined), undefined);
+  eq(parseRecheckAfterMs(""), undefined);
+  eq(parseRecheckAfterMs("  "), undefined);
+  eq(parseRecheckAfterMs("0"), 0);
+  eq(parseRecheckAfterMs("500"), 500);
+  eq(parseRecheckAfterMs(String(MAX_RECHECK_AFTER_MS)), MAX_RECHECK_AFTER_MS);
+  for (const bad of ["-1", String(MAX_RECHECK_AFTER_MS + 1), "1.5", "abc", "500ms"]) {
+    let threw = false;
+    try {
+      parseRecheckAfterMs(bad);
+    } catch {
+      threw = true;
+    }
+    eq(threw, true);
+  }
+  for (const bad of [-1, MAX_RECHECK_AFTER_MS + 1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    let threw = false;
+    try {
+      mediaOrigin(base, { read: () => Promise.resolve(new Response(null)) }, fetch, undefined, {
+        recheckAfterMs: bad,
+      });
+    } catch {
+      threw = true;
+    }
+    eq(threw, true);
   }
 });
