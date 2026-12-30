@@ -768,19 +768,56 @@ fn bunny_pilot_age_gate_eviction_retries() {
     };
     assert_eq!(intent_state(), "committed");
     // Up to four version deletes per execution (or one per pass during 4-host
-    // delivery rotation to stay within the 32-backend-request budget). The
-    // first verified empty listing reaches the configured transient purge
-    // failure and stays pending.
+    // delivery rotation to stay within the 32-backend-request budget). Bounded
+    // continuation stages must report errors: 0 with pending: 1, while a real
+    // provider HTTP 503 reports errors: 1 with pending: 1.
+    let no_bunny_503 = storage::config_flag("bunny_fixture_no_bunny_503");
+    let mut continued_passes = 0usize;
+    let mut error_passes = 0usize;
+    let mut completed = false;
     for _ in 0..20 {
         let req = request(Method::POST, "/admin/api/b2-cdn-purge/drain?max=1", false)
             .with_header("Authorization", "Bearer synthetic-webhook-token");
         let mut retry = crate::request_bindings::metered(req);
         assert_eq!(retry.get_status(), StatusCode::OK);
         let reply: serde_json::Value = serde_json::from_str(&retry.take_body_str()).unwrap();
+        assert_eq!(reply["unknown"], 0);
         if reply["result"] == 1 {
+            assert_eq!(reply["errors"], 0);
+            assert_eq!(reply["pending"], 0);
+            completed = true;
             break;
         }
+        assert_eq!(reply["result"], 0);
+        assert_eq!(reply["pending"], 1);
+        match reply["errors"].as_u64() {
+            Some(0) => continued_passes += 1,
+            Some(1) => error_passes += 1,
+            other => panic!("unexpected drain errors count: {other:?}"),
+        }
         assert_eq!(intent_state(), "committed");
+    }
+    assert!(completed, "eviction intent must drain to completion");
+    if no_bunny_503 {
+        assert_eq!(error_passes, 0, "clean multi-pass eviction must report zero drain errors");
+        assert!(
+            continued_passes >= 2,
+            "expected multiple error-free continuation passes, got {continued_passes}"
+        );
+    } else if storage::config_flag("bunny_fixture_resume_revoke") {
+        assert!(
+            continued_passes >= 2,
+            "paged B2 deletion must advance with errors: 0, got {continued_passes}"
+        );
+        assert_eq!(
+            error_passes, 1,
+            "real Bunny HTTP 503 failure must increment errors: 1"
+        );
+    } else if storage::optional_config("bunny_delivery_zones").unwrap().is_some() {
+        assert_eq!(
+            error_passes, 1,
+            "real Bunny HTTP 503 failure must increment errors: 1"
+        );
     }
     assert!(matches!(
         store.lookup(key),
@@ -963,13 +1000,23 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
             assert_eq!(response.get_status(), StatusCode::OK);
             serde_json::from_str::<serde_json::Value>(&response.take_body_str()).unwrap()
         };
-        // Pass 1 (webhook, 4 secrets used): missing bundle stages standalone Fastly priority.
-        assert_eq!(drain_with("synthetic-webhook-token")["result"], 0);
-        // Pass 2 (webhook): Fastly purges and stages Bunny retry hint without clearing.
-        assert_eq!(drain_with("synthetic-webhook-token")["result"], 0);
-        // Pass 3 (webhook): Bunny delivery purges and clears hint, STILL does not clear intent
+        // Pass 1 (webhook, 4 secrets used): missing bundle stages standalone Fastly priority
+        // and delivery purge hits secret-budget exhaustion (real error).
+        let pass1 = drain_with("synthetic-webhook-token");
+        assert_eq!(pass1["result"], 0);
+        assert_eq!(pass1["pending"], 1);
+        assert_eq!(pass1["errors"], 1);
+        // Pass 2 (webhook): Fastly purges cleanly and stages Bunny retry hint without clearing.
+        let pass2 = drain_with("synthetic-webhook-token");
+        assert_eq!(pass2["result"], 0);
+        assert_eq!(pass2["pending"], 1);
+        assert_eq!(pass2["errors"], 0);
+        // Pass 3 (webhook): Bunny delivery purges cleanly and clears hint, STILL does not clear intent
         // so Fastly is never bypassed on a stale priority hint.
-        assert_eq!(drain_with("synthetic-webhook-token")["result"], 0);
+        let pass3 = drain_with("synthetic-webhook-token");
+        assert_eq!(pass3["result"], 0);
+        assert_eq!(pass3["pending"], 1);
+        assert_eq!(pass3["errors"], 0);
         // Pass 4 (dedicated drain token): both Fastly and Bunny succeed together and clear intent.
         let final_reply = drain_with("synthetic-drain-token");
         assert_eq!(final_reply["result"], 1);
@@ -1039,7 +1086,7 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
         // even though bunny_pilot_configured() is also true.
         // Pass 3: BunnyRetry purges outer Bunny delivery zones and stages Packed
         // ("packed") so neither Fastly nor outer Bunny delivery is starved.
-        for _ in 0..3 {
+        for pass in 0..3 {
             let req = request(Method::POST, "/admin/api/b2-cdn-purge/drain?max=2", false)
                 .with_header("Authorization", "Bearer synthetic-webhook-token");
             let mut resp = crate::request_bindings::metered(req);
@@ -1047,6 +1094,11 @@ fn bunny_delivery_policy_purge_and_durable_retry() {
             let reply: serde_json::Value = serde_json::from_str(&resp.take_body_str()).unwrap();
             assert_eq!(reply["result"], 0);
             assert_eq!(reply["pending"], 1);
+            assert_eq!(
+                reply["errors"],
+                u64::from(pass == 0),
+                "pass {pass} should report errors only on pass 0 missing-bundle failure"
+            );
         }
         return;
     }

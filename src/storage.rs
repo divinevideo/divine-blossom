@@ -2639,7 +2639,7 @@ fn remove_bunny_delivery_copies(
     hash: &str,
     delete_limit: usize,
     check_gate: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<crate::b2_cdn_purge::PurgeStep> {
     use blossom_core::bunny_pilot::{Asset, DELIVERY_PREFIX};
     let path = format!("/{hash}");
     let asset = Asset::parse(&path)
@@ -2674,6 +2674,9 @@ fn remove_bunny_delivery_copies(
     check_gate()?;
     delete_b2_version_page(&authorization, &versions[..count])?;
     if count < versions.len() || next.is_some() {
+        if count > 0 {
+            return Ok(crate::b2_cdn_purge::PurgeStep::Continued);
+        }
         return Err(BlossomError::StorageError(
             "Bunny delivery versions remain; retry required".into(),
         ));
@@ -2685,7 +2688,7 @@ fn remove_bunny_delivery_copies(
             "Bunny delivery versions remain; retry required".into(),
         ));
     }
-    Ok(())
+    Ok(crate::b2_cdn_purge::PurgeStep::Complete)
 }
 
 fn bunny_pilot_purge_key() -> Result<String> {
@@ -3491,12 +3494,15 @@ fn b2_cdn_purge_urls(hash: &str, hosts: &str, current_host: &str) -> Result<Vec<
 /// Send targeted URL purges as well as committed hash-variant purges.
 /// In-flight cache behavior still requires live provider acceptance tests.
 /// All requests are drained; no acknowledgement is returned on partial failure.
-pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
+/// Returns `Ok(PurgeStep::Continued)` only when a bounded stage completed
+/// cleanly and persisted durable forward progress.
+pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<crate::b2_cdn_purge::PurgeStep> {
+    use crate::b2_cdn_purge::PurgeStep;
     // A discovered durable intent is still owed an eviction even if an operator
     // removed admission/purge configuration. Missing configuration must fail
     // this checked operation, never masquerade as a successful empty purge.
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(PurgeStep::Complete);
     }
     validate_b2_cdn_purge_batch(hashes)?;
     // A POP that read the record before the change reached it may have cached
@@ -3546,7 +3552,7 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
             // Priority hint only: purge Bunny policy and delivery zones so a Fastly
             // outage or missing pilot bundle never starves outer Bunny eviction under
             // a 1-slot secret budget. Always advance or clear the hint (even if target
-            // resolution fails) and return Err so Fastly/pilot eviction still runs
+            // resolution fails) and return Continued so Fastly/pilot eviction still runs
             // before any intent clears.
             let delivery_attempt = (|| {
                 let zones = if delivery_configured {
@@ -3563,9 +3569,7 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
                 clear_canonical_priority(&store, &bunny_retry_priority)?;
             }
             delivery_attempt?;
-            return Err(BlossomError::StorageError(
-                "Bunny delivery eviction completed; canonical retry pending".into(),
-            ));
+            return Ok(PurgeStep::Continued);
         }
         orphaned_bunny_retry = bunny_retry_priority;
         if !standalone_priority.is_empty() {
@@ -3588,9 +3592,7 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
             } else {
                 clear_canonical_priority(&store, &standalone_priority)?;
             }
-            return Err(BlossomError::StorageError(
-                "Canonical eviction completed; CDN intent pending".into(),
-            ));
+            return Ok(PurgeStep::Continued);
         }
     }
 
@@ -3624,9 +3626,13 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
         && !crate::request_bindings::has_secret_budget(&["fastly_api_token", "bunny_api_key"]);
     let needs_bundle = pilot_needs_bundle || delivery_needs_bundle;
     let fastly_result = targets.and_then(|include_b2| {
-        let (token, retry) =
-            canonical_purge_token(hashes, needs_bundle, !packed_priority.is_empty())?;
-        invalidate_fastly_cdn(hashes, include_b2, &token, retry)
+        match canonical_purge_token(hashes, needs_bundle, !packed_priority.is_empty())? {
+            CanonicalPurgeToken::Ready(token, retry) => {
+                invalidate_fastly_cdn(hashes, include_b2, &token, retry)
+                    .map(|()| PurgeStep::Complete)
+            }
+            CanonicalPurgeToken::Deferred => Ok(PurgeStep::Continued),
+        }
     });
     let delivery_target_count = delivery_zones.as_ref().map(Vec::len).unwrap_or(0)
         + usize::from(matches!(&policy, Ok(Some(_))));
@@ -3641,7 +3647,12 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
     let pilot_result = enrolled.and_then(|parents| {
         invalidate_bunny_pilot(&parents, delivery_target_count)
     });
-    pilot_result.and(delivery_result).and(fastly_result)?;
+    let pilot_step = pilot_result?;
+    delivery_result?;
+    let fastly_step = fastly_result?;
+    if pilot_step == PurgeStep::Continued || fastly_step == PurgeStep::Continued {
+        return Ok(PurgeStep::Continued);
+    }
     // The packed Fastly key and Bunny cleanup capabilities share one native
     // lookup. Keep this preference across partial cleanup until both succeed.
     if !packed_priority.is_empty() || !orphaned_bunny_retry.is_empty() {
@@ -3653,7 +3664,7 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
             clear_canonical_priority(&store, &orphaned_bunny_retry)?;
         }
     }
-    Ok(())
+    Ok(PurgeStep::Complete)
 }
 
 #[derive(Clone, Copy)]
@@ -3661,6 +3672,11 @@ enum CanonicalCredential {
     Standalone,
     Packed,
     BunnyRetry,
+}
+
+enum CanonicalPurgeToken {
+    Ready(String, Option<CanonicalCredential>),
+    Deferred,
 }
 
 fn clear_canonical_priority(store: &fastly::kv_store::KVStore, keys: &[String]) -> Result<()> {
@@ -3685,7 +3701,7 @@ fn canonical_purge_token(
     hashes: &[String],
     use_pilot: bool,
     prefer_packed: bool,
-) -> Result<(String, Option<CanonicalCredential>)> {
+) -> Result<CanonicalPurgeToken> {
     #[derive(Deserialize)]
     struct FastlyPurge {
         fastly_api_token: String,
@@ -3703,19 +3719,28 @@ fn canonical_purge_token(
     {
         match get_secret("fastly_api_token") {
             Ok(token) if !token.trim().is_empty() => {
-                return Ok((token, use_pilot.then_some(CanonicalCredential::Packed)))
+                return Ok(CanonicalPurgeToken::Ready(
+                    token,
+                    use_pilot.then_some(CanonicalCredential::Packed),
+                ));
+            }
+            Ok(_) if bundled.is_none() => {
+                return Err(BlossomError::StorageError(
+                    "B2 CDN purge credential unavailable".into(),
+                ));
             }
             Err(error) if bundled.is_none() => return Err(error),
             _ => {}
         }
     }
     if let Some(token) = bundled {
-        return Ok((token, Some(CanonicalCredential::Standalone)));
+        return Ok(CanonicalPurgeToken::Ready(
+            token,
+            Some(CanonicalCredential::Standalone),
+        ));
     }
     stage_canonical_priority(hashes, CanonicalCredential::Standalone)?;
-    Err(BlossomError::StorageError(
-        "Canonical eviction pending dedicated retry".into(),
-    ))
+    Ok(CanonicalPurgeToken::Deferred)
 }
 
 fn stage_canonical_priority(hashes: &[String], credential: CanonicalCredential) -> Result<()> {
@@ -3736,14 +3761,19 @@ fn stage_canonical_priority(hashes: &[String], credential: CanonicalCredential) 
     Ok(())
 }
 
-fn invalidate_bunny_pilot(hashes: &[String], delivery_targets: usize) -> Result<()> {
+fn invalidate_bunny_pilot(
+    hashes: &[String],
+    delivery_targets: usize,
+) -> Result<crate::b2_cdn_purge::PurgeStep> {
+    use crate::b2_cdn_purge::PurgeStep;
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(PurgeStep::Complete);
     }
     let hosts = bunny_pilot_hosts()?;
+    let mut continued = false;
     for hash in hashes {
         // Keep copy exclusion through all-version deletion and both purge rounds.
-        crate::parent_gate::with_delivery_removal(
+        let step = crate::parent_gate::with_delivery_removal(
             hash,
             || match crate::metadata::bunny_public_metadata(hash) {
                 Ok(_) => Ok(false),
@@ -3760,9 +3790,7 @@ fn invalidate_bunny_pilot(hashes: &[String], delivery_targets: usize) -> Result<
                 // Fastly's 32-subrequest ceiling.
                 if newly_denied && (delivery_targets > 0 || readback_retried) {
                     crate::bunny_ready::invalidate(hash)?;
-                    return Err(BlossomError::StorageError(
-                        "Bunny pilot eviction pending bounded retry".into(),
-                    ));
+                    return Ok(PurgeStep::Continued);
                 }
                 let limit = if newly_denied || delivery_targets > MAX_BUNNY_DELIVERY_ZONES {
                     1
@@ -3771,12 +3799,22 @@ fn invalidate_bunny_pilot(hashes: &[String], delivery_targets: usize) -> Result<
                 } else {
                     B2_ERASE_DELETES_PER_HASH
                 };
-                remove_bunny_delivery_copies(hash, limit, check_gate)?;
-                purge_bunny_pilot_hosts(std::slice::from_ref(hash), &hosts)
+                if remove_bunny_delivery_copies(hash, limit, check_gate)? == PurgeStep::Continued {
+                    return Ok(PurgeStep::Continued);
+                }
+                purge_bunny_pilot_hosts(std::slice::from_ref(hash), &hosts)?;
+                Ok(PurgeStep::Complete)
             },
         )?;
+        if step == PurgeStep::Continued {
+            continued = true;
+        }
     }
-    Ok(())
+    Ok(if continued {
+        PurgeStep::Continued
+    } else {
+        PurgeStep::Complete
+    })
 }
 
 fn invalidate_fastly_cdn(
@@ -3932,8 +3970,17 @@ pub(crate) fn purge_blob_delivery_headers(hash: &str) -> Result<()> {
 
 /// Retain legacy best-effort behavior until production CDN mode is enabled.
 pub(crate) fn purge_policy_cache(hash: &str) -> Result<()> {
-    if b2_cdn_invalidation_enabled() { invalidate_b2_cdn(&[hash.to_string()]) }
-    else { crate::purge_edge_cache(hash); Ok(()) }
+    if b2_cdn_invalidation_enabled() {
+        match invalidate_b2_cdn(&[hash.to_string()])? {
+            crate::b2_cdn_purge::PurgeStep::Complete => Ok(()),
+            crate::b2_cdn_purge::PurgeStep::Continued => Err(BlossomError::StorageError(
+                "CDN eviction pending bounded drain".into(),
+            )),
+        }
+    } else {
+        crate::purge_edge_cache(hash);
+        Ok(())
+    }
 }
 
 /// Evict every cached copy after an owner changed who may read the blob. The

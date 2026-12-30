@@ -62,6 +62,11 @@ const DEFAULT_DRAIN_LIMIT: usize = 2;
 const MAX_DRAIN_LIMIT: usize = 2;
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_LIST_LIMIT: u32 = 100;
+/// Bounded continuation ceiling per committed intent. Covers multi-pass B2
+/// `bunny-delivery/` deletion (including 1-version-per-pass during 4-host
+/// delivery rotation) plus secret-budget priority staging, while failing closed
+/// with `errors: 1` if a continuation loop stops converging.
+const MAX_CONTINUED_STAGES: u32 = 32;
 /// Durable purge acknowledgement receipts, keyed by operation phase and the
 /// exact attempt. A receipt is evidence that a specific attempt's double purge
 /// completed. It is never inferred from a missing queue record, and it is bound
@@ -159,13 +164,23 @@ enum Parsed {
     Foreign,
 }
 
+/// Outcome of one bounded checked-purge pass for a batch of hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PurgeStep {
+    /// All required providers and delivery copies are evicted; the intent may clear.
+    Complete,
+    /// One bounded stage completed cleanly and persisted durable forward progress;
+    /// retain the intent without counting a drain error until the stage ceiling.
+    Continued,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainOutcome {
     /// Intents this pass purged and cleared.
     pub result: usize,
-    /// Intents still outstanding: purge failures and superseded intents.
+    /// Intents still outstanding: bounded continuations, purge failures, and superseded intents.
     pub pending: usize,
-    /// Purge or completion failures.
+    /// Purge, completion, or continuation-ceiling failures.
     pub errors: usize,
     /// Prepared intents retained because the mutation is unproven. Reported so
     /// an operator can alert; never cleared here.
@@ -638,6 +653,33 @@ fn complete_observed(store: &KVStore, snapshot: &Snapshot) -> Result<bool> {
     }
 }
 
+/// Record one bounded continuation stage on a committed intent so a
+/// non-converging continuation loop fails closed with `errors: 1` instead of
+/// looping silently forever.
+///
+/// Returns `true` when the continuation stays within `MAX_CONTINUED_STAGES`
+/// (including when another drainer concurrently updated the record), and
+/// `false` when the stage ceiling is reached or the counter write fails.
+fn record_continued_stage(store: &KVStore, snapshot: &Snapshot) -> bool {
+    if snapshot.record.attempts >= MAX_CONTINUED_STAGES {
+        return false;
+    }
+    let next = Record {
+        attempts: snapshot.record.attempts.saturating_add(1),
+        ..snapshot.record.clone()
+    };
+    match crate::metadata::retry_throttled_write(|| {
+        store
+            .build_insert()
+            .mode(InsertMode::Overwrite)
+            .if_generation_match(snapshot.generation)
+            .execute(&snapshot.key, encode(&next))
+    }) {
+        Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => true,
+        Err(_) => false,
+    }
+}
+
 
 /// One durable receipt: `b2-cdn-purge-ack:v1:{phase}:{hash}:{attempt}`.
 fn receipt_key(phase: &str, hash: &str, attempt: &str) -> Option<String> {
@@ -838,7 +880,7 @@ fn save_cursor(store: &KVStore, value: Option<&str>) -> Result<()> {
 fn drain(
     store: &KVStore,
     limit: usize,
-    purge: impl Fn(&[String]) -> Result<()>,
+    purge: impl Fn(&[String]) -> Result<PurgeStep>,
 ) -> Result<DrainOutcome> {
     let mut outcome = DrainOutcome::default();
     // Resume at the persisted provider page and within-page key. This is what
@@ -971,7 +1013,7 @@ fn drain(
                         None
                     };
                     match purge(&[snapshot.hash.clone()]) {
-                        Ok(()) => {
+                        Ok(PurgeStep::Complete) => {
                             if let Some(token) = phase_token {
                                 if !crate::b2_cdn_phase::mark_final_purged_observed(store, &token)? {
                                     // The physical state changed while this purge
@@ -995,6 +1037,12 @@ fn drain(
                                 // flight. It needs its own pass.
                                 false => outcome.pending += 1,
                             }
+                        }
+                        Ok(PurgeStep::Continued) => {
+                            if !record_continued_stage(store, &snapshot) {
+                                outcome.errors += 1;
+                            }
+                            outcome.pending += 1;
                         }
                         Err(_) => {
                             outcome.errors += 1;
@@ -1037,7 +1085,7 @@ fn drain(
 /// leaves the record outstanding; this function never deletes a failed intent.
 pub(crate) fn handle_drain(
     req: Request,
-    purge: impl Fn(&[String]) -> Result<()>,
+    purge: impl Fn(&[String]) -> Result<PurgeStep>,
 ) -> Result<Response> {
     crate::admin::validate_b2_cdn_purge_drain_auth(&req)?;
     if req.get_method() != Method::POST {
@@ -1321,11 +1369,15 @@ mod tests {
             open_store().expect("fixture store")
         }
 
-        fn purge_ok(_: &[String]) -> Result<()> {
-            Ok(())
+        fn purge_ok(_: &[String]) -> Result<PurgeStep> {
+            Ok(PurgeStep::Complete)
         }
 
-        fn purge_fail(_: &[String]) -> Result<()> {
+        fn purge_continued(_: &[String]) -> Result<PurgeStep> {
+            Ok(PurgeStep::Continued)
+        }
+
+        fn purge_fail(_: &[String]) -> Result<PurgeStep> {
             Err(BlossomError::StorageError("synthetic purge failure".into()))
         }
 
@@ -1648,7 +1700,7 @@ mod tests {
 
             // A present-but-empty host set must fail the purge callback, not
             // pretend the queue is disabled. The committed record is retained.
-            let invalid_config = |_: &[String]| -> Result<()> {
+            let invalid_config = |_: &[String]| -> Result<PurgeStep> {
                 Err(BlossomError::StorageError(
                     "B2 CDN purge configuration invalid".into(),
                 ))
@@ -1702,9 +1754,9 @@ mod tests {
 
             // Track which hashes the checked purge actually attempted.
             let attempted = std::cell::RefCell::new(Vec::<String>::new());
-            let recording_purge = |batch: &[String]| -> Result<()> {
+            let recording_purge = |batch: &[String]| -> Result<PurgeStep> {
                 attempted.borrow_mut().extend(batch.iter().cloned());
-                Ok(())
+                Ok(PurgeStep::Complete)
             };
             let first = drain(&store, 2, recording_purge).unwrap();
             // The poison row still owes a cache eviction, so purge was attempted
@@ -1818,11 +1870,11 @@ mod tests {
             }
             let blocked: std::collections::HashSet<String> =
                 hashes.iter().take(2).cloned().collect();
-            let purge = |batch: &[String]| -> Result<()> {
+            let purge = |batch: &[String]| -> Result<PurgeStep> {
                 if batch.iter().any(|hash| blocked.contains(hash)) {
                     Err(BlossomError::StorageError("synthetic failure".into()))
                 } else {
-                    Ok(())
+                    Ok(PurgeStep::Complete)
                 }
             };
             // Limit 2 processes the two blocked rows and stores a within-page
@@ -1891,9 +1943,9 @@ mod tests {
 
             // The purge "succeeds" but, mid-flight, the physical outcome changes
             // to Absent. That is a new state needing its own purge.
-            let racing_purge = |_: &[String]| -> Result<()> {
+            let racing_purge = |_: &[String]| -> Result<PurgeStep> {
                 b2_cdn_phase::record_physical(&hash, &phase_epoch, Physical::Absent).unwrap();
-                Ok(())
+                Ok(PurgeStep::Complete)
             };
             let outcome = drain(&store, 2, racing_purge).unwrap();
             assert_eq!(outcome.result, 0, "stale callback must not finish the row");
@@ -2069,9 +2121,9 @@ mod tests {
             commit(&store, &token).unwrap();
 
             let purge_calls = Cell::new(0u32);
-            let counting_purge = |_: &[String]| -> Result<()> {
+            let counting_purge = |_: &[String]| -> Result<PurgeStep> {
                 purge_calls.set(purge_calls.get() + 1);
-                Ok(())
+                Ok(PurgeStep::Complete)
             };
             let first = drain(&store, 2, counting_purge).unwrap();
             assert_eq!(purge_calls.get(), 1, "Pending phase must still evict cached bytes");
@@ -2117,7 +2169,7 @@ mod tests {
             let purge_calls = Cell::new(0u32);
             let outcome = drain(&store, 2, |_: &[String]| {
                 purge_calls.set(purge_calls.get() + 1);
-                Ok(())
+                Ok(PurgeStep::Complete)
             })
             .unwrap();
             assert_eq!(purge_calls.get(), 1, "cached bytes must still be evicted");
@@ -2256,6 +2308,147 @@ mod tests {
                 };
                 assert_eq!(archived_for(&store, &token), legacy);
             }
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn continued_purge_retains_committed_record_with_zero_errors_and_increments_attempts() {
+            let store = store();
+            reset_all(&store);
+            let hash = "c1".repeat(32);
+            let token = begin(&hash).unwrap();
+            assert_eq!(commit(&store, &token).unwrap(), CommitOutcome::Committed);
+
+            for expected_attempts in 1..=2 {
+                let outcome = drain(&store, 2, purge_continued).unwrap();
+                assert_eq!(
+                    outcome,
+                    DrainOutcome {
+                        result: 0,
+                        pending: 1,
+                        errors: 0,
+                        unknown: 0,
+                    }
+                );
+                let snapshot = snapshot_for(&store, &token);
+                assert_eq!(snapshot.record.state, RecordState::Committed);
+                assert_eq!(snapshot.record.attempts, expected_attempts);
+            }
+
+            let done = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(
+                done,
+                DrainOutcome {
+                    result: 1,
+                    pending: 0,
+                    errors: 0,
+                    unknown: 0,
+                }
+            );
+            assert!(lookup(&store, &token.key).unwrap().is_none());
+            let archived = archived_for(&store, &token);
+            assert_eq!(archived.state, RecordState::Cleared);
+            assert_eq!(archived.attempts, 2);
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn continued_purge_ceiling_fails_closed_with_error() {
+            let store = store();
+            reset_all(&store);
+            let hash = "c2".repeat(32);
+            let token = begin(&hash).unwrap();
+            assert_eq!(commit(&store, &token).unwrap(), CommitOutcome::Committed);
+
+            for expected_attempts in 1..=MAX_CONTINUED_STAGES {
+                let outcome = drain(&store, 2, purge_continued).unwrap();
+                assert_eq!(
+                    outcome,
+                    DrainOutcome {
+                        result: 0,
+                        pending: 1,
+                        errors: 0,
+                        unknown: 0,
+                    }
+                );
+                assert_eq!(
+                    snapshot_for(&store, &token).record.attempts,
+                    expected_attempts
+                );
+            }
+
+            // Exceeding the continuation ceiling fails closed with errors: 1
+            // while keeping the intent committed until a complete purge lands.
+            let stalled = drain(&store, 2, purge_continued).unwrap();
+            assert_eq!(
+                stalled,
+                DrainOutcome {
+                    result: 0,
+                    pending: 1,
+                    errors: 1,
+                    unknown: 0,
+                }
+            );
+            let snapshot = snapshot_for(&store, &token);
+            assert_eq!(snapshot.record.state, RecordState::Committed);
+            assert_eq!(snapshot.record.attempts, MAX_CONTINUED_STAGES);
+
+            let recovered = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(recovered.result, 1);
+            assert_eq!(recovered.errors, 0);
+            assert_eq!(recovered.pending, 0);
+            assert!(lookup(&store, &token.key).unwrap().is_none());
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn continued_final_phase_intent_never_acks_or_advances_phase() {
+            use crate::b2_cdn_phase::{self, Physical};
+            let store = store();
+            reset_all(&store);
+            let hash = "c3".repeat(32);
+            let phase_key = format!("b2-cdn-phase:v1:{hash}");
+            let _ = store.build_delete().execute(&phase_key);
+
+            let epoch = b2_cdn_phase::begin_erase(&hash).unwrap();
+            b2_cdn_phase::record_physical(&hash, &epoch, Physical::Absent).unwrap();
+            b2_cdn_phase::ensure_final_intent(&hash).unwrap();
+            let keys = plan_keys(&store);
+            assert_eq!(keys.len(), 1);
+            let initial = lookup(&store, &keys[0]).unwrap().unwrap();
+            let token = Token {
+                key: initial.key.clone(),
+                hash: initial.hash.clone(),
+                attempt: initial.record.attempt.clone(),
+                generation: initial.generation,
+            };
+
+            let outcome = drain(&store, 2, purge_continued).unwrap();
+            assert_eq!(
+                outcome,
+                DrainOutcome {
+                    result: 0,
+                    pending: 1,
+                    errors: 0,
+                    unknown: 0,
+                }
+            );
+            assert!(!acknowledged(&store, &token, "final").unwrap());
+            assert!(!b2_cdn_phase::complete_ready(&hash).unwrap());
+            let snapshot = snapshot_for(&store, &token);
+            assert_eq!(snapshot.record.state, RecordState::Committed);
+            assert_eq!(snapshot.record.attempts, 1);
+
+            let done = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(done.result, 1);
+            assert_eq!(done.errors, 0);
+            assert!(acknowledged(&store, &token, "final").unwrap());
+            assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store.build_delete().execute(&phase_key);
             reset_all(&store);
         }
 

@@ -1159,18 +1159,20 @@ pub(crate) fn await_bunny_release_visible(hash: &str, previous_generation: &str)
 /// state already excludes every publisher and is never released here.
 /// Passes `(newly_denied, readback_retried, check_gate)` to `remove` so callers
 /// can defer tail work to drain when lag-readback retries consumed subrequests.
-pub(crate) fn with_delivery_removal<T>(
+/// Keeps the cleanup gate pinned whenever `remove` returns `PurgeStep::Continued`
+/// or `Err`, releasing it only once `PurgeStep::Complete` is returned.
+pub(crate) fn with_delivery_removal(
     hash: &str,
     should_revoke: impl FnOnce() -> Result<bool>,
-    remove: impl FnOnce(bool, bool, &dyn Fn() -> Result<()>) -> Result<T>,
-) -> Result<Option<T>> {
+    remove: impl FnOnce(bool, bool, &dyn Fn() -> Result<()>) -> Result<crate::b2_cdn_purge::PurgeStep>,
+) -> Result<crate::b2_cdn_purge::PurgeStep> {
     let observed = lookup_bunny_gate(hash)?;
     let attempt = format!("bunny-cleanup-{hash}");
     let (generation, newly_denied, readback_retried) = match observed {
         Some(Observed {
             gate: Gate::Erasing {},
             ..
-        }) => return remove(false, false, &|| Ok(())).map(Some),
+        }) => return remove(false, false, &|| Ok(())),
         Some(Observed {
             gate: Gate::Copying { attempt_id },
             generation,
@@ -1185,9 +1187,13 @@ pub(crate) fn with_delivery_removal<T>(
             )?;
             match should_revoke() {
                 Ok(true) => {}
-                decision => {
+                Ok(false) => {
                     bunny_release(hash, &revoke, &previous)?;
-                    return decision.map(|_| None);
+                    return Ok(crate::b2_cdn_purge::PurgeStep::Complete);
+                }
+                Err(error) => {
+                    bunny_release(hash, &revoke, &previous)?;
+                    return Err(error);
                 }
             }
             // Pin the obligation before the first delete. Even an appeal
@@ -1213,11 +1219,13 @@ pub(crate) fn with_delivery_removal<T>(
             (current.generation, true, revoke_retries + cleanup_retries > 0)
         }
     };
-    let result = remove(newly_denied, readback_retried, &|| {
+    let step = remove(newly_denied, readback_retried, &|| {
         check_bunny_gate(hash, &attempt, &generation)
     })?;
-    bunny_release(hash, &attempt, &generation)?;
-    Ok(Some(result))
+    if step == crate::b2_cdn_purge::PurgeStep::Complete {
+        bunny_release(hash, &attempt, &generation)?;
+    }
+    Ok(step)
 }
 
 fn lookup_bunny_gate(hash: &str) -> Result<Option<Observed>> {

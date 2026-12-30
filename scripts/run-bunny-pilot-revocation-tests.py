@@ -151,7 +151,7 @@ class Provider(BaseHTTPRequestHandler):
         assert ('versions', 0) in self.server.events
         self.server.events.append(('bunny', target.netloc))
         self.server.bunny_counts[target.netloc] += 1
-        failed_purges = 4 if self.server.fallback == "standalone-rejected" else 2
+        failed_purges = 0 if self.server.no_bunny_failure else (4 if self.server.fallback == "standalone-rejected" else 2)
         if target.netloc == CUSTOM_HOST and self.server.bunny_counts[target.netloc] <= failed_purges:
             return 503, {}
         return 200, {}
@@ -221,11 +221,12 @@ blossom_secrets = [
 '''
 
 
-def run(versions, resume, fallback=None, with_delivery=False, rotated_delivery=False):
+def run(versions, resume, fallback=None, with_delivery=False, rotated_delivery=False, no_bunny_failure=False):
     unrelated = {(HASH, 'canonical-original'), (f'bunny-delivery/{"b" * 64}', 'other-pilot-asset')}
     with ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
         server.lock = threading.Lock()
         server.fallback = fallback
+        server.no_bunny_failure = no_bunny_failure
         server.with_delivery = with_delivery or rotated_delivery
         server.delivery_hosts = (
             (DELIVERY_HOST, DELIVERY_ALIAS, OLD_DELIVERY_HOST, OLD_DELIVERY_ALIAS)
@@ -256,6 +257,8 @@ def run(versions, resume, fallback=None, with_delivery=False, rotated_delivery=F
                                                 'bunny_pilot_zone_hosts': f'{CUSTOM_HOST},reconfigured-zone.b-cdn.net'}
                 if with_delivery or rotated_delivery:
                     configuration['bunny_delivery_zones'] = f'{DELIVERY_HOST},{DELIVERY_ALIAS}'
+                if no_bunny_failure:
+                    configuration['bunny_fixture_no_bunny_503'] = 'true'
                 if not resume:
                     configuration.pop('bunny_pilot_zone_hosts')
                 if fallback:
@@ -308,7 +311,8 @@ def run(versions, resume, fallback=None, with_delivery=False, rotated_delivery=F
                     return
                 assert server.versions == unrelated, server.versions
                 assert Counter(entry for event, entry in server.events if event == 'delete') == Counter(versions)
-                assert server.bunny_counts == {CUSTOM_HOST: 4, ALIAS: 4}, server.events
+                expected_bunny_count = 2 if no_bunny_failure else 4
+                assert server.bunny_counts == {CUSTOM_HOST: expected_bunny_count, ALIAS: expected_bunny_count}, server.events
                 if with_delivery or rotated_delivery:
                     for host in server.delivery_hosts:
                         assert server.delivery_counts[host] >= 6, (host, server.delivery_counts)
@@ -329,11 +333,13 @@ def run(versions, resume, fallback=None, with_delivery=False, rotated_delivery=F
 
 
 if __name__ == '__main__':
-    for case in sys.argv[1:] or ("standalone-5xx","standalone-missing","standalone-rejected","missing-cold","rejected-cold","rejected-immediate","malformed-immediate","missing-unrelated-immediate","missing-unrelated-webhook","paged","paged-with-rotated-delivery","single","single-with-delivery","single-with-rotated-delivery"):
+    for case in sys.argv[1:] or ("standalone-5xx","standalone-missing","standalone-rejected","missing-cold","rejected-cold","rejected-immediate","malformed-immediate","missing-unrelated-immediate","missing-unrelated-webhook","paged","paged-with-rotated-delivery","clean-multi-pass-with-delivery","single","single-with-delivery","single-with-rotated-delivery"):
         if case in ("paged","single"):
             run(VERSIONS if case == "paged" else {(PREFIX,"original-v1")}, case == "paged")
         elif case == "paged-with-rotated-delivery":
             run(VERSIONS, True, rotated_delivery=True)
+        elif case == "clean-multi-pass-with-delivery":
+            run(VERSIONS, False, with_delivery=True, no_bunny_failure=True)
         elif case == "single-with-delivery":
             run({(PREFIX,"original-v1")}, False, with_delivery=True)
         elif case == "single-with-rotated-delivery":
