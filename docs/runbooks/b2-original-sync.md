@@ -219,11 +219,17 @@ all-version erase, beyond the endpoint's independent delivery gate.
 
 The copying gate has **no TTL**. A successful, definitively completed PUT can
 release its owned gate after verification/publication or a definitive failure
-later in the process. Release requires a matching attempt ID and the generation
-marker returned with that ownership read; a concurrent replacement rejects the
-conditional delete. Missing or malformed generation markers also block release.
-A crash or uncertain PUT response keeps the gate closed
-indefinitely. No scheduled task or retry is allowed to expire or steal it.
+later in the process. A single-attempt S3 `PutObject` that returns an explicit
+HTTP 4xx/5xx error response or fails before sending request bytes (connect
+timeout, pre-send TCP connection failure, DNS failure, or TLS certificate
+verification failure) records `destination_put_rejected` in `attempt_events`
+and releases its owned gate so the next due retry pass can proceed. Release
+requires a matching attempt ID and the generation marker returned with that
+ownership read; a concurrent replacement rejects the conditional delete.
+Missing or malformed generation markers also block release. A crash, socket
+read timeout, mid-response disconnect, or other uncertain PUT response keeps
+the gate closed indefinitely. No scheduled task or retry is allowed to expire
+or steal it.
 
 For a stuck gate, stop and drain every writer for that destination and hash,
 including any worker that could still resume. Confirm that no in-flight PUT can
@@ -322,6 +328,18 @@ repository does not activate that integration. First distinguish 401/403 credent
 or scope failures, 400 cursor/request rejection, 429 throttling, typed transport
 failures and malformed JSON/generation contracts before selecting a repair. No
 diagnostic category authorizes changing a retained gate or discarding a request.
+
+### Aggregate destination upload diagnostics
+
+`failure_destination_upload_<kind>` counters classify single-attempt S3
+`PutObject` exceptions from structured exception types and HTTP status codes
+without formatting raw SDK errors, URLs, or hashes. The complete fixed
+whitelist is `DESTINATION_UPLOAD_DIAGNOSTIC_COUNTERS` in
+`scripts/sync_b2_originals.py`: `http_400`, `http_401`, `http_403`, `http_408`,
+`http_429`, `http_5xx`, `http_other`, `connect_timeout`, `read_timeout`,
+`dns`, `tls`, `transport`, and `other`. If `release_copy` also fails after a
+definitively rejected upload, `failure_destination_upload` and its classified
+counter remain the primary reported failure.
 
 ## Local validation
 

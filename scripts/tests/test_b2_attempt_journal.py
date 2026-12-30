@@ -344,6 +344,62 @@ state.close()
         self.assertEqual(self.events(), [])
         self.assertEqual(destination.versions, {})
 
+    def test_destination_put_rejected_validates_kind_and_reopens_existing_db(self):
+        self.begin()
+        self.state.attempt_event(HASH, self.attempt, 'destination_put_intent', {})
+        for bad_payload in [
+            {},
+            {'kind': 'read_timeout'},
+            {'kind': 'other'},
+            {'kind': 'SYNTHETIC_SECRET'},
+            {'kind': 'http_5xx', 'extra': 'bad'},
+        ]:
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    self.state.attempt_event(HASH, self.attempt, 'destination_put_rejected', bad_payload)
+        self.state.close()
+        # Reopening an existing database accepts the new append-only phase.
+        self.state = mirror.State(self.path)
+        self.state.attempt_event(HASH, self.attempt, 'destination_put_rejected', {'kind': 'http_5xx'})
+        self.assertEqual(self.events()[-1], ('destination_put_rejected', {'kind': 'http_5xx'}))
+
+    def test_definitively_rejected_upload_records_rejection_before_release(self):
+        import socket
+        kv, destination = KV(), Destination()
+        def dns_fail(*args):
+            raise socket.gaierror('SYNTHETIC_SECRET')
+        destination.upload = dns_fail
+        worker = mirror.Worker(Source(), destination, kv, self.state,
+            max_object_bytes=100, chunk_bytes=5, max_spool_bytes=100)
+        with self.assertRaises(socket.gaierror):
+            worker.process(HASH, mirror.Budget(1000))
+        self.assertNotIn('b2-sync:v1:' + HASH, kv.values)
+        self.assertEqual(
+            [phase for phase, _ in self.events()],
+            ['attempt_started', 'claim_intent', 'destination_put_intent',
+             'destination_put_rejected', 'release_intent'],
+        )
+        self.assertEqual(self.events()[3], ('destination_put_rejected', {'kind': 'dns'}))
+
+    def test_failed_rejection_journal_commit_keeps_gate_closed_without_release(self):
+        import socket
+        self.state.db.execute(
+            "CREATE TRIGGER fail_rejected BEFORE INSERT ON attempt_events "
+            "WHEN NEW.phase='destination_put_rejected' "
+            "BEGIN SELECT RAISE(ABORT,'synthetic disk failure'); END"
+        )
+        self.state.db.commit()
+        kv, destination = KV(), Destination()
+        def dns_fail(*args):
+            raise socket.gaierror('SYNTHETIC_SECRET')
+        destination.upload = dns_fail
+        worker = mirror.Worker(Source(), destination, kv, self.state,
+            max_object_bytes=100, chunk_bytes=5, max_spool_bytes=100)
+        with self.assertRaises(sqlite3.DatabaseError):
+            worker.process(HASH, mirror.Budget(1000))
+        self.assertEqual(kv.values['b2-sync:v1:' + HASH]['state'], 'copying')
+        self.assertEqual([phase for phase, _ in self.events()][-1], 'destination_put_intent')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,8 +3,12 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import socket
+import ssl
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
@@ -13,11 +17,13 @@ from urllib.parse import parse_qs, urlsplit
 
 try:
     import boto3
+    from botocore import exceptions as botocore_exceptions
     from botocore.config import Config
     from google.auth.credentials import AnonymousCredentials
     from google.cloud import storage
+    from urllib3 import exceptions as urllib3_exceptions
 except ImportError:
-    boto3 = Config = None
+    boto3 = botocore_exceptions = Config = urllib3_exceptions = None
 
 SPEC = importlib.util.spec_from_file_location(
     "sync_b2_originals", Path(__file__).parents[1] / "sync_b2_originals.py")
@@ -319,6 +325,53 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(report.get('failure_destination_read'), 1)
         self.assertNotIn('failure_gate_release', report)
         self.assertIsNone(self.ready())
+
+    def test_cycle_preserves_destination_upload_primary_stage_when_release_also_fails(self):
+        def dns_fail(*args):
+            raise socket.gaierror('SYNTHETIC_SECRET https://synthetic.invalid/signed?token=secret')
+        def release_fail(*args):
+            raise OSError('SYNTHETIC_RELEASE_SECRET')
+        self.dest.upload = dns_fail
+        self.kv.release_copy = release_fail
+        report = self.worker.cycle(max_objects=1, max_bytes=1000)
+        self.assertEqual(report['errors'], 1)
+        self.assertEqual(report.get('failure_destination_upload'), 1)
+        self.assertEqual(report.get('failure_destination_upload_dns'), 1)
+        self.assertNotIn('failure_gate_release', report)
+        self.assertNotIn('SYNTHETIC_SECRET', json.dumps(report))
+        self.assertNotIn('SYNTHETIC_RELEASE_SECRET', json.dumps(report))
+        self.assertNotIn(HASH, json.dumps(report))
+
+    def test_destination_upload_classifier_is_finite_and_secret_safe(self):
+        class UnprintableError(RuntimeError):
+            def __str__(self):
+                raise AssertionError('upload diagnostics must not format provider exceptions')
+        self.assertEqual(mirror.destination_upload_failure(UnprintableError('SYNTHETIC_SECRET')), ('other', False))
+        self.assertEqual(mirror.destination_upload_failure(socket.gaierror('SYNTHETIC_SECRET')), ('dns', True))
+        self.assertEqual(mirror.destination_upload_failure(ConnectionRefusedError('SYNTHETIC_SECRET')), ('transport', True))
+        self.assertEqual(mirror.destination_upload_failure(ssl.SSLCertVerificationError('SYNTHETIC_SECRET')), ('tls', True))
+        self.assertEqual(mirror.destination_upload_failure(ssl.SSLEOFError('SYNTHETIC_SECRET')), ('tls', False))
+        self.assertEqual(mirror.destination_upload_failure(TimeoutError('SYNTHETIC_SECRET')), ('read_timeout', False))
+        self.assertEqual(mirror.destination_upload_failure(OSError('SYNTHETIC_SECRET')), ('transport', False))
+        self.assertEqual(len(mirror.DESTINATION_UPLOAD_DIAGNOSTIC_COUNTERS), 13)
+        self.assertEqual(
+            mirror.DESTINATION_UPLOAD_DIAGNOSTIC_COUNTERS,
+            frozenset({
+                'failure_destination_upload_http_400',
+                'failure_destination_upload_http_401',
+                'failure_destination_upload_http_403',
+                'failure_destination_upload_http_408',
+                'failure_destination_upload_http_429',
+                'failure_destination_upload_http_5xx',
+                'failure_destination_upload_http_other',
+                'failure_destination_upload_connect_timeout',
+                'failure_destination_upload_read_timeout',
+                'failure_destination_upload_dns',
+                'failure_destination_upload_tls',
+                'failure_destination_upload_transport',
+                'failure_destination_upload_other',
+            }),
+        )
 
     def test_public_pending_original_is_mirrored_without_changing_status(self):
         self.kv.values['blob:' + HASH]['status'] = 'pending'
@@ -1005,6 +1058,312 @@ class SDKHTTPTests(unittest.TestCase):
         self.assertEqual(dest.read(HASH, "version-1", 0, 5, len(DATA)), DATA[:5])
         self.assertTrue(any("ifGenerationMatch=7" in path for _, path, _ in requests))
         self.assertTrue(any("versionId=version-1" in path for _, path, _ in requests))
+
+    def test_botocore_destination_upload_failure_classification(self):
+        def client_error(status):
+            return botocore_exceptions.ClientError(
+                {"Error": {"Code": "Synthetic", "Message": "SYNTHETIC_SECRET"},
+                 "ResponseMetadata": {"HTTPStatusCode": status}},
+                "PutObject",
+            )
+        for status, expected in [
+            (400, ("http_400", True)),
+            (401, ("http_401", True)),
+            (403, ("http_403", True)),
+            (408, ("http_408", True)),
+            (429, ("http_429", True)),
+            (500, ("http_5xx", True)),
+            (503, ("http_5xx", True)),
+            (404, ("http_other", True)),
+            (200, ("http_other", False)),
+            (302, ("http_other", False)),
+            (None, ("http_other", False)),
+            ("503", ("http_other", False)),
+        ]:
+            with self.subTest(status=status):
+                self.assertEqual(mirror.destination_upload_failure(client_error(status)), expected)
+
+        url = "https://s3.synthetic.invalid/SYNTHETIC_SECRET"
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.ConnectTimeoutError(endpoint_url=url, error=TimeoutError("SYNTHETIC_SECRET"))
+            ),
+            ("connect_timeout", True),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.ReadTimeoutError(endpoint_url=url, error=TimeoutError("SYNTHETIC_SECRET"))
+            ),
+            ("read_timeout", False),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.EndpointConnectionError(
+                    endpoint_url=url,
+                    error=urllib3_exceptions.NameResolutionError(None, None, socket.gaierror("SYNTHETIC_SECRET")),
+                )
+            ),
+            ("dns", True),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.EndpointConnectionError(
+                    endpoint_url=url,
+                    error=urllib3_exceptions.NewConnectionError(None, ConnectionRefusedError("SYNTHETIC_SECRET")),
+                )
+            ),
+            ("transport", True),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.SSLError(
+                    endpoint_url=url,
+                    error=urllib3_exceptions.SSLError(ssl.SSLCertVerificationError("SYNTHETIC_SECRET")),
+                )
+            ),
+            ("tls", True),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.SSLError(
+                    endpoint_url=url,
+                    error=urllib3_exceptions.SSLError(ssl.SSLEOFError("SYNTHETIC_SECRET")),
+                )
+            ),
+            ("tls", False),
+        )
+        self.assertEqual(
+            mirror.destination_upload_failure(
+                botocore_exceptions.ConnectionClosedError(
+                    error=urllib3_exceptions.ProtocolError("SYNTHETIC_SECRET"),
+                    request=None,
+                    endpoint_url=url,
+                )
+            ),
+            ("transport", False),
+        )
+
+    def _released_gate_kv(self):
+        class ReleasedKV(KV):
+            def __init__(self):
+                super().__init__()
+                self.released_parent_gates = True
+                self.attempt_journal = None
+                self.gate_generation = 0
+
+            def _journal(self, key, attempt, phase, payload):
+                if self.attempt_journal is not None:
+                    self.attempt_journal(key, attempt, phase, payload)
+
+            def claim_copy(self, key, attempt):
+                gate = "b2-sync:v1:" + key
+                existing = self.values.get(gate)
+                if existing is not None and not mirror.released_parent_gate(existing):
+                    self._journal(key, attempt, "claim_ack", {"accepted": False})
+                    return False
+                self.gate_generation += 1
+                self.values[gate] = {"state": "copying", "attempt_id": attempt}
+                self._journal(key, attempt, "claim_ack", {"accepted": True})
+                self._journal(key, attempt, "claim_confirmed", {"gate_generation": str(self.gate_generation)})
+                return True
+
+            def release_copy(self, key, attempt):
+                gate = "b2-sync:v1:" + key
+                if self.values.get(gate) != {"state": "copying", "attempt_id": attempt}:
+                    raise ValueError("not owned")
+                generation = str(self.gate_generation)
+                receipt = {"gate_generation": generation, "mode": "released"}
+                self._journal(key, attempt, "release_send", receipt)
+                self.gate_generation += 1
+                self.values[gate] = {
+                    "state": "released",
+                    "version": 1,
+                    "settled_attempt_id": attempt,
+                    "released_from_generation": generation,
+                }
+                self._journal(key, attempt, "release_ack", receipt)
+
+        return ReleasedKV()
+
+    def _s3_client(self, endpoint, *, connect_timeout=1, read_timeout=1):
+        return boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-005",
+            aws_access_key_id="synthetic",
+            aws_secret_access_key="synthetic-secret",
+            config=Config(
+                signature_version="s3v4",
+                retries={"total_max_attempts": 1},
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                s3={"addressing_style": "path"},
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+            ),
+        )
+
+    def _start_s3_server(self, put_mode_fn):
+        versions = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                mode = put_mode_fn()
+                if mode == "503":
+                    payload = b"<Error><Code>ServiceUnavailable</Code><Message>SYNTHETIC_SECRET</Message></Error>"
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif mode == "read_timeout":
+                    time.sleep(0.4)
+                    versions["version-late"] = body
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("x-amz-version-id", "version-late")
+                        self.end_headers()
+                    except OSError:
+                        pass
+                elif mode == "mid_drop":
+                    versions["version-drop"] = body
+                    self.connection.close()
+                else:
+                    versions["version-1"] = body
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("x-amz-version-id", "version-1")
+                    self.end_headers()
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                start, end = map(int, self.headers["Range"][6:].split("-"))
+                data = versions[query["versionId"][0]]
+                self.send_response(206)
+                self.send_header("Content-Length", str(end - start + 1))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("x-amz-version-id", query["versionId"][0])
+                self.end_headers()
+                self.wfile.write(data[start:end + 1])
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", versions
+
+    def test_demand_http_503_and_connect_failure_release_gate_and_succeed_on_retry(self):
+        for case in ("503", "connect_refused", "connect_timeout"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as scratch_dir:
+                modes = ["503", "ok"] if case == "503" else ["ok"]
+                endpoint, versions = self._start_s3_server(lambda: modes.pop(0))
+                state = mirror.State(Path(state_dir))
+                self.addCleanup(state.close)
+                state.queue_demand(HASH, {"version": 1, "sha256": HASH, "reason": "missing_readiness"}, now=100)
+                kv = self._released_gate_kv()
+                if case == "connect_refused":
+                    sock = socket.socket()
+                    sock.bind(("127.0.0.1", 0))
+                    closed_port = sock.getsockname()[1]
+                    sock.close()
+                    first_dest = mirror.B2Destination("synthetic-b2", self._s3_client(f"http://127.0.0.1:{closed_port}"))
+                    expected_counter = "failure_destination_upload_transport"
+                    expected_kind = "transport"
+                elif case == "connect_timeout":
+                    class ConnectTimeoutClient:
+                        def put_object(self, **kwargs):
+                            raise botocore_exceptions.ConnectTimeoutError(
+                                endpoint_url=endpoint, error=TimeoutError("SYNTHETIC_SECRET")
+                            )
+                    first_dest = mirror.B2Destination("synthetic-b2", ConnectTimeoutClient())
+                    expected_counter = "failure_destination_upload_connect_timeout"
+                    expected_kind = "connect_timeout"
+                else:
+                    first_dest = mirror.B2Destination("synthetic-b2", self._s3_client(endpoint))
+                    expected_counter = "failure_destination_upload_http_5xx"
+                    expected_kind = "http_5xx"
+
+                worker = mirror.Worker(
+                    Source(), first_dest, kv, state,
+                    max_object_bytes=100, chunk_bytes=10, max_spool_bytes=100,
+                    demand_scratch_dir=Path(scratch_dir),
+                )
+                with patch.object(mirror.time, "time", return_value=100):
+                    first = worker.cycle(max_objects=1, max_bytes=1000, demand_only=True)
+                self.assertEqual(first["errors"], 1)
+                self.assertEqual(first["failure_destination_upload"], 1)
+                self.assertEqual(first[expected_counter], 1)
+                self.assertEqual(first["demand_gate_waiting"], 0)
+                self.assertNotIn("SYNTHETIC_SECRET", json.dumps(first))
+                self.assertEqual(kv.get("b2-sync:v1:" + HASH)["state"], "released")
+                self.assertEqual(state.queued_demands(1, now=399), [])
+                self.assertEqual(state.queued_demands(1, now=400), [HASH])
+
+                phases = [
+                    (phase, json.loads(payload))
+                    for phase, payload in state.db.execute(
+                        "SELECT phase, payload FROM attempt_events ORDER BY sequence"
+                    )
+                ]
+                self.assertIn(("destination_put_rejected", {"kind": expected_kind}), phases)
+                rejected_idx = [p for p, _ in phases].index("destination_put_rejected")
+                release_idx = [p for p, _ in phases].index("release_intent")
+                self.assertLess(rejected_idx, release_idx)
+                self.assertEqual(phases[-1][0], "release_ack")
+
+                # Second pass after 300s retry delay against healthy S3 endpoint succeeds.
+                worker.destination = mirror.B2Destination("synthetic-b2", self._s3_client(endpoint))
+                with patch.object(mirror.time, "time", return_value=401):
+                    second = worker.cycle(max_objects=1, max_bytes=1000, demand_only=True)
+                self.assertEqual(second.get("errors", 0), 0)
+                self.assertEqual(second["ready"], 1)
+                self.assertEqual(second["copies_completed"], 1)
+                self.assertEqual(kv.get("b2-sync:v1:" + HASH)["state"], "released")
+                self.assertEqual(versions.get("version-1"), DATA)
+
+    def test_demand_post_put_read_timeout_and_mid_drop_keep_gate_copying_and_lock_next_pass(self):
+        for mode, expected_counter in [
+            ("read_timeout", "failure_destination_upload_read_timeout"),
+            ("mid_drop", "failure_destination_upload_transport"),
+        ]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as scratch_dir:
+                endpoint, _ = self._start_s3_server(lambda: mode)
+                state = mirror.State(Path(state_dir))
+                self.addCleanup(state.close)
+                state.queue_demand(HASH, {"version": 1, "sha256": HASH, "reason": "missing_readiness"}, now=100)
+                kv = self._released_gate_kv()
+                worker = mirror.Worker(
+                    Source(),
+                    mirror.B2Destination("synthetic-b2", self._s3_client(endpoint, read_timeout=0.1)),
+                    kv,
+                    state,
+                    max_object_bytes=100,
+                    chunk_bytes=10,
+                    max_spool_bytes=100,
+                    demand_scratch_dir=Path(scratch_dir),
+                )
+                with patch.object(mirror.time, "time", return_value=100):
+                    first = worker.cycle(max_objects=1, max_bytes=1000, demand_only=True)
+                self.assertEqual(first["errors"], 1)
+                self.assertEqual(first["failure_destination_upload"], 1)
+                self.assertEqual(first[expected_counter], 1)
+                self.assertEqual(kv.get("b2-sync:v1:" + HASH)["state"], "copying")
+                phases = [row[0] for row in state.db.execute("SELECT phase FROM attempt_events ORDER BY sequence")]
+                self.assertEqual(phases[-1], "destination_put_intent")
+                self.assertNotIn("destination_put_rejected", phases)
+                self.assertNotIn("release_intent", phases)
+
+                with patch.object(mirror.time, "time", return_value=401):
+                    second = worker.cycle(max_objects=1, max_bytes=1000, demand_only=True)
+                self.assertEqual(second.get("errors", 0), 0)
+                self.assertEqual(second["locked"], 1)
+                self.assertEqual(second["demand_gate_waiting"], 1)
+                self.assertEqual(kv.get("b2-sync:v1:" + HASH)["state"], "copying")
 
 
 if __name__ == "__main__":
