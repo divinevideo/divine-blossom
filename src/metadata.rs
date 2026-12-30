@@ -1975,6 +1975,67 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
     Ok(Some(metadata))
 }
 
+/// Read authoritative anonymous public-policy metadata directly from the Fastly
+/// KV origin (`blob:<hash>`, `quarantine:v1:<hash>`, `audio_refs:<hash>`,
+/// `refs:<hash>`, and `transcode:v1:<hash>`), bypassing both POP-local
+/// `simple_cache` and eventually consistent edge KV replicas.
+///
+/// Returns `Ok(None)` when KV origin reads are not configured so callers that
+/// emit long-lived shared cache verdicts can fail closed with `503 no-store`
+/// instead of re-caching a stale POP replica.
+pub(crate) fn public_policy_metadata_from_origin(
+    hash: &str,
+) -> Result<Option<Option<BlobMetadata>>> {
+    let hash = hash.to_lowercase();
+    let blob_entry = match crate::kv_origin::lookup(&format!("{BLOB_PREFIX}{hash}"))? {
+        None => return Ok(None),
+        Some(entry) => entry,
+    };
+    let Some(entry) = blob_entry else {
+        return Ok(Some(None));
+    };
+    let mut metadata = match serde_json::from_slice::<Option<BlobMetadata>>(&entry.body)
+        .map_err(|_| BlossomError::MetadataError("Invalid public policy metadata".into()))?
+    {
+        Some(metadata) => metadata,
+        None => return Ok(Some(None)),
+    };
+    if let Some(entry) = crate::kv_origin::required_lookup(&format!("{QUARANTINE_PREFIX}{hash}"))? {
+        let holds: QuarantineHolds = serde_json::from_slice(&entry.body)
+            .map_err(|_| BlossomError::MetadataError("Invalid quarantine holds".into()))?;
+        holds.validate().map_err(BlossomError::MetadataError)?;
+        metadata.quarantine_hold_ids = holds.active_ids();
+    }
+    if let Some(entry) = crate::kv_origin::required_lookup(&format!("{AUDIO_REFS_PREFIX}{hash}"))? {
+        let audio_sources: Vec<String> = serde_json::from_slice(&entry.body)
+            .map_err(|_| BlossomError::MetadataError("Invalid audio refs".into()))?;
+        if !audio_sources.is_empty() {
+            let blob_refs: Vec<String> =
+                match crate::kv_origin::required_lookup(&blob_refs_key(&hash))? {
+                    Some(entry) => serde_json::from_slice(&entry.body)
+                        .map_err(|_| BlossomError::MetadataError("Invalid blob refs".into()))?,
+                    None => Vec::new(),
+                };
+            if blob_refs.is_empty() {
+                return Ok(Some(None));
+            }
+        }
+    }
+    if matches!(
+        metadata.access_for(None, false),
+        blossom_core::types::BlobAccess::Allowed
+    ) {
+        if let Some(entry) = crate::kv_origin::required_lookup(&transcode_status_key(&hash))? {
+            let transcode: Option<TranscodeState> = serde_json::from_slice(&entry.body)
+                .map_err(|_| BlossomError::MetadataError("Invalid transcode state".into()))?;
+            if let Some(transcode) = transcode {
+                transcode.apply_to(&mut metadata);
+            }
+        }
+    }
+    Ok(Some(Some(metadata)))
+}
+
 /// Review holds are never read through the POP-local metadata cache.
 pub fn get_quarantine_holds(hash: &str) -> Result<QuarantineHolds> {
     let key = format!("{}{}", QUARANTINE_PREFIX, hash.to_lowercase());

@@ -11254,9 +11254,11 @@ fn handle_media_status(req: &Request, path: &str) -> Result<Response> {
 ///
 /// Requires `X-Divine-Policy-Token` matching `bunny_policy_read_token` (using a
 /// custom header instead of `Authorization` so Bunny can cache `200` responses
-/// by canonical URL). Reads directly from Fastly KV without POP-local
-/// `simple_cache` so a post-purge cache miss can never refill from stale POP
-/// metadata. Denials (`401`/`404`) and non-public responses are always
+/// by canonical URL). Reads directly from the Fastly KV origin (`kv_origin`)
+/// so a post-purge cache miss can never refill from stale POP `simple_cache` or
+/// eventually consistent edge KV replicas. Returns `503 no-store` if KV origin
+/// reads are unconfigured or unavailable (letting Bunny fall back to live
+/// `HEAD`). Denials (`401`/`404`) and non-public responses are always
 /// `no-store`.
 fn handle_internal_public_policy(req: &Request, path: &str) -> Result<Response> {
     let provided = req
@@ -11281,12 +11283,21 @@ fn handle_internal_public_policy(req: &Request, path: &str) -> Result<Response> 
         ));
     }
 
-    if should_hide_direct_blob(hash, false)? {
-        return Err(BlossomError::NotFound("Blob not found".into()));
-    }
-
-    let metadata = get_blob_metadata_uncached(hash)?
-        .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    let metadata = match metadata::public_policy_metadata_from_origin(hash)? {
+        // Without origin reads a cacheable 200 could refill from a stale POP KV replica.
+        None => {
+            let mut response = json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error": "Public policy origin is not available"}),
+            );
+            response.set_header("Retry-After", "5");
+            add_no_cache_headers(&mut response);
+            response.set_header("CDN-Cache-Control", "no-store");
+            return Ok(response);
+        }
+        Some(None) => return Err(BlossomError::NotFound("Blob not found".into())),
+        Some(Some(metadata)) => metadata,
+    };
     if !metadata.sha256.eq_ignore_ascii_case(hash) {
         return Err(BlossomError::MetadataError(
             "Public policy hash mismatch".into(),

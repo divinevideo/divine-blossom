@@ -114,13 +114,14 @@ fn public_policy_serves_cacheable_public_verdicts_and_denies_restricted_media_un
 }
 
 #[test]
-#[ignore = "requires synthetic Viceroy KV"]
-fn public_policy_bypasses_stale_pop_simple_cache() {
-    let hash = "c".repeat(64); // Banned in KV
+#[ignore = "requires synthetic Viceroy KV and KV origin"]
+fn public_policy_bypasses_stale_pop_simple_cache_and_edge_kv_replica() {
+    // "3" is active in POP edge KV and simple_cache, but banned at KV origin.
+    let stale_banned = "3".repeat(64);
     let _ = simple_cache::get_or_set(
-        format!("meta:{hash}"),
+        format!("meta:{stale_banned}"),
         serde_json::json!({
-            "sha256": hash,
+            "sha256": stale_banned,
             "size": 10,
             "type": "video/mp4",
             "uploaded": "2026-01-01T00:00:00Z",
@@ -130,9 +131,31 @@ fn public_policy_bypasses_stale_pop_simple_cache() {
         .to_string(),
         std::time::Duration::from_secs(300),
     );
-    let resp = policy_request(&hash, Some(TOKEN));
+    let resp = policy_request(&stale_banned, Some(TOKEN));
     assert_eq!(resp.get_status(), StatusCode::NOT_FOUND);
     assert_eq!(resp.get_header_str("CDN-Cache-Control"), Some("no-store"));
+    assert_eq!(resp.get_header_str("CDN-Tag"), None);
+
+    // "5" is active with no hold in POP edge KV, but quarantined at KV origin.
+    let stale_quarantined = "5".repeat(64);
+    let resp = policy_request(&stale_quarantined, Some(TOKEN));
+    assert_eq!(resp.get_status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.get_header_str("CDN-Cache-Control"), Some("no-store"));
+    assert_eq!(resp.get_header_str("CDN-Tag"), None);
+}
+
+#[test]
+#[ignore = "requires synthetic Viceroy KV without KV origin"]
+fn public_policy_unconfigured_origin_fails_closed_with_503_no_store() {
+    let resp = policy_request(&"a".repeat(64), Some(TOKEN));
+    assert_eq!(resp.get_status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.get_header_str("Retry-After"), Some("5"));
+    assert!(resp
+        .get_header_str("Cache-Control")
+        .unwrap_or("")
+        .contains("no-store"));
+    assert_eq!(resp.get_header_str("CDN-Cache-Control"), Some("no-store"));
+    assert_eq!(resp.get_header_str("CDN-Tag"), None);
 }
 
 #[test]
