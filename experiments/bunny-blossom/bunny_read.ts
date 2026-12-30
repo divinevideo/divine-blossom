@@ -1,6 +1,6 @@
 import * as BunnySDK from "@bunny.net/edgescript-sdk";
 import { B2Blobs } from "./adapters.ts";
-import { mediaOrigin, parseRecheckAfterMs } from "./media_origin.ts";
+import { mediaOrigin, parsePolicyCacheConfig, parseRecheckAfterMs } from "./media_origin.ts";
 
 function binding(name: string) {
   const value = Deno.env.get("BLOSSOM_" + name)?.trim();
@@ -22,12 +22,18 @@ const blobs = new B2Blobs({
 const upload = Deno.env.get("BLOSSOM_UPLOAD_SERVICE_URL")?.trim().replace(/\/+$/, "");
 const token = Deno.env.get("BLOSSOM_THUMBNAIL_TOKEN")?.trim();
 const recheckAfterMs = parseRecheckAfterMs(Deno.env.get("BLOSSOM_RECHECK_AFTER_MS"));
+const policyCache = parsePolicyCacheConfig(
+  Deno.env.get("BLOSSOM_POLICY_CACHE_ORIGIN"),
+  Deno.env.get("BLOSSOM_POLICY_READ_TOKEN"),
+);
 BunnySDK.net.http.serve(
   mediaOrigin(
     binding("POLICY_ORIGIN"),
     blobs,
     fetch,
     upload && token ? { origin: upload, token } : undefined,
-    recheckAfterMs !== undefined ? { recheckAfterMs } : undefined,
+    recheckAfterMs !== undefined || policyCache !== undefined
+      ? { recheckAfterMs, policyCache }
+      : undefined,
   ),
 );

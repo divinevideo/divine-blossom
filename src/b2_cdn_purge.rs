@@ -185,6 +185,7 @@ pub(crate) fn configured() -> bool {
     // unavailable configuration and retains the intent instead of acknowledging.
     fastly_configured().unwrap_or(true)
         || crate::storage::bunny_delivery_config_present().unwrap_or(true)
+        || crate::storage::bunny_policy_cache_config_present().unwrap_or(true)
         || crate::storage::bunny_pilot_config_present().unwrap_or(true)
         || crate::storage::bunny_delivery_configured().unwrap_or(true)
         || crate::storage::bunny_pilot_configured().unwrap_or(true)

@@ -516,6 +516,26 @@ reads (`>= BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations st
 live policy check before releasing bytes or admitting responses to shared cache. Set
 `BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage recheck on every GET without redeploying.
 
+### Edge-cached visibility policy (optional)
+
+To avoid repeated cross-network policy lookups across variants and 5 MiB slices of the same hash,
+front the writer's `GET /internal/public-policy/<sha256>` endpoint with a dedicated internal Bunny
+Pull Zone (`CacheErrorResponses = false`, `EnableCacheSlice = false`) and bind both
+`BLOSSOM_POLICY_CACHE_ORIGIN` (direct HTTPS origin of that Pull Zone) and
+`BLOSSOM_POLICY_READ_TOKEN` (matching Fastly secret `bunny_policy_read_token`) on `bunny_read.ts`.
+Configure the policy Pull Zone hostname in Fastly's `bunny_policy_cache_zone` config key **before**
+enabling `BLOSSOM_POLICY_CACHE_ORIGIN` so every moderation, quarantine, owner-visibility, delete,
+and vanish revocation purges the policy Pull Zone strictly before media delivery zones in both
+rounds of the durable purge drain.
+
+When enabled, initial policy lookups query `GET <POLICY_CACHE_ORIGIN>/internal/public-policy/<hash>`
+using `X-Divine-Policy-Token`. Denials (`401`/`403`/`404`) fail closed immediately and are never
+cached (`CDN-Cache-Control: no-store`); cache outages (`5xx`, timeout, or malformed JSON) fall back
+to direct `HEAD <POLICY_ORIGIN>/<hash>`. Any post-storage recheck (slow fills or on-demand thumbnail
+generation) always queries direct `POLICY_ORIGIN` rather than the policy cache. Unset
+`BLOSSOM_POLICY_CACHE_ORIGIN` and `BLOSSOM_POLICY_READ_TOKEN` to roll back immediately to direct
+`POLICY_ORIGIN` checks.
+
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
 be cached at that alias for 60 seconds per shared layer. Browsers must revalidate it. All other
 fallbacks stay uncached. Keep the parent purge tag and invalidate the alias on replacement or

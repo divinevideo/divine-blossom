@@ -2772,9 +2772,12 @@ pub(crate) fn finish_vanish_metadata_delete(
     store.pending_insert_wait(handle).map_err(|error| {
         BlossomError::MetadataError(format!("Failed to delete metadata: {error}"))
     })?;
-    // Purge the POP-local metadata cache immediately after the base erasure commits,
-    // before acquiring the transcode lock or writing the overlay fence, so a held
-    // lock or failed overlay fence never leaves a stale cached record behind.
+    // Purge the metadata cache across every POP immediately after the base erasure
+    // commits, before acquiring the transcode lock or writing the overlay fence, so
+    // another POP cannot refill an edge cache from a stale record.
+    if let Err(error) = invalidate_metadata_cache_everywhere(hash) {
+        eprintln!("[VANISH] {error}");
+    }
     invalidate_metadata_cache(hash);
     // Acquire the per-hash transcode write lock (edge-only, zero backend HTTP
     // requests so 10-blob vanish waves stay strictly within Fastly's 32-request
@@ -3876,6 +3879,9 @@ pub fn update_blob_status_conditional(
     })?;
 
     if matches!(outcome, ConditionalStatusUpdate::Updated { .. }) {
+        if let Err(error) = invalidate_metadata_cache_everywhere(hash) {
+            eprintln!("[METADATA] {error}");
+        }
         invalidate_metadata_cache(hash);
     }
     Ok(outcome)

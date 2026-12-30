@@ -115,6 +115,8 @@ GROUPS = {
         ("run-compiler-output-tests.py", {}),
         # The internal status read reveals exact moderation state only to its own token.
         ("run-media-status-tests.py", {}),
+        # The internal public-policy endpoint and ordered Bunny policy-cache purge.
+        ("run-public-policy-tests.py", {}),
         ("run-bunny-delivery-invalidation-tests.py", {}),
         # Streaming fills must outlive guest exit and remain safe under 1KiB fragmentation.
         ("run-b2-native-stream-tests.py", {}),

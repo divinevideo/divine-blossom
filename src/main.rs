@@ -406,6 +406,15 @@ fn route_request(req: Request) -> Result<Response> {
             Ok(response)
         }
 
+        (Method::GET, p) if p.starts_with("/internal/public-policy/") => {
+            Ok(handle_internal_public_policy(&req, p).unwrap_or_else(|error| {
+                let mut response = error_response(&error);
+                add_no_cache_headers(&mut response);
+                response.set_header("CDN-Cache-Control", "no-store");
+                response
+            }))
+        }
+
         // Admin: Moderation webhook from divine-moderation-service
         (Method::POST, "/admin/moderate") => handle_admin_moderate(req),
 
@@ -11240,6 +11249,86 @@ fn handle_media_status(req: &Request, path: &str) -> Result<Response> {
     ))
 }
 
+/// Report anonymous public visibility metadata for Bunny's read-only origin
+/// through an internal cacheable Bunny Pull Zone.
+///
+/// Requires `X-Divine-Policy-Token` matching `bunny_policy_read_token` (using a
+/// custom header instead of `Authorization` so Bunny can cache `200` responses
+/// by canonical URL). Reads directly from Fastly KV without POP-local
+/// `simple_cache` so a post-purge cache miss can never refill from stale POP
+/// metadata. Denials (`401`/`404`) and non-public responses are always
+/// `no-store`.
+fn handle_internal_public_policy(req: &Request, path: &str) -> Result<Response> {
+    let provided = req
+        .get_header_str("x-divine-policy-token")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| BlossomError::AuthRequired("Public policy token required".into()))?;
+    admin::validate_bearer_token_against_secret_keys(provided, &["bunny_policy_read_token"])?;
+    if req.get_query_str().is_some() {
+        return Err(BlossomError::BadRequest(
+            "Query parameters are not allowed on public policy".into(),
+        ));
+    }
+    let hash = path.strip_prefix("/internal/public-policy/").unwrap_or("");
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(BlossomError::BadRequest(
+            "Public policy requires a lowercase 64-char hex hash".into(),
+        ));
+    }
+
+    if should_hide_direct_blob(hash, false)? {
+        return Err(BlossomError::NotFound("Blob not found".into()));
+    }
+
+    let metadata = get_blob_metadata_uncached(hash)?
+        .ok_or_else(|| BlossomError::NotFound("Blob not found".into()))?;
+    if !metadata.sha256.eq_ignore_ascii_case(hash) {
+        return Err(BlossomError::MetadataError(
+            "Public policy hash mismatch".into(),
+        ));
+    }
+
+    match metadata.access_for(None, false) {
+        BlobAccess::Allowed => {}
+        BlobAccess::NotFound => return Err(BlossomError::NotFound("Blob not found".into())),
+        BlobAccess::AgeGated => return Err(BlossomError::AuthRequired("age_restricted".into())),
+    }
+
+    let public_cache = blob_cache_policy(metadata.serving_status()) != BlobCachePolicy::PrivateNoStore
+        && !metadata
+            .mime_type
+            .eq_ignore_ascii_case("application/octet-stream");
+
+    let mut resp = json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "sha256": hash,
+            "content_type": metadata.mime_type,
+            "size": metadata.size,
+            "public_cache": public_cache,
+        }),
+    );
+    resp.set_header("X-Sha256", hash);
+    resp.set_header("X-Content-Length", metadata.size.to_string());
+    resp.set_header("X-Content-Type-Options", "nosniff");
+    resp.set_header("Surrogate-Control", "no-store");
+    resp.set_header("Surrogate-Key", hash);
+    if public_cache {
+        resp.set_header("Cache-Control", "public, max-age=0, s-maxage=86400");
+        resp.set_header("CDN-Cache-Control", "public, max-age=86400");
+        resp.set_header("CDN-Tag", hash);
+    } else {
+        resp.set_header("Cache-Control", "private, no-store");
+        resp.set_header("CDN-Cache-Control", "no-store");
+    }
+    Ok(resp)
+}
+
 fn validate_transcoder_webhook(req: &Request, label: &str) -> Result<()> {
     let Some(provided) = admin::extract_bearer_token(req) else {
         eprintln!("[{}] Missing or invalid Authorization header", label);
@@ -11906,6 +11995,18 @@ fn build_bunny_edge_purge_url(zone: &str, surrogate_key: &str) -> Option<String>
     ))
 }
 
+fn build_bunny_policy_cache_edge_purge_url(zone: &str, surrogate_key: &str) -> Option<String> {
+    let hash = normalize_bunny_purge_hash(surrogate_key)?;
+    if !is_valid_bunny_purge_zone(zone) {
+        return None;
+    }
+    let zone = zone.to_ascii_lowercase();
+    let purge_url = format!("https%3A%2F%2F{zone}%2Finternal%2Fpublic-policy%2F{hash}");
+    Some(format!(
+        "https://api.bunny.net/purge?url={purge_url}&async=false"
+    ))
+}
+
 fn parse_purge_header_secret(raw: &str) -> Option<fastly::http::HeaderValue> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -12072,25 +12173,41 @@ fn purge_fastly_edge_cache_batch(surrogate_keys: &[String]) -> usize {
     sent
 }
 
-fn load_bunny_edge_purge_context(key_label: &str) -> Option<(Vec<String>, fastly::http::HeaderValue)> {
-    let raw_zones = match storage::optional_config("bunny_delivery_zones") {
-        Ok(Some(raw)) if !raw.trim().is_empty() => raw,
-        Ok(Some(_)) | Ok(None) => return None,
+fn load_bunny_edge_purge_context(
+    key_label: &str,
+) -> Option<(Option<String>, Vec<String>, fastly::http::HeaderValue)> {
+    let zones = match storage::optional_config("bunny_delivery_zones") {
+        Ok(Some(raw)) if !raw.trim().is_empty() => match parse_bunny_edge_purge_zones(&raw) {
+            Some(zones) => zones,
+            None => {
+                eprintln!(
+                    "[PURGE] Invalid bunny_delivery_zones config, skipping Bunny delivery cache purge for key={}",
+                    key_label
+                );
+                Vec::new()
+            }
+        },
+        Ok(Some(_)) | Ok(None) => Vec::new(),
         Err(e) => {
             eprintln!(
                 "[PURGE] Bunny purge config lookup failed for key={}: {}",
                 key_label, e
             );
-            return None;
+            Vec::new()
         }
     };
-    let Some(zones) = parse_bunny_edge_purge_zones(&raw_zones) else {
-        eprintln!(
-            "[PURGE] Invalid bunny_delivery_zones config, skipping Bunny cache purge for key={}",
-            key_label
-        );
-        return None;
+    let policy_zone = match storage::bunny_policy_cache_zone() {
+        Ok(zone) => zone,
+        Err(e) => {
+            eprintln!(
+                "[PURGE] Invalid bunny_policy_cache_zone config for key={key_label}: {e}"
+            );
+            None
+        }
     };
+    if zones.is_empty() && policy_zone.is_none() {
+        return None;
+    }
     if !crate::request_bindings::can_read_secret("bunny_api_key") {
         eprintln!(
             "[PURGE] Bunny purge skipped for key={}: secret read budget exhausted",
@@ -12111,28 +12228,25 @@ fn load_bunny_edge_purge_context(key_label: &str) -> Option<(Vec<String>, fastly
             return None;
         }
     };
-    Some((zones, api_key))
+    Some((policy_zone, zones, api_key))
 }
 
-fn dispatch_bunny_purge_for_hash(
+fn send_bunny_edge_purge_urls(
     hash: &str,
-    zones: &[String],
+    urls: &[String],
     api_key: &fastly::http::HeaderValue,
 ) {
     let mut pending = Vec::new();
-    for zone in zones {
-        let Some(url) = build_bunny_edge_purge_url(zone, hash) else {
-            continue;
-        };
-        let mut purge_req = Request::new(Method::POST, &url);
+    for url in urls {
+        let mut purge_req = Request::new(Method::POST, url);
         purge_req.set_header("Host", "api.bunny.net");
         purge_req.set_header("AccessKey", api_key.clone());
         match purge_req.send_async("bunny_api") {
             Ok(handle) => pending.push(handle),
             Err(e) => {
                 eprintln!(
-                    "[PURGE] Bunny ({}) purge request failed for key={}: {}",
-                    zone, hash, e
+                    "[PURGE] Bunny purge request failed for key={} ({}): {}",
+                    hash, url, e
                 );
             }
         }
@@ -12173,14 +12287,36 @@ fn dispatch_bunny_purge_for_hash(
     }
 }
 
+fn dispatch_bunny_purge_for_hash(
+    hash: &str,
+    policy_zone: Option<&str>,
+    zones: &[String],
+    api_key: &fastly::http::HeaderValue,
+) {
+    // Purge the policy cache strictly before media delivery zones so a
+    // subsequent miss cannot refill the media cache from stale edge policy.
+    if let Some(url) =
+        policy_zone.and_then(|zone| build_bunny_policy_cache_edge_purge_url(zone, hash))
+    {
+        send_bunny_edge_purge_urls(hash, &[url], api_key);
+    }
+    let delivery_urls: Vec<String> = zones
+        .iter()
+        .filter_map(|zone| build_bunny_edge_purge_url(zone, hash))
+        .collect();
+    if !delivery_urls.is_empty() {
+        send_bunny_edge_purge_urls(hash, &delivery_urls, api_key);
+    }
+}
+
 pub(crate) fn purge_bunny_edge_cache(surrogate_key: &str) {
     let Some(hash) = normalize_bunny_purge_hash(surrogate_key) else {
         return;
     };
-    let Some((zones, api_key)) = load_bunny_edge_purge_context(&hash) else {
+    let Some((policy_zone, zones, api_key)) = load_bunny_edge_purge_context(&hash) else {
         return;
     };
-    dispatch_bunny_purge_for_hash(&hash, &zones, &api_key);
+    dispatch_bunny_purge_for_hash(&hash, policy_zone.as_deref(), &zones, &api_key);
 }
 
 fn purge_bunny_edge_cache_batch(surrogate_keys: &[String], fastly_requests_sent: usize) {
@@ -12188,10 +12324,11 @@ fn purge_bunny_edge_cache_batch(surrogate_keys: &[String], fastly_requests_sent:
     if hashes.is_empty() {
         return;
     }
-    let Some((zones, api_key)) = load_bunny_edge_purge_context("batch") else {
+    let Some((policy_zone, zones, api_key)) = load_bunny_edge_purge_context("batch") else {
         return;
     };
-    let max_hashes = bunny_batch_purge_hash_limit(zones.len(), fastly_requests_sent);
+    let total_zones = zones.len() + usize::from(policy_zone.is_some());
+    let max_hashes = bunny_batch_purge_hash_limit(total_zones, fastly_requests_sent);
     if max_hashes == 0 {
         eprintln!(
             "[PURGE] Bunny batch purge skipped for {} hash(es): backend request budget exhausted",
@@ -12200,7 +12337,7 @@ fn purge_bunny_edge_cache_batch(surrogate_keys: &[String], fastly_requests_sent:
         return;
     }
     for hash in hashes.iter().take(max_hashes) {
-        dispatch_bunny_purge_for_hash(hash, &zones, &api_key);
+        dispatch_bunny_purge_for_hash(hash, policy_zone.as_deref(), &zones, &api_key);
     }
     if hashes.len() > max_hashes {
         eprintln!(
@@ -14438,6 +14575,27 @@ mod tests {
         assert_eq!(record["delivery_probe_checked"], 0);
         assert_eq!(record["delivery_probe_errors"], 0);
         assert_eq!(record["total_ms"], 0);
+    }
+
+    #[test]
+    fn build_bunny_policy_cache_edge_purge_url_uses_exact_canonical_path() {
+        use super::build_bunny_policy_cache_edge_purge_url;
+        let upper = "A".repeat(64);
+        let lower = "a".repeat(64);
+        assert_eq!(
+            build_bunny_policy_cache_edge_purge_url("Policy-Cache.B-Cdn.Net", &upper),
+            Some(format!(
+                "https://api.bunny.net/purge?url=https%3A%2F%2Fpolicy-cache.b-cdn.net%2Finternal%2Fpublic-policy%2F{lower}&async=false"
+            ))
+        );
+        assert_eq!(
+            build_bunny_policy_cache_edge_purge_url("policy-cache.b-cdn.net", "not-a-sha256"),
+            None
+        );
+        assert_eq!(
+            build_bunny_policy_cache_edge_purge_url("policy-cache.b-cdn.net/bad", &lower),
+            None
+        );
     }
 
     #[test]
@@ -22745,6 +22903,10 @@ mod media_processing_policy_tests;
 #[cfg(test)]
 #[path = "media_status_tests.rs"]
 mod media_status_tests;
+
+#[cfg(test)]
+#[path = "public_policy_tests.rs"]
+mod public_policy_tests;
 
 #[cfg(test)]
 #[path = "bunny_edge_purge_tests.rs"]
