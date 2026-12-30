@@ -988,8 +988,16 @@ fn drain(
                                 // warm outer-CDN copies do not keep serving, and
                                 // retain the intent until a non-Pending phase
                                 // state can be acknowledged.
-                                if purge(&[snapshot.hash.clone()]).is_err() {
-                                    outcome.errors += 1;
+                                match purge(&[snapshot.hash.clone()]) {
+                                    Ok(PurgeStep::Complete) => {}
+                                    Ok(PurgeStep::Continued) => {
+                                        if !record_continued_stage(store, &snapshot) {
+                                            outcome.errors += 1;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        outcome.errors += 1;
+                                    }
                                 }
                                 outcome.pending += 1;
                                 continue;
@@ -2447,6 +2455,51 @@ mod tests {
             assert_eq!(done.errors, 0);
             assert!(acknowledged(&store, &token, "final").unwrap());
             assert!(b2_cdn_phase::complete_ready(&hash).unwrap());
+
+            let _ = store.build_delete().execute(&phase_key);
+            reset_all(&store);
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn continued_pending_final_phase_hits_continuation_ceiling() {
+            let store = store();
+            reset_all(&store);
+            let hash = "c4".repeat(32);
+            let phase_key = format!("b2-cdn-phase:v1:{hash}");
+            let _ = store.build_delete().execute(&phase_key);
+
+            let token = enqueue(&hash, Phase::Final).unwrap();
+            for expected_attempts in 1..=MAX_CONTINUED_STAGES {
+                let outcome = drain(&store, 2, purge_continued).unwrap();
+                assert_eq!(
+                    outcome,
+                    DrainOutcome {
+                        result: 0,
+                        pending: 1,
+                        errors: 0,
+                        unknown: 0,
+                    }
+                );
+                let snapshot = snapshot_for(&store, &token);
+                assert_eq!(snapshot.record.state, RecordState::Committed);
+                assert_eq!(snapshot.record.attempts, expected_attempts);
+            }
+
+            let stalled = drain(&store, 2, purge_continued).unwrap();
+            assert_eq!(
+                stalled,
+                DrainOutcome {
+                    result: 0,
+                    pending: 1,
+                    errors: 1,
+                    unknown: 0,
+                }
+            );
+            assert!(!acknowledged(&store, &token, "final").unwrap());
+            let snapshot = snapshot_for(&store, &token);
+            assert_eq!(snapshot.record.state, RecordState::Committed);
+            assert_eq!(snapshot.record.attempts, MAX_CONTINUED_STAGES);
 
             let _ = store.build_delete().execute(&phase_key);
             reset_all(&store);
