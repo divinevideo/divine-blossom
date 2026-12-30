@@ -50,7 +50,11 @@ export function route(path: string) {
 const ORIGINAL_SECONDS = 30 * 86400;
 const DERIVATIVE_SECONDS = 7 * 86400;
 const BROWSER_SECONDS = 300;
-const MP4_FALLBACK_SECONDS = 60;
+// A missing /720p.mp4 falls back to the verified MP4 original under the parent
+// purge tag. Transcode completion and revocation both purge the parent hash on
+// Bunny, so the fallback shares the derivative lifetime instead of expiring
+// every minute on un-transcoded archive clips.
+const MP4_FALLBACK_SECONDS = DERIVATIVE_SECONDS;
 function publicPolicy(r: Response) {
   return /^public, max-age=(?:86400|31536000, immutable)$/.test(
     r.headers.get("cache-control") ?? "",
@@ -296,17 +300,15 @@ export function mediaOrigin(
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
       if (canShare && publicPolicy(latest)) {
-        // The alias can switch to a real rendition at any time. Only the
-        // shared cache gets a short lifetime for the verified stand-in.
+        // The /720p.mp4 alias can switch to a real rendition once transcoding
+        // finishes, which purges the parent hash. Share the derivative TTL and
+        // browser lifetime so archive clips without a 720p rendition stay warm.
         const seconds = fallback
           ? MP4_FALLBACK_SECONDS
           : key === hash
           ? ORIGINAL_SECONDS
           : DERIVATIVE_SECONDS;
-        const cache = fallback
-          ? `public, max-age=0, s-maxage=${seconds}, must-revalidate`
-          : `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`;
-        headers.set("cache-control", cache);
+        headers.set("cache-control", `public, max-age=${BROWSER_SECONDS}, s-maxage=${seconds}`);
         headers.set("cdn-cache-control", `public, max-age=${seconds}`);
         headers.set("cdn-tag", hash);
       }
