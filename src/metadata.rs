@@ -1976,9 +1976,9 @@ pub(crate) fn bunny_playback_policy(hash: &str) -> Result<Option<BlobMetadata>> 
 }
 
 /// Read authoritative anonymous public-policy metadata directly from the Fastly
-/// KV origin (`blob:<hash>`, `quarantine:v1:<hash>`, `audio_refs:<hash>`,
-/// `refs:<hash>`, and `transcode:v1:<hash>`), bypassing both POP-local
-/// `simple_cache` and eventually consistent edge KV replicas.
+/// KV origin (`blob:<hash>`, `quarantine:v1:<hash>`, `b2-sync:v1:<hash>`,
+/// `audio_refs:<hash>`, `refs:<hash>`, and `transcode:v1:<hash>`), bypassing
+/// both POP-local `simple_cache` and eventually consistent edge KV replicas.
 ///
 /// Returns `Ok(None)` when KV origin reads are not configured so callers that
 /// emit long-lived shared cache verdicts can fail closed with `503 no-store`
@@ -2005,6 +2005,13 @@ pub(crate) fn public_policy_metadata_from_origin(
             .map_err(|_| BlossomError::MetadataError("Invalid quarantine holds".into()))?;
         holds.validate().map_err(BlossomError::MetadataError)?;
         metadata.quarantine_hold_ids = holds.active_ids();
+    }
+    if let Some(entry) = crate::kv_origin::required_lookup(&format!("b2-sync:v1:{hash}"))? {
+        match crate::parent_gate::parse(&entry.body) {
+            Some(crate::parent_gate::Gate::Released { .. })
+            | Some(crate::parent_gate::Gate::Copying { .. }) => {}
+            Some(crate::parent_gate::Gate::Erasing {}) | None => return Ok(Some(None)),
+        }
     }
     if let Some(entry) = crate::kv_origin::required_lookup(&format!("{AUDIO_REFS_PREFIX}{hash}"))? {
         let audio_sources: Vec<String> = serde_json::from_slice(&entry.body)

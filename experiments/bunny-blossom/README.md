@@ -548,10 +548,12 @@ KV rather than stale POP replicas.
 When enabled, initial policy lookups query `GET <POLICY_CACHE_ORIGIN>/internal/public-policy/<hash>`
 using `X-Divine-Policy-Token`. Denials (`401`/`403`/`404`) fail closed immediately and are never
 cached (`CDN-Cache-Control: no-store`); cache outages (`5xx`, timeout, or malformed JSON) fall back
-to direct `HEAD <POLICY_ORIGIN>/<hash>`. Any post-storage recheck (slow fills or on-demand thumbnail
-generation) always queries direct `POLICY_ORIGIN` rather than the policy cache. Unset
-`BLOSSOM_POLICY_CACHE_ORIGIN` and `BLOSSOM_POLICY_READ_TOKEN` to roll back immediately to direct
-`POLICY_ORIGIN` checks.
+to direct `HEAD <POLICY_ORIGIN>/<hash>`. When `BLOSSOM_READ_ORIGIN_TOKEN` is also configured for
+pinned-version original streaming, original reads (including MP4-to-original fallbacks) query direct
+`POLICY_ORIGIN` so verified storage versions remain available, while stored derivatives continue to
+use the policy cache. Any post-storage recheck (slow fills or on-demand thumbnail generation) always
+queries direct `POLICY_ORIGIN` rather than the policy cache. Unset `BLOSSOM_POLICY_CACHE_ORIGIN` and
+`BLOSSOM_POLICY_READ_TOKEN` to roll back immediately to direct `POLICY_ORIGIN` checks.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
 be cached at that alias for seven days (`DERIVATIVE_SECONDS`, five-minute browser TTL), matching

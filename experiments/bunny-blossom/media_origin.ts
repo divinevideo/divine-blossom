@@ -251,6 +251,7 @@ export function mediaOrigin(
     type PolicyVerdict =
       | {
         ok: true;
+        fromLive: boolean;
         type: string;
         rawContentType: string | null;
         size: number;
@@ -283,6 +284,7 @@ export function mediaOrigin(
       const rawGcsGen = res.headers.get(VERIFIED_GCS_GENERATION_HEADER);
       return {
         ok: true,
+        fromLive: true,
         type: rawContentType?.split(";")[0].trim().toLowerCase() ?? "",
         rawContentType,
         size: rawContentLength && /^[1-9][0-9]*$/.test(rawContentLength)
@@ -295,7 +297,11 @@ export function mediaOrigin(
       };
     };
     const checkInitial = async (): Promise<PolicyVerdict> => {
-      if (!policyCache) return await checkLive();
+      // Direct original requests need live verified storage versions when pinned
+      // reads are enabled, so bypass the version-free policy cache.
+      if (!policyCache || (readOriginToken && blobs.readPinned && media.key === hash)) {
+        return await checkLive();
+      }
       try {
         const res = await fetcher(policyCache.origin + "/internal/public-policy/" + hash, {
           method: "GET",
@@ -318,6 +324,7 @@ export function mediaOrigin(
           ) {
             return {
               ok: true,
+              fromLive: false,
               type: data.content_type.split(";")[0].trim().toLowerCase(),
               rawContentType: data.content_type,
               size: data.size > 0 ? data.size : NaN,
@@ -336,7 +343,7 @@ export function mediaOrigin(
     let source: Response | undefined;
     try {
       const checkStartedAt = now();
-      const policy = await checkInitial();
+      let policy = await checkInitial();
       if (!policy.ok) return policy.response;
       const type = policy.type;
       // A native JPEG uses the same object and digest for both extensions.
@@ -397,6 +404,20 @@ export function mediaOrigin(
         }
       }
       const fallback = key !== hash && !source;
+      // Native JPEG aliases and MP4-to-original fallbacks only learn they need
+      // the original after the initial check. Upgrade to a live authenticated
+      // HEAD so pinned-version streaming remains available for originals > 24 MiB.
+      if (!source && readOriginToken && blobs.readPinned && !policy.fromLive) {
+        const live = await checkLive();
+        if (!live.ok) return live.response;
+        if (
+          live.rawContentType !== policy.rawContentType ||
+          live.rawContentLength !== policy.rawContentLength
+        ) {
+          return deny(503);
+        }
+        policy = live;
+      }
       const canShare = !head && !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
         (!fallback || missing720p) && policy.isPublic;

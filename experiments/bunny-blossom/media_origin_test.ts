@@ -1162,3 +1162,118 @@ Deno.test("pinned read fails closed on version drift or integrity 502 and falls 
     eq((await weirdLen(request("", { headers: { range: "bytes=0-0" } }))).status, 503);
   }
 });
+
+Deno.test("policy cache preserves pinned streaming for >24 MiB originals and fallbacks", async () => {
+  const largeSize = 30 * 1024 * 1024;
+  const seenUrls: string[] = [];
+  let pinnedCalls = 0;
+  const serve = mediaOrigin(
+    base,
+    {
+      read: (key) => {
+        if (key === hash + "/hls/stream_720p.mp4") {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        if (key === hash + ".jpg") {
+          return Promise.resolve(new Response("img", { headers: { "content-length": "3" } }));
+        }
+        throw Error("unexpected unpinned original read: " + key);
+      },
+      readPinned: (_h, req, opts) => {
+        pinnedCalls++;
+        eq(opts.expectedSize, largeSize);
+        eq(opts.b2Version, "4_zLarge");
+        if (req.method === "HEAD") {
+          return Promise.resolve({
+            provider: "b2",
+            version: "4_zLarge",
+            response: new Response(null, {
+              status: 200,
+              headers: { "content-length": String(largeSize) },
+            }),
+          });
+        }
+        return Promise.resolve({
+          provider: "b2",
+          version: "4_zLarge",
+          response: new Response("slice", {
+            status: 206,
+            headers: {
+              "content-length": "5",
+              "content-range": `bytes 0-4/${largeSize}`,
+            },
+          }),
+        });
+      },
+    },
+    (url, init) => {
+      seenUrls.push(String(url));
+      if (String(url).startsWith("https://policy.example")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sha256: hash,
+              content_type: "video/mp4",
+              size: largeSize,
+              public_cache: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      const headers = new Headers(init?.headers);
+      eq(init?.method, "HEAD");
+      eq(headers.get("x-blossom-read-origin-token"), "origin-secret");
+      return Promise.resolve(
+        new Response(null, {
+          status: 200,
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": String(largeSize),
+            "cache-control": "public, max-age=86400",
+            "x-blossom-verified-b2-version": "4_zLarge",
+          },
+        }),
+      );
+    },
+    undefined,
+    "origin-secret",
+    {
+      policyCache: { origin: "https://policy.example", token: "cache-secret" },
+      now: () => 100,
+    },
+  );
+
+  // 1. Direct >24 MiB original GET and HEAD bypass policy cache and stream via readPinned.
+  const origGet = await serve(request("", { headers: { range: "bytes=0-4" } }));
+  eq(origGet.status, 206);
+  eq(await origGet.text(), "slice");
+  const origHead = await serve(request("", { method: "HEAD" }));
+  eq(origHead.status, 200);
+  eq(origHead.headers.get("content-length"), String(largeSize));
+  eq(pinnedCalls, 2);
+  eq(seenUrls.every((u) => u === base + "/" + hash), true);
+
+  // 2. Missing /720p.mp4 falling back to >24 MiB original upgrades to live HEAD + readPinned.
+  seenUrls.length = 0;
+  const fbGet = await serve(request("/720p.mp4", { headers: { range: "bytes=0-4" } }));
+  eq(fbGet.status, 206);
+  eq(await fbGet.text(), "slice");
+  eq(fbGet.headers.get("x-blossom-fallback"), "original");
+  eq(pinnedCalls, 3);
+  eq(
+    seenUrls.join(),
+    [
+      "https://policy.example/internal/public-policy/" + hash,
+      base + "/" + hash,
+    ].join(),
+  );
+
+  // 3. Stored derivative (.jpg) stays on the policy cache with zero live origin calls.
+  seenUrls.length = 0;
+  const thumb = await serve(request(".jpg"));
+  eq(thumb.status, 200);
+  eq(await thumb.text(), "img");
+  eq(seenUrls.join(), "https://policy.example/internal/public-policy/" + hash);
+});

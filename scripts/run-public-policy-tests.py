@@ -49,6 +49,8 @@ def build_origin_kv():
         "quarantine:v1:" + "5" * 64: json.dumps(
             {"version": 1, "holds": {"review": {"version": 1, "active": True}}}
         ),
+        "blob:" + "6" * 64: make_record("6", "active"),
+        "b2-sync:v1:" + "6" * 64: json.dumps({"state": "erasing"}),
         "blob:" + "8" * 64: make_record("8", "active", mime="audio/mp4"),
         "audio_refs:" + "8" * 64: json.dumps(["0" * 64]),
         "blob:" + "9" * 64: make_record("9", "active", mime="application/octet-stream"),
@@ -111,6 +113,7 @@ def run_suite(repo, server, *, origin_configured, test_filter, extra, expected):
             "blob:" + "a" * 64: make_record("a", "active"),
             "blob:" + "3" * 64: make_record("3", "active"),
             "blob:" + "5" * 64: make_record("5", "active"),
+            "blob:" + "6" * 64: make_record("6", "active"),
         }
         (root / "kv.json").write_text(json.dumps(edge_kv))
         settings = {

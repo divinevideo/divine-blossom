@@ -142,6 +142,13 @@ fn public_policy_bypasses_stale_pop_simple_cache_and_edge_kv_replica() {
     assert_eq!(resp.get_status(), StatusCode::NOT_FOUND);
     assert_eq!(resp.get_header_str("CDN-Cache-Control"), Some("no-store"));
     assert_eq!(resp.get_header_str("CDN-Tag"), None);
+
+    // "6" is active in POP edge KV and origin blob:, but has an active erasing gate at KV origin.
+    let erasing = "6".repeat(64);
+    let resp = policy_request(&erasing, Some(TOKEN));
+    assert_eq!(resp.get_status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.get_header_str("CDN-Cache-Control"), Some("no-store"));
+    assert_eq!(resp.get_header_str("CDN-Tag"), None);
 }
 
 #[test]
