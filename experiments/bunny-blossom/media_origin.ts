@@ -72,9 +72,42 @@ const MP4_FALLBACK_SECONDS = DERIVATIVE_SECONDS;
 export const DEFAULT_RECHECK_AFTER_MS = 500;
 export const MAX_RECHECK_AFTER_MS = 1000;
 
+export interface PolicyCacheConfig {
+  origin: string;
+  token: string;
+}
+
 export interface MediaOriginOptions {
   recheckAfterMs?: number;
   now?: () => number;
+  policyCache?: PolicyCacheConfig;
+}
+
+function validatePolicyCache(config: PolicyCacheConfig) {
+  const parsed = new URL(config.origin);
+  if (
+    parsed.protocol !== "https:" || parsed.origin !== config.origin ||
+    !/^[!-~]+$/.test(config.token)
+  ) {
+    throw new Error("Invalid policy cache configuration");
+  }
+}
+
+export function parsePolicyCacheConfig(
+  origin?: string,
+  token?: string,
+): PolicyCacheConfig | undefined {
+  const trimmedOrigin = origin?.trim().replace(/\/+$/, "");
+  const trimmedToken = token?.trim();
+  if (!trimmedOrigin && !trimmedToken) return undefined;
+  if (!trimmedOrigin || !trimmedToken) {
+    throw new Error(
+      "BLOSSOM_POLICY_CACHE_ORIGIN and BLOSSOM_POLICY_READ_TOKEN must both be set",
+    );
+  }
+  const config = { origin: trimmedOrigin, token: trimmedToken };
+  validatePolicyCache(config);
+  return config;
 }
 
 export function parseRecheckAfterMs(raw?: string): number | undefined {
@@ -163,6 +196,8 @@ export function mediaOrigin(
   ) {
     throw new Error("Invalid recheck window");
   }
+  const policyCache = options?.policyCache;
+  if (policyCache) validatePolicyCache(policyCache);
   const now = options?.now ?? (() => performance.now());
   // Only share concurrent reads within this origin instance. Never retain completed
   // bytes or share a Response stream, range, or visibility decision across callers.
@@ -213,7 +248,20 @@ export function mediaOrigin(
     if (!media) return deny(404);
     const { hash } = media;
     const head = metadata || req.method === "HEAD";
-    const check = async () => {
+    type PolicyVerdict =
+      | {
+        ok: true;
+        fromLive: boolean;
+        type: string;
+        rawContentType: string | null;
+        size: number;
+        rawContentLength: string | null;
+        isPublic: boolean;
+        verifiedB2?: string;
+        verifiedGcs?: string;
+      }
+      | { ok: false; response: Response };
+    const checkLive = async (): Promise<PolicyVerdict> => {
       const init: RequestInit = {
         method: "HEAD",
         redirect: "error",
@@ -223,20 +271,84 @@ export function mediaOrigin(
         init.headers = { [READ_ORIGIN_TOKEN_HEADER]: readOriginToken };
       }
       const res = await fetcher(base.origin + "/" + hash, init);
-      if (res.status !== 200) return deny([401, 403, 404].includes(res.status) ? res.status : 503);
-      if (res.headers.get("x-sha256") !== hash) return deny(503);
-      return res;
+      if (res.status !== 200) {
+        return {
+          ok: false,
+          response: deny([401, 403, 404].includes(res.status) ? res.status : 503),
+        };
+      }
+      if (res.headers.get("x-sha256") !== hash) return { ok: false, response: deny(503) };
+      const rawContentType = res.headers.get("content-type");
+      const rawContentLength = res.headers.get("x-content-length");
+      const rawB2Version = res.headers.get(VERIFIED_B2_VERSION_HEADER);
+      const rawGcsGen = res.headers.get(VERIFIED_GCS_GENERATION_HEADER);
+      return {
+        ok: true,
+        fromLive: true,
+        type: rawContentType?.split(";")[0].trim().toLowerCase() ?? "",
+        rawContentType,
+        size: rawContentLength && /^[1-9][0-9]*$/.test(rawContentLength)
+          ? Number(rawContentLength)
+          : NaN,
+        rawContentLength,
+        isPublic: publicPolicy(res),
+        verifiedB2: isValidB2VersionId(rawB2Version) ? rawB2Version : undefined,
+        verifiedGcs: isValidGcsGeneration(rawGcsGen) ? rawGcsGen : undefined,
+      };
+    };
+    const checkInitial = async (): Promise<PolicyVerdict> => {
+      // Direct original requests need live verified storage versions when pinned
+      // reads are enabled, so bypass the version-free policy cache.
+      if (!policyCache || (readOriginToken && blobs.readPinned && media.key === hash)) {
+        return await checkLive();
+      }
+      try {
+        const res = await fetcher(policyCache.origin + "/internal/public-policy/" + hash, {
+          method: "GET",
+          headers: { "x-divine-policy-token": policyCache.token },
+          redirect: "error",
+          signal: AbortSignal.timeout(4000),
+        });
+        if ([401, 403, 404].includes(res.status)) {
+          await res.body?.cancel();
+          return { ok: false, response: deny(res.status) };
+        }
+        if (res.status === 200) {
+          const data = await res.json() as Record<string, unknown>;
+          if (
+            data && typeof data === "object" &&
+            data.sha256 === hash &&
+            typeof data.content_type === "string" && data.content_type.length > 0 &&
+            typeof data.size === "number" && Number.isSafeInteger(data.size) && data.size >= 0 &&
+            typeof data.public_cache === "boolean"
+          ) {
+            return {
+              ok: true,
+              fromLive: false,
+              type: data.content_type.split(";")[0].trim().toLowerCase(),
+              rawContentType: data.content_type,
+              size: data.size > 0 ? data.size : NaN,
+              rawContentLength: String(data.size),
+              isPublic: data.public_cache,
+            };
+          }
+        } else {
+          await res.body?.cancel().catch(() => {});
+        }
+      } catch {
+        // Fall back to the direct policy origin on cache outage or malformed payload.
+      }
+      return await checkLive();
     };
     let source: Response | undefined;
     try {
       const checkStartedAt = now();
-      const policy = await check();
-      if (!policy.ok) return policy;
-      const type = policy.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+      let policy = await checkInitial();
+      if (!policy.ok) return policy.response;
+      const type = policy.type;
       // A native JPEG uses the same object and digest for both extensions.
       const key = type === "image/jpeg" && url.pathname.endsWith(".jpg") ? hash : media.key;
-      const rawSize = policy.headers.get("x-content-length");
-      const size = rawSize && /^[1-9][0-9]*$/.test(rawSize) ? Number(rawSize) : NaN;
+      const size = policy.size;
       let missing720p = false;
       let generatedThumbnail = false;
       if (key !== hash) {
@@ -292,13 +404,25 @@ export function mediaOrigin(
         }
       }
       const fallback = key !== hash && !source;
+      // Native JPEG aliases and MP4-to-original fallbacks only learn they need
+      // the original after the initial check. Upgrade to a live authenticated
+      // HEAD so pinned-version streaming remains available for originals > 24 MiB.
+      if (!source && readOriginToken && blobs.readPinned && !policy.fromLive) {
+        const live = await checkLive();
+        if (!live.ok) return live.response;
+        if (
+          live.rawContentType !== policy.rawContentType ||
+          live.rawContentLength !== policy.rawContentLength
+        ) {
+          return deny(503);
+        }
+        policy = live;
+      }
       const canShare = !head && !url.search && url.pathname === url.pathname.toLowerCase() &&
         !req.headers.has("authorization") && !req.headers.has("cookie") &&
-        (!fallback || missing720p) && publicPolicy(policy);
-      const rawB2Version = policy.headers.get(VERIFIED_B2_VERSION_HEADER);
-      const verifiedB2 = isValidB2VersionId(rawB2Version) ? rawB2Version : undefined;
-      const rawGcsGen = policy.headers.get(VERIFIED_GCS_GENERATION_HEADER);
-      const verifiedGcs = isValidGcsGeneration(rawGcsGen) ? rawGcsGen : undefined;
+        (!fallback || missing720p) && policy.isPublic;
+      const verifiedB2 = policy.verifiedB2;
+      const verifiedGcs = policy.verifiedGcs;
       let pinnedUsed: { provider: "b2" | "gcs"; version: string } | undefined;
       if (!source && blobs.readPinned && (verifiedB2 || verifiedGcs)) {
         if (!Number.isSafeInteger(size) || size < 1) return deny(503);
@@ -358,7 +482,7 @@ export function mediaOrigin(
       // originals, elapsedMs covers policy check through storage response
       // headers (body streaming happens after returning source.body, accepting
       // the narrow pre-header race if a slow stream outlasts Round 2). Slow
-      // reads, clock anomalies, and thumbnail generation always recheck.
+      // reads, clock anomalies, and thumbnail generation always recheck live.
       const elapsedMs = now() - checkStartedAt;
       const needsRecheck = !head && (
         generatedThumbnail ||
@@ -366,27 +490,19 @@ export function mediaOrigin(
         elapsedMs < 0 ||
         elapsedMs >= recheckAfterMs
       );
-      let latest = policy;
+      let latest: PolicyVerdict = policy;
       if (needsRecheck) {
-        latest = await check();
-        const latestPinnedVersion = pinnedUsed
-          ? (pinnedUsed.provider === "b2"
-            ? (() => {
-              const v = latest.headers.get(VERIFIED_B2_VERSION_HEADER);
-              return isValidB2VersionId(v) ? v : undefined;
-            })()
-            : (() => {
-              const v = latest.headers.get(VERIFIED_GCS_GENERATION_HEADER);
-              return isValidGcsGeneration(v) ? v : undefined;
-            })())
+        latest = await checkLive();
+        const latestPinnedVersion = pinnedUsed && latest.ok
+          ? (pinnedUsed.provider === "b2" ? latest.verifiedB2 : latest.verifiedGcs)
           : undefined;
         if (
-          !latest.ok || latest.headers.get("content-type") !== policy.headers.get("content-type") ||
-          latest.headers.get("x-content-length") !== policy.headers.get("x-content-length") ||
+          !latest.ok || latest.rawContentType !== policy.rawContentType ||
+          latest.rawContentLength !== policy.rawContentLength ||
           (pinnedUsed && latestPinnedVersion !== pinnedUsed.version)
         ) {
           await source.body?.cancel();
-          return latest.ok ? deny(503) : latest;
+          return latest.ok ? deny(503) : latest.response;
         }
       }
       const headers = new Headers(common);
@@ -405,7 +521,7 @@ export function mediaOrigin(
       );
       if (fallback || key === hash) headers.set("x-content-length", String(size));
       if (fallback) headers.set("x-blossom-fallback", "original");
-      if (canShare && publicPolicy(latest)) {
+      if (canShare && latest.isPublic) {
         // The /720p.mp4 alias can switch to a real rendition once transcoding
         // finishes, which purges the parent hash. Share the derivative TTL and
         // browser lifetime so archive clips without a 720p rendition stay warm.

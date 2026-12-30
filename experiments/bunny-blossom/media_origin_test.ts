@@ -4,6 +4,7 @@ import {
   MAX_RECHECK_AFTER_MS,
   mediaOrigin,
   type MediaOriginOptions,
+  parsePolicyCacheConfig,
   parseRecheckAfterMs,
 } from "./media_origin.ts";
 const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -716,6 +717,226 @@ Deno.test("recheck window parser and constructor reject out-of-bounds values", (
   }
 });
 
+Deno.test("policy cache serves initial checks without hitting live policy origin on fast GET and HEAD", async () => {
+  const calls: Array<{ url: string; method: string; token: string | null }> = [];
+  const serve = mediaOrigin(
+    base,
+    {
+      read: () => Promise.resolve(new Response("abc", { headers: { "content-length": "3" } })),
+    },
+    (url, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        token: headers.get("x-divine-policy-token"),
+      });
+      eq(String(url), "https://policy.example/internal/public-policy/" + hash);
+      eq(init?.method, "GET");
+      eq(headers.get("x-divine-policy-token"), "cache-secret");
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            sha256: hash,
+            content_type: "video/mp4",
+            size: 3,
+            public_cache: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    },
+    undefined,
+    undefined,
+    {
+      policyCache: { origin: "https://policy.example", token: "cache-secret" },
+      now: () => 100,
+    },
+  );
+  const getResp = await serve(request("/720p.mp4"));
+  eq(getResp.status, 200);
+  eq(getResp.headers.get("cdn-cache-control"), "public, max-age=604800");
+  eq(getResp.headers.get("cdn-tag"), hash);
+  eq(await getResp.text(), "abc");
+  const headResp = await serve(request("/720p.mp4", { method: "HEAD" }));
+  eq(headResp.status, 200);
+  eq(headResp.headers.get("content-length"), "3");
+  eq(headResp.headers.get("cdn-cache-control"), "no-store");
+  eq(calls.length, 2);
+});
+
+Deno.test("policy cache respects public_cache=false and fails closed on denials without live fallback", async () => {
+  for (const status of [401, 403, 404]) {
+    let storageReads = 0;
+    let liveCalls = 0;
+    const serve = mediaOrigin(
+      base,
+      {
+        read: () => {
+          storageReads++;
+          return Promise.resolve(new Response("abc", { headers: { "content-length": "3" } }));
+        },
+      },
+      (url) => {
+        if (String(url).startsWith(base)) liveCalls++;
+        return Promise.resolve(new Response(null, { status }));
+      },
+      undefined,
+      undefined,
+      { policyCache: { origin: "https://policy.example", token: "cache-secret" } },
+    );
+    const resp = await serve(request("/720p.mp4"));
+    eq(resp.status, status);
+    eq(resp.headers.get("cdn-cache-control"), "no-store");
+    eq(storageReads, 0);
+    eq(liveCalls, 0);
+  }
+
+  const privateServe = mediaOrigin(
+    base,
+    { read: () => Promise.resolve(new Response("abc", { headers: { "content-length": "3" } })) },
+    () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            sha256: hash,
+            content_type: "application/octet-stream",
+            size: 3,
+            public_cache: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    undefined,
+    undefined,
+    { policyCache: { origin: "https://policy.example", token: "cache-secret" }, now: () => 100 },
+  );
+  const privResp = await privateServe(request());
+  eq(privResp.status, 200);
+  eq(privResp.headers.get("cache-control"), "private, no-store");
+  eq(privResp.headers.get("cdn-cache-control"), "no-store");
+  eq(privResp.headers.get("cdn-tag"), null);
+});
+
+Deno.test("policy cache falls back to live origin on outages or bad payloads, and slow reads always recheck live", async () => {
+  for (
+    const badResponse of [
+      () => Promise.resolve(new Response(null, { status: 503 })),
+      () => Promise.reject(new Error("timeout")),
+      () => Promise.resolve(new Response("not-json", { status: 200 })),
+      () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sha256: "0".repeat(64),
+              content_type: "video/mp4",
+              size: 3,
+              public_cache: true,
+            }),
+            { status: 200 },
+          ),
+        ),
+    ]
+  ) {
+    let liveCalls = 0;
+    const serve = mediaOrigin(
+      base,
+      { read: () => Promise.resolve(new Response("abc", { headers: { "content-length": "3" } })) },
+      (url, init) => {
+        if (String(url).startsWith("https://policy.example")) return badResponse();
+        liveCalls++;
+        eq(init?.method, "HEAD");
+        return Promise.resolve(
+          new Response(null, {
+            status: 200,
+            headers: {
+              "x-sha256": hash,
+              "content-type": "video/mp4",
+              "x-content-length": "3",
+              "cache-control": "public, max-age=86400",
+            },
+          }),
+        );
+      },
+      undefined,
+      undefined,
+      { policyCache: { origin: "https://policy.example", token: "cache-secret" }, now: () => 100 },
+    );
+    const resp = await serve(request("/720p.mp4"));
+    eq(resp.status, 200);
+    eq(liveCalls, 1);
+    eq(await resp.text(), "abc");
+  }
+
+  // Slow read: initial check uses policy cache, recheck MUST bypass cache and hit live policy origin.
+  let clock = 0;
+  const seenUrls: string[] = [];
+  const slowServe = mediaOrigin(
+    base,
+    {
+      read: () => {
+        clock += DEFAULT_RECHECK_AFTER_MS;
+        return Promise.resolve(new Response("abc", { headers: { "content-length": "3" } }));
+      },
+    },
+    (url) => {
+      seenUrls.push(String(url));
+      if (String(url).startsWith("https://policy.example")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sha256: hash,
+              content_type: "video/mp4",
+              size: 3,
+              public_cache: true,
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      // Revoked at live origin before bytes are released.
+      return Promise.resolve(new Response(null, { status: 404 }));
+    },
+    undefined,
+    undefined,
+    { policyCache: { origin: "https://policy.example", token: "cache-secret" }, now: () => clock },
+  );
+  const revoked = await slowServe(request("/720p.mp4"));
+  eq(revoked.status, 404);
+  eq(
+    seenUrls.join(),
+    [
+      "https://policy.example/internal/public-policy/" + hash,
+      base + "/" + hash,
+    ].join(),
+  );
+});
+
+Deno.test("policy cache config parser requires paired valid HTTPS origin and token", () => {
+  eq(parsePolicyCacheConfig(undefined, undefined), undefined);
+  eq(parsePolicyCacheConfig("", "  "), undefined);
+  const valid = parsePolicyCacheConfig("https://policy.example/", "tok-123");
+  eq(valid?.origin, "https://policy.example");
+  eq(valid?.token, "tok-123");
+  for (
+    const [origin, token] of [
+      ["https://policy.example", undefined],
+      [undefined, "tok-123"],
+      ["http://policy.example", "tok-123"],
+      ["https://policy.example/prefix", "tok-123"],
+      ["https://policy.example", "bad token"],
+    ] as const
+  ) {
+    let threw = false;
+    try {
+      parsePolicyCacheConfig(origin, token);
+    } catch {
+      threw = true;
+    }
+    eq(threw, true);
+  }
+});
+
 Deno.test("verified storage versions stream partial original ranges directly without full download or 24 MiB cap", async () => {
   const bigSize = 40 * 1024 * 1024;
   let fullReads = 0;
@@ -940,4 +1161,119 @@ Deno.test("pinned read fails closed on version drift or integrity 502 and falls 
     );
     eq((await weirdLen(request("", { headers: { range: "bytes=0-0" } }))).status, 503);
   }
+});
+
+Deno.test("policy cache preserves pinned streaming for >24 MiB originals and fallbacks", async () => {
+  const largeSize = 30 * 1024 * 1024;
+  const seenUrls: string[] = [];
+  let pinnedCalls = 0;
+  const serve = mediaOrigin(
+    base,
+    {
+      read: (key) => {
+        if (key === hash + "/hls/stream_720p.mp4") {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        if (key === hash + ".jpg") {
+          return Promise.resolve(new Response("img", { headers: { "content-length": "3" } }));
+        }
+        throw Error("unexpected unpinned original read: " + key);
+      },
+      readPinned: (_h, req, opts) => {
+        pinnedCalls++;
+        eq(opts.expectedSize, largeSize);
+        eq(opts.b2Version, "4_zLarge");
+        if (req.method === "HEAD") {
+          return Promise.resolve({
+            provider: "b2",
+            version: "4_zLarge",
+            response: new Response(null, {
+              status: 200,
+              headers: { "content-length": String(largeSize) },
+            }),
+          });
+        }
+        return Promise.resolve({
+          provider: "b2",
+          version: "4_zLarge",
+          response: new Response("slice", {
+            status: 206,
+            headers: {
+              "content-length": "5",
+              "content-range": `bytes 0-4/${largeSize}`,
+            },
+          }),
+        });
+      },
+    },
+    (url, init) => {
+      seenUrls.push(String(url));
+      if (String(url).startsWith("https://policy.example")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sha256: hash,
+              content_type: "video/mp4",
+              size: largeSize,
+              public_cache: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      const headers = new Headers(init?.headers);
+      eq(init?.method, "HEAD");
+      eq(headers.get("x-blossom-read-origin-token"), "origin-secret");
+      return Promise.resolve(
+        new Response(null, {
+          status: 200,
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": String(largeSize),
+            "cache-control": "public, max-age=86400",
+            "x-blossom-verified-b2-version": "4_zLarge",
+          },
+        }),
+      );
+    },
+    undefined,
+    "origin-secret",
+    {
+      policyCache: { origin: "https://policy.example", token: "cache-secret" },
+      now: () => 100,
+    },
+  );
+
+  // 1. Direct >24 MiB original GET and HEAD bypass policy cache and stream via readPinned.
+  const origGet = await serve(request("", { headers: { range: "bytes=0-4" } }));
+  eq(origGet.status, 206);
+  eq(await origGet.text(), "slice");
+  const origHead = await serve(request("", { method: "HEAD" }));
+  eq(origHead.status, 200);
+  eq(origHead.headers.get("content-length"), String(largeSize));
+  eq(pinnedCalls, 2);
+  eq(seenUrls.every((u) => u === base + "/" + hash), true);
+
+  // 2. Missing /720p.mp4 falling back to >24 MiB original upgrades to live HEAD + readPinned.
+  seenUrls.length = 0;
+  const fbGet = await serve(request("/720p.mp4", { headers: { range: "bytes=0-4" } }));
+  eq(fbGet.status, 206);
+  eq(await fbGet.text(), "slice");
+  eq(fbGet.headers.get("x-blossom-fallback"), "original");
+  eq(pinnedCalls, 3);
+  eq(
+    seenUrls.join(),
+    [
+      "https://policy.example/internal/public-policy/" + hash,
+      base + "/" + hash,
+    ].join(),
+  );
+
+  // 3. Stored derivative (.jpg) stays on the policy cache with zero live origin calls.
+  seenUrls.length = 0;
+  const thumb = await serve(request(".jpg"));
+  eq(thumb.status, 200);
+  eq(await thumb.text(), "img");
+  eq(seenUrls.join(), "https://policy.example/internal/public-policy/" + hash);
 });

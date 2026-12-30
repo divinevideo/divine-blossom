@@ -1,371 +1,376 @@
 {
   "source": "src/main.rs:route_request",
-  "source_sha256": "2a602dde70032452b738655239dac2d5da8ac2a62321977c4fc7c59c5e2d8657",
+  "source_sha256": "6a413c57b711b3540adfbf412e8f7d6ffcf1bc9177e4254a2c3076510c6ea3bb",
   "pre_match_dispatches": [
     {
-      "source_line": 280,
+      "source_line": 283,
       "matcher": "match b2_cdn::route(&req) {",
       "parity": "not established"
     },
     {
-      "source_line": 287,
+      "source_line": 290,
       "matcher": "match canary::route(&req) {",
       "parity": "not established"
     },
     {
-      "source_line": 296,
+      "source_line": 299,
       "matcher": "if let Some(parent) = path.strip_prefix(\"/api/bunny-playback/\") {",
       "parity": "not established"
     }
   ],
   "routes": [
     {
-      "source_line": 301,
+      "source_line": 304,
       "matcher": "(Method::GET, \"/\")",
       "parity": "not established"
     },
     {
-      "source_line": 304,
+      "source_line": 307,
       "matcher": "(Method::GET, \"/version\")",
       "parity": "not established"
     },
     {
-      "source_line": 309,
+      "source_line": 312,
       "matcher": "(Method::GET, p) if p.ends_with(\".hls\")",
       "parity": "not established"
     },
     {
-      "source_line": 310,
+      "source_line": 313,
       "matcher": "(Method::HEAD, p) if p.ends_with(\".hls\")",
       "parity": "not established"
     },
     {
-      "source_line": 313,
+      "source_line": 316,
       "matcher": "(Method::GET, p) if p.contains(\"/hls/\")",
       "parity": "not established"
     },
     {
-      "source_line": 314,
+      "source_line": 317,
       "matcher": "(Method::HEAD, p) if p.contains(\"/hls/\")",
       "parity": "not established"
     },
     {
-      "source_line": 317,
+      "source_line": 320,
       "matcher": "(Method::GET, p) if is_vtt_file_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 318,
+      "source_line": 321,
       "matcher": "(Method::HEAD, p) if is_vtt_file_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 321,
+      "source_line": 324,
       "matcher": "(Method::GET, p) if is_transcript_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 322,
+      "source_line": 325,
       "matcher": "(Method::HEAD, p) if is_transcript_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 325,
+      "source_line": 328,
       "matcher": "(Method::GET, p) if is_sound_analysis_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 326,
+      "source_line": 329,
       "matcher": "(Method::HEAD, p) if is_sound_analysis_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 329,
+      "source_line": 332,
       "matcher": "(Method::POST, \"/v1/subtitles/jobs\")",
       "parity": "not established"
     },
     {
-      "source_line": 330,
+      "source_line": 333,
       "matcher": "(Method::GET, p) if p.starts_with(\"/v1/subtitles/jobs/\")",
       "parity": "not established"
     },
     {
-      "source_line": 333,
+      "source_line": 336,
       "matcher": "(Method::GET, p) if p.starts_with(\"/v1/subtitles/by-hash/\")",
       "parity": "not established"
     },
     {
-      "source_line": 338,
+      "source_line": 341,
       "matcher": "(Method::GET, p) if p.ends_with(\"/provenance\")",
       "parity": "not established"
     },
     {
-      "source_line": 341,
+      "source_line": 344,
       "matcher": "(Method::GET, p) if is_audio_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 342,
+      "source_line": 345,
       "matcher": "(Method::HEAD, p) if is_audio_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 345,
+      "source_line": 348,
       "matcher": "(Method::GET, p) if is_quality_variant_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 346,
+      "source_line": 349,
       "matcher": "(Method::HEAD, p) if is_quality_variant_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 349,
+      "source_line": 352,
       "matcher": "(Method::GET, p) if is_hash_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 350,
+      "source_line": 353,
       "matcher": "(Method::HEAD, p) if is_hash_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 355,
+      "source_line": 358,
       "matcher": "(Method::PUT, \"/upload\")",
       "parity": "not established"
     },
     {
-      "source_line": 358,
+      "source_line": 361,
       "matcher": "(Method::HEAD | Method::GET, \"/upload\")",
       "parity": "not established"
     },
     {
-      "source_line": 361,
+      "source_line": 364,
       "matcher": "(Method::POST, \"/transcribe\")",
       "parity": "not established"
     },
     {
-      "source_line": 363,
+      "source_line": 366,
       "matcher": "(Method::POST, \"/upload/init\")",
       "parity": "not established"
     },
     {
-      "source_line": 366,
+      "source_line": 369,
       "matcher": "(Method::POST, p) if p.starts_with(\"/upload/\") && p.ends_with(\"/complete\")",
       "parity": "not established"
     },
     {
-      "source_line": 373,
+      "source_line": 376,
       "matcher": "(Method::DELETE, p) if is_hash_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 376,
+      "source_line": 379,
       "matcher": "(Method::PUT, p) if p.ends_with(\"/visibility\")",
       "parity": "not established"
     },
     {
-      "source_line": 379,
+      "source_line": 382,
       "matcher": "(Method::DELETE, \"/vanish\")",
       "parity": "not established"
     },
     {
-      "source_line": 382,
+      "source_line": 385,
       "matcher": "(Method::GET, p) if p.starts_with(\"/list/\")",
       "parity": "not established"
     },
     {
-      "source_line": 385,
+      "source_line": 388,
       "matcher": "(Method::PUT, \"/report\")",
       "parity": "not established"
     },
     {
-      "source_line": 388,
+      "source_line": 391,
       "matcher": "(Method::PUT, \"/mirror\")",
       "parity": "not established"
     },
     {
-      "source_line": 390,
+      "source_line": 393,
       "matcher": "(Method::GET, p) if p.starts_with(\"/internal/media-policy/\")",
       "parity": "not established"
     },
     {
-      "source_line": 398,
+      "source_line": 401,
       "matcher": "(Method::GET, p) if p.starts_with(\"/internal/media-status/\")",
       "parity": "not established"
     },
     {
-      "source_line": 407,
-      "matcher": "(Method::POST, \"/admin/moderate\")",
-      "parity": "not established"
-    },
-    {
-      "source_line": 410,
-      "matcher": "(Method::POST, \"/admin/transcode-status\")",
-      "parity": "not established"
-    },
-    {
-      "source_line": 411,
-      "matcher": "(Method::POST, \"/admin/transcript-status\")",
-      "parity": "not established"
-    },
-    {
-      "source_line": 414,
-      "matcher": "(Method::POST, \"/admin/auth/google\")",
-      "parity": "not established"
-    },
-    {
-      "source_line": 415,
-      "matcher": "(Method::GET, \"/admin/auth/github\")",
-      "parity": "not established"
-    },
-    {
-      "source_line": 416,
-      "matcher": "(Method::GET, p) if p.starts_with(\"/admin/auth/github/callback\")",
+      "source_line": 409,
+      "matcher": "(Method::GET, p) if p.starts_with(\"/internal/public-policy/\")",
       "parity": "not established"
     },
     {
       "source_line": 419,
-      "matcher": "(Method::POST, \"/admin/logout\")",
+      "matcher": "(Method::POST, \"/admin/moderate\")",
       "parity": "not established"
     },
     {
-      "source_line": 421,
-      "matcher": "(_, p) if p.starts_with(\"/internal/archive/v1/\")",
+      "source_line": 422,
+      "matcher": "(Method::POST, \"/admin/transcode-status\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 423,
+      "matcher": "(Method::POST, \"/admin/transcript-status\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 426,
+      "matcher": "(Method::POST, \"/admin/auth/google\")",
       "parity": "not established"
     },
     {
       "source_line": 427,
-      "matcher": "(Method::GET, \"/admin\")",
+      "matcher": "(Method::GET, \"/admin/auth/github\")",
       "parity": "not established"
     },
     {
       "source_line": 428,
+      "matcher": "(Method::GET, p) if p.starts_with(\"/admin/auth/github/callback\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 431,
+      "matcher": "(Method::POST, \"/admin/logout\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 433,
+      "matcher": "(_, p) if p.starts_with(\"/internal/archive/v1/\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 439,
+      "matcher": "(Method::GET, \"/admin\")",
+      "parity": "not established"
+    },
+    {
+      "source_line": 440,
       "matcher": "(_, p) if p.starts_with(\"/admin/api/b2-parent-gate/\")",
       "parity": "not established"
     },
     {
-      "source_line": 435,
+      "source_line": 447,
       "matcher": "(Method::GET, \"/admin/api/stats\")",
       "parity": "not established"
     },
     {
-      "source_line": 436,
+      "source_line": 448,
       "matcher": "(Method::GET, \"/admin/api/recent\")",
       "parity": "not established"
     },
     {
-      "source_line": 437,
+      "source_line": 449,
       "matcher": "(Method::GET, \"/admin/api/users\")",
       "parity": "not established"
     },
     {
-      "source_line": 438,
+      "source_line": 450,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/user/\")",
       "parity": "not established"
     },
     {
-      "source_line": 442,
+      "source_line": 454,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/blob/\") && p.ends_with(\"/content\")",
       "parity": "not established"
     },
     {
-      "source_line": 451,
+      "source_line": 463,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/blob/\") && is_admin_quality_variant_path(p)",
       "parity": "not established"
     },
     {
-      "source_line": 457,
+      "source_line": 469,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/blob/\") && p.contains(\"/hls/\")",
       "parity": "not established"
     },
     {
-      "source_line": 460,
+      "source_line": 472,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/blob/\")",
       "parity": "not established"
     },
     {
-      "source_line": 464,
+      "source_line": 476,
       "matcher": "(Method::POST, \"/admin/api/moderate\")",
       "parity": "not established"
     },
     {
-      "source_line": 465,
+      "source_line": 477,
       "matcher": "(Method::POST, \"/admin/api/repair-mp4-type\")",
       "parity": "not established"
     },
     {
-      "source_line": 466,
+      "source_line": 478,
       "matcher": "(_, \"/admin/api/b2-cdn-purge/drain\")",
       "parity": "not established"
     },
     {
-      "source_line": 469,
+      "source_line": 481,
       "matcher": "(_, \"/admin/api/bunny-pilot/publish\" | \"/admin/api/bunny-pilot/finalize\" | blossom_core::bunny_worker::PERMIT_PATH)",
       "parity": "not established"
     },
     {
-      "source_line": 472,
+      "source_line": 484,
       "matcher": "(Method::POST, \"/admin/api/quarantine\")",
       "parity": "not established"
     },
     {
-      "source_line": 473,
+      "source_line": 485,
       "matcher": "(Method::GET, p) if p.starts_with(\"/admin/api/quarantine/\")",
       "parity": "not established"
     },
     {
-      "source_line": 479,
+      "source_line": 491,
       "matcher": "(Method::POST, \"/admin/api/bulk-approve\")",
       "parity": "not established"
     },
     {
-      "source_line": 480,
+      "source_line": 492,
       "matcher": "(Method::POST, \"/admin/api/scan-flagged\")",
       "parity": "not established"
     },
     {
-      "source_line": 481,
+      "source_line": 493,
       "matcher": "(Method::POST, \"/admin/api/delete\")",
       "parity": "not established"
     },
     {
-      "source_line": 482,
+      "source_line": 494,
       "matcher": "(Method::POST, \"/admin/api/restore\")",
       "parity": "not established"
     },
     {
-      "source_line": 483,
+      "source_line": 495,
       "matcher": "(Method::POST, \"/admin/api/vanish\")",
       "parity": "not established"
     },
     {
-      "source_line": 484,
+      "source_line": 496,
       "matcher": "(Method::POST, \"/admin/api/backfill\")",
       "parity": "not established"
     },
     {
-      "source_line": 485,
+      "source_line": 497,
       "matcher": "(Method::POST, \"/admin/api/backfill-vtt\")",
       "parity": "not established"
     },
     {
-      "source_line": 486,
+      "source_line": 498,
       "matcher": "(Method::POST, \"/admin/api/subtitles/jobs\")",
       "parity": "not established"
     },
     {
-      "source_line": 487,
+      "source_line": 499,
       "matcher": "(Method::POST, \"/admin/api/reset-stuck-transcodes\")",
       "parity": "not established"
     },
     {
-      "source_line": 492,
+      "source_line": 504,
       "matcher": "(Method::OPTIONS, \"/upload\")",
       "parity": "not established"
     },
     {
-      "source_line": 495,
+      "source_line": 507,
       "matcher": "(Method::OPTIONS, _)",
       "parity": "not established"
     }

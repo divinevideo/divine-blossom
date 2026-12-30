@@ -525,12 +525,35 @@ derivatives (stored posters, renditions, and HLS assets) and pinned-version orig
 covers policy check through storage response headers only; body transfer streams afterward
 (preserving the existing post-header streaming window and accepting the narrow pre-header race if a
 slow stream outlasts Round 2 and Bunny commits an in-flight fill after purge). Slow GET reads
-(`>=
-BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations still run a second live
+(`>= BLOSSOM_RECHECK_AFTER_MS`) and all on-demand thumbnail generations still run a second live
 policy check before releasing bytes or admitting responses to shared cache. Set
 `BLOSSOM_RECHECK_AFTER_MS=0` to force a post-storage recheck on every GET; because `bunny_read.ts`
 reads the binding once at module load, warm script instances keep the previous value until they
 restart or are republished.
+
+### Edge-cached visibility policy (optional)
+
+To avoid repeated cross-network policy lookups across variants and 5 MiB slices of the same hash,
+front the writer's `GET /internal/public-policy/<sha256>` endpoint with a dedicated internal Bunny
+Pull Zone (`CacheErrorResponses = false`, `EnableCacheSlice = false`) and bind both
+`BLOSSOM_POLICY_CACHE_ORIGIN` (direct HTTPS origin of that Pull Zone) and
+`BLOSSOM_POLICY_READ_TOKEN` (matching Fastly secret `bunny_policy_read_token`) on `bunny_read.ts`.
+Configure the policy Pull Zone hostname in Fastly's `bunny_policy_cache_zone` config key **before**
+enabling `BLOSSOM_POLICY_CACHE_ORIGIN` so every moderation, quarantine, owner-visibility, delete,
+and vanish revocation purges the policy Pull Zone strictly before media delivery zones in both
+rounds of the durable purge drain. Fastly must also have `metadata_kv_store_id` and
+`kv_origin_read_token` configured so `/internal/public-policy/<sha256>` reads authoritative origin
+KV rather than stale POP replicas.
+
+When enabled, initial policy lookups query `GET <POLICY_CACHE_ORIGIN>/internal/public-policy/<hash>`
+using `X-Divine-Policy-Token`. Denials (`401`/`403`/`404`) fail closed immediately and are never
+cached (`CDN-Cache-Control: no-store`); cache outages (`5xx`, timeout, or malformed JSON) fall back
+to direct `HEAD <POLICY_ORIGIN>/<hash>`. When `BLOSSOM_READ_ORIGIN_TOKEN` is also configured for
+pinned-version original streaming, original reads (including MP4-to-original fallbacks) query direct
+`POLICY_ORIGIN` so verified storage versions remain available, while stored derivatives continue to
+use the policy cache. Any post-storage recheck (slow fills or on-demand thumbnail generation) always
+queries direct `POLICY_ORIGIN` rather than the policy cache. Unset `BLOSSOM_POLICY_CACHE_ORIGIN` and
+`BLOSSOM_POLICY_READ_TOKEN` to roll back immediately to direct `POLICY_ORIGIN` checks.
 
 If storage returns 404 for the progressive `/720p.mp4` alias, the verified public MP4 original may
 be cached at that alias for seven days (`DERIVATIVE_SECONDS`, five-minute browser TTL), matching

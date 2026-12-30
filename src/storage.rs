@@ -2699,19 +2699,32 @@ fn bunny_pilot_purge_key() -> Result<String> {
 }
 
 fn send_bunny_purge_rounds(requests: &[Request], error_message: &'static str) -> Result<()> {
+    send_ordered_bunny_purge_rounds(&[], requests, error_message)
+}
+
+fn send_ordered_bunny_purge_rounds(
+    first_requests: &[Request],
+    second_requests: &[Request],
+    error_message: &'static str,
+) -> Result<()> {
     let mut failed = false;
     for round in 0..2 {
-        let mut pending = Vec::new();
-        for template in requests {
-            match template.clone_without_body().send_async(BUNNY_API_BACKEND) {
-                Ok(handle) => pending.push(handle),
-                Err(_) => failed = true,
+        for batch in [first_requests, second_requests] {
+            if batch.is_empty() {
+                continue;
             }
-        }
-        while !pending.is_empty() {
-            let (response, remaining) = fastly::http::request::select(pending);
-            pending = remaining;
-            failed |= !matches!(response, Ok(response) if response.get_status().is_success());
+            let mut pending = Vec::new();
+            for template in batch {
+                match template.clone_without_body().send_async(BUNNY_API_BACKEND) {
+                    Ok(handle) => pending.push(handle),
+                    Err(_) => failed = true,
+                }
+            }
+            while !pending.is_empty() {
+                let (response, remaining) = fastly::http::request::select(pending);
+                pending = remaining;
+                failed |= !matches!(response, Ok(response) if response.get_status().is_success());
+            }
         }
         if round == 0 {
             wait_b2_cdn_purge_interval()?;
@@ -3027,6 +3040,26 @@ pub(crate) fn bunny_delivery_config_present() -> Result<bool> {
     Ok(optional_config("bunny_delivery_zones")?.is_some())
 }
 
+pub(crate) fn bunny_policy_cache_config_present() -> Result<bool> {
+    Ok(optional_config("bunny_policy_cache_zone")?.is_some())
+}
+
+fn parse_bunny_policy_cache_zone(raw: &str) -> Result<String> {
+    let mut zones = parse_bunny_delivery_zone_list(raw, 1).map_err(|_| {
+        BlossomError::StorageError(
+            "bunny_policy_cache_zone must contain exactly 1 valid hostname".into(),
+        )
+    })?;
+    Ok(zones.remove(0))
+}
+
+pub(crate) fn bunny_policy_cache_zone() -> Result<Option<String>> {
+    match optional_config("bunny_policy_cache_zone")? {
+        Some(raw) => parse_bunny_policy_cache_zone(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn bunny_delivery_configured() -> Result<bool> {
     use fastly::kv_store::KVStoreError;
     if bunny_delivery_config_present()? {
@@ -3077,18 +3110,37 @@ fn bunny_delivery_purge_key() -> Result<String> {
     ))
 }
 
-fn invalidate_bunny_delivery(hashes: &[String], zones: &[String]) -> Result<()> {
+fn invalidate_bunny_delivery(
+    hashes: &[String],
+    zones: &[String],
+    policy_zone: Option<&str>,
+) -> Result<()> {
     if hashes.is_empty() {
         return Ok(());
     }
     validate_b2_cdn_purge_batch(hashes)?;
-    if zones.is_empty() {
+    if zones.is_empty() && policy_zone.is_none() {
         return Err(BlossomError::StorageError(
             "bunny_delivery_zones not configured".into(),
         ));
     }
     let key = bunny_delivery_purge_key()?;
-    let requests = hashes
+    let policy_requests = policy_zone
+        .map(|zone| {
+            hashes
+                .iter()
+                .map(|hash| {
+                    build_bunny_policy_cache_purge_request(
+                        zone,
+                        &hash.to_ascii_lowercase(),
+                        &key,
+                        "bunny-policy-cache",
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let delivery_requests = hashes
         .iter()
         .flat_map(|hash| {
             let hash = hash.to_ascii_lowercase();
@@ -3098,7 +3150,11 @@ fn invalidate_bunny_delivery(hashes: &[String], zones: &[String]) -> Result<()> 
                 .map(move |zone| build_bunny_purge_request(zone, &hash, key, "bunny-delivery"))
         })
         .collect::<Vec<_>>();
-    send_bunny_purge_rounds(&requests, "Bunny delivery eviction incomplete; retry required")
+    send_ordered_bunny_purge_rounds(
+        &policy_requests,
+        &delivery_requests,
+        "Bunny delivery eviction incomplete; retry required",
+    )
 }
 
 fn bunny_delivery_purge_targets() -> Result<Vec<String>> {
@@ -3138,6 +3194,22 @@ fn bunny_delivery_purge_targets() -> Result<Vec<String>> {
 
 fn build_bunny_purge_request(zone: &str, hash: &str, api_key: &str, stage: &str) -> Request {
     let purge_url = format!("https%3A%2F%2F{zone}%2F{hash}%2A");
+    let mut request = Request::post(format!(
+        "https://api.bunny.net/purge?url={purge_url}&async=false"
+    ));
+    request.set_header("Host", "api.bunny.net");
+    request.set_header("AccessKey", api_key);
+    request.set_header("X-Divine-Vanish-Stage", stage);
+    request
+}
+
+fn build_bunny_policy_cache_purge_request(
+    zone: &str,
+    hash: &str,
+    api_key: &str,
+    stage: &str,
+) -> Request {
+    let purge_url = format!("https%3A%2F%2F{zone}%2Finternal%2Fpublic-policy%2F{hash}");
     let mut request = Request::post(format!(
         "https://api.bunny.net/purge?url={purge_url}&async=false"
     ));
@@ -3437,10 +3509,13 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
     let fastly = crate::b2_cdn_purge::fastly_configured();
     let bunny = bunny_pilot_configured();
     let delivery = bunny_delivery_configured();
+    let policy = bunny_policy_cache_zone();
     let bunny_configured = matches!(&bunny, Ok(true));
     let delivery_configured = matches!(&delivery, Ok(true));
+    let policy_configured = !matches!(&policy, Ok(None));
+    let outer_bunny_configured = delivery_configured || policy_configured;
     let targets = fastly.and_then(|include_b2| {
-        if include_b2 || bunny_configured || delivery_configured {
+        if include_b2 || bunny_configured || outer_bunny_configured {
             Ok(include_b2)
         } else {
             Err(BlossomError::StorageError(
@@ -3467,14 +3542,21 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
                 }
             }
         }
-        if !bunny_retry_priority.is_empty() && delivery_configured {
-            // Priority hint only: purge Bunny delivery so a Fastly outage or
-            // missing pilot bundle never starves outer Bunny eviction under a
-            // 1-slot secret budget. Always advance or clear the hint (even if
-            // target resolution fails) and return Err so Fastly/pilot eviction
-            // still runs before any intent clears.
-            let delivery_attempt = bunny_delivery_purge_targets()
-                .and_then(|zones| invalidate_bunny_delivery(hashes, &zones));
+        if !bunny_retry_priority.is_empty() && outer_bunny_configured {
+            // Priority hint only: purge Bunny policy and delivery zones so a Fastly
+            // outage or missing pilot bundle never starves outer Bunny eviction under
+            // a 1-slot secret budget. Always advance or clear the hint (even if target
+            // resolution fails) and return Err so Fastly/pilot eviction still runs
+            // before any intent clears.
+            let delivery_attempt = (|| {
+                let zones = if delivery_configured {
+                    bunny_delivery_purge_targets()?
+                } else {
+                    Vec::new()
+                };
+                let policy_zone = bunny_policy_cache_zone()?;
+                invalidate_bunny_delivery(hashes, &zones, policy_zone.as_deref())
+            })();
             if bunny_configured {
                 stage_canonical_priority(hashes, CanonicalCredential::Packed)?;
             } else {
@@ -3494,14 +3576,14 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
                 // This dedicated retry reserves its secret budget for Fastly.
                 // Even a missing key or sustained 5xx must give the independent
                 // Bunny delivery and pilot purges the next bounded execution.
-                if delivery_configured {
+                if outer_bunny_configured {
                     stage_canonical_priority(hashes, CanonicalCredential::BunnyRetry)?;
                 } else if bunny_configured {
                     stage_canonical_priority(hashes, CanonicalCredential::Packed)?;
                 }
                 return Err(error);
             }
-            if delivery_configured {
+            if outer_bunny_configured {
                 stage_canonical_priority(hashes, CanonicalCredential::BunnyRetry)?;
             } else {
                 clear_canonical_priority(&store, &standalone_priority)?;
@@ -3531,14 +3613,14 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
     // `kv_origin_read_token` read is already accounted for in the 5-secret budget.
     let delivery_zones = delivery.and_then(|configured| {
         if configured {
-            bunny_delivery_purge_targets().map(Some)
+            bunny_delivery_purge_targets()
         } else {
-            Ok(None)
+            Ok(Vec::new())
         }
     });
     let pilot_needs_bundle =
         bunny_configured && !matches!(&enrolled, Ok(parents) if parents.is_empty());
-    let delivery_needs_bundle = delivery_configured
+    let delivery_needs_bundle = outer_bunny_configured
         && !crate::request_bindings::has_secret_budget(&["fastly_api_token", "bunny_api_key"]);
     let needs_bundle = pilot_needs_bundle || delivery_needs_bundle;
     let fastly_result = targets.and_then(|include_b2| {
@@ -3546,14 +3628,15 @@ pub(crate) fn invalidate_b2_cdn(hashes: &[String]) -> Result<()> {
             canonical_purge_token(hashes, needs_bundle, !packed_priority.is_empty())?;
         invalidate_fastly_cdn(hashes, include_b2, &token, retry)
     });
-    let delivery_target_count = delivery_zones
-        .as_ref()
-        .ok()
-        .and_then(|zones| zones.as_ref().map(Vec::len))
-        .unwrap_or(0);
-    let delivery_result = delivery_zones.and_then(|zones| match zones {
-        Some(zones) => invalidate_bunny_delivery(hashes, &zones),
-        None => Ok(()),
+    let delivery_target_count = delivery_zones.as_ref().map(Vec::len).unwrap_or(0)
+        + usize::from(matches!(&policy, Ok(Some(_))));
+    let delivery_result = delivery_zones.and_then(|zones| {
+        let policy_zone = policy?;
+        if zones.is_empty() && policy_zone.is_none() {
+            Ok(())
+        } else {
+            invalidate_bunny_delivery(hashes, &zones, policy_zone.as_deref())
+        }
     });
     let pilot_result = enrolled.and_then(|parents| {
         invalidate_bunny_pilot(&parents, delivery_target_count)
@@ -3827,8 +3910,14 @@ pub(crate) fn purge_blob_delivery_headers(hash: &str) -> Result<()> {
         invalidate_fastly_cdn(&hashes, include_b2_hosts, token.trim(), None)
     })();
     let bunny_delivery = (|| {
-        if bunny_delivery_configured()? {
-            invalidate_bunny_delivery(&hashes, &bunny_delivery_purge_targets()?)?;
+        let zones = if bunny_delivery_configured()? {
+            bunny_delivery_purge_targets()?
+        } else {
+            Vec::new()
+        };
+        let policy_zone = bunny_policy_cache_zone()?;
+        if !zones.is_empty() || policy_zone.is_some() {
+            invalidate_bunny_delivery(&hashes, &zones, policy_zone.as_deref())?;
         }
         Ok(())
     })();
@@ -8035,6 +8124,45 @@ mod tests {
             serde_json::from_str(&delete.take_body().into_string()).expect("delete JSON");
         assert_eq!(delete_body["fileName"], version.file_name);
         assert_eq!(delete_body["fileId"], "version-id");
+    }
+
+    #[test]
+    fn bunny_policy_cache_zone_parser_and_purge_request_contract() {
+        assert_eq!(
+            super::parse_bunny_policy_cache_zone(" Policy-Cache.B-Cdn.Net ").unwrap(),
+            "policy-cache.b-cdn.net".to_string()
+        );
+        for bad in [
+            "",
+            "   ",
+            "a.b-cdn.net,b.b-cdn.net",
+            "localhost",
+            "https://policy-cache.b-cdn.net",
+            "policy-cache.b-cdn.net/path",
+        ] {
+            assert!(
+                super::parse_bunny_policy_cache_zone(bad).is_err(),
+                "expected invalid bunny_policy_cache_zone to fail: {bad:?}"
+            );
+        }
+        let hash = "a".repeat(64);
+        let req = super::build_bunny_policy_cache_purge_request(
+            "policy-cache.b-cdn.net",
+            &hash,
+            "secret-key",
+            "bunny-policy-cache",
+        );
+        assert_eq!(
+            req.get_url().as_str(),
+            format!(
+                "https://api.bunny.net/purge?url=https%3A%2F%2Fpolicy-cache.b-cdn.net%2Finternal%2Fpublic-policy%2F{hash}&async=false"
+            )
+        );
+        assert_eq!(req.get_header_str("AccessKey"), Some("secret-key"));
+        assert_eq!(
+            req.get_header_str("X-Divine-Vanish-Stage"),
+            Some("bunny-policy-cache")
+        );
     }
 
     #[test]

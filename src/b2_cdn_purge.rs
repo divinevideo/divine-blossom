@@ -185,6 +185,7 @@ pub(crate) fn configured() -> bool {
     // unavailable configuration and retains the intent instead of acknowledging.
     fastly_configured().unwrap_or(true)
         || crate::storage::bunny_delivery_config_present().unwrap_or(true)
+        || crate::storage::bunny_policy_cache_config_present().unwrap_or(true)
         || crate::storage::bunny_pilot_config_present().unwrap_or(true)
         || crate::storage::bunny_delivery_configured().unwrap_or(true)
         || crate::storage::bunny_pilot_configured().unwrap_or(true)
@@ -1044,6 +1045,7 @@ pub(crate) fn handle_drain(
     }
     let mut limit = parse_drain_limit(req.get_query_parameter("max"))?;
     if crate::storage::bunny_delivery_config_present().unwrap_or(true)
+        || crate::storage::bunny_policy_cache_config_present().unwrap_or(true)
         || crate::storage::bunny_pilot_config_present().unwrap_or(true)
         || crate::storage::bunny_delivery_configured().unwrap_or(true)
         || crate::storage::bunny_pilot_configured().unwrap_or(true)
