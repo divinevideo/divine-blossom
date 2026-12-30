@@ -13,11 +13,15 @@ import {
   type GlobalStats,
   HOLD_CAPACITY_EXCEEDED,
   HOLD_VERSION_CONFLICT,
+  isValidB2VersionId,
+  isValidGcsGeneration,
   type ListOptions,
   type ListPage,
   MAX_QUARANTINE_HOLDS,
   normalizeStatus,
   ownerOnlyStatus,
+  type PinnedReadOptions,
+  type PinnedReadResult,
   type PurgeItem,
   type QuarantineAction,
   QuarantineConflictError,
@@ -166,6 +170,9 @@ export function decodeRecord(raw: unknown, expectedHash?: string): BlobRecord {
     gate,
     cleanupPending,
     ownerPrivate: ownerPrivate ? true : undefined,
+    verifiedB2Version: isValidB2VersionId(parsed.verifiedB2Version)
+      ? parsed.verifiedB2Version
+      : undefined,
     thumbnail: typeof parsed.thumbnail === "string" ? parsed.thumbnail : undefined,
     dim: typeof parsed.dim === "string" ? parsed.dim : undefined,
     c2paManifestId: typeof parsed.c2paManifestId === "string" ? parsed.c2paManifestId : undefined,
@@ -2076,6 +2083,46 @@ export interface B2BlobsConfig {
   allowCanonicalRoot?: boolean;
 }
 
+const UNSIGNED_DECIMAL = /^\d{1,32}$/;
+
+function parseSingleByteRange(range: string | null): { start: string; end: string } | null {
+  if (!range) return null;
+  const trimmed = range.trim();
+  if (!/^bytes=/i.test(trimmed) || trimmed.includes(",")) return null;
+  const spec = trimmed.slice(6);
+  const dash = spec.indexOf("-");
+  if (dash === -1 || spec.indexOf("-", dash + 1) !== -1) return null;
+  const start = spec.slice(0, dash);
+  const end = spec.slice(dash + 1);
+  if (start === "" && end === "") return null;
+  if (start !== "" && !UNSIGNED_DECIMAL.test(start)) return null;
+  if (end !== "" && !UNSIGNED_DECIMAL.test(end)) return null;
+  if (start !== "" && end !== "" && BigInt(start) > BigInt(end)) return null;
+  return { start, end };
+}
+
+function resolveByteSpan(
+  parsed: { start: string; end: string },
+  size: number,
+): { start: bigint; end: bigint } | null {
+  if (!Number.isSafeInteger(size) || size <= 0) return null;
+  const total = BigInt(size);
+  if (parsed.start === "") {
+    const suffix = BigInt(parsed.end);
+    if (suffix === 0n) return null;
+    const start = suffix >= total ? 0n : total - suffix;
+    return { start, end: total - 1n };
+  }
+  const start = BigInt(parsed.start);
+  if (start >= total) return null;
+  const end = parsed.end === ""
+    ? total - 1n
+    : BigInt(parsed.end) >= total
+    ? total - 1n
+    : BigInt(parsed.end);
+  return start <= end ? { start, end } : null;
+}
+
 /**
  * Private Backblaze B2 S3 SigV4 blob adapter with optional GCS fallback and B2 Native all-version erasure.
  */
@@ -2196,7 +2243,153 @@ export class B2Blobs implements Blobs {
     return await this.signedRead(this.gcsAws, this.gcsEndpoint + valid, request, options);
   }
 
-  async write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<void> {
+  private async signedPinnedRead(
+    provider: "b2" | "gcs",
+    aws: AwsClient,
+    url: string,
+    versionHeader: "x-amz-version-id" | "x-goog-generation",
+    expectedVersion: string,
+    expectedSize: number,
+    request: Request,
+  ): Promise<PinnedReadResult | null> {
+    const method = request.method.toUpperCase();
+    const isHead = method === "HEAD";
+    const parsedRange = isHead ? null : parseSingleByteRange(request.headers.get("range"));
+    const span = parsedRange ? resolveByteSpan(parsedRange, expectedSize) : null;
+    const headers = new Headers();
+    if (parsedRange) {
+      headers.set("range", span ? `bytes=${span.start}-${span.end}` : `bytes=${expectedSize}-`);
+    }
+    const signed = await aws.sign(url, { method, headers });
+    const result = await fetchTransfer(
+      this.fetcher,
+      signed,
+      {
+        redirect: "error",
+        signal: request.signal,
+      },
+      15_000,
+    );
+    const status = provider === "b2" && result.status === 403 ? 404 : result.status;
+    // A 400 on a locally-constructed canonical key/range indicates an unusable
+    // pinned version for this bucket/prefix (for example B2 InvalidVersionId);
+    // return null so callers can try the next pinned store or full-hash fallback.
+    if (status === 404 || status === 400) {
+      await result.body?.cancel();
+      return null;
+    }
+    if (![200, 206, 416].includes(status)) {
+      await result.body?.cancel();
+      throw new Error(`storage unavailable (${result.status})`);
+    }
+    const bad = async (): Promise<PinnedReadResult> => {
+      await result.body?.cancel();
+      return { response: new Response(null, { status: 502 }), provider, version: expectedVersion };
+    };
+    const observedVersion = result.headers.get(versionHeader);
+    if (status === 416) {
+      await result.body?.cancel();
+      const contentRange = result.headers.get("content-range");
+      const versionConflict = observedVersion !== null && observedVersion !== expectedVersion;
+      const rangeMatches = parsedRange !== null && span === null &&
+        (contentRange === null || contentRange.toLowerCase() === `bytes */${expectedSize}`);
+      if (versionConflict || !rangeMatches) {
+        return {
+          response: new Response(null, { status: 502 }),
+          provider,
+          version: expectedVersion,
+        };
+      }
+      return {
+        response: new Response(null, {
+          status: 416,
+          headers: {
+            "content-length": "0",
+            "content-range": `bytes */${expectedSize}`,
+          },
+        }),
+        provider,
+        version: expectedVersion,
+      };
+    }
+    if (!isHead && !result.body) return await bad();
+    if (observedVersion !== expectedVersion) return await bad();
+    const encoding = result.headers.get("content-encoding");
+    if (encoding !== null && encoding !== "identity") return await bad();
+    const length = result.headers.get("content-length");
+    if (!length || !/^[1-9][0-9]*$/.test(length)) return await bad();
+    const contentRange = result.headers.get("content-range");
+    if (status === 200) {
+      if (length !== String(expectedSize) || contentRange !== null) return await bad();
+    } else {
+      if (
+        isHead || !span ||
+        contentRange !== `bytes ${span.start}-${span.end}/${expectedSize}` ||
+        length !== String(span.end - span.start + 1n)
+      ) return await bad();
+    }
+    const safe = new Headers();
+    for (const name of SAFE_READ_HEADERS) {
+      const value = result.headers.get(name);
+      if (value !== null) safe.set(name, value);
+    }
+    if (isHead) await result.body?.cancel();
+    return {
+      response: new Response(isHead ? null : result.body, { status, headers: safe }),
+      provider,
+      version: expectedVersion,
+    };
+  }
+
+  async readPinned(
+    key: string,
+    request: Request,
+    options: PinnedReadOptions,
+  ): Promise<PinnedReadResult | null> {
+    const valid = this.validateKey(key);
+    if (!Number.isSafeInteger(options.expectedSize) || options.expectedSize < 1) {
+      return null;
+    }
+    const hasPinnedGcs = Boolean(
+      this.gcsAws && this.gcsEndpoint && isValidGcsGeneration(options.gcsGeneration),
+    );
+    if (isValidB2VersionId(options.b2Version)) {
+      const b2Url = `${this.endpoint}${valid}?versionId=${encodeURIComponent(options.b2Version)}`;
+      try {
+        const b2 = await this.signedPinnedRead(
+          "b2",
+          this.aws,
+          b2Url,
+          "x-amz-version-id",
+          options.b2Version,
+          options.expectedSize,
+          request,
+        );
+        if (b2) return b2;
+      } catch (error) {
+        // Fall through to a verified GCS generation only on B2 transport/5xx errors;
+        // integrity/framing failures return a 502 response above and never fall through.
+        if (!hasPinnedGcs || request.signal.aborted) throw error;
+      }
+    }
+    if (this.gcsAws && this.gcsEndpoint && isValidGcsGeneration(options.gcsGeneration)) {
+      const gcsUrl = `${this.gcsEndpoint}${valid}?generation=${
+        encodeURIComponent(options.gcsGeneration)
+      }`;
+      return await this.signedPinnedRead(
+        "gcs",
+        this.gcsAws,
+        gcsUrl,
+        "x-goog-generation",
+        options.gcsGeneration,
+        options.expectedSize,
+        request,
+      );
+    }
+    return null;
+  }
+
+  async write(key: string, body: Uint8Array<ArrayBuffer>, type: string): Promise<string | void> {
     const valid = this.validateKey(key);
     const signed = await this.aws.sign(this.endpoint + valid, {
       method: "PUT",
@@ -2207,12 +2400,14 @@ export class B2Blobs implements Blobs {
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
+    const versionId = result.headers.get("x-amz-version-id");
     await result.body?.cancel().catch(() => {});
     // A timeout, transport failure or upstream error can still leave a live write.
     if ([400, 401, 403, 413].includes(result.status)) {
       throw new StorageWriteRejected(`storage write rejected (${result.status})`);
     }
     if (!result.ok) throw new Error(`storage write not confirmed (${result.status})`);
+    return isValidB2VersionId(versionId) ? versionId : undefined;
   }
 
   /**

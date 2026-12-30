@@ -522,3 +522,226 @@ Deno.test("catalog metadata cannot hide missing or truncated storage on original
     }
   }
 });
+
+Deno.test("verified storage versions stream partial original ranges directly without full download or 24 MiB cap", async () => {
+  const bigSize = 40 * 1024 * 1024;
+  let fullReads = 0;
+  let pinnedCalls = 0;
+  const serve = mediaOrigin(
+    base,
+    {
+      read: (key) => {
+        if (key === hash) fullReads++;
+        return Promise.resolve(new Response(null, { status: 404 }));
+      },
+      readPinned: (key, req, opts) => {
+        pinnedCalls++;
+        eq(key, hash);
+        eq(opts.expectedSize, bigSize);
+        eq(opts.b2Version, "4_zVerifiedLarge");
+        eq(opts.gcsGeneration, "998877");
+        if (req.method === "HEAD") {
+          eq(req.headers.has("range"), false);
+          return Promise.resolve({
+            provider: "b2",
+            version: "4_zVerifiedLarge",
+            response: new Response(null, {
+              status: 200,
+              headers: { "content-length": String(bigSize) },
+            }),
+          });
+        }
+        eq(req.headers.get("range"), "bytes=0-3");
+        return Promise.resolve({
+          provider: "b2",
+          version: "4_zVerifiedLarge",
+          response: new Response("head", {
+            status: 206,
+            headers: {
+              "content-length": "4",
+              "content-range": `bytes 0-3/${bigSize}`,
+            },
+          }),
+        });
+      },
+    },
+    (_url, init) => {
+      eq(new Headers(init?.headers).get("x-blossom-read-origin-token"), "synthetic-origin-token");
+      return Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": String(bigSize),
+            "cache-control": "public, max-age=86400",
+            "x-blossom-verified-b2-version": "4_zVerifiedLarge",
+            "x-blossom-verified-gcs-generation": "998877",
+          },
+        }),
+      );
+    },
+    undefined,
+    "synthetic-origin-token",
+  );
+
+  // Range GET on a 40 MiB original streams only the 4 requested bytes and never exposes version headers.
+  const partial = await serve(request(".mp4", { headers: { range: "bytes=0-3" } }));
+  eq(partial.status, 206);
+  eq(await partial.text(), "head");
+  eq(partial.headers.get("content-range"), `bytes 0-3/${bigSize}`);
+  eq(partial.headers.get("x-content-length"), String(bigSize));
+  eq(partial.headers.get("cdn-cache-control"), "public, max-age=2592000");
+  eq(partial.headers.get("x-blossom-verified-b2-version"), null);
+  eq(partial.headers.get("x-blossom-verified-gcs-generation"), null);
+  eq(fullReads, 0);
+
+  // Missing /720p.mp4 falls back to the pinned original range without downloading 40 MiB.
+  const fallback = await serve(request("/720p.mp4", { headers: { range: "bytes=0-3" } }));
+  eq(fallback.status, 206);
+  eq(await fallback.text(), "head");
+  eq(fallback.headers.get("x-blossom-fallback"), "original");
+  eq(fallback.headers.get("cdn-cache-control"), "public, max-age=60");
+  eq(fullReads, 0);
+
+  // HEAD on a 40 MiB verified original also uses pinned HEAD without hitting the 24 MiB cap.
+  const head = await serve(request("", { method: "HEAD", headers: { range: "bytes=0-3" } }));
+  eq(head.status, 200);
+  eq(head.body, null);
+  eq(head.headers.get("content-length"), String(bigSize));
+  eq(head.headers.get("x-blossom-verified-b2-version"), null);
+  eq(pinnedCalls, 3);
+  eq(fullReads, 0);
+});
+
+Deno.test("pinned read fails closed on version drift or integrity 502 and falls back to full-hash on missing pinned version", async () => {
+  // 1. Version changes between pre-read and post-read HEAD -> cancel body and return 503.
+  let cancelled = false;
+  let headCount = 0;
+  const drifted = mediaOrigin(
+    base,
+    {
+      read: () => {
+        throw Error("unexpected unpinned read");
+      },
+      readPinned: () =>
+        Promise.resolve({
+          provider: "b2",
+          version: "4_zOld",
+          response: new Response(
+            new ReadableStream({
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            {
+              status: 206,
+              headers: { "content-length": "1", "content-range": "bytes 0-0/3" },
+            },
+          ),
+        }),
+    },
+    () => {
+      headCount++;
+      return Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": "3",
+            "cache-control": "public, max-age=86400",
+            "x-blossom-verified-b2-version": headCount === 1 ? "4_zOld" : "4_zNew",
+          },
+        }),
+      );
+    },
+  );
+  const driftRes = await drifted(request("", { headers: { range: "bytes=0-0" } }));
+  eq(driftRes.status, 503);
+  eq(driftRes.headers.get("cdn-cache-control"), "no-store");
+  eq(cancelled, true);
+
+  // 2. Integrity failure (502) from readPinned never falls back to unpinned read.
+  const corrupt = mediaOrigin(
+    base,
+    {
+      read: () => {
+        throw Error("must not fall back after pinned integrity failure");
+      },
+      readPinned: () =>
+        Promise.resolve({
+          provider: "gcs",
+          version: "77",
+          response: new Response(null, { status: 502 }),
+        }),
+    },
+    () =>
+      Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": "3",
+            "x-blossom-verified-gcs-generation": "77",
+          },
+        }),
+      ),
+  );
+  eq((await corrupt(request("", { headers: { range: "bytes=0-0" } }))).status, 502);
+
+  // 3. Missing pinned version (null) falls back cleanly to full-object SHA-256 verification.
+  let fallbackReads = 0;
+  const fallback = mediaOrigin(
+    base,
+    {
+      read: (_key, req) => {
+        fallbackReads++;
+        eq(req.headers.has("range"), false);
+        return Promise.resolve(new Response("abc", { headers: { "content-length": "3" } }));
+      },
+      readPinned: () => Promise.resolve(null),
+    },
+    () =>
+      Promise.resolve(
+        new Response(null, {
+          headers: {
+            "x-sha256": hash,
+            "content-type": "video/mp4",
+            "x-content-length": "3",
+            "cache-control": "public, max-age=86400",
+            "x-blossom-verified-b2-version": "4_zStale",
+          },
+        }),
+      ),
+  );
+  const fbRes = await fallback(request("", { headers: { range: "bytes=1-2" } }));
+  eq(fbRes.status, 206);
+  eq(await fbRes.text(), "bc");
+  eq(fallbackReads, 1);
+
+  // 4. Non-canonical x-content-length (e.g. scientific/hex/whitespace) fails closed with 503.
+  for (const rawLen of ["1e2", "0x10", " 3 ", "0"]) {
+    const weirdLen = mediaOrigin(
+      base,
+      {
+        read: () => {
+          throw Error("must not open storage for non-canonical length");
+        },
+        readPinned: () => {
+          throw Error("must not open pinned storage for non-canonical length");
+        },
+      },
+      () =>
+        Promise.resolve(
+          new Response(null, {
+            headers: {
+              "x-sha256": hash,
+              "content-type": "video/mp4",
+              "x-content-length": rawLen,
+              "x-blossom-verified-b2-version": "4_zAny",
+            },
+          }),
+        ),
+    );
+    eq((await weirdLen(request("", { headers: { range: "bytes=0-0" } }))).status, 503);
+  }
+});

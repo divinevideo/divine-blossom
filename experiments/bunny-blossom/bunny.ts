@@ -139,6 +139,7 @@ const handler = createApp({
     purgeDrainToken: env("BLOSSOM_PURGE_DRAIN_TOKEN"),
     thumbnailServiceToken: env("BLOSSOM_THUMBNAIL_TOKEN"),
     mediaStatusReadToken: env("BLOSSOM_MEDIA_STATUS_TOKEN"),
+    readOriginToken: env("BLOSSOM_READ_ORIGIN_TOKEN"),
     transcodeAdmissionSecret: env("BLOSSOM_TRANSCODE_ADMISSION_SECRET"),
   },
   cache: {

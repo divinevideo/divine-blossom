@@ -211,6 +211,36 @@ pub fn original_hash(method: &str, path: &str) -> Option<String> {
     .then(|| hash.to_string())
 }
 
+/// Internal request header used by the read-only media origin to authenticate
+/// bare `HEAD /<hash>` policy checks that may receive verified storage versions.
+pub const READ_ORIGIN_TOKEN_HEADER: &str = "X-Blossom-Read-Origin-Token";
+
+/// Header emitted by the authoritative writer on authenticated bare `HEAD /<hash>`
+/// requests when it has a SHA-256-verified immutable Backblaze B2 object version
+/// for the configured B2 media bucket.
+pub const VERIFIED_B2_VERSION_HEADER: &str = "X-Blossom-Verified-B2-Version";
+
+/// Header emitted by the authoritative writer on authenticated bare `HEAD /<hash>`
+/// requests when it has a SHA-256-verified immutable GCS object generation for
+/// the configured GCS bucket.
+pub const VERIFIED_GCS_GENERATION_HEADER: &str = "X-Blossom-Verified-Gcs-Generation";
+
+/// Validate a Backblaze B2 S3 `versionId` / `x-amz-version-id`.
+pub fn is_valid_b2_version_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && value != "null"
+        && value.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// Validate a canonical positive GCS object generation (`x-goog-generation`).
+pub fn is_valid_gcs_generation(value: &str) -> bool {
+    value
+        .parse::<u64>()
+        .ok()
+        .is_some_and(|n| n > 0 && n.to_string() == value)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Readiness {
     pub version: u32,
@@ -507,5 +537,19 @@ mod tests {
             9
         ));
         assert!(!origin_size_matches(206, Some("3"), None, 9));
+    }
+
+    #[test]
+    fn verified_storage_version_validators_reject_invalid_values() {
+        assert!(is_valid_b2_version_id("4_z123456_f100+abc"));
+        for bad in ["", "null", "with space", "line\nbreak", &"a".repeat(1025)] {
+            assert!(!is_valid_b2_version_id(bad), "b2 should reject {bad:?}");
+        }
+        assert!(is_valid_gcs_generation("1"));
+        assert!(is_valid_gcs_generation("1712345678901234"));
+        assert!(is_valid_gcs_generation(&u64::MAX.to_string()));
+        for bad in ["", "0", "01", "-1", "18446744073709551616", "12a", " 7 "] {
+            assert!(!is_valid_gcs_generation(bad), "gcs should reject {bad:?}");
+        }
     }
 }

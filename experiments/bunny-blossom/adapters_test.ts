@@ -1470,3 +1470,227 @@ Deno.test("transfer: cancelling a B2 read or aborting request signal stops provi
     await rejects(() => abortedRead);
   });
 });
+
+Deno.test("B2Blobs.write returns validated x-amz-version-id and readPinned enforces version, range, and framing", async () => {
+  const seenUrls: string[] = [];
+  const seenRanges: (string | null)[] = [];
+  const blobs = new B2Blobs(
+    {
+      ...B2_CONFIG,
+      gcsFallback: { bucket: "gcs-fallback-test", id: "gcs-id", key: "gcs-key" },
+    },
+    (input) => {
+      const req = input as Request;
+      const url = new URL(req.url);
+      seenUrls.push(req.url);
+      seenRanges.push(req.headers.get("range"));
+      if (req.method === "PUT") {
+        return Promise.resolve(
+          new Response(null, { status: 200, headers: { "x-amz-version-id": "4_zPutVer+1" } }),
+        );
+      }
+      if (url.hostname.includes("backblazeb2.com")) {
+        const ver = url.searchParams.get("versionId");
+        if (ver === "4_zMissing") {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        if (ver === "4_zBadArg") {
+          return Promise.resolve(new Response(null, { status: 400 }));
+        }
+        if (ver === "4_zOutage") {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        if (ver === "4_zNoBody") {
+          return Promise.resolve(
+            new Response(null, {
+              status: 206,
+              headers: {
+                "x-amz-version-id": "4_zNoBody",
+                "content-range": "bytes 1-2/10",
+                "content-length": "2",
+              },
+            }),
+          );
+        }
+        if (ver === "4_zWrongHeader") {
+          return Promise.resolve(
+            new Response("bc", {
+              status: 206,
+              headers: {
+                "x-amz-version-id": "4_zDifferent",
+                "content-range": "bytes 1-2/10",
+                "content-length": "2",
+              },
+            }),
+          );
+        }
+        if (ver === "4_zEncoded") {
+          return Promise.resolve(
+            new Response("bc", {
+              status: 206,
+              headers: {
+                "x-amz-version-id": "4_zEncoded",
+                "content-encoding": "gzip",
+                "content-range": "bytes 1-2/10",
+                "content-length": "2",
+              },
+            }),
+          );
+        }
+        if (req.method === "HEAD") {
+          return Promise.resolve(
+            new Response(null, {
+              status: 200,
+              headers: { "x-amz-version-id": ver ?? "", "content-length": "10" },
+            }),
+          );
+        }
+        if (req.headers.get("range") === "bytes=10-") {
+          return Promise.resolve(
+            new Response(null, { status: 416, headers: { "content-range": "bytes */10" } }),
+          );
+        }
+        return Promise.resolve(
+          new Response("bc", {
+            status: 206,
+            headers: {
+              "x-amz-version-id": ver ?? "",
+              "content-range": "bytes 1-2/10",
+              "content-length": "2",
+            },
+          }),
+        );
+      }
+      // GCS fallback
+      const gen = url.searchParams.get("generation");
+      return Promise.resolve(
+        new Response("bc", {
+          status: 206,
+          headers: {
+            "x-goog-generation": gen ?? "",
+            "content-range": "bytes 1-2/10",
+            "content-length": "2",
+          },
+        }),
+      );
+    },
+  );
+
+  const written = await blobs.write(HASH, new Uint8Array([1, 2, 3]), "video/mp4");
+  equal(written, "4_zPutVer+1");
+
+  // Pinned B2 range read normalizes oversized ranges and strips x-amz-version-id from output.
+  const b2Hit = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zVer+1" },
+  );
+  equal(b2Hit?.provider, "b2");
+  equal(b2Hit?.version, "4_zVer+1");
+  equal(b2Hit?.response.status, 206);
+  equal(b2Hit?.response.headers.get("x-amz-version-id"), null);
+  equal(await b2Hit?.response.text(), "bc");
+  equal(seenUrls.at(-1)?.includes("versionId=4_zVer%2B1"), true);
+  equal(seenRanges.at(-1), "bytes=1-2");
+
+  // Missing B2 version falls back to pinned GCS generation.
+  const gcsHit = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zMissing", gcsGeneration: "777" },
+  );
+  equal(gcsHit?.provider, "gcs");
+  equal(gcsHit?.version, "777");
+  equal(gcsHit?.response.status, 206);
+  equal(gcsHit?.response.headers.get("x-goog-generation"), null);
+  equal(await gcsHit?.response.text(), "bc");
+  equal(seenUrls.at(-1)?.includes("generation=777"), true);
+
+  // Unsatisfiable range past EOF normalizes to bytes=size- and validates 416.
+  const oob = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, {
+      headers: { range: "bytes=18446744073709551615-" },
+    }),
+    { expectedSize: 10, b2Version: "4_zVer+1" },
+  );
+  equal(oob?.response.status, 416);
+  equal(oob?.response.headers.get("content-range"), "bytes */10");
+  equal(seenRanges.at(-1), "bytes=10-");
+
+  // HEAD never forwards a client Range header.
+  const head = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, {
+      method: "HEAD",
+      headers: { range: "bytes=0-1" },
+    }),
+    { expectedSize: 10, b2Version: "4_zVer+1" },
+  );
+  equal(head?.response.status, 200);
+  equal(head?.response.headers.get("content-length"), "10");
+  equal(seenRanges.at(-1), null);
+
+  // Version header mismatch and unexpected Content-Encoding fail closed with 502.
+  const badVer = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zWrongHeader" },
+  );
+  equal(badVer?.response.status, 502);
+  const badEnc = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zEncoded" },
+  );
+  equal(badEnc?.response.status, 502);
+
+  // When only B2 version is supplied and missing, return null so caller can fall back.
+  const miss = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zMissing" },
+  );
+  equal(miss, null);
+
+  // B2 400 InvalidVersionId and transient B2 503 fall through to pinned GCS generation,
+  // while B2 502 version mismatch never falls through.
+  const badArgGcs = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zBadArg", gcsGeneration: "777" },
+  );
+  equal(badArgGcs?.provider, "gcs");
+  equal(await badArgGcs?.response.text(), "bc");
+
+  const outageGcs = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zOutage", gcsGeneration: "777" },
+  );
+  equal(outageGcs?.provider, "gcs");
+  equal(await outageGcs?.response.text(), "bc");
+
+  const badArgOnly = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zBadArg" },
+  );
+  equal(badArgOnly, null);
+
+  const wrongVerNoFallback = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zWrongHeader", gcsGeneration: "777" },
+  );
+  equal(wrongVerNoFallback?.provider, "b2");
+  equal(wrongVerNoFallback?.response.status, 502);
+
+  // Bodyless 206 fails closed with 502.
+  const noBody = await blobs.readPinned(
+    HASH,
+    new Request("https://media.invalid/" + HASH, { headers: { range: "bytes=1-2" } }),
+    { expectedSize: 10, b2Version: "4_zNoBody" },
+  );
+  equal(noBody?.response.status, 502);
+});
