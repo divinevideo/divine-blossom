@@ -380,6 +380,12 @@ pub struct UploadRequirements {
     /// Supported Divine upload extensions (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
+    /// Recommended byte threshold above which clients should start on resumable uploads
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumable_threshold_bytes: Option<u64>,
+    /// Maximum body size in bytes accepted by direct PUT /upload
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_upload_max_bytes: Option<u64>,
 }
 
 /// Request payload for initializing a resumable upload session.
