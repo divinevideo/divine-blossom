@@ -8870,13 +8870,17 @@ fn resolve_verified_storage_versions(
             }
         }
         _ => {
-            let b2_version = b2_bucket.and_then(|bucket| {
-                let body = b2_ready_body.filter(|body| body.len() <= 8192)?;
-                let ready: Readiness = serde_json::from_slice(body).ok()?;
-                (ready.matches(hash, bucket, metadata.size)
-                    && is_valid_b2_version_id(&ready.destination_version_id))
-                .then_some(ready.destination_version_id)
-            });
+            let b2_version = if b2_replica_enabled {
+                b2_bucket.and_then(|bucket| {
+                    let body = b2_ready_body.filter(|body| body.len() <= 8192)?;
+                    let ready: Readiness = serde_json::from_slice(body).ok()?;
+                    (ready.matches(hash, bucket, metadata.size)
+                        && is_valid_b2_version_id(&ready.destination_version_id))
+                    .then_some(ready.destination_version_id)
+                })
+            } else {
+                None
+            };
             let gcs_generation = configured_gcs_bucket.and_then(|_| {
                 metadata
                     .verified_gcs_generation
@@ -8916,6 +8920,7 @@ pub(crate) fn verified_storage_versions(
     let b2_ready_body = if gate == ParentSyncGate::Clear
         && configured_b2_bucket.is_some()
         && !is_b2_archive
+        && b2_replica
     {
         crate::metadata::open_store()
             .ok()
@@ -8992,11 +8997,12 @@ mod verified_storage_version_tests {
             }
         );
 
-        // Active copy gate or mismatched B2 bucket suppresses B2 version while
-        // preserving verified GCS generation.
-        for (bucket, gate) in [
-            (Some("other-b2"), ParentSyncGate::Clear),
-            (Some("b2-media"), ParentSyncGate::Copying),
+        // Active copy gate, mismatched B2 bucket, or b2_replica_enabled=false
+        // kill-switch suppresses B2 version while preserving verified GCS generation.
+        for (bucket, replica_enabled, gate) in [
+            (Some("other-b2"), true, ParentSyncGate::Clear),
+            (Some("b2-media"), true, ParentSyncGate::Copying),
+            (Some("b2-media"), false, ParentSyncGate::Clear),
         ] {
             assert_eq!(
                 resolve_verified_storage_versions(
@@ -9004,7 +9010,7 @@ mod verified_storage_version_tests {
                     &meta,
                     bucket,
                     Some("gcs-media"),
-                    true,
+                    replica_enabled,
                     gate,
                     Some(&ready),
                 ),
@@ -9075,22 +9081,25 @@ mod verified_storage_version_tests {
             bucket: "b2-media".into(),
             file_id: "4_zArchiveB2".into(),
         });
-        assert_eq!(
-            resolve_verified_storage_versions(
-                &hash,
-                &b2_archive,
-                Some("b2-media"),
-                Some("gcs-media"),
-                true,
-                ParentSyncGate::Clear,
-                None,
-            ),
-            VerifiedStorageVersions {
-                b2_version: Some("4_zArchiveB2".into()),
-                gcs_generation: None,
-                erasing: false,
-            }
-        );
+        // Authoritative B2 archive receipts remain resolved regardless of b2_replica_enabled.
+        for replica_enabled in [true, false] {
+            assert_eq!(
+                resolve_verified_storage_versions(
+                    &hash,
+                    &b2_archive,
+                    Some("b2-media"),
+                    Some("gcs-media"),
+                    replica_enabled,
+                    ParentSyncGate::Clear,
+                    None,
+                ),
+                VerifiedStorageVersions {
+                    b2_version: Some("4_zArchiveB2".into()),
+                    gcs_generation: None,
+                    erasing: false,
+                }
+            );
+        }
 
         let mut gcs_archive = sample_meta(&hash);
         gcs_archive.archive_storage = Some(ArchiveStorage {
