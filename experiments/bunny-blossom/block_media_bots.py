@@ -53,15 +53,20 @@ BLOCKED_TOKENS = SCRAPER_TOKENS + ASSISTANT_TOKENS + MEDIA_ONLY_TOKENS
 
 
 def token_patterns(token: str) -> list[str]:
-    """Bunny Lua patterns that match a token in any letter case."""
+    """Bunny Edge Rule patterns that match a token in any letter case."""
     body = "".join(
         f"[{c}{c.upper()}]" if c.isalpha() else f"%{c}" if c == "-" else c
         for c in token
     )
     if token == "youbot":
-        # ShowyouBot is a link-preview bot, so YouBot must start a word.
-        return [f"pattern:^{body}", f"pattern:[^%w]{body}"]
-    return [f"pattern:{body}"]
+        # ShowyouBot is a link-preview bot (lowercase "y"), so YouBot must not
+        # match it. Bunny's Edge Rule API requires anchored patterns (^...$),
+        # rejects negated character sets ([^%w]), and does not anchor a bare
+        # leading ^ on header pattern: rules at runtime, so match literal
+        # "YouBot*" (exact case, allowing ShowyouBot) plus any case after a
+        # non-alphanumeric delimiter (%W).
+        return ["YouBot*", f"pattern:^.*%W{body}.*$"]
+    return [f"pattern:^.*{body}.*$"]
 
 
 def desired_rules() -> list[dict[str, Any]]:
