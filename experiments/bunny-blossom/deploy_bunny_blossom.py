@@ -68,6 +68,7 @@ INSPECTABLE_BOOLEAN_FLAGS: frozenset[str] = frozenset({
 
 DESIRED_PULL_ZONE_SETTINGS: dict[str, Any] = {
     "EnableCacheSlice": True,
+    "EnableRequestCoalescing": False,
     "EnableOriginShield": False,
     "VerifyOriginSSL": True,
     "CacheControlMaxAgeOverride": -1,

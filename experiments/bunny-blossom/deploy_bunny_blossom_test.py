@@ -77,6 +77,7 @@ class PassthroughZoneTest(unittest.TestCase):
         self.assertTrue(config["VerifyOriginSSL"])
         self.assertTrue(config["EnableCacheSlice"])
         self.assertFalse(config["CacheErrorResponses"])
+        self.assertFalse(config["EnableRequestCoalescing"])
         for ext in ("mp4", "m3u8", "ts", "vtt", "m4a"):
             self.assertIn(ext, config["AccessControlOriginHeaderExtensions"])
 
