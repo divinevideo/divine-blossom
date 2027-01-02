@@ -1147,15 +1147,22 @@ fn ensure_final_intent_by_stage_with_origin(
         }
         // Re-read the generation produced by the probe CAS so
         // `mark_final_queued_observed` binds to the exact post-probe state.
-        let Some(probed) = lookup(&store, &key).map_err(record)? else {
-            // Edge has not reflected the probe yet, but the probe proved our
-            // view was current; enqueue so cached bytes are purged and let a
-            // later pass mark `final_queued: true`.
-            crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
-                .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
-            return Ok(false);
+        // Only accept a re-read whose generation advanced past the pre-probe
+        // generation and whose record still matches what we probed; if edge
+        // lags its own write, confirm the post-probe generation at KV origin
+        // before enqueueing, and fail closed (no enqueue) if neither sees it.
+        let is_post_probe = |candidate: &Observed| {
+            candidate.generation != observed.generation && candidate.record == observed.record
         };
-        probed.generation
+        match lookup(&store, &key).map_err(record)? {
+            Some(probed) if is_post_probe(&probed) => probed.generation,
+            _ => match confirm_origin_for_key(&store, &key).map_err(record)? {
+                OriginConfirm::Present(origin_obs) if is_post_probe(&origin_obs) => {
+                    origin_obs.generation
+                }
+                _ => return Ok(false),
+            },
+        }
     };
     crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
         .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
@@ -2790,6 +2797,95 @@ mod tests {
             );
 
             drop(_guard);
+            for purge_key in store
+                .build_list()
+                .limit(100)
+                .prefix("b2-cdn-purge:")
+                .execute()
+                .unwrap()
+                .keys()
+            {
+                let _ = store.build_delete().execute(purge_key);
+            }
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn ensure_final_intent_recovers_when_edge_lags_its_own_probe_write() {
+            reset_all();
+            let store = store();
+            let count_intents = |hash: &str| -> usize {
+                store
+                    .build_list()
+                    .limit(100)
+                    .prefix(&format!("b2-cdn-purge:v1:{hash}:"))
+                    .execute()
+                    .unwrap()
+                    .keys()
+                    .len()
+            };
+
+            let hash = "69".repeat(32);
+            let key = phase_key(&hash).unwrap();
+            let epoch = begin_erase(&hash).unwrap();
+            assert!(record_physical(&hash, &epoch, Physical::Absent).unwrap());
+
+            // 1. Edge lags its own probe write while origin is unconfigured:
+            // must return Ok(false) without enqueueing a duplicate intent.
+            let pre_probe = read_real_kv_entry(&store, &key);
+            let pre_probe_body = String::from_utf8(pre_probe.body.clone()).unwrap();
+            set_stale_edge_record_for_test(Some((
+                key.clone(),
+                pre_probe_body,
+                pre_probe.generation,
+            )));
+            let _guard = StaleEdgeGuard;
+            assert!(!ensure_final_intent_by_stage(&hash).unwrap());
+            assert_eq!(
+                count_intents(&hash),
+                0,
+                "lagging edge without origin confirmation must not enqueue"
+            );
+
+            // 2. Edge catches up between passes, then lags its own probe write
+            // again while live KV origin is configured: origin supplies the
+            // post-probe generation, enqueues once, sets final_queued: true,
+            // and allows purge acknowledgement on pass 1.
+            let caught_up = read_real_kv_entry(&store, &key);
+            let caught_up_body = String::from_utf8(caught_up.body.clone()).unwrap();
+            set_stale_edge_record_for_test(Some((
+                key.clone(),
+                caught_up_body,
+                caught_up.generation,
+            )));
+            let expected_key = key.clone();
+            let origin_store = open_store().unwrap();
+            crate::kv_origin::test_origin::with_lookup(
+                Box::new(move |lookup_key| {
+                    if lookup_key != expected_key {
+                        return Ok(None);
+                    }
+                    Ok(Some(read_real_kv_entry(&origin_store, lookup_key)))
+                }),
+                || {
+                    assert!(
+                        ensure_final_intent_by_stage(&hash).unwrap(),
+                        "origin must confirm post-probe generation and mark final_queued"
+                    );
+                    assert_eq!(count_intents(&hash), 1);
+                    let PurgeTokenState::Ready(token) = purge_token(&hash).unwrap() else {
+                        panic!("expected Ready purge token from origin");
+                    };
+                    assert!(mark_final_purged_observed(&store, &token).unwrap());
+                },
+            );
+
+            drop(_guard);
+            let final_obs = observed_strict(&hash).unwrap().unwrap();
+            assert!(final_obs.record.final_queued);
+            assert!(final_obs.record.final_acked);
+            assert!(complete_ready(&hash).unwrap());
             for purge_key in store
                 .build_list()
                 .limit(100)
