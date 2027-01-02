@@ -734,6 +734,70 @@ pub(crate) fn record_physical_with_final_intent(
     record_physical_with_final_intent_for_attempt(hash, epoch, outcome, None)
 }
 
+/// Bounded read-back delays (ms) when a 5-secret physical wave writes the
+/// phase record before enqueueing and the immediate edge re-read still returns
+/// the pre-write generation. Zero sleeps occur when the immediate re-read
+/// already reflects the write.
+const POST_WRITE_READBACK_DELAYS_MS: &[u64] = &[50, 150, 300];
+
+/// Yield to the Fastly Compute host timer instead of busy-waiting when polling
+/// for a just-written phase generation on a lagging edge POP.
+fn wait_phase_interval(duration: Duration) -> Result<()> {
+    let timeout_ms = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
+    if timeout_ms == 0 {
+        return Ok(());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let handles: [fastly_sys::AsyncItemHandle; 0] = [];
+        let mut index = u32::MAX;
+        // SAFETY: the empty slice pointer and output pointer remain valid for
+        // this hostcall. `timeout_ms` is strictly positive (zero waits forever).
+        let status = unsafe {
+            fastly_sys::fastly_async_io::select(handles.as_ptr(), 0, timeout_ms, &mut index)
+        };
+        if status.is_err() || index != u32::MAX {
+            return Err(BlossomError::MetadataError(
+                "B2 CDN phase unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::sleep(duration);
+        Ok(())
+    }
+}
+
+/// Re-read the phase record after a successful CAS write until the generation
+/// advances past `previous_generation` or the bounded delays expire.
+fn read_back_after_write(
+    mut read: impl FnMut() -> Result<Option<Observed>>,
+    previous_generation: u64,
+    delays_ms: &[u64],
+    mut sleep: impl FnMut(Duration) -> Result<()>,
+) -> Result<Option<Observed>> {
+    let mut last = read()?;
+    if last
+        .as_ref()
+        .is_some_and(|candidate| candidate.generation != previous_generation)
+    {
+        return Ok(last);
+    }
+    for &ms in delays_ms {
+        sleep(Duration::from_millis(ms))?;
+        last = read()?;
+        if last
+            .as_ref()
+            .is_some_and(|candidate| candidate.generation != previous_generation)
+        {
+            return Ok(last);
+        }
+    }
+    Ok(last)
+}
+
 /// [`record_physical_with_final_intent`], carrying whether `begin_erase_state`
 /// just created `epoch` via `InsertMode::Add` in this same request.
 ///
@@ -758,6 +822,8 @@ pub(crate) fn record_physical_with_final_intent_for_attempt(
         epoch,
         outcome,
         created_at.is_some(),
+        POST_WRITE_READBACK_DELAYS_MS,
+        wait_phase_interval,
         || observed_strict_with_store(&store, &key),
         || confirm_origin_for_key(&store, &key),
         || crate::b2_cdn_purge::enqueue_final_after_wave(&hash),
@@ -786,6 +852,8 @@ fn record_physical_with_final_intent_with_io(
     epoch: &str,
     outcome: Physical,
     newly_created: bool,
+    readback_delays_ms: &[u64],
+    mut sleep: impl FnMut(Duration) -> Result<()>,
     mut read: impl FnMut() -> Result<Option<Observed>>,
     confirm_origin: impl FnOnce() -> Result<OriginConfirm>,
     enqueue_final: impl FnOnce() -> Result<()>,
@@ -881,8 +949,11 @@ fn record_physical_with_final_intent_with_io(
                 // The 5-secret Compute budget is already full (e.g. B2+FOS
                 // physical wave). Prove the edge generation matches KV origin
                 // with a CAS write BEFORE enqueueing: if edge is stale, CAS
-                // rejects with zero duplicate intents; if edge is current,
-                // enqueue the final intent and mark `final_queued: true`.
+                // rejects with zero duplicate intents. Only enqueue once the
+                // post-write generation is observed (with bounded read-back
+                // retries for brief in-request edge lag) so a lagging edge
+                // cannot repeatedly enqueue intents that fail to mark
+                // `final_queued: true`.
                 let without_intent = Record {
                     physical: outcome,
                     final_queued: false,
@@ -899,11 +970,18 @@ fn record_physical_with_final_intent_with_io(
                         )));
                     }
                 }
-                enqueue_final().map_err(intent_err)?;
-                let Some(fresh) = read().map_err(record_err)? else {
+                let Some(fresh) = read_back_after_write(
+                    &mut read,
+                    observed.generation,
+                    readback_delays_ms,
+                    &mut sleep,
+                )
+                .map_err(record_err)?
+                else {
                     return Ok(false);
                 };
-                if fresh.record.epoch != epoch
+                if fresh.generation == observed.generation
+                    || fresh.record.epoch != epoch
                     || fresh.record.physical != outcome
                     || fresh.record.complete
                     || fresh.record.final_queued
@@ -911,6 +989,7 @@ fn record_physical_with_final_intent_with_io(
                 {
                     return Ok(false);
                 }
+                enqueue_final().map_err(intent_err)?;
                 let queued = Record {
                     final_queued: true,
                     updated_at: now(),
@@ -2244,6 +2323,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 true,
+                &[],
+                |_| Ok(()),
                 || Ok(None),
                 || Ok(OriginConfirm::Unconfigured),
                 || {
@@ -2280,6 +2361,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
+                &[],
+                |_| Ok(()),
                 || Ok(None),
                 || Ok(OriginConfirm::Unconfigured),
                 || {
@@ -2332,6 +2415,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
+                &[],
+                |_| Ok(()),
                 || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::Present(origin_absent)),
                 || {
@@ -2373,6 +2458,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
+                &[],
+                |_| Ok(()),
                 || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::BudgetUnavailable),
                 || {
@@ -2414,11 +2501,17 @@ mod tests {
                 let mut enqueued = 0usize;
                 let mut write_count = 0usize;
 
+                let mut sleeps = Vec::new();
                 let queued = record_physical_with_final_intent_with_io(
                     &hash,
                     &epoch,
                     outcome,
                     false,
+                    &[50, 150],
+                    |d| {
+                        sleeps.push(d.as_millis() as u64);
+                        Ok(())
+                    },
                     || Ok(Some(state.borrow().clone())),
                     || Ok(OriginConfirm::BudgetUnavailable),
                     || {
@@ -2442,12 +2535,119 @@ mod tests {
                 .unwrap();
 
                 assert!(queued, "fresh edge CAS under BudgetUnavailable must queue for {outcome:?}");
+                assert!(sleeps.is_empty(), "immediate read-back must not sleep");
                 assert_eq!(enqueued, 1);
                 assert_eq!(write_count, 2);
                 assert_eq!(state.borrow().record.physical, outcome);
                 assert!(state.borrow().record.final_queued);
                 assert!(!state.borrow().record.final_acked);
             }
+        }
+
+        #[test]
+        fn failed_wave_with_exhausted_origin_budget_and_in_request_lag_never_duplicates_intents() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+
+            // 1. Persistent in-request edge lag across 5 Failed passes (edge
+            // catches up between passes, but lags its own write within each
+            // pass): must never enqueue duplicate intents.
+            let origin = std::cell::RefCell::new(Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Failed,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 10,
+                },
+                generation: 100,
+            });
+            let mut enqueued = 0usize;
+            for _ in 0..5 {
+                let pass_start = origin.borrow().clone();
+                let mut sleeps = Vec::new();
+                let queued = record_physical_with_final_intent_with_io(
+                    &hash,
+                    &epoch,
+                    Physical::Failed,
+                    false,
+                    &[50, 150],
+                    |d| {
+                        sleeps.push(d.as_millis() as u64);
+                        Ok(())
+                    },
+                    || Ok(Some(pass_start.clone())),
+                    || Ok(OriginConfirm::BudgetUnavailable),
+                    || {
+                        enqueued += 1;
+                        Ok(())
+                    },
+                    |record, generation| {
+                        let mut current = origin.borrow_mut();
+                        if generation != Some(current.generation) {
+                            return Err(KVStoreError::ItemPreconditionFailed);
+                        }
+                        current.record = record.clone();
+                        current.generation += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(!queued);
+                assert_eq!(sleeps, vec![50, 150]);
+            }
+            assert_eq!(
+                enqueued, 0,
+                "persistent in-request lag must never accumulate duplicate Failed intents"
+            );
+
+            // 2. Transient in-request lag that clears after one bounded delay:
+            // enqueues once and marks final_queued: true on that pass.
+            let pass_start = origin.borrow().clone();
+            let mut reads_in_pass = 0usize;
+            let mut sleeps = Vec::new();
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Failed,
+                false,
+                &[50, 150],
+                |d| {
+                    sleeps.push(d.as_millis() as u64);
+                    Ok(())
+                },
+                || {
+                    reads_in_pass += 1;
+                    // Read 1 (initial) and Read 2 (immediate post-write) see
+                    // the stale pre-write snapshot; Read 3 (after 50ms) sees
+                    // the post-write origin record.
+                    if reads_in_pass <= 2 {
+                        Ok(Some(pass_start.clone()))
+                    } else {
+                        Ok(Some(origin.borrow().clone()))
+                    }
+                },
+                || Ok(OriginConfirm::BudgetUnavailable),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |record, generation| {
+                    let mut current = origin.borrow_mut();
+                    if generation != Some(current.generation) {
+                        return Err(KVStoreError::ItemPreconditionFailed);
+                    }
+                    current.record = record.clone();
+                    current.generation += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(queued);
+            assert_eq!(sleeps, vec![50]);
+            assert_eq!(enqueued, 1);
+            assert!(origin.borrow().record.final_queued);
         }
 
         #[test]
@@ -2473,6 +2673,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
+                &[],
+                |_| Ok(()),
                 || Ok(Some(stale_edge.clone())),
                 || Err(BlossomError::MetadataError("KV origin read failed".into())),
                 || {
@@ -2527,6 +2729,8 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
+                &[],
+                |_| Ok(()),
                 || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::Present(origin_pending)),
                 || {
