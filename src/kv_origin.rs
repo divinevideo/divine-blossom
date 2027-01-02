@@ -227,6 +227,10 @@ pub(crate) mod test_origin {
         static LOOKUP: RefCell<Option<Lookup>> = const { RefCell::new(None) };
     }
 
+    pub(crate) fn is_installed() -> bool {
+        LOOKUP.with_borrow(|slot| slot.is_some())
+    }
+
     pub(super) fn lookup(key: &str) -> Option<Result<Option<OriginEntry>>> {
         LOOKUP.with_borrow_mut(|lookup| lookup.as_mut().map(|lookup| lookup(key)))
     }

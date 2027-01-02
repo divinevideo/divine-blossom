@@ -179,6 +179,8 @@ struct Observed {
 #[cfg(test)]
 std::thread_local! {
     static MISS_EDGE_LOOKUPS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STALE_EDGE_RECORD_FOR_TEST: std::cell::RefCell<Option<(String, String, u64)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -189,6 +191,81 @@ pub(crate) fn set_miss_edge_lookups_for_test(miss: bool) {
 #[cfg(test)]
 fn should_miss_edge_lookup_for_test() -> bool {
     MISS_EDGE_LOOKUPS_FOR_TEST.with(|flag| flag.get())
+}
+
+#[cfg(test)]
+pub(crate) fn set_stale_edge_record_for_test(stale: Option<(String, String, u64)>) {
+    STALE_EDGE_RECORD_FOR_TEST.with(|slot| *slot.borrow_mut() = stale);
+}
+
+#[cfg(test)]
+fn stale_edge_record_for_test(key: &str) -> Option<(String, u64)> {
+    STALE_EDGE_RECORD_FOR_TEST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(target, _, _)| target == key)
+            .map(|(_, body, generation)| (body.clone(), *generation))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginConfirm {
+    /// KV origin is not configured; edge read is the only source.
+    Unconfigured,
+    /// KV origin is configured, but this request's 5-secret Compute budget is
+    /// already full (e.g. after a 5-secret B2+FOS physical wave).
+    BudgetUnavailable,
+    /// KV origin confirmed the key does not exist (404).
+    Absent,
+    /// KV origin returned the authoritative record and generation.
+    Present(Observed),
+}
+
+fn lookup_origin_strict(store: &KVStore, key: &str) -> Result<Option<Option<Observed>>> {
+    let Some(entry) = crate::kv_origin::lookup(key)? else {
+        return Ok(None);
+    };
+    let Some(entry) = entry else {
+        return Ok(Some(None));
+    };
+    if entry.body.len() > MAX_RECORD_BYTES {
+        return Err(BlossomError::MetadataError(
+            "B2 CDN phase record invalid".into(),
+        ));
+    }
+    let value = std::str::from_utf8(&entry.body)
+        .map_err(|_| BlossomError::MetadataError("B2 CDN phase record invalid".into()))?;
+    let record = parse(value)
+        .ok_or_else(|| BlossomError::MetadataError("B2 CDN phase record invalid".into()))?;
+    Ok(Some(Some(Observed {
+        record: with_creator_outcome(store, key, record)?,
+        generation: entry.generation,
+    })))
+}
+
+fn confirm_origin_for_key(store: &KVStore, key: &str) -> Result<OriginConfirm> {
+    #[cfg(test)]
+    if crate::kv_origin::test_origin::is_installed() {
+        if !crate::request_bindings::can_read_secret("kv_origin_read_token") {
+            return Ok(OriginConfirm::BudgetUnavailable);
+        }
+        return match lookup_origin_strict(store, key)? {
+            None => Ok(OriginConfirm::Unconfigured),
+            Some(None) => Ok(OriginConfirm::Absent),
+            Some(Some(observed)) => Ok(OriginConfirm::Present(observed)),
+        };
+    }
+    if !crate::kv_origin::is_configured() {
+        return Ok(OriginConfirm::Unconfigured);
+    }
+    if !crate::kv_origin::can_read_origin() {
+        return Ok(OriginConfirm::BudgetUnavailable);
+    }
+    match lookup_origin_strict(store, key)? {
+        None => Ok(OriginConfirm::Unconfigured),
+        Some(None) => Ok(OriginConfirm::Absent),
+        Some(Some(observed)) => Ok(OriginConfirm::Present(observed)),
+    }
 }
 
 // Only the exact initial Pending record can consume the creator's
@@ -230,6 +307,19 @@ fn lookup(store: &KVStore, key: &str) -> Result<Option<Observed>> {
     if should_miss_edge_lookup_for_test() {
         return Ok(None);
     }
+    #[cfg(test)]
+    if let Some((value, generation)) = stale_edge_record_for_test(key) {
+        if value.len() > MAX_RECORD_BYTES {
+            return Ok(None);
+        }
+        let Some(record) = parse(&value) else {
+            return Ok(None);
+        };
+        return Ok(Some(Observed {
+            record: with_creator_outcome(store, key, record)?,
+            generation,
+        }));
+    }
     let mut response = match store.build_lookup().execute(key) {
         Ok(response) => response,
         Err(KVStoreError::ItemNotFound) => return Ok(None),
@@ -256,20 +346,26 @@ fn lookup(store: &KVStore, key: &str) -> Result<Option<Observed>> {
     }))
 }
 
-/// Strict read: a present but unreadable record is an error.
-///
-/// Destructive decisions must not treat a malformed record as "no record", or a
-/// corrupt phase would look like a fresh hash and re-run the wave.
-fn observed_strict(hash: &str) -> Result<Option<Observed>> {
+fn observed_strict_with_store(store: &KVStore, key: &str) -> Result<Option<Observed>> {
     #[cfg(test)]
     if should_miss_edge_lookup_for_test() {
         return Ok(None);
     }
-    let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
-        return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
-    };
-    let store = open_store()?;
-    let mut response = match store.build_lookup().execute(&key) {
+    #[cfg(test)]
+    if let Some((value, generation)) = stale_edge_record_for_test(key) {
+        if value.len() > MAX_RECORD_BYTES {
+            return Err(BlossomError::MetadataError(
+                "B2 CDN phase record invalid".into(),
+            ));
+        }
+        let record = parse(&value)
+            .ok_or_else(|| BlossomError::MetadataError("B2 CDN phase record invalid".into()))?;
+        return Ok(Some(Observed {
+            record: with_creator_outcome(store, key, record)?,
+            generation,
+        }));
+    }
+    let mut response = match store.build_lookup().execute(key) {
         Ok(response) => response,
         Err(KVStoreError::ItemNotFound) => return Ok(None),
         Err(_) => {
@@ -290,9 +386,21 @@ fn observed_strict(hash: &str) -> Result<Option<Observed>> {
     let record = parse(value)
         .ok_or_else(|| BlossomError::MetadataError("B2 CDN phase record invalid".into()))?;
     Ok(Some(Observed {
-        record: with_creator_outcome(&store, &key, record)?,
+        record: with_creator_outcome(store, key, record)?,
         generation,
     }))
+}
+
+/// Strict read: a present but unreadable record is an error.
+///
+/// Destructive decisions must not treat a malformed record as "no record", or a
+/// corrupt phase would look like a fresh hash and re-run the wave.
+fn observed_strict(hash: &str) -> Result<Option<Observed>> {
+    let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
+        return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
+    };
+    let store = open_store()?;
+    observed_strict_with_store(&store, &key)
 }
 
 /// A checked purge target captured *before* the purge callback runs.
@@ -325,11 +433,27 @@ pub(crate) enum PurgeTokenState {
 
 /// Capture the purge target for a hash, or report why it is not ready to ack.
 ///
+/// Confirms unacknowledged edge reads against KV origin when configured so a
+/// stale POP-local `Pending` record or stale generation cannot livelock
+/// `b2-cdn-purge-drain`. Fails closed if origin is unreachable or unreadable.
 /// Returns `Err` for an unreadable record so a corrupt phase is not treated as
 /// "nothing to purge".
 pub(crate) fn purge_token(hash: &str) -> Result<PurgeTokenState> {
     let hash = hash.to_ascii_lowercase();
-    let Some(observed) = observed_strict(&hash)? else {
+    let Some(key) = phase_key(&hash) else {
+        return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
+    };
+    let store = open_store()?;
+    let edge = observed_strict_with_store(&store, &key)?;
+    if edge.as_ref().is_some_and(|obs| obs.record.final_acked) {
+        return Ok(PurgeTokenState::Acked);
+    }
+    let observed = match confirm_origin_for_key(&store, &key)? {
+        OriginConfirm::Present(origin_obs) => Some(origin_obs),
+        OriginConfirm::Absent => None,
+        OriginConfirm::Unconfigured | OriginConfirm::BudgetUnavailable => edge,
+    };
+    let Some(observed) = observed else {
         return Ok(PurgeTokenState::Pending);
     };
     if observed.record.final_acked {
@@ -348,20 +472,28 @@ pub(crate) fn purge_token(hash: &str) -> Result<PurgeTokenState> {
 /// Acknowledge a purge only if the phase is still the exact state the token
 /// captured. A physical change during the purge bumps the generation, so the
 /// stale callback cannot advance the new outcome.
+///
+/// When edge KV is stale relative to `token` (e.g. `purge_token` confirmed a
+/// newer generation from KV origin while the edge POP still caches `Pending`),
+/// confirms the exact token state at KV origin before executing the generation
+/// CAS overwrite. Fails closed when origin is unconfigured or unreachable.
 pub(crate) fn mark_final_purged_observed(store: &KVStore, token: &PurgeToken) -> Result<bool> {
     let Some(key) = phase_key(&token.hash) else {
         return Ok(false);
     };
-    let Some(observed) = lookup(store, &key)? else {
-        return Ok(false);
+    let matches_token = |obs: &Observed| {
+        obs.generation == token.generation
+            && obs.record.epoch == token.epoch
+            && !obs.record.final_acked
+            && obs.record.final_queued
     };
-    if observed.generation != token.generation
-        || observed.record.epoch != token.epoch
-        || observed.record.final_acked
-        || !observed.record.final_queued
-    {
-        return Ok(false);
-    }
+    let observed = match lookup(store, &key)? {
+        Some(obs) if matches_token(&obs) => obs,
+        _ => match confirm_origin_for_key(store, &key)? {
+            OriginConfirm::Present(origin_obs) if matches_token(&origin_obs) => origin_obs,
+            _ => return Ok(false),
+        },
+    };
     let updated = Record {
         final_acked: true,
         updated_at: now(),
@@ -388,20 +520,49 @@ fn observed(hash: &str) -> Result<Option<Observed>> {
     lookup(&open_store()?, &key)
 }
 
+fn record_needs_physical(record: &Record) -> bool {
+    !record.complete && matches!(record.physical, Physical::Pending | Physical::Failed)
+}
+
+fn needs_physical_with_origin(hash: &str, allow_origin: bool) -> Result<bool> {
+    let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
+        return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
+    };
+    let store = open_store()?;
+    let Some(edge) = observed_strict_with_store(&store, &key)? else {
+        return Ok(true);
+    };
+    if !record_needs_physical(&edge.record) {
+        return Ok(false);
+    }
+    if allow_origin {
+        match confirm_origin_for_key(&store, &key)? {
+            OriginConfirm::Present(origin_obs) => {
+                return Ok(record_needs_physical(&origin_obs.record));
+            }
+            OriginConfirm::Absent
+            | OriginConfirm::Unconfigured
+            | OriginConfirm::BudgetUnavailable => {}
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the hash should run the bounded physical wave.
 ///
 /// Only a hash that has never run (`Pending`) or whose wave definitely failed
 /// may run again. `Absent` has nothing left to delete, `Complete` must never
 /// replay, and `Unknown` must be reconciled read-only rather than re-issued as
 /// a second destructive wave.
+///
+/// When edge KV reports `Pending` or `Failed` and KV origin can be read without
+/// starving a subsequent 5-secret physical wave, confirms the phase state at KV
+/// origin so a stale POP-local cache does not replay physical deletes.
 pub(crate) fn needs_physical(hash: &str) -> Result<bool> {
-    Ok(match observed_strict(hash)? {
-        None => true,
-        Some(observed) => {
-            !observed.record.complete
-                && matches!(observed.record.physical, Physical::Pending | Physical::Failed)
-        }
-    })
+    needs_physical_with_origin(
+        hash,
+        crate::storage::can_read_kv_origin_before_vanish_physical(),
+    )
 }
 
 /// The epoch this hash's current attempt is bound to, if a record exists.
@@ -595,7 +756,8 @@ pub(crate) fn record_physical_with_final_intent_for_attempt(
         epoch,
         outcome,
         created_at.is_some(),
-        || observed_strict(&hash),
+        || observed_strict_with_store(&store, &key),
+        || confirm_origin_for_key(&store, &key),
         || crate::b2_cdn_purge::enqueue_final_after_wave(&hash),
         |updated, generation| match generation {
             Some(generation) => store
@@ -616,12 +778,14 @@ pub(crate) fn record_physical_with_final_intent_for_attempt(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_physical_with_final_intent_with_io(
     hash: &str,
     epoch: &str,
     outcome: Physical,
     newly_created: bool,
     read: impl FnOnce() -> Result<Option<Observed>>,
+    confirm_origin: impl FnOnce() -> Result<OriginConfirm>,
     enqueue_final: impl FnOnce() -> Result<()>,
     mut write: impl FnMut(&Record, Option<u64>) -> std::result::Result<(), KVStoreError>,
 ) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
@@ -629,7 +793,7 @@ fn record_physical_with_final_intent_with_io(
     let record_err = |error| (VanishFinishStage::PhaseRecord, error);
     let intent_err = |error| (VanishFinishStage::FinalIntent, error);
     let observed = read().map_err(record_err)?;
-    let Some(observed) = observed else {
+    let Some(mut observed) = observed else {
         if !newly_created || outcome == Physical::Pending {
             return Ok(false);
         }
@@ -667,7 +831,7 @@ fn record_physical_with_final_intent_with_io(
         // Never downgrade proven absence to an unknown observation.
         return Ok(false);
     }
-    let unchanged = observed.record.physical == outcome;
+    let mut unchanged = observed.record.physical == outcome;
     if outcome == Physical::Pending {
         if unchanged {
             return Ok(false);
@@ -690,6 +854,51 @@ fn record_physical_with_final_intent_with_io(
         // Nothing changed and a valid intent or acknowledgement already covers
         // this exact physical state. Keep it without duplicate enqueueing.
         return Ok(false);
+    }
+
+    // For an existing phase record, edge KV may serve a stale generation or
+    // stale Pending state while KV origin already holds Absent + final_queued.
+    // Confirm at origin before enqueueing a new committed purge intent so a
+    // stale edge generation cannot accumulate duplicate intents on CAS failure.
+    if !newly_created {
+        match confirm_origin().map_err(record_err)? {
+            OriginConfirm::Present(origin_obs) => {
+                observed = origin_obs;
+                if observed.record.epoch != epoch || observed.record.complete {
+                    return Ok(false);
+                }
+                if observed.record.physical == Physical::Absent && outcome == Physical::Unknown {
+                    return Ok(false);
+                }
+                unchanged = observed.record.physical == outcome;
+                if unchanged && (observed.record.final_queued || observed.record.final_acked) {
+                    return Ok(false);
+                }
+            }
+            OriginConfirm::Absent => return Ok(false),
+            OriginConfirm::BudgetUnavailable => {
+                // The 5-secret Compute budget is already full (e.g. B2+FOS
+                // physical wave). Record the physical outcome with
+                // `final_queued: false` without enqueueing first: if edge is
+                // stale, CAS rejects with zero duplicate intents; if edge is
+                // fresh, the next non-physical vanish pass confirms at origin
+                // and enqueues once.
+                let without_intent = Record {
+                    physical: outcome,
+                    final_queued: false,
+                    final_acked: false,
+                    updated_at: now(),
+                    ..observed.record
+                };
+                return match write(&without_intent, Some(observed.generation)) {
+                    Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
+                    Err(_) => Err(record_err(BlossomError::MetadataError(
+                        "B2 CDN phase unavailable".into(),
+                    ))),
+                };
+            }
+            OriginConfirm::Unconfigured => {}
+        }
     }
 
     if observed.record.final_acked {
@@ -798,18 +1007,21 @@ fn mark_final_queued_observed(
     let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
         return Ok(false);
     };
-    let Some(observed) = lookup(store, &key)? else {
-        return Ok(false);
-    };
     // Bind to the generation captured BEFORE the enqueue. A physical change or
     // a newer attempt during the enqueue makes this false, so a newer state is
     // never marked queued by an older intent.
-    if observed.generation != generation
-        || observed.record.epoch != epoch
-        || (observed.record.final_queued && !final_intent_overdue(&observed.record))
-    {
-        return Ok(false);
-    }
+    let matches_capture = |obs: &Observed| {
+        obs.generation == generation
+            && obs.record.epoch == epoch
+            && !(obs.record.final_queued && !final_intent_overdue(&obs.record))
+    };
+    let observed = match lookup(store, &key)? {
+        Some(obs) if matches_capture(&obs) => obs,
+        _ => match confirm_origin_for_key(store, &key)? {
+            OriginConfirm::Present(origin_obs) if matches_capture(&origin_obs) => origin_obs,
+            _ => return Ok(false),
+        },
+    };
     let updated = Record {
         final_queued: true,
         updated_at: now(),
@@ -854,8 +1066,20 @@ pub(crate) fn ensure_final_intent_by_stage(
         return Ok(false);
     };
     let store = open_store().map_err(record)?;
-    let Some(observed) = lookup(&store, &key).map_err(record)? else {
-        return Ok(false);
+    let edge = lookup(&store, &key).map_err(record)?;
+    if edge
+        .as_ref()
+        .is_some_and(|obs| obs.record.final_queued && !final_intent_overdue(&obs.record))
+    {
+        return Ok(true);
+    }
+    let observed = match confirm_origin_for_key(&store, &key).map_err(record)? {
+        OriginConfirm::Present(origin_obs) => origin_obs,
+        OriginConfirm::Absent | OriginConfirm::BudgetUnavailable => return Ok(false),
+        OriginConfirm::Unconfigured => match edge {
+            Some(obs) => obs,
+            None => return Ok(false),
+        },
     };
     if observed.record.final_queued && !final_intent_overdue(&observed.record) {
         return Ok(true);
@@ -933,7 +1157,21 @@ fn record_is_complete_ready(record: &Record) -> bool {
 /// acknowledged. A completed record stays true; a failed physical wave can never
 /// become true.
 pub(crate) fn complete_ready(hash: &str) -> Result<bool> {
-    Ok(observed_strict(hash)?.is_some_and(|observed| record_is_complete_ready(&observed.record)))
+    let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
+        return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
+    };
+    let store = open_store()?;
+    if observed_strict_with_store(&store, &key)?
+        .is_some_and(|observed| record_is_complete_ready(&observed.record))
+    {
+        return Ok(true);
+    }
+    Ok(match confirm_origin_for_key(&store, &key)? {
+        OriginConfirm::Present(origin_obs) => record_is_complete_ready(&origin_obs.record),
+        OriginConfirm::Unconfigured | OriginConfirm::BudgetUnavailable | OriginConfirm::Absent => {
+            false
+        }
+    })
 }
 
 /// Pipelined batch check of [`complete_ready`] using async edge KV lookups.
@@ -979,27 +1217,46 @@ pub(crate) fn mark_complete(hash: &str) -> Result<bool> {
         return Ok(false);
     };
     let store = open_store()?;
-    let Some(observed) = lookup(&store, &key)? else {
+    let write_complete = |observed: Observed| -> std::result::Result<bool, KVStoreError> {
+        let updated = Record {
+            complete: true,
+            updated_at: now(),
+            ..observed.record
+        };
+        store
+            .build_insert()
+            .mode(InsertMode::Overwrite)
+            .if_generation_match(observed.generation)
+            .execute(&key, encode(&updated))
+            .map(|()| true)
+    };
+    if let Some(observed) = lookup(&store, &key)? {
+        if observed.record.complete {
+            return Ok(true);
+        }
+        if observed.record.physical == Physical::Absent && observed.record.final_acked {
+            match write_complete(observed) {
+                Ok(done) => return Ok(done),
+                Err(KVStoreError::ItemPreconditionFailed) => {}
+                Err(_) => {
+                    return Err(BlossomError::MetadataError(
+                        "B2 CDN phase unavailable".into(),
+                    ))
+                }
+            }
+        }
+    }
+    let OriginConfirm::Present(origin_obs) = confirm_origin_for_key(&store, &key)? else {
         return Ok(false);
     };
-    if observed.record.complete {
+    if origin_obs.record.complete {
         return Ok(true);
     }
-    if observed.record.physical != Physical::Absent || !observed.record.final_acked {
+    if origin_obs.record.physical != Physical::Absent || !origin_obs.record.final_acked {
         return Ok(false);
     }
-    let updated = Record {
-        complete: true,
-        updated_at: now(),
-        ..observed.record
-    };
-    match store
-        .build_insert()
-        .mode(InsertMode::Overwrite)
-        .if_generation_match(observed.generation)
-        .execute(&key, encode(&updated))
-    {
-        Ok(()) => Ok(true),
+    match write_complete(origin_obs) {
+        Ok(done) => Ok(done),
         Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
         Err(_) => Err(BlossomError::MetadataError(
             "B2 CDN phase unavailable".into(),
@@ -1893,6 +2150,7 @@ mod tests {
                 Physical::Absent,
                 true,
                 || Ok(None),
+                || Ok(OriginConfirm::Unconfigured),
                 || {
                     enqueued += 1;
                     Ok(())
@@ -1928,6 +2186,7 @@ mod tests {
                 Physical::Absent,
                 false,
                 || Ok(None),
+                || Ok(OriginConfirm::Unconfigured),
                 || {
                     enqueued += 1;
                     Ok(())
@@ -1942,6 +2201,400 @@ mod tests {
             assert!(!queued);
             assert_eq!(enqueued, 0);
             assert_eq!(writes, 0);
+        }
+
+        #[test]
+        fn stale_edge_pending_confirmed_absent_at_origin_does_not_enqueue_duplicate() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let stale_edge = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Pending,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 10,
+                },
+                generation: 100,
+            };
+            let origin_absent = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Absent,
+                    final_queued: true,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 20,
+                },
+                generation: 200,
+            };
+            let mut enqueued = 0usize;
+            let mut writes = 0usize;
+
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                false,
+                || Ok(Some(stale_edge)),
+                || Ok(OriginConfirm::Present(origin_absent)),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    writes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert!(!queued);
+            assert_eq!(enqueued, 0, "must not enqueue duplicate intent when origin already has Absent + final_queued");
+            assert_eq!(writes, 0);
+        }
+
+        #[test]
+        fn stale_edge_pending_with_exhausted_origin_budget_does_not_enqueue_on_cas_conflict() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let stale_edge = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Pending,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 10,
+                },
+                generation: 100,
+            };
+            let mut enqueued = 0usize;
+            let mut attempted_write: Option<(Record, Option<u64>)> = None;
+
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                false,
+                || Ok(Some(stale_edge)),
+                || Ok(OriginConfirm::BudgetUnavailable),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |record, generation| {
+                    attempted_write = Some((record.clone(), generation));
+                    Err(KVStoreError::ItemPreconditionFailed)
+                },
+            )
+            .unwrap();
+
+            assert!(!queued);
+            assert_eq!(enqueued, 0, "must not enqueue before CAS proves edge generation is current");
+            let (written, generation) = attempted_write.expect("must attempt CAS write");
+            assert_eq!(generation, Some(100));
+            assert_eq!(written.physical, Physical::Absent);
+            assert!(!written.final_queued);
+            assert!(!written.final_acked);
+        }
+
+        #[test]
+        fn stale_edge_pending_when_origin_unreachable_fails_closed_without_enqueueing() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let stale_edge = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Pending,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 10,
+                },
+                generation: 100,
+            };
+            let mut enqueued = 0usize;
+            let mut writes = 0usize;
+
+            let result = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                false,
+                || Ok(Some(stale_edge)),
+                || Err(BlossomError::MetadataError("KV origin read failed".into())),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    writes += 1;
+                    Ok(())
+                },
+            );
+
+            assert!(matches!(
+                result,
+                Err((crate::storage::VanishFinishStage::PhaseRecord, _))
+            ));
+            assert_eq!(enqueued, 0);
+            assert_eq!(writes, 0);
+        }
+
+        #[test]
+        fn stale_edge_pending_confirmed_pending_at_newer_origin_generation_writes_with_origin_gen() {
+            let hash = "a".repeat(64);
+            let epoch = "b".repeat(32);
+            let stale_edge = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Pending,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 10,
+                },
+                generation: 100,
+            };
+            let origin_pending = Observed {
+                record: Record {
+                    epoch: epoch.clone(),
+                    physical: Physical::Pending,
+                    final_queued: false,
+                    final_acked: false,
+                    complete: false,
+                    updated_at: 15,
+                },
+                generation: 200,
+            };
+            let mut enqueued = 0usize;
+            let mut written: Option<(Record, Option<u64>)> = None;
+
+            let queued = record_physical_with_final_intent_with_io(
+                &hash,
+                &epoch,
+                Physical::Absent,
+                false,
+                || Ok(Some(stale_edge)),
+                || Ok(OriginConfirm::Present(origin_pending)),
+                || {
+                    enqueued += 1;
+                    Ok(())
+                },
+                |record, generation| {
+                    written = Some((record.clone(), generation));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert!(queued);
+            assert_eq!(enqueued, 1);
+            let (record, generation) = written.expect("must write with origin generation");
+            assert_eq!(generation, Some(200));
+            assert_eq!(record.physical, Physical::Absent);
+            assert!(record.final_queued);
+        }
+
+        struct StaleEdgeGuard;
+        impl Drop for StaleEdgeGuard {
+            fn drop(&mut self) {
+                set_stale_edge_record_for_test(None);
+            }
+        }
+
+        fn read_real_kv_entry(store: &KVStore, key: &str) -> blossom_core::kv_origin::OriginEntry {
+            let mut response = store.build_lookup().execute(key).expect("real kv entry");
+            let generation = response.current_generation();
+            let body = response.take_body_bytes();
+            blossom_core::kv_origin::OriginEntry { body, generation }
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn stale_edge_pending_confirms_origin_absent_on_vanish_finish_without_duplicates() {
+            reset_all();
+            let store = store();
+            let count_intents = |hash: &str| -> usize {
+                store
+                    .build_list()
+                    .limit(100)
+                    .prefix(&format!("b2-cdn-purge:v1:{hash}:"))
+                    .execute()
+                    .unwrap()
+                    .keys()
+                    .len()
+            };
+
+            let hash = "66".repeat(32);
+            let key = phase_key(&hash).unwrap();
+            let epoch = begin_erase(&hash).unwrap();
+            let stale_pending_entry = read_real_kv_entry(&store, &key);
+            let stale_pending_body =
+                String::from_utf8(stale_pending_entry.body.clone()).unwrap();
+
+            // Advance real KV origin to Absent + final_queued: true.
+            assert!(record_physical_with_final_intent(&hash, &epoch, Physical::Absent).unwrap());
+            assert_eq!(count_intents(&hash), 1);
+            let origin_entry = read_real_kv_entry(&store, &key);
+            assert_ne!(origin_entry.generation, stale_pending_entry.generation);
+
+            // Simulate a POP serving the stale Pending copy with the older generation.
+            set_stale_edge_record_for_test(Some((
+                key.clone(),
+                stale_pending_body,
+                stale_pending_entry.generation,
+            )));
+            let _guard = StaleEdgeGuard;
+
+            // With KV origin confirming Absent + final_queued: true:
+            // - needs_physical (when origin read is allowed) returns false,
+            // - vanish finish does not enqueue any duplicate purge intent,
+            // - ensure_final_intent_by_stage returns true without enqueueing.
+            let expected_key = key.clone();
+            let entry_for_origin = origin_entry.clone();
+            crate::kv_origin::test_origin::with_lookup(
+                Box::new(move |lookup_key| {
+                    Ok((lookup_key == expected_key).then(|| entry_for_origin.clone()))
+                }),
+                || {
+                    assert!(
+                        !needs_physical_with_origin(&hash, true).unwrap(),
+                        "origin Absent must skip physical wave when budget allows"
+                    );
+                    assert!(
+                        !record_physical_with_final_intent_for_attempt(
+                            &hash,
+                            &epoch,
+                            Physical::Absent,
+                            None,
+                        )
+                        .unwrap()
+                    );
+                    assert!(ensure_final_intent_by_stage(&hash).unwrap());
+                },
+            );
+            assert_eq!(
+                count_intents(&hash),
+                1,
+                "stale edge generation must not grow duplicate purge intents"
+            );
+
+            // With KV origin unreachable: all three paths fail closed without enqueueing.
+            crate::kv_origin::test_origin::with_lookup(
+                Box::new(|_| Err(BlossomError::MetadataError("KV origin read failed".into()))),
+                || {
+                    assert!(needs_physical_with_origin(&hash, true).is_err());
+                    assert!(matches!(
+                        record_physical_with_final_intent_for_attempt(
+                            &hash,
+                            &epoch,
+                            Physical::Absent,
+                            None,
+                        ),
+                        Err((crate::storage::VanishFinishStage::PhaseRecord, _))
+                    ));
+                    assert!(matches!(
+                        ensure_final_intent_by_stage(&hash),
+                        Err((crate::storage::VanishFinishStage::PhaseRecord, _))
+                    ));
+                },
+            );
+            assert_eq!(
+                count_intents(&hash),
+                1,
+                "unreachable origin must fail closed without enqueueing"
+            );
+
+            drop(_guard);
+            for purge_key in store
+                .build_list()
+                .limit(100)
+                .prefix("b2-cdn-purge:")
+                .execute()
+                .unwrap()
+                .keys()
+            {
+                let _ = store.build_delete().execute(purge_key);
+            }
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn stale_edge_pending_confirms_origin_on_purge_token_and_mark_final_purged() {
+            reset_all();
+            let store = store();
+            let hash = "67".repeat(32);
+            let key = phase_key(&hash).unwrap();
+            let epoch = begin_erase(&hash).unwrap();
+            let stale_pending_entry = read_real_kv_entry(&store, &key);
+            let stale_pending_body =
+                String::from_utf8(stale_pending_entry.body.clone()).unwrap();
+
+            assert!(record_physical_with_final_intent(&hash, &epoch, Physical::Absent).unwrap());
+            let origin_entry = read_real_kv_entry(&store, &key);
+
+            set_stale_edge_record_for_test(Some((
+                key.clone(),
+                stale_pending_body,
+                stale_pending_entry.generation,
+            )));
+            let _guard = StaleEdgeGuard;
+
+            // Unconfigured origin fails closed: edge Pending stays Pending.
+            assert_eq!(purge_token(&hash).unwrap(), PurgeTokenState::Pending);
+            assert!(!complete_ready(&hash).unwrap());
+
+            // Unreachable origin fails closed with an error.
+            crate::kv_origin::test_origin::with_lookup(
+                Box::new(|_| Err(BlossomError::MetadataError("KV origin read failed".into()))),
+                || {
+                    assert!(purge_token(&hash).is_err());
+                    assert!(complete_ready(&hash).is_err());
+                },
+            );
+
+            // Configured origin returns real KV state: purge_token gets the
+            // origin generation, mark_final_purged_observed advances final_acked,
+            // and complete_ready / mark_complete succeed even while edge is stale.
+            let expected_key = key.clone();
+            let origin_store = open_store().unwrap();
+            crate::kv_origin::test_origin::with_lookup(
+                Box::new(move |lookup_key| {
+                    if lookup_key != expected_key {
+                        return Ok(None);
+                    }
+                    Ok(Some(read_real_kv_entry(&origin_store, lookup_key)))
+                }),
+                || {
+                    let PurgeTokenState::Ready(token) = purge_token(&hash).unwrap() else {
+                        panic!("expected Ready token from KV origin");
+                    };
+                    assert_eq!(token.generation, origin_entry.generation);
+                    assert!(mark_final_purged_observed(&store, &token).unwrap());
+                    assert!(complete_ready(&hash).unwrap());
+                    assert!(mark_complete(&hash).unwrap());
+                },
+            );
+
+            drop(_guard);
+            let final_obs = observed_strict(&hash).unwrap().unwrap();
+            assert!(final_obs.record.final_acked);
+            assert!(final_obs.record.complete);
+            for purge_key in store
+                .build_list()
+                .limit(100)
+                .prefix("b2-cdn-purge:")
+                .execute()
+                .unwrap()
+                .keys()
+            {
+                let _ = store.build_delete().execute(purge_key);
+            }
+            reset_all();
         }
     }
 }

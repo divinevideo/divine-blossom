@@ -4241,6 +4241,24 @@ pub(crate) fn vanish_physical_secret_budget_for(
     }
 }
 
+/// Whether the current request can spend `kv_origin_read_token` before
+/// `erase_vanish_batch` without starving the physical wave's 5-secret budget.
+pub(crate) fn can_read_kv_origin_before_vanish_physical() -> bool {
+    if is_local_mode() || crate::request_bindings::secret_cached("kv_origin_read_token") {
+        return true;
+    }
+    if b2_replica_enabled() {
+        false
+    } else {
+        crate::request_bindings::has_secret_budget(&[
+            "kv_origin_read_token",
+            "fos_access_key",
+            "fos_secret_key",
+            "webhook_secret",
+        ])
+    }
+}
+
 /// Outcome of opening a phased vanish attempt for one hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BeginVanishPhase {
