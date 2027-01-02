@@ -1098,19 +1098,19 @@ fn ensure_final_intent_by_stage_with_origin(
     {
         return Ok(true);
     }
-    let observed = if allow_origin {
+    let (observed, origin_confirmed) = if allow_origin {
         match confirm_origin_for_key(&store, &key).map_err(record)? {
-            OriginConfirm::Present(origin_obs) => origin_obs,
+            OriginConfirm::Present(origin_obs) => (origin_obs, true),
             OriginConfirm::Absent
             | OriginConfirm::Unconfigured
             | OriginConfirm::BudgetUnavailable => match edge {
-                Some(obs) => obs,
+                Some(obs) => (obs, false),
                 None => return Ok(false),
             },
         }
     } else {
         match edge {
-            Some(obs) => obs,
+            Some(obs) => (obs, false),
             None => return Ok(false),
         }
     };
@@ -1122,10 +1122,41 @@ fn ensure_final_intent_by_stage_with_origin(
         return Ok(false);
     }
     // Capture the exact state the intent is for, then bind the queued CAS to
-    // that generation. A physical change during the enqueue makes the CAS fail
-    // rather than marking the new state covered by an older intent.
+    // that generation. When the record was not confirmed at KV origin (e.g.
+    // unconfigured origin or 5-secret B2 budget), prove the edge generation is
+    // current with a CAS write BEFORE enqueueing so a stale edge record
+    // (`Absent, final_queued: false`) cannot enqueue duplicate intents on
+    // repeated `ItemPreconditionFailed`.
     let epoch = observed.record.epoch.clone();
-    let generation = observed.generation;
+    let generation = if origin_confirmed {
+        observed.generation
+    } else {
+        match store
+            .build_insert()
+            .mode(InsertMode::Overwrite)
+            .if_generation_match(observed.generation)
+            .execute(&key, encode(&observed.record))
+        {
+            Ok(()) => {}
+            Err(KVStoreError::ItemPreconditionFailed) => return Ok(false),
+            Err(_) => {
+                return Err(record(BlossomError::MetadataError(
+                    "B2 CDN phase unavailable".into(),
+                )));
+            }
+        }
+        // Re-read the generation produced by the probe CAS so
+        // `mark_final_queued_observed` binds to the exact post-probe state.
+        let Some(probed) = lookup(&store, &key).map_err(record)? else {
+            // Edge has not reflected the probe yet, but the probe proved our
+            // view was current; enqueue so cached bytes are purged and let a
+            // later pass mark `final_queued: true`.
+            crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
+                .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
+            return Ok(false);
+        };
+        probed.generation
+    };
     crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
         .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
     mark_final_queued_observed(&store, &hash, &epoch, generation).map_err(record)
@@ -2697,6 +2728,68 @@ mod tests {
             let final_obs = observed_strict(&hash).unwrap().unwrap();
             assert!(final_obs.record.final_acked);
             assert!(final_obs.record.complete);
+            for purge_key in store
+                .build_list()
+                .limit(100)
+                .prefix("b2-cdn-purge:")
+                .execute()
+                .unwrap()
+                .keys()
+            {
+                let _ = store.build_delete().execute(purge_key);
+            }
+            reset_all();
+        }
+
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-phase-tests.py"]
+        fn stale_edge_absent_unqueued_does_not_duplicate_intents_in_ensure_final_intent() {
+            reset_all();
+            let store = store();
+            let count_intents = |hash: &str| -> usize {
+                store
+                    .build_list()
+                    .limit(100)
+                    .prefix(&format!("b2-cdn-purge:v1:{hash}:"))
+                    .execute()
+                    .unwrap()
+                    .keys()
+                    .len()
+            };
+
+            let hash = "68".repeat(32);
+            let key = phase_key(&hash).unwrap();
+            let epoch = begin_erase(&hash).unwrap();
+            assert!(record_physical(&hash, &epoch, Physical::Absent).unwrap());
+            let stale_unqueued = read_real_kv_entry(&store, &key);
+            let stale_body = String::from_utf8(stale_unqueued.body.clone()).unwrap();
+
+            // Advance real KV origin to Absent + final_queued: true (1 intent).
+            assert!(ensure_final_intent(&hash).unwrap());
+            assert_eq!(count_intents(&hash), 1);
+
+            // Simulate a POP stuck on the stale `Absent, final_queued: false`
+            // copy while B2 is enabled and kv_origin_read_token is uncached.
+            set_stale_edge_record_for_test(Some((
+                key,
+                stale_body,
+                stale_unqueued.generation,
+            )));
+            let _guard = StaleEdgeGuard;
+
+            for _ in 0..5 {
+                assert!(
+                    !ensure_final_intent_by_stage(&hash).unwrap(),
+                    "stale edge Absent/unqueued must reject at probe CAS without enqueueing"
+                );
+            }
+            assert_eq!(
+                count_intents(&hash),
+                1,
+                "repeated ensure_final_intent against stale edge must not add duplicate intents"
+            );
+
+            drop(_guard);
             for purge_key in store
                 .build_list()
                 .limit(100)
