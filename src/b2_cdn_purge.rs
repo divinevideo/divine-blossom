@@ -2259,6 +2259,103 @@ mod tests {
             reset_all(&store);
         }
 
+        #[test]
+        #[ignore = "requires local KV fixture; scripts/run-b2-cdn-purge-outbox-tests.py"]
+        fn stale_edge_pending_drains_and_clears_when_origin_confirms_absent() {
+            struct StaleEdgeGuard;
+            impl Drop for StaleEdgeGuard {
+                fn drop(&mut self) {
+                    crate::b2_cdn_phase::set_stale_edge_record_for_test(None);
+                }
+            }
+
+            let store = store();
+            reset_all(&store);
+            let hash = "b9".repeat(32);
+            let phase_key = format!("b2-cdn-phase:v1:{hash}");
+            let epoch = crate::b2_cdn_phase::begin_erase(&hash).unwrap();
+
+            let mut stale_response = store.build_lookup().execute(&phase_key).unwrap();
+            let stale_gen = stale_response.current_generation();
+            let stale_body = String::from_utf8(stale_response.take_body_bytes()).unwrap();
+
+            // Advance real KV origin to Absent + final_queued: true with 1 committed intent.
+            assert!(crate::b2_cdn_phase::record_physical_with_final_intent(
+                &hash,
+                &epoch,
+                crate::b2_cdn_phase::Physical::Absent,
+            )
+            .unwrap());
+            let intent_keys = plan_keys(&store);
+            assert_eq!(intent_keys.len(), 1);
+            let intent_key = intent_keys[0].clone();
+            let (_, attempt) = queue_parts(&intent_key).unwrap();
+            let intent_token = Token {
+                key: intent_key.clone(),
+                hash: hash.clone(),
+                attempt: attempt.to_string(),
+                generation: 0,
+            };
+
+            // Simulate a POP serving the stale Pending copy with the older generation.
+            crate::b2_cdn_phase::set_stale_edge_record_for_test(Some((
+                phase_key.clone(),
+                stale_body,
+                stale_gen,
+            )));
+            let _guard = StaleEdgeGuard;
+
+            // 1. Origin unconfigured: fails closed, keeps intent pending.
+            let unconfigured = drain(&store, 2, purge_ok).unwrap();
+            assert_eq!(unconfigured.result, 0);
+            assert_eq!(unconfigured.pending, 1);
+            assert_eq!(unconfigured.errors, 0);
+            assert!(lookup(&store, &intent_key).unwrap().is_some());
+
+            // 2. Origin unreachable: fails closed with error, keeps intent pending.
+            let unreachable = crate::kv_origin::test_origin::with_lookup(
+                Box::new(|_| Err(BlossomError::MetadataError("KV origin read failed".into()))),
+                || drain(&store, 2, purge_ok).unwrap(),
+            );
+            assert_eq!(unreachable.result, 0);
+            assert_eq!(unreachable.pending, 1);
+            assert_eq!(unreachable.errors, 1);
+            assert!(lookup(&store, &intent_key).unwrap().is_some());
+
+            // 3. Origin confirms Absent + final_queued: true: drain purges,
+            // advances final_acked: true, and clears/archives the intent.
+            let expected_key = phase_key.clone();
+            let origin_store = open_store().unwrap();
+            let drained = crate::kv_origin::test_origin::with_lookup(
+                Box::new(move |lookup_key| {
+                    if lookup_key != expected_key {
+                        return Ok(None);
+                    }
+                    let mut response = origin_store.build_lookup().execute(lookup_key).unwrap();
+                    let generation = response.current_generation();
+                    let body = response.take_body_bytes();
+                    Ok(Some(blossom_core::kv_origin::OriginEntry {
+                        body,
+                        generation,
+                    }))
+                }),
+                || drain(&store, 2, purge_ok).unwrap(),
+            );
+            assert_eq!(drained.result, 1);
+            assert_eq!(drained.pending, 0);
+            assert_eq!(drained.errors, 0);
+            assert!(
+                lookup(&store, &intent_key).unwrap().is_none(),
+                "cleared intent must leave the active queue prefix"
+            );
+            assert_eq!(archived_for(&store, &intent_token).state, RecordState::Cleared);
+
+            drop(_guard);
+            assert!(crate::b2_cdn_phase::final_acked(&hash).unwrap());
+            assert!(crate::b2_cdn_phase::complete_ready(&hash).unwrap());
+            reset_all(&store);
+        }
+
         fn plan_keys(store: &KVStore) -> Vec<String> {
             let mut keys = Vec::new();
             let mut cursor: Option<String> = None;
