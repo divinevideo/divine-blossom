@@ -450,7 +450,9 @@ pub(crate) fn purge_token(hash: &str) -> Result<PurgeTokenState> {
     }
     let observed = match confirm_origin_for_key(&store, &key)? {
         OriginConfirm::Present(origin_obs) => Some(origin_obs),
-        OriginConfirm::Absent => None,
+        // Phase records are never deleted; only treat origin 404 as absent when
+        // edge KV also has no record.
+        OriginConfirm::Absent => edge,
         OriginConfirm::Unconfigured | OriginConfirm::BudgetUnavailable => edge,
     };
     let Some(observed) = observed else {
@@ -784,7 +786,7 @@ fn record_physical_with_final_intent_with_io(
     epoch: &str,
     outcome: Physical,
     newly_created: bool,
-    read: impl FnOnce() -> Result<Option<Observed>>,
+    mut read: impl FnMut() -> Result<Option<Observed>>,
     confirm_origin: impl FnOnce() -> Result<OriginConfirm>,
     enqueue_final: impl FnOnce() -> Result<()>,
     mut write: impl FnMut(&Record, Option<u64>) -> std::result::Result<(), KVStoreError>,
@@ -875,14 +877,12 @@ fn record_physical_with_final_intent_with_io(
                     return Ok(false);
                 }
             }
-            OriginConfirm::Absent => return Ok(false),
-            OriginConfirm::BudgetUnavailable => {
+            OriginConfirm::BudgetUnavailable if !observed.record.final_acked => {
                 // The 5-secret Compute budget is already full (e.g. B2+FOS
-                // physical wave). Record the physical outcome with
-                // `final_queued: false` without enqueueing first: if edge is
-                // stale, CAS rejects with zero duplicate intents; if edge is
-                // fresh, the next non-physical vanish pass confirms at origin
-                // and enqueues once.
+                // physical wave). Prove the edge generation matches KV origin
+                // with a CAS write BEFORE enqueueing: if edge is stale, CAS
+                // rejects with zero duplicate intents; if edge is current,
+                // enqueue the final intent and mark `final_queued: true`.
                 let without_intent = Record {
                     physical: outcome,
                     final_queued: false,
@@ -890,14 +890,40 @@ fn record_physical_with_final_intent_with_io(
                     updated_at: now(),
                     ..observed.record
                 };
-                return match write(&without_intent, Some(observed.generation)) {
-                    Ok(()) | Err(KVStoreError::ItemPreconditionFailed) => Ok(false),
-                    Err(_) => Err(record_err(BlossomError::MetadataError(
-                        "B2 CDN phase unavailable".into(),
-                    ))),
+                match write(&without_intent, Some(observed.generation)) {
+                    Ok(()) => {}
+                    Err(KVStoreError::ItemPreconditionFailed) => return Ok(false),
+                    Err(_) => {
+                        return Err(record_err(BlossomError::MetadataError(
+                            "B2 CDN phase unavailable".into(),
+                        )));
+                    }
+                }
+                enqueue_final().map_err(intent_err)?;
+                let Some(fresh) = read().map_err(record_err)? else {
+                    return Ok(false);
                 };
+                if fresh.record.epoch != epoch
+                    || fresh.record.physical != outcome
+                    || fresh.record.complete
+                    || fresh.record.final_queued
+                    || fresh.record.final_acked
+                {
+                    return Ok(false);
+                }
+                let queued = Record {
+                    final_queued: true,
+                    updated_at: now(),
+                    ..fresh.record
+                };
+                return Ok(write(&queued, Some(fresh.generation)).is_ok());
             }
-            OriginConfirm::Unconfigured => {}
+            // Phase records are never deleted, so an origin 404 when edge holds
+            // a record (or unconfigured origin, or a `final_acked` reset) falls
+            // through to the normal edge CAS path.
+            OriginConfirm::Absent
+            | OriginConfirm::Unconfigured
+            | OriginConfirm::BudgetUnavailable => {}
         }
     }
 
@@ -1054,10 +1080,9 @@ pub(crate) fn ensure_final_intent(hash: &str) -> Result<bool> {
     ensure_final_intent_by_stage(hash).map_err(|(_, error)| error)
 }
 
-/// [`ensure_final_intent`], reporting whether a failure came from the phase
-/// record (open, read, or mark queued) or from enqueueing the intent itself.
-pub(crate) fn ensure_final_intent_by_stage(
+fn ensure_final_intent_by_stage_with_origin(
     hash: &str,
+    allow_origin: bool,
 ) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
     use crate::storage::VanishFinishStage;
     let record = |error| (VanishFinishStage::PhaseRecord, error);
@@ -1073,13 +1098,21 @@ pub(crate) fn ensure_final_intent_by_stage(
     {
         return Ok(true);
     }
-    let observed = match confirm_origin_for_key(&store, &key).map_err(record)? {
-        OriginConfirm::Present(origin_obs) => origin_obs,
-        OriginConfirm::Absent | OriginConfirm::BudgetUnavailable => return Ok(false),
-        OriginConfirm::Unconfigured => match edge {
+    let observed = if allow_origin {
+        match confirm_origin_for_key(&store, &key).map_err(record)? {
+            OriginConfirm::Present(origin_obs) => origin_obs,
+            OriginConfirm::Absent
+            | OriginConfirm::Unconfigured
+            | OriginConfirm::BudgetUnavailable => match edge {
+                Some(obs) => obs,
+                None => return Ok(false),
+            },
+        }
+    } else {
+        match edge {
             Some(obs) => obs,
             None => return Ok(false),
-        },
+        }
     };
     if observed.record.final_queued && !final_intent_overdue(&observed.record) {
         return Ok(true);
@@ -1096,6 +1129,17 @@ pub(crate) fn ensure_final_intent_by_stage(
     crate::b2_cdn_purge::enqueue_final_after_wave(&hash)
         .map_err(|error| (VanishFinishStage::FinalIntent, error))?;
     mark_final_queued_observed(&store, &hash, &epoch, generation).map_err(record)
+}
+
+/// [`ensure_final_intent`], reporting whether a failure came from the phase
+/// record (open, read, or mark queued) or from enqueueing the intent itself.
+pub(crate) fn ensure_final_intent_by_stage(
+    hash: &str,
+) -> std::result::Result<bool, (crate::storage::VanishFinishStage, BlossomError)> {
+    ensure_final_intent_by_stage_with_origin(
+        hash,
+        crate::storage::can_read_kv_origin_before_vanish_physical(),
+    )
 }
 
 /// Whether the final purge for this hash is acknowledged. Used by the drain to
@@ -1151,12 +1195,7 @@ fn record_is_complete_ready(record: &Record) -> bool {
     record.complete || (record.physical == Physical::Absent && record.final_acked)
 }
 
-/// Whether erasure for this hash may be reported complete.
-///
-/// True only when the bytes are proven absent and the final purge is
-/// acknowledged. A completed record stays true; a failed physical wave can never
-/// become true.
-pub(crate) fn complete_ready(hash: &str) -> Result<bool> {
+fn complete_ready_with_origin(hash: &str, allow_origin: bool) -> Result<bool> {
     let Some(key) = phase_key(&hash.to_ascii_lowercase()) else {
         return Err(BlossomError::BadRequest("Invalid hash for B2 CDN phase".into()));
     };
@@ -1166,12 +1205,27 @@ pub(crate) fn complete_ready(hash: &str) -> Result<bool> {
     {
         return Ok(true);
     }
+    if !allow_origin {
+        return Ok(false);
+    }
     Ok(match confirm_origin_for_key(&store, &key)? {
         OriginConfirm::Present(origin_obs) => record_is_complete_ready(&origin_obs.record),
         OriginConfirm::Unconfigured | OriginConfirm::BudgetUnavailable | OriginConfirm::Absent => {
             false
         }
     })
+}
+
+/// Whether erasure for this hash may be reported complete.
+///
+/// True only when the bytes are proven absent and the final purge is
+/// acknowledged. A completed record stays true; a failed physical wave can never
+/// become true.
+pub(crate) fn complete_ready(hash: &str) -> Result<bool> {
+    complete_ready_with_origin(
+        hash,
+        crate::storage::can_read_kv_origin_before_vanish_physical(),
+    )
 }
 
 /// Pipelined batch check of [`complete_ready`] using async edge KV lookups.
@@ -1245,6 +1299,9 @@ pub(crate) fn mark_complete(hash: &str) -> Result<bool> {
                 }
             }
         }
+    }
+    if !crate::storage::can_read_kv_origin_before_vanish_physical() {
+        return Ok(false);
     }
     let OriginConfirm::Present(origin_obs) = confirm_origin_for_key(&store, &key)? else {
         return Ok(false);
@@ -2237,7 +2294,7 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
-                || Ok(Some(stale_edge)),
+                || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::Present(origin_absent)),
                 || {
                     enqueued += 1;
@@ -2278,7 +2335,7 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
-                || Ok(Some(stale_edge)),
+                || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::BudgetUnavailable),
                 || {
                     enqueued += 1;
@@ -2298,6 +2355,61 @@ mod tests {
             assert_eq!(written.physical, Physical::Absent);
             assert!(!written.final_queued);
             assert!(!written.final_acked);
+        }
+
+        #[test]
+        fn fresh_edge_with_exhausted_origin_budget_enqueues_and_marks_queued_for_absent_and_failed() {
+            for outcome in [Physical::Absent, Physical::Failed] {
+                let hash = "a".repeat(64);
+                let epoch = "b".repeat(32);
+                let state = std::cell::RefCell::new(Observed {
+                    record: Record {
+                        epoch: epoch.clone(),
+                        physical: Physical::Pending,
+                        final_queued: false,
+                        final_acked: false,
+                        complete: false,
+                        updated_at: 10,
+                    },
+                    generation: 100,
+                });
+                let mut enqueued = 0usize;
+                let mut write_count = 0usize;
+
+                let queued = record_physical_with_final_intent_with_io(
+                    &hash,
+                    &epoch,
+                    outcome,
+                    false,
+                    || Ok(Some(state.borrow().clone())),
+                    || Ok(OriginConfirm::BudgetUnavailable),
+                    || {
+                        // Physical outcome must already be written before enqueueing.
+                        assert_eq!(state.borrow().record.physical, outcome);
+                        assert!(!state.borrow().record.final_queued);
+                        enqueued += 1;
+                        Ok(())
+                    },
+                    |record, generation| {
+                        let mut current = state.borrow_mut();
+                        if generation != Some(current.generation) {
+                            return Err(KVStoreError::ItemPreconditionFailed);
+                        }
+                        write_count += 1;
+                        current.record = record.clone();
+                        current.generation += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+                assert!(queued, "fresh edge CAS under BudgetUnavailable must queue for {outcome:?}");
+                assert_eq!(enqueued, 1);
+                assert_eq!(write_count, 2);
+                assert_eq!(state.borrow().record.physical, outcome);
+                assert!(state.borrow().record.final_queued);
+                assert!(!state.borrow().record.final_acked);
+            }
         }
 
         #[test]
@@ -2323,7 +2435,7 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
-                || Ok(Some(stale_edge)),
+                || Ok(Some(stale_edge.clone())),
                 || Err(BlossomError::MetadataError("KV origin read failed".into())),
                 || {
                     enqueued += 1;
@@ -2377,7 +2489,7 @@ mod tests {
                 &epoch,
                 Physical::Absent,
                 false,
-                || Ok(Some(stale_edge)),
+                || Ok(Some(stale_edge.clone())),
                 || Ok(OriginConfirm::Present(origin_pending)),
                 || {
                     enqueued += 1;
@@ -2473,7 +2585,7 @@ mod tests {
                         )
                         .unwrap()
                     );
-                    assert!(ensure_final_intent_by_stage(&hash).unwrap());
+                    assert!(ensure_final_intent_by_stage_with_origin(&hash, true).unwrap());
                 },
             );
             assert_eq!(
@@ -2497,7 +2609,7 @@ mod tests {
                         Err((crate::storage::VanishFinishStage::PhaseRecord, _))
                     ));
                     assert!(matches!(
-                        ensure_final_intent_by_stage(&hash),
+                        ensure_final_intent_by_stage_with_origin(&hash, true),
                         Err((crate::storage::VanishFinishStage::PhaseRecord, _))
                     ));
                 },
@@ -2546,20 +2658,20 @@ mod tests {
 
             // Unconfigured origin fails closed: edge Pending stays Pending.
             assert_eq!(purge_token(&hash).unwrap(), PurgeTokenState::Pending);
-            assert!(!complete_ready(&hash).unwrap());
+            assert!(!complete_ready_with_origin(&hash, true).unwrap());
 
             // Unreachable origin fails closed with an error.
             crate::kv_origin::test_origin::with_lookup(
                 Box::new(|_| Err(BlossomError::MetadataError("KV origin read failed".into()))),
                 || {
                     assert!(purge_token(&hash).is_err());
-                    assert!(complete_ready(&hash).is_err());
+                    assert!(complete_ready_with_origin(&hash, true).is_err());
                 },
             );
 
             // Configured origin returns real KV state: purge_token gets the
             // origin generation, mark_final_purged_observed advances final_acked,
-            // and complete_ready / mark_complete succeed even while edge is stale.
+            // and complete_ready_with_origin succeeds even while edge is stale.
             let expected_key = key.clone();
             let origin_store = open_store().unwrap();
             crate::kv_origin::test_origin::with_lookup(
@@ -2575,12 +2687,13 @@ mod tests {
                     };
                     assert_eq!(token.generation, origin_entry.generation);
                     assert!(mark_final_purged_observed(&store, &token).unwrap());
-                    assert!(complete_ready(&hash).unwrap());
-                    assert!(mark_complete(&hash).unwrap());
+                    assert!(complete_ready_with_origin(&hash, true).unwrap());
                 },
             );
 
             drop(_guard);
+            assert!(complete_ready(&hash).unwrap());
+            assert!(mark_complete(&hash).unwrap());
             let final_obs = observed_strict(&hash).unwrap().unwrap();
             assert!(final_obs.record.final_acked);
             assert!(final_obs.record.complete);
